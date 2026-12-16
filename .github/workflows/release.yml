@@ -153,12 +153,15 @@ jobs:
         with:
           key: windows-release
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
-      - run: cargo build --locked --release --target x86_64-pc-windows-msvc -p neon-cli
-      - run: cargo build --locked --release --target x86_64-pc-windows-msvc -p neon-plugin
-      - name: Verify PE exports and archive x86_64-pc-windows-msvc
+      - name: Build, verify PE exports, and archive x86_64-pc-windows-msvc
         shell: pwsh
         run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p neon-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p neon-plugin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_pe_exports.py target/x86_64-pc-windows-msvc/release/neon.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist/stage/ui | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/neon.exe dist/stage/
           Copy-Item target/x86_64-pc-windows-msvc/release/neon.dll dist/stage/
@@ -236,16 +239,21 @@ jobs:
           PRE="${{ needs.prepare.outputs.prerelease }}"
           SHORT_SHA="${{ needs.prepare.outputs.short_sha }}"
 
-          if [[ "$TAG" == "beta" ]]; then
-            git tag -f beta HEAD
-            git push -f origin refs/tags/beta
+          if [[ "$TAG" != "beta" ]]; then
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
+            if [[ "$TAG" != "v${PKG_VER}" && "$TAG" != v${PKG_VER}-* ]]; then
+              echo "Tag $TAG does not match Cargo.toml version v${PKG_VER}" >&2
+              exit 1
+            fi
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            while IFS= read -r asset; do
-              [[ -n "$asset" ]] && gh release delete-asset "$TAG" "$asset" --yes
-            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             gh release upload "$TAG" dist/* --clobber
+            while IFS= read -r asset; do
+              if [[ -n "$asset" && ! -f "dist/$asset" ]]; then
+                gh release delete-asset "$TAG" "$asset" --yes
+              fi
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             if [[ "$PRE" == "true" ]]; then
               gh release edit "$TAG" --title "$TITLE" --notes "Commit \`$SHORT_SHA\`." --prerelease --latest=false
             else
@@ -257,4 +265,9 @@ jobs:
             else
               gh release create "$TAG" dist/* --title "$TITLE" --generate-notes --latest
             fi
+          fi
+
+          if [[ "$TAG" == "beta" ]]; then
+            git tag -f beta HEAD
+            git push -f origin refs/tags/beta
           fi

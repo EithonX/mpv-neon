@@ -21,6 +21,37 @@ struct RawHistoryLine {
     duration: Option<f64>,
 }
 
+pub fn serialize_history_line(path: &str, title: &str, time_pos: f64, duration: f64) -> String {
+    serde_json::json!({
+        "path": path,
+        "title": title,
+        "time_pos": time_pos.max(0.0),
+        "duration": duration.max(0.0),
+    })
+    .to_string()
+}
+
+pub fn append_capped_history(existing: &str, new_line: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let mut lines: Vec<&str> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let trimmed = new_line.trim();
+    if !trimmed.is_empty() {
+        lines.push(trimmed);
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    let mut out = lines[start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 /// Parses mpv's watch-history JSONL file and returns up to `limit` most recent unique entries.
 pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
     if limit == 0 {
@@ -94,5 +125,19 @@ not valid json
         assert_eq!(entries[0].path, "/movies/a.mkv");
         assert!((entries[0].progress - 0.75).abs() < 0.001);
         assert_eq!(entries[1].title, "b.mkv");
+    }
+
+    #[test]
+    fn serializes_and_caps_history_lines() {
+        let mut content = String::new();
+        for i in 0..5 {
+            let p = format!("/v/{i}.mkv");
+            let line = serialize_history_line(&p, &format!("V{i}"), 10.0, 100.0);
+            content = append_capped_history(&content, &line, 3);
+        }
+        let parsed = parse_watch_history(&content, 10);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].path, "/v/4.mkv");
+        assert_eq!(parsed[2].path, "/v/2.mkv");
     }
 }

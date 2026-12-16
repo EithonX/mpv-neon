@@ -87,6 +87,7 @@ pub struct SelectionContext {
     pub current_sid: Option<i64>,
     pub current_secondary_sid: Option<i64>,
     pub learned: Option<LearnedSubPref>,
+    pub preferred_langs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +148,55 @@ fn contains_phrase(padded: &str, phrase: &str) -> bool {
 
 fn normalize_lang(lang: &str) -> String {
     lang.trim().to_ascii_lowercase()
+}
+
+pub fn canonical_lang(lang: &str) -> String {
+    let low = normalize_lang(lang);
+    let base = low.split(['-', '_']).next().unwrap_or(&low);
+    match base {
+        "en" | "eng" => "en",
+        "es" | "spa" => "es",
+        "fr" | "fre" | "fra" => "fr",
+        "de" | "ger" | "deu" => "de",
+        "ja" | "jpn" | "jp" => "ja",
+        "pt" | "por" => "pt",
+        "ar" | "ara" => "ar",
+        "hi" | "hin" => "hi",
+        "zh" | "chi" | "zho" => "zh",
+        "ko" | "kor" => "ko",
+        other => other,
+    }
+    .to_string()
+}
+
+fn normalized_preferred_langs(preferred_langs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for lang in preferred_langs {
+        let code = canonical_lang(lang);
+        if !code.is_empty() && !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    if out.is_empty() {
+        out.push("en".to_string());
+    }
+    out
+}
+
+fn preferred_lang_bonus(track: &SubTrack, f: &SubFeatures, preferred: &[String]) -> i32 {
+    let track_lang = canonical_lang(&track.lang);
+    if !track_lang.is_empty() {
+        if let Some(idx) = preferred.iter().position(|p| p == &track_lang) {
+            return (120 - (idx as i32 * 20)).max(40);
+        }
+        return 0;
+    }
+    if f.english
+        && let Some(idx) = preferred.iter().position(|p| p == "en")
+    {
+        return (120 - (idx as i32 * 20)).max(40);
+    }
+    0
 }
 
 pub fn classify_audio(track: Option<&AudioTrack>) -> AudioClass {
@@ -330,13 +380,12 @@ pub fn score_regular_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionC
     if ctx.current_sid == Some(track.id) {
         score += 20;
     }
-    if f.english {
-        score += 120;
-    }
+    let lang_bonus = preferred_lang_bonus(track, f, &ctx.preferred_langs);
+    score += lang_bonus;
     if f.default {
         score += 40;
     }
-    if f.dialogue || f.full {
+    if f.dialogue || f.full || (lang_bonus > 0 && !f.signs && !f.commentary) {
         score += 90;
     }
     if f.hearing_impaired {
@@ -367,8 +416,9 @@ pub fn score_dubbed_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionCo
     if ctx.current_sid == Some(track.id) {
         score += 20;
     }
-    if f.english {
-        score += 60;
+    let lang_bonus = preferred_lang_bonus(track, f, &ctx.preferred_langs);
+    if lang_bonus > 0 {
+        score += (lang_bonus / 2).max(20);
     }
     if f.signs {
         score += 180;
@@ -387,7 +437,7 @@ pub fn score_dubbed_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionCo
     if f.external {
         score += 10;
     }
-    if f.dialogue || f.full {
+    if f.dialogue || f.full || (lang_bonus > 0 && !f.signs && !f.commentary) {
         score -= 90;
     }
     if f.hearing_impaired {
@@ -407,8 +457,9 @@ pub fn score_signs_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionCon
     if ctx.current_sid == Some(track.id) {
         score += 25;
     }
-    if f.english {
-        score += 40;
+    let lang_bonus = preferred_lang_bonus(track, f, &ctx.preferred_langs);
+    if lang_bonus > 0 {
+        score += (lang_bonus / 3).max(15);
     }
     if f.signs {
         score += 170;
@@ -421,7 +472,7 @@ pub fn score_signs_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionCon
     } else if f.subrip {
         score -= 60;
     }
-    if f.dialogue || f.full {
+    if f.dialogue || f.full || (lang_bonus > 0 && !f.signs && !f.commentary) {
         score -= 130;
     }
     if f.hearing_impaired {
@@ -441,10 +492,9 @@ pub fn score_dialogue_secondary(track: &SubTrack, f: &SubFeatures, ctx: &Selecti
     if ctx.current_secondary_sid == Some(track.id) {
         score += 20;
     }
-    if f.english {
-        score += 120;
-    }
-    if f.dialogue || f.full {
+    let lang_bonus = preferred_lang_bonus(track, f, &ctx.preferred_langs);
+    score += lang_bonus;
+    if f.dialogue || f.full || (lang_bonus > 0 && !f.signs && !f.commentary) {
         score += 90;
     }
     if f.default {
@@ -488,6 +538,7 @@ pub fn is_dual_available(
     current_sid: Option<i64>,
     current_secondary_sid: Option<i64>,
     learner: &SessionSubLearner,
+    preferred_langs: &[String],
 ) -> bool {
     let sel = select_subtitles(
         SubtitleMode::Dual,
@@ -496,6 +547,7 @@ pub fn is_dual_available(
         current_sid,
         current_secondary_sid,
         learner,
+        preferred_langs,
     );
     sel.mode == SubtitleMode::Dual && sel.secondary_sid.is_some()
 }
@@ -507,6 +559,7 @@ pub fn select_subtitles(
     current_sid: Option<i64>,
     current_secondary_sid: Option<i64>,
     learner: &SessionSubLearner,
+    preferred_langs: &[String],
 ) -> SubSelection {
     if mode == SubtitleMode::Off || subs.is_empty() {
         return SubSelection {
@@ -522,6 +575,7 @@ pub fn select_subtitles(
         current_sid,
         current_secondary_sid,
         learned: learner.prefs.get(&audio_class).cloned(),
+        preferred_langs: normalized_preferred_langs(preferred_langs),
     };
 
     let featured: Vec<(&SubTrack, SubFeatures)> =
@@ -631,6 +685,7 @@ mod tests {
             None,
             None,
             &learner,
+            &[],
         );
         assert_eq!(sel.primary_sid, Some(2));
         assert_eq!(sel.secondary_sid, None);
@@ -652,6 +707,7 @@ mod tests {
             None,
             None,
             &learner,
+            &[],
         );
         assert_eq!(sel.primary_sid, Some(1));
     }
@@ -670,7 +726,8 @@ mod tests {
             &sample_tracks(),
             None,
             None,
-            &learner
+            &learner,
+            &[]
         ));
         let sel = select_subtitles(
             SubtitleMode::Dual,
@@ -679,6 +736,7 @@ mod tests {
             None,
             None,
             &learner,
+            &[],
         );
         assert_eq!(sel.mode, SubtitleMode::Dual);
         assert_eq!(sel.primary_sid, Some(1));
@@ -725,6 +783,7 @@ mod tests {
             None,
             None,
             &learner,
+            &[],
         );
         assert_eq!(next_sel.primary_sid, Some(2));
 
@@ -737,7 +796,46 @@ mod tests {
             None,
             None,
             &learner,
+            &[],
         );
         assert_eq!(back_sel.primary_sid, Some(1));
+    }
+
+    #[test]
+    fn preferred_slang_selects_spanish_dialogue_over_english() {
+        let audio = AudioTrack {
+            id: 1,
+            lang: "ja".to_string(),
+            title: "Japanese".to_string(),
+            selected: true,
+        };
+        let tracks = vec![
+            SubTrack {
+                id: 1,
+                lang: "en".to_string(),
+                title: "Full Dialogue".to_string(),
+                codec: "ass".to_string(),
+                default: true,
+                ..Default::default()
+            },
+            SubTrack {
+                id: 2,
+                lang: "spa".to_string(),
+                title: "Spanish".to_string(),
+                codec: "ass".to_string(),
+                ..Default::default()
+            },
+        ];
+        let learner = SessionSubLearner::default();
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &tracks,
+            None,
+            None,
+            &learner,
+            &["es".to_string()],
+        );
+        assert_eq!(sel.primary_sid, Some(2));
     }
 }

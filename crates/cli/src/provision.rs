@@ -12,6 +12,7 @@ use neon_core::manifest::{Manifest, ManifestAsset};
 use sha2::{Digest, Sha256};
 
 use crate::platform::InstallPaths;
+use crate::ui;
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
@@ -228,23 +229,34 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn render_progress(label: &str, downloaded: u64, total: Option<u64>, elapsed_secs: f64) {
+fn render_progress(
+    label: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    elapsed_secs: f64,
+    ansi: bool,
+) {
     let rate = if elapsed_secs > 0.05 {
         downloaded as f64 / elapsed_secs
     } else {
         0.0
     };
     let speed = format!("{}/s", format_size(rate as u64));
+    let prefix = if ansi {
+        "\r\x1b[2K\x1b[90m│\x1b[0m  \x1b[33m◇\x1b[0m"
+    } else {
+        "\r\x1b[2K│  ◇"
+    };
     let mut err = io::stderr();
     if let Some(tot) = total
         && tot > 0
     {
         let pct = ((downloaded.min(tot) as f64 / tot as f64) * 100.0).round() as usize;
-        let filled = (pct * 20) / 100;
-        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(20 - filled));
+        let filled = (pct * 16) / 100;
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(16 - filled));
         let _ = write!(
             err,
-            "\r  downloading {:<24} [{bar}] {:>3}%  {} / {}  {speed}   ",
+            "{prefix} {:<24} [{bar}] {:>3}%  {} / {}  {speed}",
             label,
             pct,
             format_size(downloaded),
@@ -253,7 +265,7 @@ fn render_progress(label: &str, downloaded: u64, total: Option<u64>, elapsed_sec
     } else {
         let _ = write!(
             err,
-            "\r  downloading {:<24} {}  {speed}   ",
+            "{prefix} {:<24} {}  {speed}",
             label,
             format_size(downloaded)
         );
@@ -278,12 +290,7 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
     let is_tty = io::stderr().is_terminal();
-    if let Some(name) = label
-        && !is_tty
-    {
-        println!("  downloading {name}...");
-        let _ = io::stdout().flush();
-    }
+    let ansi = is_tty && std::env::var_os("NO_COLOR").is_none();
 
     let mut reader = resp.body_mut().as_reader();
     let mut buf = Vec::with_capacity(total.unwrap_or(0).min(16 * 1024 * 1024) as usize);
@@ -313,6 +320,7 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
                 buf.len() as u64,
                 total,
                 started.elapsed().as_secs_f64(),
+                ansi,
             );
             last_draw = Instant::now();
         }
@@ -321,13 +329,14 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
         let secs = started.elapsed().as_secs_f64();
         let size = format_size(buf.len() as u64);
         if is_tty {
-            let _ = writeln!(
-                io::stderr(),
-                "\r  ok          {:<24} ({size} in {secs:.1}s)                         ",
-                name
-            );
+            let done_prefix = if ansi {
+                "\r\x1b[2K\x1b[90m│\x1b[0m  \x1b[32m●\x1b[0m"
+            } else {
+                "\r\x1b[2K│  ●"
+            };
+            let _ = writeln!(io::stderr(), "{done_prefix} {:<24} {}  {:.1}s", name, size, secs);
         } else {
-            println!("  ok          {name} ({size} in {secs:.1}s)");
+            ui::ok(&format!("{name} ({size} in {secs:.1}s)"));
         }
     }
     Ok(buf)
@@ -422,7 +431,7 @@ pub fn provision_manifest_assets(
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
             if versions.current(&asset.dest, &source, &installed) {
                 std::fs::copy(installed, &dest).map_err(|e| e.to_string())?;
-                println!("  up to date  {}", asset.dest);
+                ui::info(&format!("{} (up to date)", asset.dest));
             } else {
                 if payload.is_none() {
                     let url_name = url.rsplit('/').next().unwrap_or(&asset.id);
@@ -526,7 +535,7 @@ fn provision_windows_binaries(
         };
         let source = format!("{url}#{hash}");
         if versions.current(name, &source, &paths.root_dir.join(name)) {
-            println!("  up to date  {name}");
+            ui::info(&format!("{name} (up to date)"));
             continue;
         }
         let bytes = download_bytes_labeled(&url, Some(name))?;
@@ -535,13 +544,11 @@ fn provision_windows_binaries(
         match name {
             "yt-dlp.exe" => std::fs::write(&dest, bytes).map_err(|e| e.to_string())?,
             "deno.exe" => {
-                println!("  extracting  {name}...");
-                let _ = io::stdout().flush();
+                ui::info(&format!("extracting {name}..."));
                 extract_zip_member_safe(&bytes, name, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
             }
             _ => {
-                println!("  extracting  {name}...");
-                let _ = io::stdout().flush();
+                ui::info(&format!("extracting {name}..."));
                 let tmp = stage.join(format!("{name}.7z"));
                 let dir = stage.join(format!("{name}.unpacked"));
                 std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
@@ -566,8 +573,7 @@ fn github_asset(
     cache: &mut BTreeMap<String, serde_json::Value>,
 ) -> Result<(String, String), String> {
     if !cache.contains_key(repo) {
-        println!("  checking    {repo}...");
-        let _ = io::stdout().flush();
+        ui::info(&format!("checking {repo}..."));
         let api = format!("https://api.github.com/repos/{repo}/releases/latest");
         let bytes = download_bytes(&api)?;
         let parsed: serde_json::Value =
@@ -655,7 +661,7 @@ pub fn fetch_and_stage_neon_release(
 
     let cache = root.join(".neon-release");
     let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| h == expected_hash) {
-        println!("  cached      {archive_name}");
+        ui::info(&format!("cached {archive_name}"));
         std::fs::read(&cache).map_err(|e| e.to_string())?
     } else {
         let data =
@@ -750,7 +756,7 @@ fn parse_pax_path(payload: &[u8]) -> Option<String> {
     while !rest.is_empty() {
         let space = rest.find(' ')?;
         let len: usize = rest[..space].parse().ok()?;
-        if len == 0 || len > rest.len() {
+        if len <= space + 1 || len > rest.len() || !rest.is_char_boundary(len) {
             return None;
         }
         let record = &rest[space + 1..len];
@@ -867,5 +873,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_pax_paths_and_rejects_malformed_lengths() {
+        assert_eq!(parse_pax_path(b"1 x"), None);
+        assert_eq!(parse_pax_path("9 path=é".as_bytes()), None);
+        let body = "path=dir/a\n";
+        let payload = format!("{} {body}", body.len() + 3);
+        assert_eq!(parse_pax_path(payload.as_bytes()).as_deref(), Some("dir/a"));
     }
 }

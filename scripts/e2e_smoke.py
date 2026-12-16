@@ -31,6 +31,11 @@ end)
 
 mp.register_event("file-loaded", function()
     mp.add_timeout(0.15, function() dump_state("loaded") end)
+    mp.add_timeout(0.25, function()
+        mp.commandv("script-message", "neon-deband-toggle")
+        mp.commandv("script-message", "neon-set-acoustics", "night")
+        mp.add_timeout(0.10, function() dump_state("after_msg") end)
+    end)
 end)
 
 mp.register_event("end-file", function()
@@ -113,6 +118,27 @@ def generate_synthetic_clips(work_dir: Path) -> list[tuple[Path, str]]:
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg dual-sub MKV failed: {res.stderr}")
     clips.append((clip_dual, "dual_sub_anime"))
+
+    clip_dual_audio = work_dir / "dual_audio_anime.mkv"
+    res = run([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=550:duration=1",
+        "-i", str(meta),
+        "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        "-map_metadata", "3",
+        "-disposition:a:0", "default",
+        "-disposition:a:1", "0",
+        "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "language=jpn",
+        "-c:v", "libx264", "-preset", "ultrafast",
+        "-c:a", "aac",
+        str(clip_dual_audio),
+    ])
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg dual-audio MKV failed: {res.stderr}")
+    clips.append((clip_dual_audio, "dual_audio_anime"))
 
     return clips
 
@@ -198,6 +224,7 @@ def smoke() -> int:
             # Pick the richest snapshot (after file-loaded / effective_bpp computed)
             loaded = [s for s in snaps if s.get("effective_bpp") is not None]
             state = loaded[-1] if loaded else snaps[-1]
+            initial_state = loaded[0] if loaded else snaps[0]
             for req_key in ("tier", "content_kind", "deband", "dual_available", "idle_hub"):
                 if req_key not in state:
                     print(f"error: missing '{req_key}' in telemetry for {clip.name}: {state}", file=sys.stderr)
@@ -210,13 +237,21 @@ def smoke() -> int:
                 if state.get("dual_available") is not True:
                     print(f"error: expected dual_available=True on {clip.name}, got {state}", file=sys.stderr)
                     return 1
-            if label == "low_bpp_1080p":
-                bpp = state.get("effective_bpp")
-                if bpp is None or bpp <= 0.0:
-                    print(f"error: expected positive effective_bpp on {clip.name}, got {state}", file=sys.stderr)
+            if label == "dual_audio_anime":
+                if state.get("content_kind") != "anime":
+                    print(f"error: expected content_kind='anime' on {clip.name}, got {state}", file=sys.stderr)
                     return 1
-                if not isinstance(state.get("deband"), bool):
-                    print(f"error: expected boolean deband on {clip.name}, got {state}", file=sys.stderr)
+            if label == "low_bpp_1080p":
+                bpp = initial_state.get("effective_bpp")
+                if bpp is None or bpp <= 0.0:
+                    print(f"error: expected positive effective_bpp on {clip.name}, got {initial_state}", file=sys.stderr)
+                    return 1
+                if initial_state.get("deband") is not True:
+                    print(f"error: expected deband=True on {clip.name}, got {initial_state}", file=sys.stderr)
+                    return 1
+                after_msgs = [s for s in snaps if s.get("acoustics") == "night"]
+                if not after_msgs or after_msgs[-1].get("deband") is not False:
+                    print(f"error: expected neon-deband-toggle and neon-set-acoustics night to update telemetry on {clip.name}, got {snaps}", file=sys.stderr)
                     return 1
 
             print(

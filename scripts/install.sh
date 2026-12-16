@@ -24,16 +24,40 @@ esac
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     C_ACCENT=$'\033[33m'
     C_GREEN=$'\033[32m'
-    C_DIM=$'\033[2m'
+    C_DIM=$'\033[90m'
     C_BOLD=$'\033[1m'
     C_RESET=$'\033[0m'
 else
     C_ACCENT="" C_GREEN="" C_DIM="" C_BOLD="" C_RESET=""
 fi
 
-step() { printf "\n%s[%s]%s %s%s%s\n" "$C_ACCENT" "$1" "$C_RESET" "$C_BOLD" "$2" "$C_RESET"; }
-ok()   { printf "  %sok%s  %s\n" "$C_GREEN" "$C_RESET" "$1"; }
-info() { printf "  %s->%s  %s\n" "$C_DIM" "$C_RESET" "$1"; }
+header()  { printf "\n%s┌%s  %s%s%s\n%s│%s\n" "$C_ACCENT" "$C_RESET" "$C_BOLD" "$1" "$C_RESET" "$C_DIM" "$C_RESET"; }
+section() { printf "%s│%s\n%s◇%s  %s%s%s\n" "$C_DIM" "$C_RESET" "$C_ACCENT" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"; }
+ok()      { printf "%s│%s  %s●%s %s\n" "$C_DIM" "$C_RESET" "$C_GREEN" "$C_RESET" "$1"; }
+info()    { printf "%s│%s  %s○%s %s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET" "$1"; }
+
+ensure_unix_path() {
+    if [[ "$NO_PATH" -ne 0 ]]; then
+        return
+    fi
+    case ":$PATH:" in
+        *":$BIN_DIR:"*)
+            info "PATH already contains ${BIN_DIR}"
+            ;;
+        *)
+            SHELL_RC="${HOME}/.profile"
+            case "${SHELL:-}" in
+                */zsh) SHELL_RC="${HOME}/.zshrc" ;;
+                */bash) SHELL_RC="${HOME}/.bashrc" ;;
+            esac
+            LINE='export PATH="$HOME/.local/bin:$PATH"'
+            if [[ ! -f "$SHELL_RC" ]] || ! grep -Fq '.local/bin' "$SHELL_RC"; then
+                printf '\n%s\n' "$LINE" >> "$SHELL_RC"
+                ok "Added ${BIN_DIR} to ${SHELL_RC} (run: source ${SHELL_RC})"
+            fi
+            ;;
+    esac
+}
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -52,29 +76,25 @@ else
 fi
 
 BIN_DIR="${HOME}/.local/bin"
-printf "\n%sNeon Installer%s\n" "$C_ACCENT" "$C_RESET"
-info "target:  ${TARGET}"
-info "channel: ${CHANNEL}"
-info "bin:     ${BIN_DIR}/neon"
-info "config:  ${INSTALL_DIR}"
+header "Neon (${CHANNEL})"
+info "target: ${TARGET}"
+info "bin:    ${BIN_DIR}/neon"
+info "config: ${INSTALL_DIR}"
 
 if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
-    step "1/1" "Existing installation detected, updating (${CHANNEL})"
-    exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+    section "Existing installation"
+    ensure_unix_path
+    exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL" --no-header
 fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-step "1/4" "Downloading ${ARCHIVE} (${CHANNEL})"
-if [[ -t 2 ]]; then
-    curl -fSL --retry 3 --connect-timeout 15 --progress-bar "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-else
-    curl -fsSL --retry 3 --connect-timeout 15 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-fi
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
-ok "Downloaded ${ARCHIVE}"
+section "Downloading release (${CHANNEL})"
+info "fetching ${ARCHIVE}..."
+curl -fsSL --retry 3 --connect-timeout 15 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+curl -fsSL --retry 3 --connect-timeout 15 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+ok "${ARCHIVE}"
 
-step "2/4" "Verifying SHA-256 checksum"
 EXPECTED="$(awk -v name="$ARCHIVE" '{sub(/\r$/, ""); sub(/^\*/, "", $2)} NF == 2 && $2 == name {print tolower($1)}' "$TMP_DIR/SHA256SUMS.txt")"
 [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid checksum entry for $ARCHIVE" >&2; exit 1; }
 
@@ -88,9 +108,8 @@ if [[ "$ACTUAL" != "$EXPECTED" ]]; then
     echo "SHA-256 mismatch: expected ${EXPECTED}, got ${ACTUAL}" >&2
     exit 1
 fi
-ok "Checksum verified (${ACTUAL:0:12}...)"
+ok "SHA-256 verified (${ACTUAL:0:12})"
 
-step "3/4" "Extracting bundle and installing CLI"
 BUNDLE_DIR="${TMP_DIR}/bundle"
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$BUNDLE_DIR"
@@ -102,28 +121,6 @@ fi
 mkdir -p "$BIN_DIR"
 install -m 0755 "${BUNDLE_DIR}/neon" "${BIN_DIR}/neon"
 ok "Installed ${BIN_DIR}/neon"
+ensure_unix_path
 
-if [[ "$NO_PATH" -eq 0 ]]; then
-    case ":$PATH:" in
-        *":$BIN_DIR:"*)
-            info "PATH already contains ${BIN_DIR}"
-            ;;
-        *)
-            SHELL_RC="${HOME}/.profile"
-            case "${SHELL:-}" in
-                */zsh) SHELL_RC="${HOME}/.zshrc" ;;
-                */bash) SHELL_RC="${HOME}/.bashrc" ;;
-            esac
-            LINE='export PATH="$HOME/.local/bin:$PATH"'
-            if [[ ! -f "$SHELL_RC" ]] || ! grep -Fq '.local/bin' "$SHELL_RC"; then
-                printf '\n%s\n' "$LINE" >> "$SHELL_RC"
-                ok "Added ${BIN_DIR} to ${SHELL_RC} (run: source ${SHELL_RC})"
-            fi
-            ;;
-    esac
-fi
-
-step "4/4" "Running neon install --channel ${CHANNEL}"
-"${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR"
-printf "\n"
-ok "Setup complete. Run 'neon doctor' to verify your installation."
+"${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" --no-header

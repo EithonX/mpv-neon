@@ -38,13 +38,14 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 | :--- | :--- |
 | `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then calibrate and register |
 | `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
+| `neon open [paths...]` | Launch Neon in GUI mode with optional files or URLs |
 | `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
 | `neon calibrate` | Run the 60-frame mpv benchmark per available tier and update `calibrated_tier` in `neon.toml` |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
-| `neon register` | Add a per-user Windows Open with command and `neon-update.bat` / `neon-uninstall.bat` shims |
-| `neon uninstall [--purge-user]` | Remove Neon-managed files (keeps user overrides unless `--purge-user` is passed) |
+| `neon register` | Register Neon as a desktop app (Start Menu shortcut and file associations on Windows, `.desktop` on Linux, `~/Applications/Neon.app` on macOS) |
+| `neon uninstall [--purge-user]` | Remove Neon-managed files and desktop integration (keeps user overrides unless `--purge-user` is passed) |
 
 ## Keybindings
 

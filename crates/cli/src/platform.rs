@@ -74,15 +74,87 @@ const WINDOWS_MEDIA_EXTS: &str =
 
 #[cfg(target_os = "windows")]
 fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
-    let mut cmd = Command::new("reg.exe");
-    cmd.args(["add", key]).args(value_args).arg("/f");
-    let status = cmd
-        .status()
+    let out = Command::new("reg.exe")
+        .args(["add", key])
+        .args(value_args)
+        .arg("/f")
+        .output()
         .map_err(|e| format!("Register Open with ({key}): {e}"))?;
-    if !status.success() {
-        return Err(format!("reg.exe failed for {key}"));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("reg.exe failed for {key}")
+        } else {
+            format!("reg.exe failed for {key}: {stderr}")
+        });
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn reg_delete_quiet(args: &[&str]) {
+    let _ = Command::new("reg.exe").args(["delete"]).args(args).output();
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shortcut_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| {
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Neon.lnk")
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn create_windows_shortcut(mpv_path: &str, root_path: &str) -> Result<(), String> {
+    let Some(lnk) = windows_shortcut_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = lnk.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let ps = concat!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NEON_LNK);",
+        "$s.TargetPath=$env:NEON_TARGET;",
+        "$s.Arguments='--player-operation-mode=pseudo-gui --idle=yes --force-window=yes';",
+        "$s.WorkingDirectory=$env:NEON_WORKDIR;",
+        "$s.IconLocation=\"$env:NEON_TARGET,0\";",
+        "$s.Description='Neon Media Player';",
+        "$s.Save()"
+    );
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps,
+        ])
+        .env("NEON_LNK", &lnk)
+        .env("NEON_TARGET", mpv_path)
+        .env("NEON_WORKDIR", root_path)
+        .output()
+        .map_err(|e| format!("Create Start Menu shortcut: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Failed to create Start Menu shortcut".into()
+        } else {
+            format!("Failed to create Start Menu shortcut: {stderr}")
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn strip_unc_prefix(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
 pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
@@ -90,31 +162,148 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
     {
         let exe = paths.mpv_bin.canonicalize().map_err(|e| e.to_string())?;
         let raw = exe.to_string_lossy();
-        let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+        let root_str = strip_unc_prefix(&paths.root_dir);
+        let neon_exe = strip_unc_prefix(&paths.root_dir.join("neon.exe"));
         write_windows_shims(&paths.root_dir)?;
-        let command = format!(r#""{path}" -- "%1""#);
+
+        let command = format!(r#""{path}" --player-operation-mode=pseudo-gui -- "%1""#);
         let icon = format!("{path},0");
         let prog_id = r"HKCU\Software\Classes\Neon.Media";
         let app_key = r"HKCU\Software\Classes\Neon.Media\Application";
         let icon_key = r"HKCU\Software\Classes\Neon.Media\DefaultIcon";
         let cmd_key = r"HKCU\Software\Classes\Neon.Media\shell\open\command";
-        let app_args = ["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"];
         reg_add(prog_id, &["/ve", "/d", "Neon Media File"])?;
-        reg_add(app_key, &app_args)?;
+        reg_add(app_key, &["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"])?;
         reg_add(icon_key, &["/ve", "/d", &icon])?;
         reg_add(cmd_key, &["/ve", "/d", &command])?;
+
+        let cap_key = r"HKCU\Software\Neon\Capabilities";
+        let cap_assoc_key = r"HKCU\Software\Neon\Capabilities\FileAssociations";
+        reg_add(cap_key, &["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            cap_key,
+            &[
+                "/v",
+                "ApplicationDescription",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "Neon self-tuning mpv media player",
+            ],
+        )?;
         for ext in WINDOWS_MEDIA_EXTS.split_whitespace() {
             let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
             reg_add(&key, &["/v", "Neon.Media", "/t", "REG_NONE"])?;
+            reg_add(cap_assoc_key, &["/v", ext, "/t", "REG_SZ", "/d", "Neon.Media"])?;
         }
+        reg_add(
+            r"HKCU\Software\RegisteredApplications",
+            &[
+                "/v",
+                "Neon",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"Software\Neon\Capabilities",
+            ],
+        )?;
+        reg_add(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\neon.exe",
+            &["/ve", "/d", &neon_exe],
+        )?;
+
+        let uninstall_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon";
+        let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall"#);
+        reg_add(uninstall_key, &["/v", "DisplayName", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            uninstall_key,
+            &[
+                "/v",
+                "DisplayVersion",
+                "/t",
+                "REG_SZ",
+                "/d",
+                env!("CARGO_PKG_VERSION"),
+            ],
+        )?;
+        reg_add(uninstall_key, &["/v", "Publisher", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            uninstall_key,
+            &["/v", "InstallLocation", "/t", "REG_SZ", "/d", &root_str],
+        )?;
+        reg_add(uninstall_key, &["/v", "DisplayIcon", "/t", "REG_SZ", "/d", &icon])?;
+        reg_add(
+            uninstall_key,
+            &["/v", "UninstallString", "/t", "REG_SZ", "/d", &uninstall_cmd],
+        )?;
+        reg_add(uninstall_key, &["/v", "NoModify", "/t", "REG_DWORD", "/d", "1"])?;
+        reg_add(uninstall_key, &["/v", "NoRepair", "/t", "REG_DWORD", "/d", "1"])?;
+
+        create_windows_shortcut(&path, &root_str)?;
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = paths;
-        println!(
-            "File association registration is handled by your desktop environment on this OS."
+        let desktop_path = linux_desktop_path();
+        if let Some(parent) = desktop_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = concat!(
+            "[Desktop Entry]\n",
+            "Name=Neon\n",
+            "GenericName=Media Player\n",
+            "Comment=Self-tuning mpv media player\n",
+            "Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes %U\n",
+            "Icon=mpv\n",
+            "Terminal=false\n",
+            "Type=Application\n",
+            "Categories=AudioVideo;Video;Player;\n",
+            "MimeType=video/x-matroska;video/mp4;video/webm;video/x-msvideo;video/quicktime;audio/mpeg;audio/flac;audio/ogg;audio/wav;\n"
         );
+        std::fs::write(&desktop_path, body).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = paths;
+        let app_dir = macos_app_bundle_path();
+        let contents = app_dir.join("Contents");
+        let macos_dir = contents.join("MacOS");
+        std::fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
+        let version = env!("CARGO_PKG_VERSION");
+        let plist = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+                "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\">\n",
+                "<dict>\n",
+                "  <key>CFBundleName</key><string>Neon</string>\n",
+                "  <key>CFBundleIdentifier</key><string>io.github.eithonx.neon</string>\n",
+                "  <key>CFBundleExecutable</key><string>Neon</string>\n",
+                "  <key>CFBundleVersion</key><string>{version}</string>\n",
+                "  <key>CFBundlePackageType</key><string>APPL</string>\n",
+                "</dict>\n",
+                "</plist>\n"
+            ),
+            version = version
+        );
+        std::fs::write(contents.join("Info.plist"), plist).map_err(|e| e.to_string())?;
+        let launcher = macos_dir.join("Neon");
+        let script = concat!(
+            "#!/bin/sh\n",
+            "MPV_BIN=\"$(command -v mpv 2>/dev/null || true)\"\n",
+            "if [ -z \"$MPV_BIN\" ] && [ -x /opt/homebrew/bin/mpv ]; then MPV_BIN=/opt/homebrew/bin/mpv; fi\n",
+            "if [ -z \"$MPV_BIN\" ] && [ -x /usr/local/bin/mpv ]; then MPV_BIN=/usr/local/bin/mpv; fi\n",
+            "if [ -z \"$MPV_BIN\" ]; then echo 'mpv not found' >&2; exit 1; fi\n",
+            "exec \"$MPV_BIN\" --player-operation-mode=pseudo-gui --idle=yes --force-window=yes \"$@\"\n"
+        );
+        std::fs::write(&launcher, script).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -122,28 +311,71 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        if let Some(lnk) = windows_shortcut_path() {
+            let _ = std::fs::remove_file(lnk);
+        }
         for key in [
+            r"HKCU\Software\Neon",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\neon.exe",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon",
             r"HKCU\Software\Classes\Neon.Media",
             r"HKCU\Software\Classes\Applications\neon-mpv.exe",
         ] {
-            let _ = Command::new("reg.exe").args(["delete", key, "/f"]).status();
+            reg_delete_quiet(&[key, "/f"]);
         }
+        reg_delete_quiet(&[
+            r"HKCU\Software\RegisteredApplications",
+            "/v",
+            "Neon",
+            "/f",
+        ]);
         for ext in WINDOWS_MEDIA_EXTS.split_whitespace() {
             let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
-            let _ = Command::new("reg.exe")
-                .args(["delete", &key, "/v", "Neon.Media", "/f"])
-                .status();
+            reg_delete_quiet(&[&key, "/v", "Neon.Media", "/f"]);
         }
         for file in ["neon-update.bat", "neon-uninstall.bat"] {
             let _ = std::fs::remove_file(paths.root_dir.join(file));
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = paths;
+        let _ = std::fs::remove_file(linux_desktop_path());
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = paths;
+        let app = macos_app_bundle_path();
+        if app.exists() {
+            let _ = std::fs::remove_dir_all(app);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_desktop_path() -> PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local")
+                .join("share")
+        });
+    data.join("applications").join("neon.desktop")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_bundle_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Applications")
+        .join("Neon.app")
 }
 
 #[cfg(target_os = "windows")]

@@ -103,15 +103,19 @@ impl BackgroundWorker {
 
 impl Drop for BackgroundWorker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         for tx in &self.tx {
             let _ = tx.send(WorkerTask::Shutdown);
         }
-        for (idx, handle) in self.handles.drain(..).enumerate() {
-            if idx > 0 {
-                let _ = handle.join();
-            }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
         }
+    }
+}
+
+fn wakeup_if_running(stop: &AtomicBool, waker: &MpvWakeup) {
+    if !stop.load(Ordering::Acquire) {
+        waker.wakeup();
     }
 }
 
@@ -124,12 +128,13 @@ fn spawn_lane(
     thread::spawn(move || {
         let mut mal_id_cache: HashMap<String, Option<u64>> = HashMap::new();
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(4)))
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_global(Some(Duration::from_secs(3)))
             .build()
             .new_agent();
 
         while let Ok(task) = task_rx.recv() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 break;
             }
             match task {
@@ -137,7 +142,7 @@ fn spawn_lane(
                 WorkerTask::ResolveHttpTitle { gen_id, url } => {
                     if let Some(title) = fetch_http_title(&agent, &url) {
                         let _ = res_tx.send(WorkerResult::HttpTitle { gen_id, title });
-                        waker.wakeup();
+                        wakeup_if_running(&stop, &waker);
                     }
                 }
                 WorkerTask::LookupAniSkip {
@@ -156,7 +161,7 @@ fn spawn_lane(
                         let intervals = fetch_aniskip(&agent, id, episode, duration_secs);
                         if !intervals.is_empty() {
                             let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
-                            waker.wakeup();
+                            wakeup_if_running(&stop, &waker);
                         }
                     }
                 }
@@ -176,7 +181,7 @@ fn spawn_lane(
                         extract_embedded_subs(&media_path, sub_order_idx, mpv_dir.as_deref(), &stop)
                     };
                     let _ = res_tx.send(WorkerResult::SubtitlesReady { gen_id, cues });
-                    waker.wakeup();
+                    wakeup_if_running(&stop, &waker);
                 }
                 WorkerTask::ExportAbClip {
                     media_path,
@@ -194,7 +199,7 @@ fn spawn_lane(
                         &stop,
                     );
                     let _ = res_tx.send(WorkerResult::ClipExported { result });
-                    waker.wakeup();
+                    wakeup_if_running(&stop, &waker);
                 }
             }
         }

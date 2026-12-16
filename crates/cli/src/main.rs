@@ -4,10 +4,10 @@ mod doctor;
 mod hardware;
 mod platform;
 mod provision;
+mod ui;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use neon_core::config::{
@@ -58,6 +58,7 @@ struct InstallOpts {
     offline: bool,
     skip_binaries: bool,
     skip_calibrate: bool,
+    no_header: bool,
 }
 
 #[derive(Subcommand)]
@@ -81,6 +82,8 @@ enum Commands {
         /// Skip running automatic hardware calibration after install.
         #[arg(long)]
         skip_calibrate: bool,
+        #[arg(long, hide = true)]
+        no_header: bool,
     },
     /// Update Neon binary, plugin, UI, assets, and recompile configs.
     Update {
@@ -90,6 +93,12 @@ enum Commands {
         force: bool,
         #[arg(long)]
         offline: bool,
+        #[arg(long, hide = true)]
+        no_header: bool,
+    },
+    /// Launch Neon in GUI mode with optional files or URLs.
+    Open {
+        paths: Vec<String>,
     },
     /// Roll back to a previous snapshot.
     Rollback {
@@ -123,10 +132,20 @@ enum Commands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let explicit_dir = cli.dir.is_some();
     let paths = InstallPaths::resolve(cli.dir.as_deref());
 
     if let Commands::Doctor { markdown, json } = &cli.command {
         return cmd_doctor(&paths, *markdown, *json);
+    }
+    if let Commands::Open { paths: media_paths } = &cli.command {
+        return match cmd_open(&paths, explicit_dir, media_paths) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let _guard = match atomic::lock(&paths.root_dir) {
         Ok(file) => file,
@@ -145,6 +164,7 @@ fn main() -> ExitCode {
             offline,
             skip_binaries,
             skip_calibrate,
+            no_header,
         } => cmd_install(
             &paths,
             InstallOpts {
@@ -155,13 +175,16 @@ fn main() -> ExitCode {
                 offline,
                 skip_binaries,
                 skip_calibrate,
+                no_header,
             },
         ),
         Commands::Update {
             channel,
             offline,
             force,
-        } => cmd_update(&paths, channel, offline, force),
+            no_header,
+        } => cmd_update(&paths, channel, offline, force, no_header),
+        Commands::Open { .. } => unreachable!(),
         Commands::Rollback { snapshot } => cmd_rollback(&paths, snapshot.as_deref()),
         Commands::Calibrate => cmd_calibrate(&paths),
         Commands::Apply => cmd_apply(&paths),
@@ -326,12 +349,39 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn print_stage(label: &str) {
-    println!("\n==> {label}");
-    let _ = std::io::stdout().flush();
+fn cmd_open(
+    paths: &InstallPaths,
+    explicit_dir: bool,
+    media_paths: &[String],
+) -> Result<(), String> {
+    let mut cmd = Command::new(&paths.mpv_bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "--player-operation-mode=pseudo-gui",
+            "--idle=yes",
+            "--force-window=yes",
+        ]);
+    #[cfg(not(target_os = "windows"))]
+    if explicit_dir {
+        cmd.arg(format!("--config-dir={}", paths.config_dir.display()));
+    }
+    #[cfg(target_os = "windows")]
+    let _ = explicit_dir;
+    if !media_paths.is_empty() {
+        cmd.arg("--");
+        cmd.args(media_paths);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Launch mpv ({}): {e}", paths.mpv_bin.display()))?;
+    Ok(())
 }
 
 fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
+    if !opts.no_header {
+        ui::header("Neon");
+    }
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
     if let Some(t) = opts.tier {
@@ -361,8 +411,9 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         return Err("Use update --offline to preserve installed assets".into());
     }
 
-    print_stage("Staging plugin and UI");
+    ui::section("Plugin and UI");
     stage_bundled_plugin_and_ui(paths, opts.bundle_dir.as_deref(), &staging)?;
+    ui::ok(&format!("staged {} and neon_ui", paths.plugin_filename));
     if created_new || opts.tier.is_some() || opts.preset.is_some() || opts.channel.is_some() {
         stage_config(&cfg, &staging)?;
     }
@@ -373,7 +424,7 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         }
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
         if !opts.skip_binaries {
-            print_stage("Provisioning runtime binaries");
+            ui::section("Runtime binaries");
             provision::provision_runtime_binaries(
                 &manifest,
                 hw.avx2,
@@ -387,10 +438,7 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         } else {
             cfg.effective_tier()
         };
-        print_stage(&format!(
-            "Provisioning upstream assets (tier: {})",
-            provision_tier.as_str()
-        ));
+        ui::section(&format!("Upstream assets ({})", provision_tier.as_str()));
         let count = provision::provision_manifest_assets(
             &manifest,
             provision_tier,
@@ -400,35 +448,33 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         )?;
         versions.record_install()?;
         versions.save(&staging)?;
-        println!(
-            "Provisioned {count} upstream assets for tier '{}'.",
-            provision_tier.as_str()
-        );
+        ui::ok(&format!("{count} assets ready"));
     }
 
-    print_stage("Compiling configuration");
+    ui::section("Configuration");
     compile_stage(&cfg, paths, &staging)?;
     if paths.config_dir.join("mpv.conf").exists() {
         let _ = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     }
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
+    ui::ok(&format!("wrote configs to {}", paths.config_dir.display()));
 
     if !opts.offline && !opts.skip_calibrate {
-        print_stage("Calibrating GPU shader tier");
-        if let Err(e) = cmd_calibrate(paths) {
-            eprintln!("warn: calibration skipped ({e})");
+        ui::section("GPU calibration");
+        if let Err(e) = apply_calibration(paths, &hw) {
+            ui::warn(&format!("calibration skipped ({e})"));
         }
     }
 
-    #[cfg(target_os = "windows")]
-    if !opts.offline && !opts.skip_binaries {
-        print_stage("Registering Windows file associations");
-        if let Err(e) = platform::register_file_associations(paths) {
-            eprintln!("warn: file association registration skipped ({e})");
+    if !opts.offline && (!cfg!(windows) || !opts.skip_binaries) {
+        ui::section("Desktop integration");
+        match platform::register_file_associations(paths) {
+            Ok(()) => ui::ok("registered Neon desktop entry and file associations"),
+            Err(e) => ui::warn(&format!("desktop registration skipped ({e})")),
         }
     }
 
-    println!("Neon installed to {}", paths.config_dir.display());
+    ui::outro("Ready. Open \"Neon\" from your app launcher or run `neon open`.");
     Ok(())
 }
 
@@ -459,7 +505,11 @@ fn cmd_update(
     channel: Option<CliChannel>,
     offline: bool,
     force: bool,
+    no_header: bool,
 ) -> Result<(), String> {
+    if !no_header {
+        ui::header("Neon Update");
+    }
     let mut cfg = load_or_create_config(paths)?;
     if let Some(ch) = channel {
         cfg.updates.channel = match ch {
@@ -475,7 +525,11 @@ fn cmd_update(
         }
         let release = staging.join("bundle");
         let mut versions = provision::Versions::load(paths, force);
-        print_stage("Fetching Neon release bundle");
+        let ch_label = match cfg.updates.channel {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Beta => "beta",
+        };
+        ui::section(&format!("Downloading release ({ch_label})"));
         provision::fetch_and_stage_neon_release(
             cfg.updates.channel,
             &release,
@@ -491,7 +545,7 @@ fn cmd_update(
         let raw = std::fs::read_to_string(release.join("manifest.json"))
             .map_err(|e| format!("Missing release manifest: {e}"))?;
         let manifest = Manifest::from_json_str(&raw).map_err(|e| e.to_string())?;
-        print_stage("Checking runtime binaries");
+        ui::section("Runtime binaries");
         provision::provision_runtime_binaries(
             &manifest,
             hardware::detect_avx2(),
@@ -499,10 +553,7 @@ fn cmd_update(
             &staging,
             &mut versions,
         )?;
-        print_stage(&format!(
-            "Checking upstream assets (tier: {})",
-            cfg.effective_tier().as_str()
-        ));
+        ui::section(&format!("Upstream assets ({})", cfg.effective_tier().as_str()));
         provision::provision_manifest_assets(
             &manifest,
             cfg.effective_tier(),
@@ -514,27 +565,26 @@ fn cmd_update(
         let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
         std::fs::rename(release.join(bin), staging.join("manager")).map_err(|e| e.to_string())?;
     }
-    print_stage("Compiling configuration and applying update");
+    ui::section("Applying update");
     compile_stage(&cfg, paths, &staging)?;
     if channel.is_some() {
         stage_config(&cfg, &staging)?;
     }
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
-    println!("Snapshot saved: {}", snap.display());
+    ui::ok(&format!("snapshot saved: {}", snap.display()));
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
-    println!("Neon update complete.");
+    ui::outro("Update complete.");
     Ok(())
 }
 
 fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), String> {
     let restored = atomic::rollback(&paths.root_dir, &paths.config_dir, snapshot)?;
-    println!("Rolled back to snapshot: {}", restored.display());
+    ui::ok(&format!("rolled back to {}", restored.display()));
     Ok(())
 }
 
-fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
-    let hw = HardwareProfile::detect();
-    let result = calibrate::run_calibration(paths, &hw);
+fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<(), String> {
+    let result = calibrate::run_calibration(paths, hw);
     let mut cfg = load_or_create_config(paths)?;
     let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.chosen_tier;
@@ -542,19 +592,13 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
     compile_into_dir(&cfg, &paths.config_dir)?;
 
     if result.used_live_benchmark {
-        for (tier, ms) in &result.measurements {
-            println!("  {:<10} {:.2} ms/frame", tier.as_str(), ms);
-        }
-        println!(
-            "Calibrated tier: {} (live benchmark)",
-            result.chosen_tier.as_str()
-        );
+        ui::ok(&format!("selected: {} (live benchmark)", result.chosen_tier.as_str()));
     } else {
-        println!(
-            "Calibrated tier: {} (hardware heuristic fallback for {})",
+        ui::info(&format!(
+            "selected: {} (heuristic fallback for {})",
             result.chosen_tier.as_str(),
             hw.gpu_name
-        );
+        ));
     }
 
     if result.chosen_tier != prev_tier
@@ -568,13 +612,22 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
             .map(|a| a.dest.as_str())
             .collect();
         if !missing.is_empty() {
-            println!(
-                "Note: tier '{}' requires shaders not yet downloaded ({}). Run `neon update` or `neon install` to fetch them.",
+            ui::warn(&format!(
+                "tier '{}' needs shaders ({}) - run `neon update` or `neon install`",
                 result.chosen_tier.as_str(),
                 missing.join(", ")
-            );
+            ));
         }
     }
+    Ok(())
+}
+
+fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
+    ui::header("Neon Calibrate");
+    let hw = HardwareProfile::detect();
+    ui::section("GPU calibration");
+    apply_calibration(paths, &hw)?;
+    ui::outro("Calibration applied.");
     Ok(())
 }
 
@@ -642,6 +695,7 @@ fn cmd_uninstall(paths: &InstallPaths, purge_user: bool) -> Result<(), String> {
             "user.conf",
             "user-input.conf",
             "neon-state.json",
+            "neon-history.jsonl",
         ] {
             let p = paths.config_dir.join(rel);
             if p.is_file() {

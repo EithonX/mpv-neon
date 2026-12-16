@@ -46,9 +46,6 @@ pub struct WinBuildSource {
 pub struct UpstreamBinaries {
     pub mpv_windows: WinBuildSource,
     pub ffmpeg_windows: WinBuildSource,
-    pub ytdlp_windows_url: String,
-    pub deno_latest_url: String,
-    pub deno_zip_template: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

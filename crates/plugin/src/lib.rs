@@ -8,6 +8,7 @@ mod worker;
 pub use crate::mpv_abi::win_symbols::*;
 
 use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use neon_core::acoustics;
 use neon_core::cache::{self, CacheDecision, CacheInput};
 use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode};
 use neon_core::governor::{Governor, GovernorAction, PowerSource};
-use neon_core::history::parse_watch_history;
+use neon_core::history::{append_capped_history, parse_watch_history, serialize_history_line};
 use neon_core::quality::{self, ContentKind, MediaSignals, QualityPlan, VideoMetrics};
 use neon_core::skip::{
     Chapter, SkipInterval, active_skip_at, detect_chapter_skips, parse_anime_title_and_episode,
@@ -44,6 +45,13 @@ struct InitialCacheProps {
     cache_secs: Option<String>,
     disk: Option<String>,
     directory: Option<String>,
+}
+
+struct TrackedMedia {
+    path: String,
+    title: String,
+    time_pos: f64,
+    duration: f64,
 }
 
 struct PluginRuntime {
@@ -81,6 +89,7 @@ struct PluginRuntime {
     last_skip_key: Option<String>,
     cached_cues: Option<Vec<SubtitleCue>>,
     pending_query: Option<String>,
+    current_media: Option<TrackedMedia>,
     system_ram_mib: u64,
 }
 
@@ -122,11 +131,20 @@ impl PluginRuntime {
         );
 
         let base_tier = cfg.effective_tier();
-        let governor = Governor::new(
+        let mut governor = Governor::new(
             base_tier,
             cfg.hardware.drop_governor,
             cfg.hardware.battery_guard,
         );
+        let initial_power = power::probe_power_source();
+        if let GovernorAction::BatteryMode {
+            disable_interpolation: true,
+            ..
+        } = governor.on_power_update(initial_power, cfg.video.smooth_pans)
+        {
+            let _ = mpv.set_property_string("interpolation", "no");
+            let _ = mpv.set_property_string("video-sync", "audio");
+        }
         let system_ram_mib = power::probe_total_ram_mib();
         let worker = BackgroundWorker::spawn(mpv.waker());
         let now = Instant::now();
@@ -171,6 +189,7 @@ impl PluginRuntime {
             last_skip_key: None,
             cached_cues: None,
             pending_query: None,
+            current_media: None,
             system_ram_mib,
         };
 
@@ -223,10 +242,13 @@ impl PluginRuntime {
         }
         self.subs_ready_for_file = true;
         self.init_skip_intervals(mpv);
+        self.update_tracked_media(mpv);
         self.publish_telemetry(mpv);
     }
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
+        self.persist_current_history();
+        let _ = mpv.set_property_string("force-media-title", "");
         self.file_loaded_at = None;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.sub_generation = self.sub_generation.wrapping_add(1);
@@ -347,19 +369,31 @@ impl PluginRuntime {
     }
 
     fn refresh_dual_available(&mut self, mpv: &MpvHandle) {
-        let (audio, subs) = parse_track_list(mpv);
+        let (audio, _, subs) = parse_track_list(mpv);
         let cur_sid = mpv.get_property_i64("sid");
         let cur_sec = mpv.get_property_i64("secondary-sid");
-        self.dual_available =
-            is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, &self.sub_learner);
+        self.dual_available = is_dual_available(
+            audio.as_ref(),
+            &subs,
+            cur_sid,
+            cur_sec,
+            &self.sub_learner,
+            &self.cfg.subtitles.slang,
+        );
     }
 
     fn apply_smart_subtitles(&mut self, mpv: &MpvHandle) {
-        let (audio, subs) = parse_track_list(mpv);
+        let (audio, _, subs) = parse_track_list(mpv);
         let cur_sid = mpv.get_property_i64("sid");
         let cur_sec = mpv.get_property_i64("secondary-sid");
-        self.dual_available =
-            is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, &self.sub_learner);
+        self.dual_available = is_dual_available(
+            audio.as_ref(),
+            &subs,
+            cur_sid,
+            cur_sec,
+            &self.sub_learner,
+            &self.cfg.subtitles.slang,
+        );
 
         let sel = select_subtitles(
             self.sub_mode,
@@ -368,6 +402,7 @@ impl PluginRuntime {
             cur_sid,
             cur_sec,
             &self.sub_learner,
+            &self.cfg.subtitles.slang,
         );
         self.sub_learner.record_auto_selection(sel.primary_sid);
 
@@ -760,6 +795,7 @@ impl PluginRuntime {
 
         if self.last_gov_sample.elapsed().as_secs_f64() >= 2.0 {
             self.last_gov_sample = Instant::now();
+            self.update_tracked_media(mpv);
             let paused = mpv.get_property_flag("pause").unwrap_or(false);
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
             let drops = mpv.get_property_i64("frame-drop-count").unwrap_or(0).max(0) as u64;
@@ -832,8 +868,7 @@ impl PluginRuntime {
     }
 
     fn collect_media_info(&self, mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
-        let (audio, subs) = parse_track_list(mpv);
-        let audio_langs = audio.into_iter().map(|a| a.lang).collect();
+        let (_, audio_langs, subs) = parse_track_list(mpv);
         let sub_codecs = subs.into_iter().map(|s| s.codec).collect();
         let chapter_titles = parse_chapters(mpv).into_iter().map(|c| c.title).collect();
         let filename = mpv.get_property_string("filename").unwrap_or_default();
@@ -871,11 +906,71 @@ impl PluginRuntime {
         (signals, metrics)
     }
 
+    fn update_tracked_media(&mut self, mpv: &MpvHandle) {
+        if self.file_loaded_at.is_none() {
+            return;
+        }
+        let path = mpv.get_property_string("path").unwrap_or_default();
+        if path.is_empty() {
+            return;
+        }
+        let title = mpv
+            .get_property_string("media-title")
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| clean_local_basename(&path))
+            .unwrap_or_else(|| path.clone());
+        let time_pos = mpv.get_property_f64("time-pos").unwrap_or(0.0).max(0.0);
+        let duration = mpv.get_property_f64("duration").unwrap_or(0.0).max(0.0);
+        self.current_media = Some(TrackedMedia {
+            path,
+            title,
+            time_pos,
+            duration,
+        });
+    }
+
+    fn persist_current_history(&mut self) {
+        let Some(media) = self.current_media.take() else {
+            return;
+        };
+        let Some(dir) = &self.config_dir else {
+            return;
+        };
+        if !dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == *dir) {
+            return;
+        }
+        if media.path.is_empty() || media.duration <= 30.0 || media.time_pos <= 5.0 {
+            return;
+        }
+        let saved_pos = if media.time_pos < media.duration * 0.95 {
+            media.time_pos
+        } else {
+            0.0
+        };
+        let history_path = dir.join("neon-history.jsonl");
+        let existing = read_tail_utf8(&history_path, 256 * 1024).unwrap_or_default();
+        let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
+        let updated = append_capped_history(&existing, &line, 200);
+        let tmp_path = dir.join(format!("neon-history.jsonl.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp_path, updated).is_ok()
+            && std::fs::rename(&tmp_path, &history_path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
     fn refresh_history(&self, mpv: &MpvHandle) {
         let entries = self
             .config_dir
             .as_ref()
-            .and_then(|dir| std::fs::read_to_string(dir.join("watch-history")).ok())
+            .and_then(|dir| {
+                let neon_hist = dir.join("neon-history.jsonl");
+                if neon_hist.is_file() {
+                    read_tail_utf8(&neon_hist, 256 * 1024)
+                } else {
+                    read_tail_utf8(&dir.join("watch-history"), 256 * 1024)
+                }
+            })
             .map(|s| {
                 parse_watch_history(&s, 50)
                     .into_iter()
@@ -989,14 +1084,15 @@ fn is_network_path(path: &str) -> bool {
     clean.starts_with("http://") || clean.starts_with("https://")
 }
 
-fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<SubTrack>) {
+fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Vec<SubTrack>) {
     let mut selected_audio: Option<AudioTrack> = None;
+    let mut audio_langs = Vec::new();
     let mut subs = Vec::new();
     let Some(val) = mpv.get_property_json("track-list") else {
-        return (None, subs);
+        return (None, audio_langs, subs);
     };
     let Some(arr) = val.as_array() else {
-        return (None, subs);
+        return (None, audio_langs, subs);
     };
     for item in arr {
         let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1016,13 +1112,18 @@ fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<SubTrack>) {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if kind == "audio" && selected {
-            selected_audio = Some(AudioTrack {
-                id,
-                lang,
-                title,
-                selected,
-            });
+        if kind == "audio" {
+            if !lang.is_empty() {
+                audio_langs.push(lang.clone());
+            }
+            if selected {
+                selected_audio = Some(AudioTrack {
+                    id,
+                    lang,
+                    title,
+                    selected,
+                });
+            }
         } else if kind == "sub" {
             subs.push(SubTrack {
                 id,
@@ -1053,7 +1154,26 @@ fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<SubTrack>) {
             });
         }
     }
-    (selected_audio, subs)
+    (selected_audio, audio_langs, subs)
+}
+
+fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut skip_first_line = false;
+    if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+        skip_first_line = true;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    if skip_first_line {
+        let idx = text.find('\n')?;
+        Some(text[idx + 1..].to_string())
+    } else {
+        Some(text.into_owned())
+    }
 }
 
 fn active_sub_extract_info(mpv: &MpvHandle) -> Option<(Option<String>, usize, bool)> {
@@ -1169,7 +1289,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                             if rt.subs_ready_for_file
                                 && let Some(sid) = mpv.get_property_i64("sid")
                             {
-                                let (audio, subs) = parse_track_list(&mpv);
+                                let (audio, _, subs) = parse_track_list(&mpv);
                                 if let Some(track) = subs.iter().find(|s| s.id == sid) {
                                     let cls = classify_audio(audio.as_ref());
                                     rt.sub_learner.on_user_sid_change(cls, track);
@@ -1203,6 +1323,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         rt.periodic_tick(&mpv);
     }
 
+    rt.persist_current_history();
     rt.prefs.flush_now();
     drop(rt.worker);
     0
@@ -1221,5 +1342,27 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
             eprintln!("neon: plugin panicked and exited safely");
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_tail_utf8_skips_partial_first_line_when_truncated() {
+        let dir = std::env::temp_dir().join(format!("neon-plugin-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hist.jsonl");
+        std::fs::write(&p, "first-line\nsecond-line\nthird-line\n").unwrap();
+
+        let full = read_tail_utf8(&p, 1024).unwrap();
+        assert!(full.contains("first-line"));
+        let tail = read_tail_utf8(&p, 20).unwrap();
+        assert!(!tail.contains("first-line"));
+        assert!(tail.contains("third-line"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

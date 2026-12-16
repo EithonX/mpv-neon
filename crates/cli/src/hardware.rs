@@ -36,7 +36,7 @@ impl HardwareProfile {
     }
 
     pub fn heuristic_tier(&self) -> HardwareTier {
-        let gpu = self.gpu_name.to_ascii_lowercase();
+        let gpu = normalize_gpu_name(&self.gpu_name);
         let is_high = gpu.contains("rtx")
             || gpu.contains("rx 6")
             || gpu.contains("rx 7")
@@ -75,6 +75,15 @@ impl HardwareProfile {
             HardwareTier::Lite
         }
     }
+}
+
+pub fn normalize_gpu_name(raw: &str) -> String {
+    let cleaned = raw
+        .to_ascii_lowercase()
+        .replace("(r)", "")
+        .replace("(tm)", "")
+        .replace("(c)", "");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn detect_avx2() -> bool {
@@ -246,5 +255,36 @@ fn probe_gpu_name() -> String {
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         "Unknown GPU".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(gpu_name: &str, ram_mib: u64) -> HardwareProfile {
+        HardwareProfile {
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            avx2: true,
+            ram_mib,
+            gpu_name: gpu_name.to_string(),
+        }
+    }
+
+    #[test]
+    fn normalizes_trademark_tags_in_gpu_heuristic() {
+        assert_eq!(
+            profile("Intel(R) Iris(R) Xe Graphics", 7886).heuristic_tier(),
+            HardwareTier::Balanced
+        );
+        assert_eq!(
+            profile("NVIDIA GeForce RTX 4060", 16384).heuristic_tier(),
+            HardwareTier::High
+        );
+        assert_eq!(
+            profile("Intel(R) UHD Graphics 620", 8192).heuristic_tier(),
+            HardwareTier::Lite
+        );
     }
 }
