@@ -269,7 +269,9 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
     {
         req = req.header("Authorization", &format!("Bearer {}", token.trim()));
     }
-    let mut resp = req.call().map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
+    let mut resp = req
+        .call()
+        .map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
     let total = resp
         .headers()
         .get("content-length")
@@ -306,7 +308,12 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
             && is_tty
             && last_draw.elapsed() >= Duration::from_millis(100)
         {
-            render_progress(name, buf.len() as u64, total, started.elapsed().as_secs_f64());
+            render_progress(
+                name,
+                buf.len() as u64,
+                total,
+                started.elapsed().as_secs_f64(),
+            );
             last_draw = Instant::now();
         }
     }
@@ -512,10 +519,9 @@ fn provision_windows_binaries(
                 } else {
                     &source.baseline_pattern
                 };
-                github_asset(&source.primary_repo, prefix, !avx2, &mut release_cache)
-                    .or_else(|_| {
-                        github_asset(&source.fallback_repo, prefix, !avx2, &mut release_cache)
-                    })?
+                github_asset(&source.primary_repo, prefix, !avx2, &mut release_cache).or_else(
+                    |_| github_asset(&source.fallback_repo, prefix, !avx2, &mut release_cache),
+                )?
             }
         };
         let source = format!("{url}#{hash}");
@@ -564,7 +570,8 @@ fn github_asset(
         let _ = io::stdout().flush();
         let api = format!("https://api.github.com/repos/{repo}/releases/latest");
         let bytes = download_bytes(&api)?;
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         cache.insert(repo.to_string(), parsed);
     }
     let json = &cache[repo];
