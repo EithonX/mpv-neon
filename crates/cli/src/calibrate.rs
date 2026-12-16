@@ -6,6 +6,7 @@ use neon_core::config::{HardwareTier, TargetOs};
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
+use crate::provision::resolve_tool;
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
@@ -19,7 +20,8 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     let _ = std::fs::create_dir_all(&temp_dir);
     let sample_path = temp_dir.join("pattern_1080p10.mkv");
 
-    let ffmpeg_ok = generate_test_pattern(&sample_path);
+    let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
+    let ffmpeg_ok = generate_test_pattern(&ffmpeg_bin, &sample_path);
     let mut measurements = Vec::new();
     let mut chosen: Option<HardwareTier> = None;
 
@@ -39,7 +41,10 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
             HardwareTier::Balanced,
             HardwareTier::Lite,
         ] {
-            let shaders = tier_benchmark_shaders(&paths.config_dir, tier);
+            // Skip any shader-backed tier whose required GLSL files are not present on disk.
+            let Some(shaders) = tier_benchmark_shaders(&paths.config_dir, tier) else {
+                continue;
+            };
             let shader_arg = shaders.join(sep);
             if let Some(ms_per_frame) =
                 benchmark_mpv(&paths.mpv_bin, &sample_path, gpu_api, &shader_arg)
@@ -68,8 +73,8 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     }
 }
 
-fn generate_test_pattern(out: &Path) -> bool {
-    Command::new("ffmpeg")
+fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
+    Command::new(ffmpeg_bin)
         .args([
             "-y",
             "-v",
@@ -90,21 +95,25 @@ fn generate_test_pattern(out: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn tier_benchmark_shaders(config_dir: &Path, tier: HardwareTier) -> Vec<String> {
+fn tier_benchmark_shaders(config_dir: &Path, tier: HardwareTier) -> Option<Vec<String>> {
     let candidates: &[&str] = match tier {
         HardwareTier::High => &["shaders/CfL_Prediction.glsl", "shaders/ArtCNN_C4F32.glsl"],
         HardwareTier::Balanced => &[
             "shaders/CfL_Prediction_Lite.glsl",
             "shaders/ArtCNN_C4F16.glsl",
         ],
-        HardwareTier::Lite | HardwareTier::Purist => &[],
+        HardwareTier::Lite | HardwareTier::Purist => return Some(Vec::new()),
     };
-    candidates
-        .iter()
-        .map(|rel| config_dir.join(rel))
-        .filter(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect()
+
+    let mut resolved = Vec::with_capacity(candidates.len());
+    for rel in candidates {
+        let p = config_dir.join(rel);
+        if !p.is_file() {
+            return None;
+        }
+        resolved.push(p.to_string_lossy().into_owned());
+    }
+    Some(resolved)
 }
 
 fn benchmark_mpv(mpv_bin: &Path, sample: &Path, gpu_api: &str, shaders: &str) -> Option<f64> {
@@ -132,5 +141,36 @@ fn benchmark_mpv(mpv_bin: &Path, sample: &Path, gpu_api: &str, shaders: &str) ->
         Some(elapsed_ms / 60.0)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_shader_tiers_when_required_files_are_missing() {
+        let dir = std::env::temp_dir().join(format!("neon-cal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+
+        assert!(tier_benchmark_shaders(&dir, HardwareTier::High).is_none());
+        assert!(tier_benchmark_shaders(&dir, HardwareTier::Balanced).is_none());
+        assert_eq!(
+            tier_benchmark_shaders(&dir, HardwareTier::Lite),
+            Some(Vec::new())
+        );
+
+        std::fs::write(dir.join("shaders/CfL_Prediction_Lite.glsl"), "// test").unwrap();
+        assert!(tier_benchmark_shaders(&dir, HardwareTier::Balanced).is_none());
+        std::fs::write(dir.join("shaders/ArtCNN_C4F16.glsl"), "// test").unwrap();
+        assert_eq!(
+            tier_benchmark_shaders(&dir, HardwareTier::Balanced)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

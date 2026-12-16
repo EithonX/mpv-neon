@@ -10,7 +10,7 @@ pub struct PersistedPrefs {
 }
 
 pub struct PrefsStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     state: PersistedPrefs,
     dirty: bool,
     last_change: Option<Instant>,
@@ -24,8 +24,17 @@ impl PrefsStore {
             .and_then(|s| serde_json::from_str::<PersistedPrefs>(&s).ok())
             .unwrap_or_default();
         Self {
-            path,
+            path: Some(path),
             state,
+            dirty: false,
+            last_change: None,
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            state: PersistedPrefs::default(),
             dirty: false,
             last_change: None,
         }
@@ -75,15 +84,20 @@ impl PrefsStore {
         if !self.dirty {
             return;
         }
+        let Some(ref path) = self.path else {
+            self.dirty = false;
+            self.last_change = None;
+            return;
+        };
         let Ok(json) = serde_json::to_string_pretty(&self.state) else {
             return;
         };
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+            let _ = std::fs::rename(&tmp, path);
             self.dirty = false;
             self.last_change = None;
         }
@@ -107,5 +121,14 @@ mod tests {
         let reloaded = PrefsStore::load(&dir);
         assert_eq!(reloaded.volume(), Some(82.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_memory_store_tracks_state_without_disk_writes() {
+        let mut store = PrefsStore::in_memory();
+        store.set_volume(65.0);
+        assert_eq!(store.volume(), Some(65.0));
+        store.flush_now();
+        assert!(!store.dirty);
     }
 }

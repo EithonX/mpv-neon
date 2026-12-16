@@ -43,9 +43,23 @@ def major_version(tag: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def sha256_url(url: str) -> str:
+def substitute_version(url: str, old_ver: str, new_ver: str) -> str:
+    updated = url.replace(old_ver, new_ver)
+    if old_ver.startswith("v"):
+        old_bare = old_ver.lstrip("v")
+        new_bare = new_ver.lstrip("v")
+        if old_bare and new_bare:
+            updated = updated.replace(old_bare, new_bare)
+    return updated
+
+
+def sha256_url(url: str, cache: dict[str, str]) -> str:
+    if url in cache:
+        return cache[url]
     payload = http_get(url)
-    return hashlib.sha256(payload).hexdigest()
+    digest = hashlib.sha256(payload).hexdigest()
+    cache[url] = digest
+    return digest
 
 
 def main() -> int:
@@ -53,27 +67,41 @@ def main() -> int:
     changed = False
     breaking = False
     tag_cache: dict[str, str | None] = {}
+    hash_cache: dict[str, str] = {}
 
     for asset in manifest.get("assets", []):
         repo = asset.get("repo", "")
         old_ver = asset.get("version", "")
-        if repo not in tag_cache:
-            tag_cache[repo] = latest_release_tag(repo)
-        new_ver = tag_cache[repo]
+        old_url = asset.get("url", "")
+        is_pinned = bool(asset.get("pinned", False))
 
-        if new_ver and new_ver != old_ver and old_ver in asset.get("url", ""):
-            old_maj = major_version(old_ver)
-            new_maj = major_version(new_ver)
-            if old_maj is not None and new_maj is not None and new_maj > old_maj:
-                breaking = True
-            asset["version"] = new_ver
-            asset["url"] = asset["url"].replace(old_ver, new_ver)
-            asset["sha256"] = ""
-            changed = True
+        if not is_pinned:
+            if repo not in tag_cache:
+                tag_cache[repo] = latest_release_tag(repo)
+            new_ver = tag_cache[repo]
+
+            if new_ver and new_ver != old_ver and old_ver and old_ver in old_url:
+                new_url = substitute_version(old_url, old_ver, new_ver)
+                try:
+                    new_hash = sha256_url(new_url, hash_cache)
+                except urllib.error.URLError as exc:
+                    print(
+                        f"warn: keeping {asset['id']} at {old_ver} (failed to fetch {new_url}: {exc})",
+                        file=sys.stderr,
+                    )
+                else:
+                    old_maj = major_version(old_ver)
+                    new_maj = major_version(new_ver)
+                    if old_maj is not None and new_maj is not None and new_maj > old_maj:
+                        breaking = True
+                    asset["version"] = new_ver
+                    asset["url"] = new_url
+                    asset["sha256"] = new_hash
+                    changed = True
 
         if not asset.get("sha256"):
             try:
-                asset["sha256"] = sha256_url(asset["url"])
+                asset["sha256"] = sha256_url(asset["url"], hash_cache)
                 changed = True
             except urllib.error.URLError as exc:
                 print(f"warn: could not hash {asset['id']}: {exc}", file=sys.stderr)

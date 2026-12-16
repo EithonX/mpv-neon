@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
-use crate::provision::EMBEDDED_MANIFEST;
+use crate::provision::{EMBEDDED_MANIFEST, resolve_tool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -98,10 +98,8 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     let hardware = HardwareProfile::detect();
     let mut checks = Vec::new();
 
-    // 1. mpv binary and version
     checks.push(check_mpv(&paths.mpv_bin));
 
-    // 2. Native plugin presence
     let plugin_path = paths.plugin_dest();
     checks.push(if plugin_path.is_file() {
         CheckItem {
@@ -117,12 +115,10 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         }
     });
 
-    // 3. External tools
-    checks.push(check_tool("ffmpeg", &["-version"]));
-    checks.push(check_tool("yt-dlp", &["--version"]));
-    checks.push(check_tool("deno", &["--version"]));
+    checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
+    checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
+    checks.push(check_tool(&paths.root_dir, "deno", &["--version"]));
 
-    // 4. neon.toml
     let toml_path = paths.neon_toml_path();
     let cfg = match std::fs::read_to_string(&toml_path) {
         Ok(raw) => match NeonConfig::from_toml_str(&raw) {
@@ -157,7 +153,6 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         }
     };
 
-    // 5. Shaders and fonts for active tier
     if let (Some(c), Ok(manifest)) = (&cfg, Manifest::from_json_str(EMBEDDED_MANIFEST)) {
         let req = manifest.assets_for_tier(c.effective_tier());
         let missing_shaders: Vec<&str> = req
@@ -204,7 +199,6 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         });
     }
 
-    // 6. user.conf status
     let user_conf = paths.config_dir.join("user.conf");
     checks.push(CheckItem {
         component: "user.conf".to_string(),
@@ -216,7 +210,6 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         },
     });
 
-    // 7. Quick mpv syntax validation
     if paths.config_dir.join("mpv.conf").is_file() {
         checks.push(check_mpv_config_syntax(&paths.mpv_bin, &paths.config_dir));
     }
@@ -267,8 +260,9 @@ fn version_at_least_042(line: &str) -> bool {
     token.contains("git")
 }
 
-fn check_tool(name: &str, args: &[&str]) -> CheckItem {
-    match Command::new(name).args(args).output() {
+fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
+    let bin = resolve_tool(root_dir, name);
+    match Command::new(&bin).args(args).output() {
         Ok(out) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -285,7 +279,7 @@ fn check_tool(name: &str, args: &[&str]) -> CheckItem {
         _ => CheckItem {
             component: name.to_string(),
             status: CheckStatus::Warn,
-            detail: "not found on PATH (optional)".to_string(),
+            detail: "not found in install dir or PATH (optional)".to_string(),
         },
     }
 }
@@ -293,8 +287,8 @@ fn check_tool(name: &str, args: &[&str]) -> CheckItem {
 fn check_mpv_config_syntax(mpv_bin: &Path, config_dir: &Path) -> CheckItem {
     let out = Command::new(mpv_bin)
         .args([
-            "--no-config",
             &format!("--config-dir={}", config_dir.display()),
+            "--load-scripts=no",
             "--frames=0",
             "--vo=null",
             "--ao=null",

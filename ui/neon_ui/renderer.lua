@@ -185,9 +185,7 @@ function M.render_panel(panel, accent_hex, marquee_offset)
     local pad = panel.pad or 8
     local header_h = panel.title and 30 or 0
 
-    -- Single restrained elevation shadow.
     lines[#lines + 1] = M.draw_round_rect(x + 2, y + 4, w, h, 6, M.TOKENS.shadow, "66", M.TOKENS.shadow, 0)
-    -- Primary dark panel with 1px hairline border.
     lines[#lines + 1] = M.draw_round_rect(x, y, w, h, 6, M.TOKENS.panel, "22", M.TOKENS.border, 1)
 
     if panel.title then
@@ -227,7 +225,6 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             end
             lines[#lines + 1] = M.draw_round_rect(rx, ry, rw, rh, 4, fill, "10", fill, 0)
 
-            -- Reserve accent color for the 3px left focus rail on selected rows.
             if is_selected then
                 lines[#lines + 1] = M.draw_round_rect(rx, ry + 3, 3, rh - 6, 1, accent, "00", accent, 0)
             end

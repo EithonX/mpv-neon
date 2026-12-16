@@ -25,7 +25,7 @@ jobs:
       - run: cargo test --workspace
 
   lua-and-hygiene:
-    name: Lua syntax and anti-slop check
+    name: Lua syntax and repo hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,8 +36,8 @@ jobs:
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
-      - name: Anti-slop and hygiene gate
-        run: python3 scripts/anti_slop_check.py
+      - name: Repo hygiene check
+        run: python3 scripts/hygiene_check.py
 
   build-matrix:
     name: Build (${{ matrix.target }})
@@ -50,26 +50,40 @@ jobs:
             target: x86_64-pc-windows-msvc
             cli: neon.exe
             plugin: neon.dll
+            native: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             cli: neon
             plugin: libneon.so
+            native: true
           - os: macos-latest
             target: aarch64-apple-darwin
             cli: neon
             plugin: libneon.dylib
-          - os: macos-15-intel
+            native: true
+          - os: macos-latest
             target: x86_64-apple-darwin
             cli: neon
             plugin: libneon.dylib
+            native: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy and unit tests (native targets)
+        if: matrix.native
+        run: |
+          cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo test --workspace --target ${{ matrix.target }}
       - run: cargo build --workspace --release --target ${{ matrix.target }}
+      - name: Verify Windows DLL export table
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/verify_pe_exports.py target/${{ matrix.target }}/release/neon.dll
       - uses: actions/upload-artifact@v4
         with:
           name: neon-${{ matrix.target }}

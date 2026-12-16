@@ -7,7 +7,7 @@ pub fn compile_input_conf(preset: InputPreset, user_input_overrides: Option<&str
         InputPreset::Default => {
             out.push_str(
                 "\
-MBTN_LEFT cycle pause
+MBTN_LEFT script-message neon-primary-click
 MBTN_LEFT_DBL cycle fullscreen
 MBTN_RIGHT script-message neon-menu-open-here
 MBTN_RIGHT_DBL ignore
@@ -18,10 +18,10 @@ MBTN_RIGHT_DBL ignore
             // Single/double right-click disambiguation runs inside neon_ui/main.lua.
             out.push_str(
                 "\
-MBTN_LEFT cycle pause
+MBTN_LEFT script-message neon-primary-click
 MBTN_LEFT_DBL ignore
 MBTN_RIGHT script-message neon-potplayer-rclick
-MBTN_RIGHT_DBL ignore
+MBTN_RIGHT_DBL script-message neon-potplayer-rclick-dbl
 ",
             );
         }

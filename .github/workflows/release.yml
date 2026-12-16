@@ -31,7 +31,7 @@ jobs:
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
-      - run: python3 scripts/anti_slop_check.py
+      - run: python3 scripts/hygiene_check.py
       - run: cargo build --workspace
       - run: python3 scripts/e2e_smoke.py
 
@@ -57,7 +57,7 @@ jobs:
             cli: neon
             plugin: libneon.dylib
             ext: tar.gz
-          - os: macos-15-intel
+          - os: macos-latest
             target: x86_64-apple-darwin
             cli: neon
             plugin: libneon.dylib

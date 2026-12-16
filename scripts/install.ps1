@@ -6,8 +6,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Repo = "EithonX/neon"
-$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
-$Target = "$Arch-pc-windows-msvc"
+# Windows ARM64 uses x86_64 emulation until native aarch64-pc-windows-msvc releases are published.
+$Target = "x86_64-pc-windows-msvc"
 $Archive = "neon-$Target.zip"
 $BaseUrl = if ($Channel -eq "beta") {
     "https://github.com/$Repo/releases/download/beta"
@@ -16,7 +16,8 @@ $BaseUrl = if ($Channel -eq "beta") {
 }
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
+$BundleDir = Join-Path $Tmp "bundle"
+New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
 
 try {
     $ArchivePath = Join-Path $Tmp $Archive
@@ -33,9 +34,10 @@ try {
         throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)."
     }
 
+    Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    Expand-Archive -Path $ArchivePath -DestinationPath $Dir -Force
-    & (Join-Path $Dir "neon.exe") --dir $Dir install
+    Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination (Join-Path $Dir "neon.exe") -Force
+    & (Join-Path $Dir "neon.exe") --dir $Dir install --bundle-dir $BundleDir
 } finally {
     Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

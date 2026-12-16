@@ -2,6 +2,15 @@ local mp = require "mp"
 
 local M = {}
 
+local function clean_clipboard_path(text)
+    if not text then
+        return ""
+    end
+    local trimmed = text:match("^%s*(.-)%s*$") or ""
+    local unquoted = trimmed:match('^"(.*)"$')
+    return unquoted or trimmed
+end
+
 local function format_time(sec)
     if not sec or sec < 0 then
         return "00:00"
@@ -65,6 +74,7 @@ local function build_playlist()
         label = "Loop Playlist",
         pill = (loop_pl ~= "no") and "ON" or nil,
         pill_active = (loop_pl ~= "no"),
+        keep_open = true,
         action = function() mp.commandv("cycle-values", "loop-playlist", "inf", "no") end,
     }
     items[#items + 1] = {
@@ -131,6 +141,7 @@ local function build_acoustics(state)
             label = m.label,
             pill = active and "ON" or nil,
             pill_active = active,
+            keep_open = true,
             action = function() mp.commandv("script-message", "neon-set-acoustics", m.id) end,
         }
     end
@@ -168,24 +179,29 @@ local function build_audio(state)
         label = "Mute",
         pill = muted and "ON" or nil,
         pill_active = muted,
+        keep_open = true,
         action = function() mp.commandv("cycle", "mute") end,
     }
     items[#items + 1] = {
         label = "Volume +5",
         value = tostring(math.floor(mp.get_property_number("volume", 70))) .. "%",
+        keep_open = true,
         action = function() mp.commandv("add", "volume", "5") end,
     }
     items[#items + 1] = {
         label = "Volume -5",
+        keep_open = true,
         action = function() mp.commandv("add", "volume", "-5") end,
     }
     items[#items + 1] = {
         label = "Audio Delay +0.1s",
         value = string.format("%.1fs", mp.get_property_number("audio-delay", 0)),
+        keep_open = true,
         action = function() mp.commandv("add", "audio-delay", "0.1") end,
     }
     items[#items + 1] = {
         label = "Audio Delay -0.1s",
+        keep_open = true,
         action = function() mp.commandv("add", "audio-delay", "-0.1") end,
     }
     return { title = "AUDIO", width = 330, items = items }
@@ -213,7 +229,10 @@ local function build_sub_tracks(is_secondary)
                 label = label,
                 pill = active and "ON" or nil,
                 pill_active = active,
-                action = function() mp.set_property_number(prop, t.id) end,
+                action = function()
+                    mp.set_property_number(prop, t.id)
+                    mp.set_property_bool(is_secondary and "secondary-sub-visibility" or "sub-visibility", true)
+                end,
             }
         end
     end
@@ -235,18 +254,23 @@ local function build_subtitles(state)
                 label = "Mode: Primary",
                 pill = (mode == "primary") and "ON" or nil,
                 pill_active = (mode == "primary"),
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "primary") end,
             },
             {
                 label = "Mode: Dual",
+                value = (state and state.dual_available == false) and "n/a" or nil,
                 pill = (mode == "dual") and "ON" or nil,
                 pill_active = (mode == "dual"),
+                disabled = (state and state.dual_available == false) or false,
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "dual") end,
             },
             {
                 label = "Mode: Off",
                 pill = (mode == "off") and "ON" or nil,
                 pill_active = (mode == "off"),
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "off") end,
             },
             { kind = "separator" },
@@ -262,24 +286,29 @@ local function build_subtitles(state)
                 label = "Visibility",
                 pill = vis and "ON" or nil,
                 pill_active = vis,
+                keep_open = true,
                 action = function() mp.commandv("cycle", "sub-visibility") end,
             },
             {
                 label = "Sub Delay +0.1s",
                 value = string.format("%.1fs", mp.get_property_number("sub-delay", 0)),
+                keep_open = true,
                 action = function() mp.commandv("add", "sub-delay", "0.1") end,
             },
             {
                 label = "Sub Delay -0.1s",
+                keep_open = true,
                 action = function() mp.commandv("add", "sub-delay", "-0.1") end,
             },
             {
                 label = "Sub Scale +0.1",
                 value = string.format("%.1f", mp.get_property_number("sub-scale", 1.0)),
+                keep_open = true,
                 action = function() mp.commandv("add", "sub-scale", "0.1") end,
             },
             {
                 label = "Sub Scale -0.1",
+                keep_open = true,
                 action = function() mp.commandv("add", "sub-scale", "-0.1") end,
             },
         },
@@ -301,6 +330,7 @@ local function build_shader_modes(state)
             label = m.label,
             pill = active and "ON" or nil,
             pill_active = active,
+            keep_open = true,
             action = function() mp.commandv("script-message", "neon-set-shader-mode", m.id) end,
         }
     end
@@ -325,12 +355,14 @@ local function build_video(state)
                 value = bpp_str,
                 pill = deband and "ON" or nil,
                 pill_active = deband,
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-deband-toggle") end,
             },
             {
                 label = "Smooth Pans",
                 pill = smooth and "ON" or nil,
                 pill_active = smooth,
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-toggle-smooth-pans") end,
             },
             { kind = "separator" },
@@ -394,6 +426,7 @@ local function build_playback()
                 label = "Loop File",
                 pill = (loop_f ~= "no") and "ON" or nil,
                 pill_active = (loop_f ~= "no"),
+                keep_open = true,
                 action = function() mp.commandv("cycle-values", "loop-file", "inf", "no") end,
             },
             {
@@ -420,24 +453,28 @@ local function build_window()
                 label = "Fullscreen",
                 pill = fs and "ON" or nil,
                 pill_active = fs,
+                keep_open = true,
                 action = function() mp.commandv("cycle", "fullscreen") end,
             },
             {
                 label = "Always On Top",
                 pill = ontop and "ON" or nil,
                 pill_active = ontop,
+                keep_open = true,
                 action = function() mp.commandv("cycle", "ontop") end,
             },
             {
                 label = "Window Border",
                 pill = border and "ON" or nil,
                 pill_active = border,
+                keep_open = true,
                 action = function() mp.commandv("cycle", "border") end,
             },
             {
                 label = "Title Bar",
                 pill = tbar and "ON" or nil,
                 pill_active = tbar,
+                keep_open = true,
                 action = function() mp.commandv("cycle", "title-bar") end,
             },
         },
@@ -458,8 +495,8 @@ local function build_tools(state)
             {
                 label = "Open Clipboard",
                 action = function()
-                    local text = mp.get_property("clipboard/text")
-                    if text and text ~= "" then
+                    local text = clean_clipboard_path(mp.get_property("clipboard/text"))
+                    if text ~= "" then
                         mp.commandv("loadfile", text, "replace")
                     else
                         mp.osd_message("Clipboard is empty", 1.5)
@@ -505,6 +542,7 @@ local function build_tools(state)
                 label = "Render HUD",
                 pill = hud and "ON" or nil,
                 pill_active = hud,
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-hud-toggle") end,
             },
             {
@@ -519,7 +557,7 @@ local function build_tools(state)
             },
             {
                 label = "File Info",
-                action = function() mp.commandv("script-binding", "stats/display-page-1") end,
+                action = function() mp.commandv("script-binding", "stats/display-page-5") end,
             },
             {
                 label = "Keybinds",

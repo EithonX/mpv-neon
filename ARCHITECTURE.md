@@ -1,6 +1,6 @@
 # Neon Architecture
 
-Neon is organized as a Rust 2024 Cargo workspace with three crates, a thin Lua ASS presentation package, thin platform bootstrappers, and automated GitHub Actions workflows.
+Neon is organized as a Rust 2024 Cargo workspace with three crates, a thin Lua ASS presentation package, platform bootstrappers, and GitHub Actions workflows.
 
 ## Workspace Layout
 
@@ -11,7 +11,7 @@ neon/
 │   ├── plugin/    # Native mpv C-plugin (cdylib: neon.dll / libneon.so / libneon.dylib)
 │   └── cli/       # Single-binary manager (neon.exe / neon)
 ├── ui/neon_ui/    # Thin ASS Lua UI (presentation and input routing only)
-├── scripts/       # Thin install bootstrappers and CI verification scripts
+├── scripts/       # Install bootstrappers and CI verification scripts
 └── manifest.json  # Pinned upstream shaders, scripts, fonts, and SHA-256 digests
 ```
 
@@ -19,15 +19,15 @@ neon/
 
 ### `crates/core` (`neon-core`)
 
-Contains all deterministic decision logic with zero FFI or OS dependencies so every rule is unit-tested on any host:
+Contains deterministic decision logic with zero FFI or OS dependencies so every rule is unit-tested on any host:
 
 - `config/`: `neon.toml` schema, validation, keybind presets (`default` and `potplayer`), and deterministic generation of `mpv.conf`, `input.conf`, and `script-opts`.
 - `quality.rs`: Bits-per-pixel (BPP) compression analyzer with codec efficiency factors (AV1, HEVC, VP9, H.264), content classification (anime vs. live action, HDR vs. SDR), and tier-gated shader stack selection.
 - `governor.rs`: Closed-loop frame-drop and AC/battery hysteresis state machine that steps down shader load before visible stutter occurs and avoids rapid oscillation.
 - `subs/`: Dub-aware and Smart Dual subtitle track scoring with session learning, plus SRT/ASS/VTT parsing, tag stripping, and fast substring/token search.
-- `cache.rs`: 5-tier RAM-aware network cache sizing and disk spillover math tailored for 8 GB systems up to 32+ GB workstations.
+- `cache.rs`: 5-tier RAM-aware network cache sizing and disk spillover math scaling from low-memory laptops up to 32+ GB workstations.
 - `skip.rs`: English/Japanese chapter pattern matcher and AniSkip API response parser.
-- `acoustics.rs`: Reference, Night Cinema (`dynaudnorm`), and Headphone Crossfeed (`bs2b`) lavfi filter chain builders.
+- `acoustics.rs`: Reference, Night Cinema (`acompressor`), and Headphone Crossfeed (`bs2b`) lavfi filter chain builders.
 - `title.rs`: HTTP `Content-Disposition` RFC 5987 and UTF-8 filename decoder.
 - `history.rs`: mpv `watch-history` JSONL parser for the Continue Watching hub.
 - `manifest.rs`: `manifest.json` schema and hardware-tier asset filtering.
@@ -54,9 +54,9 @@ Single static-friendly binary (`neon` / `neon.exe`) handling lifecycle managemen
 
 ## Automation and Release Model
 
-All builds and releases run in GitHub Actions without requiring a local Rust toolchain:
+All builds and releases run in GitHub Actions:
 
-- `ci.yml`: Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, Lua 5.2 syntax checks, `scripts/anti_slop_check.py`, and `scripts/e2e_smoke.py` across Linux, Windows, and macOS.
-- `release.yml`: Triggered by `v*` tags; builds Windows (`x86_64`), Linux (`x86_64`), and macOS (`arm64`) binaries and plugins, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
-- `nightly-beta.yml`: Builds prerelease artifacts on `main` for `neon update --beta`.
+- `ci.yml`: Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, Lua 5.2 syntax checks, `scripts/hygiene_check.py`, Windows PE export verification (`scripts/verify_pe_exports.py`), and `scripts/e2e_smoke.py` across Linux, Windows, and macOS.
+- `release.yml`: Triggered by `v*` tags; builds Windows (`x86_64`), Linux (`x86_64`), and macOS (`arm64` and `x86_64`) binaries and plugins, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+- `nightly-beta.yml`: Builds prerelease artifacts on `main` for `neon update --channel beta`.
 - `upstream-sync.yml`: Scheduled weekly check (`scripts/sync_upstream.py`) that opens a PR whenever pinned upstream shaders, scripts, or fonts publish a new release.

@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Compiled binaries and native libraries
+*.exe
+*.com
+*.dll
+*.so
+*.dylib
+*.pdb
+
+# Local runtime state and caches
+neon-state.json
+neon-history.json
+neon.toml
+user.conf
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

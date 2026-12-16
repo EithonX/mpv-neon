@@ -30,11 +30,32 @@ pub struct ManifestAsset {
     pub tiers: Vec<HardwareTier>,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinBuildSource {
+    pub primary_repo: String,
+    pub fallback_repo: String,
+    pub v3_pattern: String,
+    pub baseline_pattern: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamBinaries {
+    pub mpv_windows: WinBuildSource,
+    pub ffmpeg_windows: WinBuildSource,
+    pub ytdlp_windows_url: String,
+    pub deno_latest_url: String,
+    pub deno_zip_template: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
+    #[serde(default)]
+    pub upstream_binaries: Option<UpstreamBinaries>,
     pub assets: Vec<ManifestAsset>,
 }
 
@@ -64,12 +85,18 @@ mod tests {
         let raw = include_str!("../../../manifest.json");
         let manifest = Manifest::from_json_str(raw).expect("valid manifest.json");
         assert_eq!(manifest.schema_version, 1);
+        assert!(manifest.upstream_binaries.is_some());
 
         let lite = manifest.assets_for_tier(HardwareTier::Lite);
         assert!(lite.iter().all(|a| a.kind != AssetKind::Shader));
 
         let high = manifest.assets_for_tier(HardwareTier::High);
-        assert!(high.iter().any(|a| a.id == "artcnn_c4f32"));
+        let artcnn = high
+            .iter()
+            .find(|a| a.id == "artcnn_c4f32")
+            .expect("artcnn_c4f32");
+        assert!(artcnn.url.contains("/releases/download/v1.6.2/"));
+        assert!(!artcnn.sha256.is_empty());
         assert!(high.iter().any(|a| a.id == "ssim_downscaler"));
     }
 }

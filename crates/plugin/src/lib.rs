@@ -4,9 +4,12 @@ mod prefs;
 mod state;
 mod worker;
 
+#[cfg(target_os = "windows")]
+pub use crate::mpv_abi::win_symbols::*;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use neon_core::acoustics;
 use neon_core::cache::{self, CacheDecision, CacheInput};
@@ -14,9 +17,11 @@ use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode};
 use neon_core::governor::{Governor, GovernorAction, PowerSource};
 use neon_core::history::parse_watch_history;
 use neon_core::quality::{self, ContentKind, MediaSignals, QualityPlan, VideoMetrics};
-use neon_core::skip::{Chapter, SkipInterval, active_skip_at, detect_chapter_skips};
+use neon_core::skip::{
+    Chapter, SkipInterval, active_skip_at, detect_chapter_skips, parse_anime_title_and_episode,
+};
 use neon_core::subs::scorer::{
-    AudioTrack, SessionSubLearner, SubTrack, classify_audio, select_subtitles,
+    AudioTrack, SessionSubLearner, SubTrack, classify_audio, is_dual_available, select_subtitles,
 };
 use neon_core::subs::search::{SubtitleCue, search_cues};
 use neon_core::title::clean_local_basename;
@@ -33,8 +38,15 @@ use crate::state::{
 };
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
+struct InitialCacheProps {
+    max_bytes: Option<String>,
+    max_back_bytes: Option<String>,
+    cache_secs: Option<String>,
+}
+
 struct PluginRuntime {
-    config_dir: PathBuf,
+    config_dir: Option<PathBuf>,
+    volume_initialized: bool,
     cfg: NeonConfig,
     governor: Governor,
     prefs: PrefsStore,
@@ -44,6 +56,8 @@ struct PluginRuntime {
     last_gov_sample: Instant,
     last_power_poll: Instant,
     file_loaded_at: Option<Instant>,
+    pending_resize_at: Option<Instant>,
+    last_osd_dims: (i64, i64),
     cache_readjusted: bool,
     gen_id: u64,
 
@@ -51,10 +65,12 @@ struct PluginRuntime {
     acoustics_mode: AcousticsMode,
     smooth_pans: bool,
     sub_mode: SubtitleMode,
+    dual_available: bool,
     manual_deband: Option<bool>,
     hud_visible: bool,
     ab_bypass: bool,
 
+    initial_cache: InitialCacheProps,
     active_plan: Option<QualityPlan>,
     active_cache: CacheDecision,
     skip_intervals: Vec<SkipInterval>,
@@ -67,18 +83,37 @@ struct PluginRuntime {
 impl PluginRuntime {
     fn new(mpv: &MpvHandle) -> Self {
         let config_dir = mpv
-            .get_property_string("config-dir")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let cfg = std::fs::read_to_string(config_dir.join("neon.toml"))
-            .ok()
+            .expand_path("~~/")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                mpv.get_property_string("options/config-dir")
+                    .filter(|s| !s.is_empty())
+            })
+            .map(PathBuf::from);
+        let cfg = config_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("neon.toml")).ok())
             .and_then(|s| NeonConfig::from_toml_str(&s).ok())
             .unwrap_or_default();
 
-        let prefs = PrefsStore::load(&config_dir);
+        let prefs = config_dir
+            .as_deref()
+            .map(PrefsStore::load)
+            .unwrap_or_else(PrefsStore::in_memory);
         if let Some(vol) = prefs.volume() {
             let _ = mpv.set_property_string("volume", &format!("{vol:.0}"));
         }
+
+        let initial_cache = InitialCacheProps {
+            max_bytes: mpv.get_property_string("demuxer-max-bytes"),
+            max_back_bytes: mpv.get_property_string("demuxer-max-back-bytes"),
+            cache_secs: mpv.get_property_string("cache-secs"),
+        };
+
+        let last_osd_dims = (
+            mpv.get_property_i64("osd-width").unwrap_or(0),
+            mpv.get_property_i64("osd-height").unwrap_or(0),
+        );
 
         let base_tier = cfg.effective_tier();
         let governor = Governor::new(
@@ -92,10 +127,12 @@ impl PluginRuntime {
 
         let rt = Self {
             config_dir,
+            volume_initialized: false,
             shader_mode: cfg.video.shader_mode,
             acoustics_mode: cfg.audio.acoustics,
             smooth_pans: cfg.video.smooth_pans,
             sub_mode: cfg.subtitles.default_mode,
+            dual_available: false,
             hud_visible: cfg.ui.render_hud,
             cfg,
             governor,
@@ -106,10 +143,13 @@ impl PluginRuntime {
             last_gov_sample: now,
             last_power_poll: now,
             file_loaded_at: None,
+            pending_resize_at: None,
+            last_osd_dims,
             cache_readjusted: false,
             gen_id: 0,
             manual_deband: None,
             ab_bypass: false,
+            initial_cache,
             active_plan: None,
             active_cache: CacheDecision {
                 active: false,
@@ -141,6 +181,11 @@ impl PluginRuntime {
         self.ab_bypass = false;
         self.cache_readjusted = false;
         self.file_loaded_at = Some(Instant::now());
+        self.pending_resize_at = None;
+        self.last_osd_dims = (
+            mpv.get_property_i64("osd-width").unwrap_or(0),
+            mpv.get_property_i64("osd-height").unwrap_or(0),
+        );
         self.cached_cues = None;
         self.pending_query = None;
         self.skip_intervals.clear();
@@ -164,6 +209,8 @@ impl PluginRuntime {
         self.apply_smart_cache(mpv, is_net);
         if self.cfg.subtitles.smart_subs {
             self.apply_smart_subtitles(mpv);
+        } else {
+            self.refresh_dual_available(mpv);
         }
         self.init_skip_intervals(mpv);
         self.publish_telemetry(mpv);
@@ -171,6 +218,8 @@ impl PluginRuntime {
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
         self.file_loaded_at = None;
+        self.pending_resize_at = None;
+        self.dual_available = false;
         self.skip_intervals.clear();
         self.last_skip_key = None;
         publish_skip(
@@ -182,6 +231,15 @@ impl PluginRuntime {
             },
         );
         if self.active_cache.active {
+            if let Some(ref val) = self.initial_cache.max_bytes {
+                let _ = mpv.set_property_string("demuxer-max-bytes", val);
+            }
+            if let Some(ref val) = self.initial_cache.max_back_bytes {
+                let _ = mpv.set_property_string("demuxer-max-back-bytes", val);
+            }
+            if let Some(ref val) = self.initial_cache.cache_secs {
+                let _ = mpv.set_property_string("cache-secs", val);
+            }
             let _ = mpv.set_property_string("cache-on-disk", "no");
             self.active_cache.active = false;
         }
@@ -199,7 +257,11 @@ impl PluginRuntime {
             self.manual_deband,
             &signals,
             &metrics,
-            |shader| resolve_shader_path(&config_dir, shader).is_file(),
+            |shader| {
+                config_dir
+                    .as_deref()
+                    .is_some_and(|dir| resolve_shader_path(dir, shader).is_file())
+            },
         );
 
         if !self.ab_bypass {
@@ -243,11 +305,13 @@ impl PluginRuntime {
             let _ = mpv.set_property_string("demuxer-max-back-bytes", &back_bytes.to_string());
             let _ = mpv.set_property_string("cache-secs", &decision.cache_secs.to_string());
             if decision.use_disk {
-                let cache_dir = self.config_dir.join("cache").join("neon_cache");
-                if std::fs::create_dir_all(&cache_dir).is_ok() {
-                    let _ =
-                        mpv.set_property_string("demuxer-cache-dir", &cache_dir.to_string_lossy());
-                    let _ = mpv.set_property_string("cache-on-disk", "yes");
+                if let Some(ref dir) = self.config_dir {
+                    let cache_dir = dir.join("cache").join("neon_cache");
+                    if std::fs::create_dir_all(&cache_dir).is_ok() {
+                        let _ = mpv
+                            .set_property_string("demuxer-cache-dir", &cache_dir.to_string_lossy());
+                        let _ = mpv.set_property_string("cache-on-disk", "yes");
+                    }
                 }
             } else {
                 let _ = mpv.set_property_string("cache-on-disk", "no");
@@ -256,10 +320,21 @@ impl PluginRuntime {
         self.active_cache = decision;
     }
 
+    fn refresh_dual_available(&mut self, mpv: &MpvHandle) {
+        let (audio, subs) = parse_track_list(mpv);
+        let cur_sid = mpv.get_property_i64("sid");
+        let cur_sec = mpv.get_property_i64("secondary-sid");
+        self.dual_available =
+            is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, &self.sub_learner);
+    }
+
     fn apply_smart_subtitles(&mut self, mpv: &MpvHandle) {
         let (audio, subs) = parse_track_list(mpv);
         let cur_sid = mpv.get_property_i64("sid");
         let cur_sec = mpv.get_property_i64("secondary-sid");
+        self.dual_available =
+            is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, &self.sub_learner);
+
         let sel = select_subtitles(
             self.sub_mode,
             audio.as_ref(),
@@ -269,20 +344,33 @@ impl PluginRuntime {
             &self.sub_learner,
         );
         self.sub_learner.record_auto_selection(sel.primary_sid);
+
+        if self.sub_mode == SubtitleMode::Off {
+            let _ = mpv.set_property_string("sid", "no");
+            let _ = mpv.set_property_string("secondary-sid", "no");
+            let _ = mpv.set_property_string("sub-visibility", "no");
+            let _ = mpv.set_property_string("secondary-sub-visibility", "no");
+            return;
+        }
+
         match sel.primary_sid {
             Some(id) => {
                 let _ = mpv.set_property_string("sid", &id.to_string());
+                let _ = mpv.set_property_string("sub-visibility", "yes");
             }
             None => {
                 let _ = mpv.set_property_string("sid", "no");
+                let _ = mpv.set_property_string("sub-visibility", "no");
             }
         }
         match sel.secondary_sid {
             Some(id) => {
                 let _ = mpv.set_property_string("secondary-sid", &id.to_string());
+                let _ = mpv.set_property_string("secondary-sub-visibility", "yes");
             }
             None => {
                 let _ = mpv.set_property_string("secondary-sid", "no");
+                let _ = mpv.set_property_string("secondary-sub-visibility", "no");
             }
         }
     }
@@ -309,10 +397,25 @@ impl PluginRuntime {
             ) {
                 self.worker.send(WorkerTask::LookupAniSkip {
                     gen_id: self.gen_id,
-                    mal_id,
+                    mal_id: Some(mal_id),
+                    anime_title: None,
                     episode: ep,
                     duration_secs: duration,
                 });
+            } else {
+                let candidate = mpv
+                    .get_property_string("filename")
+                    .or_else(|| mpv.get_property_string("media-title"))
+                    .unwrap_or_default();
+                if let Some((title, ep)) = parse_anime_title_and_episode(&candidate) {
+                    self.worker.send(WorkerTask::LookupAniSkip {
+                        gen_id: self.gen_id,
+                        mal_id: None,
+                        anime_title: Some(title),
+                        episode: ep,
+                        duration_secs: duration,
+                    });
+                }
             }
         }
     }
@@ -476,9 +579,7 @@ impl PluginRuntime {
                 match (a, b) {
                     (Some(start), Some(end)) if end > start && !path.is_empty() => {
                         let out_dir = default_clips_dir();
-                        let mpv_dir = std::env::current_exe()
-                            .ok()
-                            .and_then(|p| p.parent().map(Path::to_path_buf));
+                        let mpv_dir = current_mpv_dir();
                         mpv.show_text("Exporting lossless A-B clip...", 1500);
                         self.worker.send(WorkerTask::ExportAbClip {
                             media_path: path,
@@ -532,6 +633,7 @@ impl PluginRuntime {
             external_path,
             sub_order_idx,
             is_bitmap,
+            mpv_dir: current_mpv_dir(),
         });
     }
 
@@ -593,6 +695,23 @@ impl PluginRuntime {
     fn periodic_tick(&mut self, mpv: &MpvHandle) {
         self.prefs.flush_if_due();
         self.check_active_skip(mpv);
+
+        if let Some(t) = self.pending_resize_at {
+            if t.elapsed() >= Duration::from_millis(250) {
+                self.pending_resize_at = None;
+                let cur_dims = (
+                    mpv.get_property_i64("osd-width").unwrap_or(0),
+                    mpv.get_property_i64("osd-height").unwrap_or(0),
+                );
+                if cur_dims != self.last_osd_dims && cur_dims.0 > 0 && cur_dims.1 > 0 {
+                    self.last_osd_dims = cur_dims;
+                    if self.file_loaded_at.is_some() {
+                        self.apply_quality_plan(mpv);
+                        self.publish_telemetry(mpv);
+                    }
+                }
+            }
+        }
 
         if self.last_gov_sample.elapsed().as_secs_f64() >= 2.0 {
             self.last_gov_sample = Instant::now();
@@ -709,8 +828,10 @@ impl PluginRuntime {
     }
 
     fn refresh_history(&self, mpv: &MpvHandle) {
-        let hist_path = self.config_dir.join("watch-history");
-        let entries = std::fs::read_to_string(hist_path)
+        let entries = self
+            .config_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("watch-history")).ok())
             .map(|s| parse_watch_history(&s, 5))
             .unwrap_or_default();
         publish_history(mpv, &entries);
@@ -768,6 +889,9 @@ impl PluginRuntime {
                 acoustics: format!("{:?}", self.acoustics_mode).to_ascii_lowercase(),
                 smooth_pans: self.smooth_pans,
                 sub_mode: format!("{:?}", self.sub_mode).to_ascii_lowercase(),
+                dual_available: self.dual_available,
+                idle_hub: self.cfg.ui.idle_hub,
+                accent_color: self.cfg.ui.accent_color.clone(),
                 hud_visible: self.hud_visible,
                 ab_bypass: self.ab_bypass,
                 hwdec,
@@ -776,6 +900,12 @@ impl PluginRuntime {
             },
         );
     }
+}
+
+fn current_mpv_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
 fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
@@ -958,10 +1088,12 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(2, "sid", MPV_FORMAT_INT64);
     mpv.observe_property(3, "aid", MPV_FORMAT_INT64);
     mpv.observe_property(4, "idle-active", MPV_FORMAT_FLAG);
+    mpv.observe_property(5, "osd-width", MPV_FORMAT_INT64);
+    mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
     let mut rt = PluginRuntime::new(&mpv);
 
-    while let Some(ev) = mpv.wait_event(0.5) {
+    while let Some(ev) = mpv.wait_event(0.25) {
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_FILE_LOADED => rt.on_file_loaded(&mpv),
@@ -978,7 +1110,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 if let Some(name) = unsafe { read_property_name(ev) } {
                     match name.as_str() {
                         "volume" => {
-                            if let Some(v) = mpv.get_property_f64("volume") {
+                            if !rt.volume_initialized {
+                                rt.volume_initialized = true;
+                            } else if let Some(v) = mpv.get_property_f64("volume") {
                                 rt.prefs.set_volume(v);
                             }
                         }
@@ -995,10 +1129,14 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         "aid" => {
                             if rt.cfg.subtitles.smart_subs {
                                 rt.apply_smart_subtitles(&mpv);
+                                rt.publish_telemetry(&mpv);
                             }
                         }
                         "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
                             rt.refresh_history(&mpv);
+                        }
+                        "osd-width" | "osd-height" => {
+                            rt.pending_resize_at = Some(Instant::now());
                         }
                         _ => {}
                     }

@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use neon_core::config::{InputPreset, NeonConfig, TargetOs, TierSetting, UpdateChannel, compiler};
-use neon_core::manifest::Manifest;
+use neon_core::config::{
+    HardwareTier, InputPreset, NeonConfig, TargetOs, TierSetting, UpdateChannel, compiler,
+};
+use neon_core::manifest::{AssetKind, Manifest};
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
@@ -49,16 +51,25 @@ enum CliTier {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Install Neon config, shaders, scripts, and fonts.
+    /// Install Neon config, plugin, UI, shaders, scripts, fonts, and Windows runtime binaries.
     Install {
         #[arg(long, value_enum)]
         tier: Option<CliTier>,
         #[arg(long, value_enum)]
         preset: Option<CliPreset>,
+        /// Directory containing extracted release bundle (plugin + ui/neon_ui).
+        #[arg(long)]
+        bundle_dir: Option<PathBuf>,
         #[arg(long)]
         offline: bool,
+        /// Skip downloading Windows runtime binaries (mpv, ffmpeg, yt-dlp, deno).
+        #[arg(long)]
+        skip_binaries: bool,
+        /// Skip running automatic hardware calibration after install.
+        #[arg(long)]
+        skip_calibrate: bool,
     },
-    /// Atomically update Neon assets and recompile configs.
+    /// Atomically update Neon binary, plugin, UI, assets, and recompile configs.
     Update {
         #[arg(long, value_enum)]
         channel: Option<CliChannel>,
@@ -104,8 +115,19 @@ fn main() -> ExitCode {
         Commands::Install {
             tier,
             preset,
+            bundle_dir,
             offline,
-        } => cmd_install(&paths, tier, preset, offline),
+            skip_binaries,
+            skip_calibrate,
+        } => cmd_install(
+            &paths,
+            tier,
+            preset,
+            bundle_dir.as_deref(),
+            offline,
+            skip_binaries,
+            skip_calibrate,
+        ),
         Commands::Update { channel, offline } => cmd_update(&paths, channel, offline),
         Commands::Rollback { snapshot } => cmd_rollback(&paths, snapshot.as_deref()),
         Commands::Calibrate => cmd_calibrate(&paths),
@@ -168,12 +190,82 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn stage_bundled_plugin_and_ui(
+    paths: &InstallPaths,
+    bundle_dir: Option<&Path>,
+    staging: &Path,
+) -> Result<(), String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = bundle_dir {
+        candidates.push(dir.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.to_path_buf());
+        }
+    }
+    candidates.push(paths.root_dir.clone());
+
+    let scripts_dir = staging.join("scripts");
+    std::fs::create_dir_all(&scripts_dir).map_err(|e| format!("create scripts dir: {e}"))?;
+
+    for base in &candidates {
+        let plugin_src = base.join(paths.plugin_filename);
+        if plugin_src.is_file() {
+            std::fs::copy(&plugin_src, scripts_dir.join(paths.plugin_filename))
+                .map_err(|e| format!("copy plugin {}: {e}", plugin_src.display()))?;
+            break;
+        }
+    }
+
+    for base in &candidates {
+        let ui_src = base.join("ui").join("neon_ui");
+        let alt_ui_src = base.join("neon_ui");
+        let chosen = if ui_src.is_dir() {
+            Some(ui_src)
+        } else if alt_ui_src.is_dir() {
+            Some(alt_ui_src)
+        } else {
+            None
+        };
+        if let Some(src) = chosen {
+            copy_dir_all(&src, &scripts_dir.join("neon_ui"))?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| format!("readdir {}: {e}", src.display()))?
+        .flatten()
+    {
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .map_err(|e| format!("copy {}: {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn cmd_install(
     paths: &InstallPaths,
     tier: Option<CliTier>,
     preset: Option<CliPreset>,
+    bundle_dir: Option<&Path>,
     offline: bool,
+    skip_binaries: bool,
+    skip_calibrate: bool,
 ) -> Result<(), String> {
+    let hw = HardwareProfile::detect();
     let mut cfg = load_or_create_config(paths)?;
     if let Some(t) = tier {
         cfg.hardware.tier = match t {
@@ -195,13 +287,22 @@ fn cmd_install(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| format!("create staging: {e}"))?;
 
+    stage_bundled_plugin_and_ui(paths, bundle_dir, &staging)?;
+
     if !offline {
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
-        let count =
-            provision::provision_manifest_assets(&manifest, cfg.effective_tier(), &staging)?;
+        if !skip_binaries {
+            provision::provision_runtime_binaries(&manifest, &hw, paths, false)?;
+        }
+        let provision_tier = if cfg.hardware.tier == TierSetting::Auto && !skip_calibrate {
+            HardwareTier::High
+        } else {
+            cfg.effective_tier()
+        };
+        let count = provision::provision_manifest_assets(&manifest, provision_tier, &staging)?;
         println!(
             "Provisioned {count} upstream assets for tier '{}'.",
-            cfg.effective_tier().as_str()
+            provision_tier.as_str()
         );
     }
 
@@ -212,6 +313,19 @@ fn cmd_install(
     atomic::apply_staged_config(&staging, &paths.config_dir)?;
     let _ = std::fs::remove_dir_all(&staging);
 
+    if !offline && !skip_calibrate {
+        if let Err(e) = cmd_calibrate(paths) {
+            eprintln!("warn: calibration skipped ({e})");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if !offline {
+        if let Err(e) = platform::register_file_associations(paths) {
+            eprintln!("warn: file association registration skipped ({e})");
+        }
+    }
+
     println!("Neon installed to {}", paths.config_dir.display());
     Ok(())
 }
@@ -221,6 +335,7 @@ fn cmd_update(
     channel: Option<CliChannel>,
     offline: bool,
 ) -> Result<(), String> {
+    let hw = HardwareProfile::detect();
     let mut cfg = load_or_create_config(paths)?;
     if let Some(ch) = channel {
         cfg.updates.channel = match ch {
@@ -234,11 +349,35 @@ fn cmd_update(
     println!("Snapshot saved: {}", snap.display());
 
     let staging = paths.root_dir.join("staging");
+    let release_stage = paths.root_dir.join("release-staging");
     let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&release_stage);
     std::fs::create_dir_all(&staging).map_err(|e| format!("create staging: {e}"))?;
 
+    let bin_name = if cfg!(target_os = "windows") {
+        "neon.exe"
+    } else {
+        "neon"
+    };
+
     if !offline {
-        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
+        println!(
+            "Checking Neon {:?} release from GitHub...",
+            cfg.updates.channel
+        );
+        provision::fetch_and_stage_neon_release(cfg.updates.channel, &release_stage)?;
+        stage_bundled_plugin_and_ui(paths, Some(&release_stage), &staging)?;
+
+        let manifest_str = std::fs::read_to_string(release_stage.join("manifest.json"))
+            .unwrap_or_else(|_| EMBEDDED_MANIFEST.to_string());
+        if release_stage.join("manifest.json").is_file() {
+            let _ = std::fs::copy(
+                release_stage.join("manifest.json"),
+                paths.root_dir.join("manifest.json"),
+            );
+        }
+        let manifest = Manifest::from_json_str(&manifest_str).map_err(|e| e.to_string())?;
+        provision::provision_runtime_binaries(&manifest, &hw, paths, true)?;
         let count =
             provision::provision_manifest_assets(&manifest, cfg.effective_tier(), &staging)?;
         println!(
@@ -249,18 +388,15 @@ fn cmd_update(
 
     compile_into_dir(&cfg, &staging)?;
     atomic::apply_staged_config(&staging, &paths.config_dir)?;
-    let bin_name = if cfg!(target_os = "windows") {
-        "neon.exe"
-    } else {
-        "neon"
-    };
-    let staged_bin = staging.join(bin_name);
+
+    let staged_bin = release_stage.join(bin_name);
     if staged_bin.is_file() {
         if let Ok(cur_exe) = std::env::current_exe() {
             atomic::replace_self_binary(&staged_bin, &cur_exe)?;
         }
     }
     let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&release_stage);
 
     println!("Neon update complete.");
     Ok(())
@@ -276,6 +412,7 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
     let hw = HardwareProfile::detect();
     let result = calibrate::run_calibration(paths, &hw);
     let mut cfg = load_or_create_config(paths)?;
+    let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.chosen_tier;
     save_config(paths, &cfg)?;
     compile_into_dir(&cfg, &paths.config_dir)?;
@@ -294,6 +431,25 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
             result.chosen_tier.as_str(),
             hw.gpu_name
         );
+    }
+
+    if result.chosen_tier != prev_tier {
+        if let Ok(manifest) = Manifest::from_json_str(EMBEDDED_MANIFEST) {
+            let missing: Vec<&str> = manifest
+                .assets_for_tier(result.chosen_tier)
+                .into_iter()
+                .filter(|a| a.kind == AssetKind::Shader)
+                .filter(|a| !paths.config_dir.join(&a.dest).is_file())
+                .map(|a| a.dest.as_str())
+                .collect();
+            if !missing.is_empty() {
+                println!(
+                    "Note: tier '{}' requires shaders not yet downloaded ({}). Run `neon update` or `neon install` to fetch them.",
+                    result.chosen_tier.as_str(),
+                    missing.join(", ")
+                );
+            }
+        }
     }
     Ok(())
 }

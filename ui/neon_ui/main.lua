@@ -16,6 +16,7 @@ local search_state = nil
 local panels = {}
 local menu_open = false
 local search_open = false
+local hub_keys_bound = false
 local search_query = ""
 local search_selected = 1
 local search_hits = {}
@@ -47,6 +48,77 @@ local function osd_dims()
     return (w and w > 0) and w or 1280, (h and h > 0) and h or 720
 end
 
+local function idle_hub_enabled()
+    if telemetry and telemetry.idle_hub == false then
+        return false
+    end
+    return true
+end
+
+local function current_accent()
+    if telemetry and telemetry.accent_color and telemetry.accent_color ~= "" then
+        return telemetry.accent_color
+    end
+    return R.TOKENS.accent
+end
+
+local function selected_needs_marquee()
+    local p = panels[#panels]
+    if not p then
+        return false
+    end
+    local item = p.items[p.selected]
+    if not item or not item.label then
+        return false
+    end
+    local max_chars = math.max(12, math.floor((p.w - 110) / 8.5))
+    return #R.utf8_chars(item.label) > max_chars
+end
+
+local function remove_hub_keys()
+    if not hub_keys_bound then
+        return
+    end
+    hub_keys_bound = false
+    for _, name in ipairs({ "neon-hub-up", "neon-hub-down", "neon-hub-enter", "neon-hub-kp-enter" }) do
+        mp.remove_key_binding(name)
+    end
+end
+
+local render_widgets
+
+local function sync_hub_keys(hub_visible)
+    if not hub_visible or #hub_hits == 0 then
+        remove_hub_keys()
+        return
+    end
+    if hub_keys_bound then
+        return
+    end
+    hub_keys_bound = true
+    local function activate_hub()
+        local hit = hub_hits[hub_selected]
+        if hit and hit.action then
+            remove_hub_keys()
+            hit.action()
+        end
+    end
+    mp.add_forced_key_binding("UP", "neon-hub-up", function()
+        if #hub_hits > 0 then
+            hub_selected = ((hub_selected - 2) % #hub_hits) + 1
+            render_widgets()
+        end
+    end, { repeatable = true })
+    mp.add_forced_key_binding("DOWN", "neon-hub-down", function()
+        if #hub_hits > 0 then
+            hub_selected = (hub_selected % #hub_hits) + 1
+            render_widgets()
+        end
+    end, { repeatable = true })
+    mp.add_forced_key_binding("ENTER", "neon-hub-enter", activate_hub)
+    mp.add_forced_key_binding("KP_ENTER", "neon-hub-kp-enter", activate_hub)
+end
+
 local function layout_panel(page_id, anchor_x, anchor_y)
     local page = Pages.build_page(page_id, telemetry)
     local osd_w, osd_h = osd_dims()
@@ -76,12 +148,13 @@ local function layout_panel(page_id, anchor_x, anchor_y)
     }
 end
 
-local function render_widgets()
+render_widgets = function()
     local osd_w, osd_h = osd_dims()
     local parts = {}
     skip_rect = nil
     hub_hits = {}
     search_hits = {}
+    local hub_visible = false
 
     local hud = Widgets.render_hud(telemetry, osd_w, osd_h)
     if hud ~= "" then
@@ -89,23 +162,31 @@ local function render_widgets()
     end
 
     if search_open then
-        local txt, hits = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h)
+        local txt, hits = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry)
         parts[#parts + 1] = txt
         search_hits = hits
     elseif not menu_open then
         local idle = mp.get_property_bool("idle-active", false)
-        if idle and history_entries and #history_entries > 0 then
-            local txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h)
-            parts[#parts + 1] = txt
-            hub_hits = hits
+        if idle and idle_hub_enabled() and history_entries and #history_entries > 0 then
+            if hub_selected > (#history_entries + 1) then
+                hub_selected = 1
+            end
+            local txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry)
+            if txt ~= "" then
+                parts[#parts + 1] = txt
+                hub_hits = hits
+                hub_visible = true
+            end
         elseif skip_state and skip_state.active then
-            local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h)
+            local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
             if txt ~= "" then
                 parts[#parts + 1] = txt
                 skip_rect = rect
             end
         end
     end
+
+    sync_hub_keys(hub_visible)
 
     widget_ov.res_x = osd_w
     widget_ov.res_y = osd_h
@@ -122,9 +203,10 @@ local function render_menus()
         menu_ov:update()
         return
     end
+    local accent = current_accent()
     local parts = {}
     for i = 1, #panels do
-        parts[#parts + 1] = R.render_panel(panels[i], R.TOKENS.accent, marquee_offset)
+        parts[#parts + 1] = R.render_panel(panels[i], accent, marquee_offset)
     end
     menu_ov.data = table.concat(parts, "\n")
     menu_ov:update()
@@ -133,8 +215,8 @@ end
 local function remove_menu_keys()
     local names = {
         "neon-menu-up", "neon-menu-down", "neon-menu-left", "neon-menu-right",
-        "neon-menu-enter", "neon-menu-esc", "neon-menu-click", "neon-menu-rclick",
-        "neon-menu-wheel-up", "neon-menu-wheel-down", "neon-menu-move",
+        "neon-menu-enter", "neon-menu-kp-enter", "neon-menu-esc", "neon-menu-click",
+        "neon-menu-rclick", "neon-menu-wheel-up", "neon-menu-wheel-down", "neon-menu-move",
     }
     for _, n in ipairs(names) do
         mp.remove_key_binding(n)
@@ -158,7 +240,7 @@ end
 
 local function remove_search_keys()
     local names = {
-        "neon-search-esc", "neon-search-enter", "neon-search-bs",
+        "neon-search-esc", "neon-search-enter", "neon-search-kp-enter", "neon-search-bs",
         "neon-search-up", "neon-search-down", "neon-search-click", "neon-search-space",
     }
     for _, n in ipairs(names) do
@@ -223,7 +305,21 @@ local function open_child_submenu(parent_idx, item_idx)
         child.x = math.max(12, parent.x - child.w - 4)
     end
     panels[#panels + 1] = child
+    marquee_offset = 0
     render_menus()
+end
+
+local function rebuild_panels()
+    for i = 1, #panels do
+        local old = panels[i]
+        local fresh = layout_panel(old.id, old.x, old.y)
+        fresh.x = old.x
+        fresh.y = old.y
+        fresh.selected = math.max(1, math.min(old.selected, #fresh.items))
+        fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
+        fresh.hovered = old.hovered and math.min(old.hovered, #fresh.items) or nil
+        panels[i] = fresh
+    end
 end
 
 local function activate_selected()
@@ -239,8 +335,14 @@ local function activate_selected()
         open_child_submenu(#panels, p.selected)
     elseif item.action then
         local act = item.action
-        close_menu()
-        act()
+        if item.keep_open then
+            act()
+            rebuild_panels()
+            render_menus()
+        else
+            close_menu()
+            act()
+        end
     end
 end
 
@@ -258,6 +360,7 @@ local function handle_menu_mouse_move()
                 if p.hovered ~= row then
                     p.hovered = row
                     p.selected = row
+                    marquee_offset = 0
                     if p.items[row].submenu then
                         open_child_submenu(pi, row)
                     elseif pi < #panels then
@@ -298,6 +401,7 @@ end
 
 local function open_menu(page_id, at_mouse)
     close_search()
+    remove_hub_keys()
     local mx, my = mp.get_mouse_pos()
     local x = at_mouse and mx or 36
     local y = at_mouse and my or 48
@@ -310,6 +414,7 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("LEFT", "neon-menu-left", function()
         if #panels > 1 then
             table.remove(panels)
+            marquee_offset = 0
             render_menus()
         else
             close_menu()
@@ -322,15 +427,16 @@ local function open_menu(page_id, at_mouse)
         end
     end)
     mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
+    mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
     mp.add_forced_key_binding("ESC", "neon-menu-esc", close_menu)
     mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click)
     mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", close_menu)
     mp.add_forced_key_binding("WHEEL_UP", "neon-menu-wheel-up", function() step_selection(-1) end)
     mp.add_forced_key_binding("WHEEL_DOWN", "neon-menu-wheel-down", function() step_selection(1) end)
-    mp.add_forced_key_binding("MOUSE_MOVE", "neon-menu-move", handle_menu_mouse_move)
+    mp.add_forced_key_binding("mouse_move", "neon-menu-move", handle_menu_mouse_move, { complex = true })
 
     marquee_timer = mp.add_periodic_timer(0.25, function()
-        if menu_open then
+        if menu_open and selected_needs_marquee() then
             marquee_offset = marquee_offset + 1
             render_menus()
         end
@@ -342,6 +448,7 @@ end
 
 local function open_search()
     close_menu()
+    remove_hub_keys()
     search_open = true
     search_query = ""
     search_selected = 1
@@ -352,6 +459,14 @@ local function open_search()
         search_selected = 1
         mp.commandv("script-message", "neon-sub-search", search_query)
         render_widgets()
+    end
+
+    local function accept_search()
+        local hit = search_hits[search_selected]
+        if hit then
+            mp.commandv("seek", tostring(hit.start_sec), "absolute")
+            close_search()
+        end
     end
 
     mp.add_forced_key_binding("ESC", "neon-search-esc", close_search)
@@ -376,13 +491,8 @@ local function open_search()
             render_widgets()
         end
     end, { repeatable = true })
-    mp.add_forced_key_binding("ENTER", "neon-search-enter", function()
-        local hit = search_hits[search_selected]
-        if hit then
-            mp.commandv("seek", tostring(hit.start_sec), "absolute")
-            close_search()
-        end
-    end)
+    mp.add_forced_key_binding("ENTER", "neon-search-enter", accept_search)
+    mp.add_forced_key_binding("KP_ENTER", "neon-search-kp-enter", accept_search)
     mp.add_forced_key_binding("MBTN_LEFT", "neon-search-click", function()
         local mx, my = mp.get_mouse_pos()
         for _, hit in ipairs(search_hits) do
@@ -404,7 +514,6 @@ local function open_search()
     render_widgets()
 end
 
--- Script messages from input.conf and ModernZ buttons.
 mp.register_script_message("neon-menu-open-here", function()
     if menu_open then
         close_menu()
@@ -427,6 +536,16 @@ mp.register_script_message("neon-sub-search-toggle", function()
     else
         open_search()
     end
+end)
+
+mp.register_script_message("neon-potplayer-rclick-dbl", function()
+    if rclick_timer then
+        rclick_timer:kill()
+        rclick_timer = nil
+    end
+    rclick_suppress_until = mp.get_time() + 0.30
+    close_menu()
+    mp.commandv("cycle", "fullscreen")
 end)
 
 mp.register_script_message("neon-potplayer-rclick", function()
@@ -452,17 +571,8 @@ mp.register_script_message("neon-potplayer-rclick", function()
     end)
 end)
 
--- Complex keybind for hold-to-compare A/B bypass.
-mp.add_key_binding(nil, "neon-ab-compare-hold", function(ev)
-    if ev.event == "down" then
-        mp.commandv("script-message", "neon-ab-bypass", "on")
-    elseif ev.event == "up" then
-        mp.commandv("script-message", "neon-ab-bypass", "off")
-    end
-end, { complex = true })
-
--- Clickable Skip Intro pill and Idle Hub rows when no modal is open.
-mp.add_key_binding("MBTN_LEFT", "neon-widget-click", function()
+-- Primary left-click handler bound via input.conf (neon-primary-click).
+mp.register_script_message("neon-primary-click", function()
     if menu_open or search_open then
         return
     end
@@ -473,6 +583,7 @@ mp.add_key_binding("MBTN_LEFT", "neon-widget-click", function()
     end
     for _, hit in ipairs(hub_hits) do
         if R.point_in_rect(mx, my, hit) then
+            remove_hub_keys()
             hit.action()
             return
         end
@@ -480,10 +591,20 @@ mp.add_key_binding("MBTN_LEFT", "neon-widget-click", function()
     mp.commandv("cycle", "pause")
 end)
 
+-- Complex keybind for hold-to-compare A/B bypass.
+mp.add_key_binding(nil, "neon-ab-compare-hold", function(ev)
+    if ev.event == "down" then
+        mp.commandv("script-message", "neon-ab-bypass", "on")
+    elseif ev.event == "up" then
+        mp.commandv("script-message", "neon-ab-bypass", "off")
+    end
+end, { complex = true })
+
 -- Observe Rust plugin telemetry via user-data/neon/*.
 mp.observe_property("user-data/neon/state", "string", function(_, val)
     telemetry = parse_json_prop(val)
     if menu_open then
+        rebuild_panels()
         render_menus()
     end
     render_widgets()

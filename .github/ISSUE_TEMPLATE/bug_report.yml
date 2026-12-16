@@ -32,6 +32,6 @@ body:
     id: hardware
     attributes:
       label: Hardware and OS
-      placeholder: "Windows 11, Intel i5-1135G7, Intel Iris Xe, 8 GB RAM"
+      placeholder: "Windows 11, x86_64, integrated GPU, 16 GB RAM"
     validations:
       required: true

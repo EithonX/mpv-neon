@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CI hygiene gate enforcing anti-slop, no-em-dash, and zero-leak rules."""
+"""Repository hygiene gate for formatting, comment discipline, and leak prevention."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ TEXT_EXTS = {
     ".ps1",
     ".py",
 }
+SOURCE_EXTS = {".rs", ".lua", ".py", ".sh", ".ps1"}
 
 BANNED_WORDS = [
     "seamless",
@@ -42,24 +43,31 @@ LEAK_PATTERNS = [
     re.compile(r"C:\\Users\\", re.IGNORECASE),
     re.compile(r"mpv\.rocks", re.IGNORECASE),
     re.compile(r"mpv-manager", re.IGNORECASE),
+    re.compile(r"i5-1135G7", re.IGNORECASE),
+    re.compile(r"VivoBook", re.IGNORECASE),
+    re.compile(r"X515EA", re.IGNORECASE),
+    re.compile(r"Satirtha", re.IGNORECASE),
+    re.compile(r"DESKTOP-CFKUQDI", re.IGNORECASE),
 ]
 
 ASCII_BANNER_RE = re.compile(r"(={6,}|#{6,}|\*{6,})")
-EMOJI_RE = re.compile(
-    "[\U0001F300-\U0001FAFF\U00002600-\U000027BF]"
-)
+NUMBERED_STEP_COMMENT_RE = re.compile(r"^\s*(//|#|--)\s*\d+\.\s+")
+EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\U00002600-\U000027BF]")
 
 
 def should_scan(path: Path) -> bool:
     if any(part in SKIP_DIRS for part in path.parts):
         return False
-    if path.name == "anti_slop_check.py" or path.name == "Cargo.lock" or path.name == "LICENSE":
+    if path.name in {"hygiene_check.py", "Cargo.lock", "LICENSE"}:
         return False
     return path.suffix.lower() in TEXT_EXTS
 
 
 def main() -> int:
     violations: list[str] = []
+
+    if (ROOT / "neon-state.json").exists():
+        violations.append("neon-state.json: stray runtime state file present at repository root")
 
     for path in sorted(ROOT.rglob("*")):
         if any(part in SKIP_DIRS for part in path.parts):
@@ -76,6 +84,8 @@ def main() -> int:
         except UnicodeDecodeError:
             continue
 
+        is_source = path.suffix.lower() in SOURCE_EXTS
+
         for lineno, line in enumerate(text.splitlines(), start=1):
             if "\u2014" in line:
                 violations.append(f"{rel}:{lineno}: contains forbidden em dash")
@@ -83,6 +93,8 @@ def main() -> int:
                 violations.append(f"{rel}:{lineno}: contains emoji")
             if ASCII_BANNER_RE.search(line):
                 violations.append(f"{rel}:{lineno}: contains decorative ASCII banner")
+            if is_source and NUMBERED_STEP_COMMENT_RE.search(line):
+                violations.append(f"{rel}:{lineno}: contains numbered step comment")
             low = line.lower()
             for word in BANNED_WORDS:
                 if re.search(rf"\b{re.escape(word)}\b", low):
@@ -92,12 +104,12 @@ def main() -> int:
                     violations.append(f"{rel}:{lineno}: matches forbidden legacy/leak pattern")
 
     if violations:
-        print("Anti-slop check FAILED:", file=sys.stderr)
+        print("Repo hygiene check FAILED:", file=sys.stderr)
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
         return 1
 
-    print("Anti-slop check PASSED: 0 violations.")
+    print("Repo hygiene check PASSED: 0 violations.")
     return 0
 
 
