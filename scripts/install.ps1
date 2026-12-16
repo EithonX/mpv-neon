@@ -23,11 +23,13 @@ try {
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
     Write-Host "Downloading $Archive ($Channel)..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
 
-    $Expected = (Get-Content $SumsPath | Where-Object { $_ -match [regex]::Escape($Archive) } | Select-Object -First 1) -split "\s+" | Select-Object -First 1
-    if (-not $Expected) { throw "Checksum entry for $Archive not found." }
+    $Pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Archive) + '$'
+    $Entries = @(Get-Content $SumsPath | Where-Object { $_ -cmatch $Pattern })
+    if ($Entries.Count -ne 1) { throw "Expected one checksum for $Archive." }
+    $Expected = $Entries[0].Substring(0, 64)
 
     $Actual = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected.ToLowerInvariant()) {
@@ -36,8 +38,15 @@ try {
 
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    if ((Test-Path -LiteralPath (Join-Path $Dir "neon.exe")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml"))) {
+        & (Join-Path $Dir "neon.exe") --dir $Dir update --channel $Channel
+        if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
+        return
+    }
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination (Join-Path $Dir "neon.exe") -Force
     & (Join-Path $Dir "neon.exe") --dir $Dir install --bundle-dir $BundleDir
+    if ($LASTEXITCODE -ne 0) { throw "Neon install failed ($LASTEXITCODE)." }
+    Write-Host "Add $Dir to PATH to run neon."
 } finally {
     Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

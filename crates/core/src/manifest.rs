@@ -95,7 +95,11 @@ mod tests {
             .iter()
             .find(|a| a.id == "artcnn_c4f32")
             .expect("artcnn_c4f32");
-        assert!(artcnn.url.contains("/releases/download/v1.6.2/"));
+        assert!(
+            artcnn
+                .url
+                .contains(&format!("/releases/download/{}/", artcnn.version))
+        );
         assert!(!artcnn.sha256.is_empty());
         assert!(high.iter().any(|a| a.id == "ssim_downscaler"));
     }

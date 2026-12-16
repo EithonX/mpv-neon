@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use neon_core::config::{HardwareTier, TargetOs};
 
@@ -65,6 +65,11 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
             used_live_benchmark: true,
             measurements,
         },
+        None if !measurements.is_empty() => CalibrationResult {
+            chosen_tier: HardwareTier::Lite,
+            used_live_benchmark: true,
+            measurements,
+        },
         None => CalibrationResult {
             chosen_tier: hw.heuristic_tier(),
             used_live_benchmark: false,
@@ -73,26 +78,43 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     }
 }
 
+fn bounded_status(cmd: &mut Command) -> bool {
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(30) {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
 fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
-    Command::new(ffmpeg_bin)
-        .args([
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=1920x1080:rate=60:duration=1.5",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-        ])
-        .arg(out)
-        .status()
-        .is_ok_and(|s| s.success())
+    bounded_status(
+        Command::new(ffmpeg_bin)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=1.5",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(out),
+    )
 }
 
 fn tier_benchmark_shaders(config_dir: &Path, tier: HardwareTier) -> Option<Vec<String>> {
@@ -135,9 +157,9 @@ fn benchmark_mpv(mpv_bin: &Path, sample: &Path, gpu_api: &str, shaders: &str) ->
     cmd.arg(sample);
 
     let start = Instant::now();
-    let status = cmd.status().ok()?;
+    let success = bounded_status(&mut cmd);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    if status.success() && elapsed_ms > 1.0 {
+    if success && elapsed_ms > 1.0 {
         Some(elapsed_ms / 60.0)
     } else {
         None

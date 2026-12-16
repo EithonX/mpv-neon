@@ -28,7 +28,8 @@ local skip_hide_timer = nil
 local marquee_offset = 0
 local marquee_timer = nil
 
--- PotPlayer optional right-click state (120ms single/double click, 300ms cooldown).
+local pause_timer = nil
+local pause_suppress_until = 0
 local rclick_timer = nil
 local rclick_suppress_until = 0
 
@@ -37,7 +38,7 @@ local function parse_json_prop(val)
         return nil
     end
     local ok, parsed = pcall(utils.parse_json, val)
-    if ok then
+    if ok and type(parsed) == "table" then
         return parsed
     end
     return nil
@@ -167,7 +168,7 @@ render_widgets = function()
         search_hits = hits
     elseif not menu_open then
         local idle = mp.get_property_bool("idle-active", false)
-        if idle and idle_hub_enabled() and history_entries and #history_entries > 0 then
+        if idle and idle_hub_enabled() then
             if hub_selected > (#history_entries + 1) then
                 hub_selected = 1
             end
@@ -246,10 +247,7 @@ local function remove_search_keys()
     for _, n in ipairs(names) do
         mp.remove_key_binding(n)
     end
-    local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.,'\"?!"
-    for i = 1, #chars do
-        mp.remove_key_binding("neon-search-ch-" .. i)
-    end
+    mp.remove_key_binding("neon-search-unicode")
 end
 
 local function close_search()
@@ -313,11 +311,10 @@ local function rebuild_panels()
     for i = 1, #panels do
         local old = panels[i]
         local fresh = layout_panel(old.id, old.x, old.y)
-        fresh.x = old.x
-        fresh.y = old.y
         fresh.selected = math.max(1, math.min(old.selected, #fresh.items))
         fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
         fresh.hovered = old.hovered and math.min(old.hovered, #fresh.items) or nil
+        ensure_scroll(fresh)
         panels[i] = fresh
     end
 end
@@ -355,6 +352,9 @@ local function handle_menu_mouse_move()
         local p = panels[pi]
         if R.point_in_rect(mx, my, p) then
             local rel_y = my - (p.y + p.pad + p.header_h)
+            if rel_y < 0 or rel_y >= p.row_h * p.max_rows then
+                return
+            end
             local row = math.floor(rel_y / p.row_h) + p.scroll
             if row >= 1 and row <= #p.items and p.items[row].kind ~= "separator" then
                 if p.hovered ~= row then
@@ -385,6 +385,9 @@ local function handle_menu_click()
         local p = panels[pi]
         if R.point_in_rect(mx, my, p) then
             local rel_y = my - (p.y + p.pad + p.header_h)
+            if rel_y < 0 or rel_y >= p.row_h * p.max_rows then
+                return
+            end
             local row = math.floor(rel_y / p.row_h) + p.scroll
             if row >= 1 and row <= #p.items then
                 p.selected = row
@@ -449,12 +452,17 @@ end
 local function open_search()
     close_menu()
     remove_hub_keys()
+    search_state = nil
     search_open = true
     search_query = ""
     search_selected = 1
     mp.commandv("script-message", "neon-sub-search", "")
 
     local function push_char(ch)
+        if #search_query + #ch > 512 then
+            return
+        end
+        search_state = nil
         search_query = search_query .. ch
         search_selected = 1
         mp.commandv("script-message", "neon-sub-search", search_query)
@@ -472,7 +480,10 @@ local function open_search()
     mp.add_forced_key_binding("ESC", "neon-search-esc", close_search)
     mp.add_forced_key_binding("BS", "neon-search-bs", function()
         if #search_query > 0 then
-            search_query = search_query:sub(1, #search_query - 1)
+            local chars = R.utf8_chars(search_query)
+            table.remove(chars)
+            search_query = table.concat(chars)
+            search_state = nil
             search_selected = 1
             mp.commandv("script-message", "neon-sub-search", search_query)
             render_widgets()
@@ -505,11 +516,11 @@ local function open_search()
         close_search()
     end)
 
-    local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.,'\"?!"
-    for i = 1, #chars do
-        local ch = chars:sub(i, i)
-        mp.add_forced_key_binding(ch, "neon-search-ch-" .. i, function() push_char(ch) end)
-    end
+    mp.add_forced_key_binding("ANY_UNICODE", "neon-search-unicode", function(ev)
+        if ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
+            push_char(ev.key_text)
+        end
+    end, { complex = true, repeatable = true })
 
     render_widgets()
 end
@@ -539,6 +550,9 @@ mp.register_script_message("neon-sub-search-toggle", function()
 end)
 
 mp.register_script_message("neon-potplayer-rclick-dbl", function()
+    if mp.get_time() < rclick_suppress_until then
+        return
+    end
     if rclick_timer then
         rclick_timer:kill()
         rclick_timer = nil
@@ -561,7 +575,7 @@ mp.register_script_message("neon-potplayer-rclick", function()
         mp.commandv("cycle", "fullscreen")
         return
     end
-    rclick_timer = mp.add_timeout(0.12, function()
+    rclick_timer = mp.add_timeout(0.30, function()
         rclick_timer = nil
         if menu_open then
             close_menu()
@@ -588,7 +602,26 @@ mp.register_script_message("neon-primary-click", function()
             return
         end
     end
-    mp.commandv("cycle", "pause")
+    if mp.get_time() < pause_suppress_until or pause_timer then
+        return
+    end
+    pause_timer = mp.add_timeout(0.30, function()
+        pause_timer = nil
+        if not menu_open and not search_open then
+            mp.commandv("cycle", "pause")
+        end
+    end)
+end)
+
+mp.register_script_message("neon-primary-double", function()
+    if pause_timer then
+        pause_timer:kill()
+        pause_timer = nil
+    end
+    pause_suppress_until = mp.get_time() + 0.30
+    if not menu_open and not search_open then
+        mp.commandv("cycle", "fullscreen")
+    end
 end)
 
 -- Complex keybind for hold-to-compare A/B bypass.
@@ -601,7 +634,7 @@ mp.add_key_binding(nil, "neon-ab-compare-hold", function(ev)
 end, { complex = true })
 
 -- Observe Rust plugin telemetry via user-data/neon/*.
-mp.observe_property("user-data/neon/state", "string", function(_, val)
+mp.observe_property("user-data/neon/state", "native", function(_, val)
     telemetry = parse_json_prop(val)
     if menu_open then
         rebuild_panels()
@@ -610,7 +643,7 @@ mp.observe_property("user-data/neon/state", "string", function(_, val)
     render_widgets()
 end)
 
-mp.observe_property("user-data/neon/skip", "string", function(_, val)
+mp.observe_property("user-data/neon/skip", "native", function(_, val)
     skip_state = parse_json_prop(val)
     if skip_hide_timer then
         skip_hide_timer:kill()
@@ -627,13 +660,17 @@ mp.observe_property("user-data/neon/skip", "string", function(_, val)
     render_widgets()
 end)
 
-mp.observe_property("user-data/neon/history", "string", function(_, val)
+mp.observe_property("user-data/neon/history", "native", function(_, val)
     history_entries = parse_json_prop(val) or {}
     render_widgets()
 end)
 
-mp.observe_property("user-data/neon/search_results", "string", function(_, val)
-    search_state = parse_json_prop(val)
+mp.observe_property("user-data/neon/search_results", "native", function(_, val)
+    local next_state = parse_json_prop(val)
+    if not search_open or not next_state or next_state.query ~= search_query then
+        return
+    end
+    search_state = next_state
     render_widgets()
 end)
 
@@ -643,7 +680,28 @@ end)
 
 mp.observe_property("osd-dimensions", "native", function()
     if menu_open then
+        rebuild_panels()
         render_menus()
     end
     render_widgets()
+end)
+
+local function reset_file_ui()
+    if rclick_timer then rclick_timer:kill() end
+    if pause_timer then pause_timer:kill() end
+    if skip_hide_timer then skip_hide_timer:kill() end
+    rclick_timer, pause_timer, skip_hide_timer = nil, nil, nil
+    pause_suppress_until, rclick_suppress_until = 0, 0
+    skip_state, skip_rect, search_state = nil, nil, nil
+    search_query, search_hits, search_selected = "", {}, 1
+    close_search()
+    close_menu()
+    render_widgets()
+end
+
+mp.register_event("end-file", reset_file_ui)
+mp.register_event("start-file", reset_file_ui)
+mp.register_event("file-loaded", function()
+    close_search()
+    close_menu()
 end)

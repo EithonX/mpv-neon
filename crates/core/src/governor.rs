@@ -102,6 +102,9 @@ impl Governor {
         new_source: PowerSource,
         smooth_pans_pref: bool,
     ) -> GovernorAction {
+        if new_source == PowerSource::Unknown {
+            return GovernorAction::None;
+        }
         if !self.battery_guard_enabled || new_source == self.power_source {
             self.power_source = new_source;
             return GovernorAction::None;
@@ -145,6 +148,7 @@ impl Governor {
         total_drops: u64,
     ) -> GovernorAction {
         if !self.drop_governor_enabled || paused || idle {
+            self.prev_delta = 0;
             self.last_sample_drops = Some(total_drops);
             return GovernorAction::None;
         }

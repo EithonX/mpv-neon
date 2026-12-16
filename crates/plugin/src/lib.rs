@@ -42,6 +42,8 @@ struct InitialCacheProps {
     max_bytes: Option<String>,
     max_back_bytes: Option<String>,
     cache_secs: Option<String>,
+    disk: Option<String>,
+    directory: Option<String>,
 }
 
 struct PluginRuntime {
@@ -60,6 +62,7 @@ struct PluginRuntime {
     last_osd_dims: (i64, i64),
     cache_readjusted: bool,
     gen_id: u64,
+    sub_generation: u64,
 
     shader_mode: ShaderMode,
     acoustics_mode: AcousticsMode,
@@ -109,6 +112,8 @@ impl PluginRuntime {
             max_bytes: mpv.get_property_string("demuxer-max-bytes"),
             max_back_bytes: mpv.get_property_string("demuxer-max-back-bytes"),
             cache_secs: mpv.get_property_string("cache-secs"),
+            disk: mpv.get_property_string("cache-on-disk"),
+            directory: mpv.get_property_string("demuxer-cache-dir"),
         };
 
         let last_osd_dims = (
@@ -149,6 +154,7 @@ impl PluginRuntime {
             last_osd_dims,
             cache_readjusted: false,
             gen_id: 0,
+            sub_generation: 0,
             manual_deband: None,
             ab_bypass: false,
             initial_cache,
@@ -179,6 +185,7 @@ impl PluginRuntime {
 
     fn on_file_loaded(&mut self, mpv: &MpvHandle) {
         self.gen_id = self.gen_id.wrapping_add(1);
+        self.sub_generation = self.sub_generation.wrapping_add(1);
         self.manual_deband = None;
         self.ab_bypass = false;
         self.cache_readjusted = false;
@@ -221,6 +228,11 @@ impl PluginRuntime {
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
         self.file_loaded_at = None;
+        self.gen_id = self.gen_id.wrapping_add(1);
+        self.sub_generation = self.sub_generation.wrapping_add(1);
+        self.cached_cues = None;
+        self.pending_query = None;
+        self.active_plan = None;
         self.pending_resize_at = None;
         self.dual_available = false;
         self.subs_ready_for_file = false;
@@ -244,7 +256,12 @@ impl PluginRuntime {
             if let Some(ref val) = self.initial_cache.cache_secs {
                 let _ = mpv.set_property_string("cache-secs", val);
             }
-            let _ = mpv.set_property_string("cache-on-disk", "no");
+            if let Some(ref val) = self.initial_cache.disk {
+                let _ = mpv.set_property_string("cache-on-disk", val);
+            }
+            if let Some(ref val) = self.initial_cache.directory {
+                let _ = mpv.set_property_string("demuxer-cache-dir", val);
+            }
             self.active_cache.active = false;
         }
         self.refresh_history(mpv);
@@ -301,25 +318,30 @@ impl PluginRuntime {
         self.apply_cache_decision(mpv, decision);
     }
 
-    fn apply_cache_decision(&mut self, mpv: &MpvHandle, decision: CacheDecision) {
+    fn apply_cache_decision(&mut self, mpv: &MpvHandle, mut decision: CacheDecision) {
         if decision.active {
+            decision.use_disk = decision.use_disk
+                && self.config_dir.as_ref().is_some_and(|dir| {
+                    let path = dir.join("cache").join("neon_cache");
+                    let dir = path.to_string_lossy();
+                    std::fs::create_dir_all(&path).is_ok()
+                        && mpv.set_property_string("demuxer-cache-dir", &dir) >= 0
+                        && mpv.set_property_string("cache-on-disk", "yes") >= 0
+                });
+            if !decision.use_disk {
+                let _ = mpv.set_property_string("cache-on-disk", "no");
+                let ram = match self.cfg.cache.ram_override_mib {
+                    0 => self.system_ram_mib,
+                    n => n,
+                };
+                let cap = cache::ram_ceilings(ram).max_forward_mib;
+                decision.forward_mib = decision.forward_mib.min(cap);
+            }
             let fwd_bytes = decision.forward_mib * 1024 * 1024;
             let back_bytes = decision.back_mib * 1024 * 1024;
             let _ = mpv.set_property_string("demuxer-max-bytes", &fwd_bytes.to_string());
             let _ = mpv.set_property_string("demuxer-max-back-bytes", &back_bytes.to_string());
             let _ = mpv.set_property_string("cache-secs", &decision.cache_secs.to_string());
-            if decision.use_disk {
-                if let Some(ref dir) = self.config_dir {
-                    let cache_dir = dir.join("cache").join("neon_cache");
-                    if std::fs::create_dir_all(&cache_dir).is_ok() {
-                        let _ = mpv
-                            .set_property_string("demuxer-cache-dir", &cache_dir.to_string_lossy());
-                        let _ = mpv.set_property_string("cache-on-disk", "yes");
-                    }
-                }
-            } else {
-                let _ = mpv.set_property_string("cache-on-disk", "no");
-            }
         }
         self.active_cache = decision;
     }
@@ -626,7 +648,9 @@ impl PluginRuntime {
             return;
         }
 
-        self.pending_query = Some(query.clone());
+        if self.pending_query.replace(query.clone()).is_some() {
+            return;
+        }
         let media_path = mpv.get_property_string("path").unwrap_or_default();
         let (external_path, sub_order_idx, is_bitmap) = active_sub_extract_info(mpv);
         publish_search(
@@ -638,7 +662,7 @@ impl PluginRuntime {
             },
         );
         self.worker.send(WorkerTask::ExtractSubtitles {
-            gen_id: self.gen_id,
+            gen_id: self.sub_generation,
             media_path,
             external_path,
             sub_order_idx,
@@ -658,8 +682,8 @@ impl PluginRuntime {
                         self.skip_intervals = intervals;
                     }
                 }
-                WorkerResult::SubtitlesReady { gen_id, cues } if gen_id == self.gen_id => {
-                    let q = self.pending_query.clone().unwrap_or_default();
+                WorkerResult::SubtitlesReady { gen_id, cues } if gen_id == self.sub_generation => {
+                    let q = self.pending_query.take().unwrap_or_default();
                     match cues {
                         Ok(parsed) => {
                             let results = search_cues(&parsed, &q, 12);
@@ -841,7 +865,13 @@ impl PluginRuntime {
             .config_dir
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join("watch-history")).ok())
-            .map(|s| parse_watch_history(&s, 5))
+            .map(|s| {
+                parse_watch_history(&s, 50)
+                    .into_iter()
+                    .filter(|item| is_network_path(&item.path) || Path::new(&item.path).is_file())
+                    .take(5)
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         publish_history(mpv, &entries);
     }
@@ -1107,7 +1137,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_FILE_LOADED => rt.on_file_loaded(&mpv),
             MPV_EVENT_END_FILE => rt.on_end_file(&mpv),
-            MPV_EVENT_VIDEO_RECONFIG => {
+            MPV_EVENT_VIDEO_RECONFIG if rt.file_loaded_at.is_some() => {
                 rt.apply_quality_plan(&mpv);
                 rt.publish_telemetry(&mpv);
             }
@@ -1126,6 +1156,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                             }
                         }
                         "sid" => {
+                            rt.sub_generation = rt.sub_generation.wrapping_add(1);
+                            rt.pending_query = None;
+                            rt.cached_cues = None;
                             if rt.subs_ready_for_file
                                 && let Some(sid) = mpv.get_property_i64("sid")
                             {
@@ -1134,7 +1167,6 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                                     let cls = classify_audio(audio.as_ref());
                                     rt.sub_learner.on_user_sid_change(cls, track);
                                 }
-                                rt.cached_cues = None;
                             }
                         }
                         "aid" => {
@@ -1165,7 +1197,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     }
 
     rt.prefs.flush_now();
-    rt.worker.shutdown();
+    drop(rt.worker);
     0
 }
 

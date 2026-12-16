@@ -531,6 +531,15 @@ mod tests {
 
     #[test]
     fn abi_struct_layouts_match_mpv_client_h_64bit() {
+        use core::mem::{align_of, offset_of};
+        assert_eq!(align_of::<MpvNode>(), 8);
+        assert_eq!(offset_of!(MpvEvent, reply_userdata), 8);
+        assert_eq!(offset_of!(MpvEvent, data), 16);
+        assert_eq!(offset_of!(MpvEventProperty, data), 16);
+        assert_eq!(offset_of!(MpvEventClientMessage, args), 8);
+        assert_eq!(offset_of!(MpvNodeList, values), 8);
+        assert_eq!(offset_of!(MpvNodeList, keys), 16);
+        assert_eq!(offset_of!(MpvNode, format), 8);
         assert_eq!(core::mem::size_of::<MpvEvent>(), 24);
         assert_eq!(core::mem::size_of::<MpvNode>(), 16);
         assert_eq!(core::mem::size_of::<MpvNodeList>(), 24);

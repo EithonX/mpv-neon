@@ -17,13 +17,13 @@ LUA_ASSERT_HELPER = """\
 local mp = require "mp"
 
 local function dump_state(tag)
-    local raw = mp.get_property("user-data/neon/state")
+    local raw = mp.get_property_native("user-data/neon/state")
     if raw and raw ~= "" then
         print("NEON_TELEMETRY:" .. tag .. ":" .. raw)
     end
 end
 
-mp.observe_property("user-data/neon/state", "string", function(_, val)
+mp.observe_property("user-data/neon/state", "native", function(_, val)
     if val and val ~= "" then
         print("NEON_TELEMETRY:obs:" .. val)
     end
@@ -38,13 +38,8 @@ mp.register_event("end-file", function()
 end)
 """
 
-CPLAYER_STATE_RE = re.compile(
-    r'\[cplayer\]\s+Set property:\s+user-data/neon/state=("(?:[^"\\]|\\.)*")'
-)
-
-
 def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    return subprocess.run(cmd, cwd=cwd or ROOT, timeout=90, text=True, capture_output=True)
 
 
 def locate_binaries() -> tuple[Path, Path]:
@@ -125,30 +120,26 @@ def generate_synthetic_clips(work_dir: Path) -> list[tuple[Path, str]]:
 def parse_telemetry_snapshots(output: str) -> list[dict]:
     snapshots: list[dict] = []
     for line in output.splitlines():
-        if line.startswith("NEON_TELEMETRY:"):
-            parts = line.split(":", 2)
-            if len(parts) == 3:
-                try:
-                    snapshots.append(json.loads(parts[2]))
-                except json.JSONDecodeError:
-                    pass
-    if snapshots:
-        return snapshots
-
-    # Fallback for older mpv (< 0.36) where user-data/* is not yet a built-in property:
-    # parse the exact JSON payload emitted by libneon.so to mpv's cplayer property setter.
-    for match in CPLAYER_STATE_RE.finditer(output):
-        try:
-            unescaped = json.loads(match.group(1))
-            parsed = json.loads(unescaped)
-            if isinstance(parsed, dict):
-                snapshots.append(parsed)
-        except json.JSONDecodeError:
-            pass
+        match = re.search(r"(?:^|\] )NEON_TELEMETRY:(?:obs|loaded|end):(.+)$", line)
+        if match:
+            parsed = json.loads(match[1])
+            if not isinstance(parsed, dict):
+                raise ValueError("Expected a JSON object from the native property")
+            snapshots.append(parsed)
     return snapshots
 
 
 def main() -> int:
+    before = set(ROOT.iterdir())
+    status = smoke()
+    extra = set(ROOT.iterdir()) - before
+    if extra:
+        print("Unexpected root entries:", *sorted(extra), file=sys.stderr)
+        return 1
+    return status
+
+
+def smoke() -> int:
     for tool in ("mpv", "ffmpeg"):
         if shutil.which(tool) is None:
             print(f"error: required tool '{tool}' not found on PATH", file=sys.stderr)
@@ -177,10 +168,11 @@ def main() -> int:
         for clip, label in clips:
             mpv_res = run([
                 "mpv",
-                "--no-config",
+                "--keep-open=no",
+                "--autocreate-playlist=no",
+                "--hwdec=no",
+                "--save-position-on-quit=no",
                 f"--config-dir={cfg_dir}",
-                f"--script={scripts_dir / plugin_bin.name}",
-                f"--script={scripts_dir / 'neon_ui'}",
                 f"--script={helper_lua}",
                 "--msg-level=cplayer=v",
                 "--vo=null",
@@ -193,7 +185,7 @@ def main() -> int:
             if mpv_res.returncode != 0:
                 print(f"mpv failed on {clip.name} (rc={mpv_res.returncode}):\n{combined}", file=sys.stderr)
                 return 1
-            for bad in ("Lua error", "stack traceback", "plugin panicked"):
+            for bad in ("Lua error", "stack traceback", "plugin panicked", "Error parsing option", "unknown key", "Error parsing commandline option"):
                 if bad in combined:
                     print(f"Runtime error '{bad}' detected on {clip.name}:\n{combined}", file=sys.stderr)
                     return 1

@@ -19,8 +19,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 luac5.2 -p ui/neon_ui/*.lua
 python3 scripts/hygiene_check.py
+cargo build --locked --workspace
 python3 scripts/e2e_smoke.py
 ```
+
+Before tagging, run Upstream Asset Sync and review the proposed URLs, hashes and archive members. Both publishing workflows require `python3 scripts/sync_upstream.py --check`. CI checks the declared Rust 1.93 floor on Linux and uses stable for the native matrix.
 
 ## Coding Standards
 

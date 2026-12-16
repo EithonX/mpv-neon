@@ -11,6 +11,7 @@ name = "neon"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1"
 clap = { workspace = true }
 hex = { workspace = true }
 neon-core = { workspace = true }

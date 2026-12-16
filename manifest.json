@@ -56,7 +56,7 @@
       "url": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff9/CfL_Prediction_Lite.glsl",
       "dest": "shaders/CfL_Prediction_Lite.glsl",
       "tiers": ["balanced", "high"],
-      "sha256": "",
+      "sha256": "159c1dad4daab10eddaae822a5d0fb0b94a38e85a2825fb7df9d7feb509ad4f7",
       "pinned": true
     },
     {
@@ -67,7 +67,7 @@
       "url": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff9/CfL_Prediction.glsl",
       "dest": "shaders/CfL_Prediction.glsl",
       "tiers": ["high"],
-      "sha256": "",
+      "sha256": "f9d12d38d4bab4d9db266b5982c81fadca907396212e22fd8b2c1ca2f317b716",
       "pinned": true
     },
     {
@@ -78,7 +78,7 @@
       "url": "https://gist.githubusercontent.com/igv/36508af3ffc84410fe39761d6969be10/raw/575d13567bbe3caa778310bd3b2a4c516c445039/SSimDownscaler.glsl",
       "dest": "shaders/SSimDownscaler.glsl",
       "tiers": ["high"],
-      "sha256": "",
+      "sha256": "004ab6c2ffcdc68f60e98e5ee08f5a2229f4a654dc32a046e3716e3b16e7475c",
       "pinned": true
     },
     {
@@ -89,7 +89,7 @@
       "url": "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_8-0-4-1.glsl",
       "dest": "shaders/FSRCNNX_x2_8-0-4-1.glsl",
       "tiers": ["high"],
-      "sha256": ""
+      "sha256": "e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae"
     },
     {
       "id": "modernz_lua",
@@ -99,7 +99,7 @@
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/modernz.lua",
       "dest": "scripts/modernz.lua",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "c36aef0152d3fdb0c769cefe7074648b457ed50ea4ddcc402b778bec23ca32c8"
     },
     {
       "id": "modernz_icons",
@@ -109,7 +109,7 @@
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/modernz-icons.ttf",
       "dest": "fonts/modernz-icons.ttf",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "5033b84d569502538968c6f23b0859bda790eed85c10e419b0759537ec60a016"
     },
     {
       "id": "pause_indicator_lite",
@@ -119,17 +119,17 @@
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/extras/pause-indicator-lite/pause_indicator_lite.lua",
       "dest": "scripts/pause_indicator_lite.lua",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "3b02f62c67eaa278067e519684ccf1ce02b6a5738bf8de4e5308d7a7b71167a2"
     },
     {
       "id": "thumbfast_lua",
       "kind": "script",
       "repo": "po5/thumbfast",
-      "version": "master",
-      "url": "https://raw.githubusercontent.com/po5/thumbfast/master/thumbfast.lua",
+      "version": "330d25ff55c749046051370a2afe5cd045e8f9fe",
+      "url": "https://raw.githubusercontent.com/po5/thumbfast/330d25ff55c749046051370a2afe5cd045e8f9fe/thumbfast.lua",
       "dest": "scripts/thumbfast.lua",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": "",
+      "sha256": "ff7ce48f324044af84d3e351bdba3b26507260d0057368e532175db142b99d99",
       "pinned": true
     },
     {
@@ -141,7 +141,7 @@
       "archive_member": "extras/ttf/Inter-Regular.ttf",
       "dest": "fonts/Inter-Regular.ttf",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     },
     {
       "id": "inter_medium",
@@ -152,7 +152,7 @@
       "archive_member": "extras/ttf/Inter-Medium.ttf",
       "dest": "fonts/Inter-Medium.ttf",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     },
     {
       "id": "inter_semibold",
@@ -163,7 +163,7 @@
       "archive_member": "extras/ttf/Inter-SemiBold.ttf",
       "dest": "fonts/Inter-SemiBold.ttf",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     },
     {
       "id": "jetbrains_mono_regular",
@@ -174,7 +174,7 @@
       "archive_member": "fonts/ttf/JetBrainsMono-Regular.ttf",
       "dest": "fonts/JetBrainsMono-Regular.ttf",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
     },
     {
       "id": "jetbrains_mono_medium",
@@ -185,7 +185,7 @@
       "archive_member": "fonts/ttf/JetBrainsMono-Medium.ttf",
       "dest": "fonts/JetBrainsMono-Medium.ttf",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": ""
+      "sha256": "6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
     }
   ]
 }

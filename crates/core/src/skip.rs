@@ -24,7 +24,7 @@ pub fn detect_chapter_skips(chapters: &[Chapter], duration_secs: f64) -> Vec<Ski
             .map(|next| next.start_secs)
             .unwrap_or(duration_secs);
         let span = end_secs - chap.start_secs;
-        if (15.0..=210.0).contains(&span) {
+        if chap.start_secs >= 0.0 && (15.0..=210.0).contains(&span) {
             intervals.push(SkipInterval {
                 label: label.to_string(),
                 start_secs: chap.start_secs,
@@ -233,7 +233,7 @@ pub fn parse_aniskip_response(json_str: &str) -> Vec<SkipInterval> {
     }
     resp.results
         .into_iter()
-        .filter(|r| r.interval.end_time > r.interval.start_time)
+        .filter(|r| r.interval.start_time >= 0.0 && r.interval.end_time > r.interval.start_time)
         .filter_map(|r| {
             let label = match r.skip_type.as_str() {
                 "op" | "mixed-op" => "Skip Opening",

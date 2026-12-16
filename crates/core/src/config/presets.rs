@@ -8,7 +8,7 @@ pub fn compile_input_conf(preset: InputPreset, user_input_overrides: Option<&str
             out.push_str(
                 "\
 MBTN_LEFT script-message neon-primary-click
-MBTN_LEFT_DBL cycle fullscreen
+MBTN_LEFT_DBL script-message neon-primary-double
 MBTN_RIGHT script-message neon-menu-open-here
 MBTN_RIGHT_DBL ignore
 ",

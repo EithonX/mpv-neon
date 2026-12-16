@@ -43,10 +43,7 @@ LEAK_PATTERNS = [
     re.compile(r"C:\\Users\\", re.IGNORECASE),
     re.compile(r"mpv\.rocks", re.IGNORECASE),
     re.compile(r"mpv-manager", re.IGNORECASE),
-    re.compile(r"i5-1135G7", re.IGNORECASE),
-    re.compile(r"VivoBook", re.IGNORECASE),
-    re.compile(r"X515EA", re.IGNORECASE),
-    re.compile(r"Satirtha", re.IGNORECASE),
+    re.compile(r"\bi[3579]-\d{4,5}[A-Z]{1,3}\b", re.IGNORECASE),
     re.compile(r"DESKTOP-CFKUQDI", re.IGNORECASE),
 ]
 
@@ -85,6 +82,10 @@ def main() -> int:
             continue
 
         is_source = path.suffix.lower() in SOURCE_EXTS
+        if rel.as_posix().startswith("ui/neon_ui/") and re.search(
+            r"\b(?:subprocess(?:_detached)?|os\s*\.\s*execute|io\s*\.\s*popen)\b", text
+        ):
+            violations.append(f"{rel}: UI scripts cannot run external processes")
 
         for lineno, line in enumerate(text.splitlines(), start=1):
             if "\u2014" in line:

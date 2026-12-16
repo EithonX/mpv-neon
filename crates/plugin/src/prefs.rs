@@ -18,6 +18,9 @@ pub struct PrefsStore {
 
 impl PrefsStore {
     pub fn load(config_dir: &Path) -> Self {
+        if !config_dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == config_dir) {
+            return Self::in_memory();
+        }
         let path = config_dir.join("neon-state.json");
         let state = std::fs::read_to_string(&path)
             .ok()
@@ -95,9 +98,19 @@ impl PrefsStore {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        use std::io::Write;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let result = std::fs::File::create_new(&tmp).and_then(|mut file| {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        });
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(tmp);
+            self.last_change = Some(Instant::now());
+            eprintln!("Neon preferences pending: {e}");
+        } else {
             self.dirty = false;
             self.last_change = None;
         }

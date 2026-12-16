@@ -117,10 +117,16 @@ pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
             let (Some(si), Some(ei), Some(ti)) = (start_idx, end_idx, text_idx) else {
                 continue;
             };
-            if total_cols == 0 || ti + 1 != total_cols {
+            if total_cols > 64 {
                 continue;
             }
-            let parts: Vec<&str> = rest.splitn(total_cols, ',').collect();
+            let mut parts: Vec<&str> = rest.splitn(ti + 1, ',').collect();
+            let Some(tail) = parts.pop() else {
+                continue;
+            };
+            let mut suffix: Vec<_> = tail.rsplitn(total_cols - ti, ',').collect();
+            suffix.reverse();
+            parts.extend(suffix);
             if parts.len() < total_cols {
                 continue;
             }
@@ -206,7 +212,7 @@ fn parse_srt_vtt_time(s: &str) -> Option<f64> {
 }
 
 pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<SearchMatch> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     if q.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -215,10 +221,16 @@ pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<Searc
     let mut token_hits = Vec::new();
 
     for cue in cues {
-        let low = cue.text.to_ascii_lowercase();
+        let low = cue.text.to_lowercase();
         if low.contains(&q) {
             exact.push(cue);
-        } else if tokens.len() > 1 && tokens.iter().all(|tok| low.contains(tok)) {
+            if exact.len() == limit {
+                break;
+            }
+        } else if token_hits.len() < limit
+            && tokens.len() > 1
+            && tokens.iter().all(|tok| low.contains(tok))
+        {
             token_hits.push(cue);
         }
     }
@@ -230,7 +242,7 @@ pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<Searc
         .map(|c| SearchMatch {
             start_sec: c.start_secs,
             timestamp_str: format_timestamp(c.start_secs),
-            snippet: c.text.clone(),
+            snippet: c.text.chars().take(320).collect(),
         })
         .collect()
 }
@@ -238,6 +250,13 @@ pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<Searc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ass_text_between_timestamps_preserves_commas() {
+        let cues =
+            parse_ass("[Events]\nFormat: Start, Text, End\nDialogue: 0:00:01,Été, 世界,0:00:02");
+        assert_eq!(search_cues(&cues, "été", 1)[0].snippet, "Été, 世界");
+    }
 
     #[test]
     fn parses_ass_with_custom_format_order_and_strips_tags() {

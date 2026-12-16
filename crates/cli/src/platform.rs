@@ -71,14 +71,25 @@ fn default_install_root() -> PathBuf {
 pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let status = Command::new(&paths.mpv_bin)
-            .arg("--register")
-            .status()
-            .map_err(|e| format!("Failed to run mpv --register: {e}"))?;
-        if !status.success() {
-            return Err("mpv --register returned non-zero status".to_string());
-        }
+        let exe = paths.mpv_bin.canonicalize().map_err(|e| e.to_string())?;
+        let raw = exe.to_string_lossy();
+        let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         write_windows_shims(&paths.root_dir)?;
+        let command = format!(r#""{path}" -- "%1""#);
+        let status = Command::new("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Classes\Applications\neon-mpv.exe\shell\open\command",
+                "/ve",
+                "/d",
+                &command,
+                "/f",
+            ])
+            .status()
+            .map_err(|e| format!("Register Open with: {e}"))?;
+        if !status.success() {
+            return Err("Could not register Neon for Open with".into());
+        }
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
@@ -94,8 +105,10 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        if paths.mpv_bin.is_file() {
-            let _ = Command::new(&paths.mpv_bin).arg("--unregister").status();
+        let key = r"HKCU\Software\Classes\Applications\neon-mpv.exe";
+        let _ = Command::new("reg.exe").args(["delete", key, "/f"]).status();
+        for file in ["neon-update.bat", "neon-uninstall.bat"] {
+            let _ = std::fs::remove_file(paths.root_dir.join(file));
         }
         Ok(())
     }
@@ -108,24 +121,11 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> 
 
 #[cfg(target_os = "windows")]
 fn write_windows_shims(root_dir: &Path) -> Result<(), String> {
-    let update_bat = "@echo off\r\n\"%~dp0neon.exe\" update\r\npause\r\n";
-    let uninstall_bat = "@echo off\r\n\"%~dp0neon.exe\" uninstall\r\npause\r\n";
+    let update_bat = "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" update\r\npause\r\n";
+    let uninstall_bat = "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" uninstall\r\npause\r\n";
     std::fs::write(root_dir.join("neon-update.bat"), update_bat)
         .map_err(|e| format!("Failed to write update shim: {e}"))?;
     std::fs::write(root_dir.join("neon-uninstall.bat"), uninstall_bat)
         .map_err(|e| format!("Failed to write uninstall shim: {e}"))?;
     Ok(())
-}
-
-pub fn cleanup_stale_old_binary() {
-    if let Ok(exe) = std::env::current_exe() {
-        let old = exe.with_extension("exe.old");
-        if old.is_file() {
-            let _ = std::fs::remove_file(old);
-        }
-        let unix_old = exe.with_extension("old");
-        if unix_old.is_file() {
-            let _ = std::fs::remove_file(unix_old);
-        }
-    }
 }

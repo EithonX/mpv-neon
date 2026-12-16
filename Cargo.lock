@@ -697,6 +697,7 @@ name = "neon-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "hex",
  "neon-core",
  "serde",

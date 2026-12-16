@@ -11,6 +11,12 @@ Only the latest tagged release on the `main` branch receives security updates.
 - **Crash isolation:** The native C-plugin wraps its mpv entry point in `std::panic::catch_unwind` so Rust panics never unwind across the C ABI boundary.
 - **Zero shell injection in UI:** The Lua UI never spawns subprocesses or constructs shell command strings.
 
+Release checksums and Windows runtime digests come from GitHub. They detect mismatched downloads but cannot establish trust independently of the release account. Review the bootstrap scripts before running them. A release with missing asset hashes fails the packaging gate.
+
+Snapshot inventories detect accidental changes. Keep the installation and snapshots writable only by trusted users. Replacement is per item. If a process is killed or power fails, preserve any `.neon-swap-*` directories and the last complete snapshot before repair.
+
+Watch history can contain filenames and URLs. Set `save-watch-history=no` in `user.conf` to disable new entries.
+
 ## Reporting a Vulnerability
 
 Do not open a public GitHub issue for security vulnerabilities. Report them privately through GitHub Security Advisories on `https://github.com/EithonX/neon/security/advisories/new`.

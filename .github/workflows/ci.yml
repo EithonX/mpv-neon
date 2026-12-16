@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -10,7 +11,17 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - run: cargo check --locked --workspace --all-targets
+
   rust-check:
     name: Rust fmt, clippy, and tests
     runs-on: ubuntu-latest
@@ -23,8 +34,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
 
   lua-and-hygiene:
     name: Lua syntax and repo hygiene
@@ -38,6 +49,7 @@ jobs:
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
+      - run: lua5.2 scripts/ui_smoke.lua
       - name: Repo hygiene check
         run: python3 scripts/hygiene_check.py
 
@@ -81,9 +93,9 @@ jobs:
       - name: Clippy and unit tests (native targets)
         if: matrix.native
         run: |
-          cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
-          cargo test --workspace --target ${{ matrix.target }}
-      - run: cargo build --workspace --release --target ${{ matrix.target }}
+          cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo test --locked --workspace --target ${{ matrix.target }}
+      - run: cargo build --locked --workspace --release --target ${{ matrix.target }}
       - name: Verify Windows DLL export table
         if: runner.os == 'Windows'
         shell: pwsh
@@ -107,5 +119,5 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install mpv and ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mpv ffmpeg
-      - run: cargo build --workspace
+      - run: cargo build --locked --workspace
       - run: python3 scripts/e2e_smoke.py

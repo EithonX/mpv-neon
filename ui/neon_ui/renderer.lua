@@ -158,16 +158,22 @@ function M.draw_text(x, y, text, opts)
     )
 end
 
--- Corridor triangle test keeps cascading submenus open during diagonal pointer movement.
 function M.point_in_corridor(px, py, parent_rect, child_rect)
     if not parent_rect or not child_rect then
         return false
     end
-    local min_x = math.min(parent_rect.x + parent_rect.w, child_rect.x)
-    local max_x = math.max(parent_rect.x + parent_rect.w, child_rect.x)
+    local left, right = parent_rect, child_rect
+    if child_rect.x < parent_rect.x then
+        left, right = child_rect, parent_rect
+    end
+    local min_x = left.x + left.w
+    local max_x = right.x
+    if min_x > max_x then
+        return false
+    end
     local min_y = math.min(parent_rect.y, child_rect.y)
     local max_y = math.max(parent_rect.y + parent_rect.h, child_rect.y + child_rect.h)
-    return px >= (min_x - 8) and px <= (max_x + 8) and py >= min_y and py <= max_y
+    return px >= min_x and px <= max_x and py >= min_y and py <= max_y
 end
 
 function M.point_in_rect(px, py, rect)

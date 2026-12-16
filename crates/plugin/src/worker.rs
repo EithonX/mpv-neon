@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use neon_core::skip::{SkipInterval, parse_aniskip_response};
 use neon_core::subs::search::{SubtitleCue, parse_subtitles};
@@ -60,110 +63,136 @@ pub enum WorkerResult {
 }
 
 pub struct BackgroundWorker {
-    tx: Sender<WorkerTask>,
+    tx: [Sender<WorkerTask>; 3],
     rx: Receiver<WorkerResult>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl BackgroundWorker {
     pub fn spawn(waker: MpvWakeup) -> Self {
-        let (task_tx, task_rx) = mpsc::channel::<WorkerTask>();
-        let (res_tx, res_rx) = mpsc::channel::<WorkerResult>();
-
-        let handle = thread::spawn(move || {
-            let mut mal_id_cache: HashMap<String, Option<u64>> = HashMap::new();
-
-            while let Ok(task) = task_rx.recv() {
-                match task {
-                    WorkerTask::Shutdown => break,
-                    WorkerTask::ResolveHttpTitle { gen_id, url } => {
-                        if let Some(title) = fetch_http_title(&url) {
-                            let _ = res_tx.send(WorkerResult::HttpTitle { gen_id, title });
-                            waker.wakeup();
-                        }
-                    }
-                    WorkerTask::LookupAniSkip {
-                        gen_id,
-                        mal_id,
-                        anime_title,
-                        episode,
-                        duration_secs,
-                    } => {
-                        let resolved_mal = mal_id.or_else(|| {
-                            anime_title
-                                .as_deref()
-                                .and_then(|t| resolve_mal_id_cached(t, &mut mal_id_cache))
-                        });
-                        if let Some(id) = resolved_mal {
-                            let intervals = fetch_aniskip(id, episode, duration_secs);
-                            if !intervals.is_empty() {
-                                let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
-                                waker.wakeup();
-                            }
-                        }
-                    }
-                    WorkerTask::ExtractSubtitles {
-                        gen_id,
-                        media_path,
-                        external_path,
-                        sub_order_idx,
-                        is_bitmap,
-                        mpv_dir,
-                    } => {
-                        let cues = if is_bitmap {
-                            Err("Bitmap subtitles cannot be searched".to_string())
-                        } else if let Some(ext) = external_path {
-                            std::fs::read_to_string(&ext)
-                                .map(|s| parse_subtitles(&s))
-                                .map_err(|e| format!("Failed to read subtitle file: {e}"))
-                        } else {
-                            extract_embedded_subs(&media_path, sub_order_idx, mpv_dir.as_deref())
-                        };
-                        let _ = res_tx.send(WorkerResult::SubtitlesReady { gen_id, cues });
-                        waker.wakeup();
-                    }
-                    WorkerTask::ExportAbClip {
-                        media_path,
-                        start_secs,
-                        end_secs,
-                        out_dir,
-                        mpv_dir,
-                    } => {
-                        let result = export_ab_clip(
-                            &media_path,
-                            start_secs,
-                            end_secs,
-                            &out_dir,
-                            mpv_dir.as_deref(),
-                        );
-                        let _ = res_tx.send(WorkerResult::ClipExported { result });
-                        waker.wakeup();
-                    }
-                }
-            }
+        let (results, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        let tx = std::array::from_fn(|_| {
+            let (sender, tasks) = mpsc::channel();
+            handles.push(spawn_lane(tasks, results.clone(), waker, stop.clone()));
+            sender
         });
-
         Self {
-            tx: task_tx,
-            rx: res_rx,
-            handle: Some(handle),
+            tx,
+            rx,
+            handles,
+            stop,
         }
     }
 
     pub fn send(&self, task: WorkerTask) {
-        let _ = self.tx.send(task);
+        let lane = match task {
+            WorkerTask::ExtractSubtitles { .. } => 1,
+            WorkerTask::ExportAbClip { .. } => 2,
+            _ => 0,
+        };
+        let _ = self.tx[lane].send(task);
     }
 
     pub fn try_recv(&self) -> Option<WorkerResult> {
         self.rx.try_recv().ok()
     }
+}
 
-    pub fn shutdown(mut self) {
-        let _ = self.tx.send(WorkerTask::Shutdown);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+impl Drop for BackgroundWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for tx in &self.tx {
+            let _ = tx.send(WorkerTask::Shutdown);
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
         }
     }
+}
+
+fn spawn_lane(
+    task_rx: Receiver<WorkerTask>,
+    res_tx: Sender<WorkerResult>,
+    waker: MpvWakeup,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut mal_id_cache: HashMap<String, Option<u64>> = HashMap::new();
+
+        while let Ok(task) = task_rx.recv() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match task {
+                WorkerTask::Shutdown => break,
+                WorkerTask::ResolveHttpTitle { gen_id, url } => {
+                    if let Some(title) = fetch_http_title(&url) {
+                        let _ = res_tx.send(WorkerResult::HttpTitle { gen_id, title });
+                        waker.wakeup();
+                    }
+                }
+                WorkerTask::LookupAniSkip {
+                    gen_id,
+                    mal_id,
+                    anime_title,
+                    episode,
+                    duration_secs,
+                } => {
+                    let resolved_mal = mal_id.or_else(|| {
+                        anime_title
+                            .as_deref()
+                            .and_then(|t| resolve_mal_id_cached(t, &mut mal_id_cache))
+                    });
+                    if let Some(id) = resolved_mal {
+                        let intervals = fetch_aniskip(id, episode, duration_secs);
+                        if !intervals.is_empty() {
+                            let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
+                            waker.wakeup();
+                        }
+                    }
+                }
+                WorkerTask::ExtractSubtitles {
+                    gen_id,
+                    media_path,
+                    external_path,
+                    sub_order_idx,
+                    is_bitmap,
+                    mpv_dir,
+                } => {
+                    let cues = if is_bitmap {
+                        Err("Bitmap subtitles cannot be searched".to_string())
+                    } else if let Some(ext) = external_path {
+                        read_external(&ext)
+                    } else {
+                        extract_embedded_subs(&media_path, sub_order_idx, mpv_dir.as_deref(), &stop)
+                    };
+                    let _ = res_tx.send(WorkerResult::SubtitlesReady { gen_id, cues });
+                    waker.wakeup();
+                }
+                WorkerTask::ExportAbClip {
+                    media_path,
+                    start_secs,
+                    end_secs,
+                    out_dir,
+                    mpv_dir,
+                } => {
+                    let result = export_ab_clip(
+                        &media_path,
+                        start_secs,
+                        end_secs,
+                        &out_dir,
+                        mpv_dir.as_deref(),
+                        &stop,
+                    );
+                    let _ = res_tx.send(WorkerResult::ClipExported { result });
+                    waker.wakeup();
+                }
+            }
+        }
+    })
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -256,25 +285,79 @@ fn fetch_aniskip(mal_id: u64, episode: u32, duration_secs: f64) -> Vec<SkipInter
     parse_aniskip_response(&body)
 }
 
+const MAX_SUBS: u64 = 8 * 1024 * 1024;
+
+fn read_external(path: &str) -> Result<Vec<SubtitleCue>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_SUBS {
+        return Err("Expected a subtitle file of at most 8 MiB".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_subs(file)
+}
+
+fn read_subs(reader: impl Read) -> Result<Vec<SubtitleCue>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_SUBS + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_SUBS {
+        return Err("Subtitles exceed 8 MiB".into());
+    }
+    Ok(parse_subtitles(&String::from_utf8_lossy(&bytes)))
+}
+
+fn run_ffmpeg(
+    cmd: &mut Command,
+    stop: &AtomicBool,
+    timeout: u64,
+) -> Result<Vec<SubtitleCue>, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffmpeg unavailable: {e}"))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let reader = thread::spawn(move || read_subs(stdout));
+    let start = Instant::now();
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(status)) => break Err(format!("ffmpeg exited with {status}")),
+            Err(e) => break Err(e.to_string()),
+            Ok(None) => {}
+        }
+        if stop.load(Ordering::Relaxed) || start.elapsed().as_secs() >= timeout {
+            break Err("ffmpeg stopped or timed out".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let cues = reader.join().map_err(|_| "Subtitle reader failed")?;
+    result?;
+    cues
+}
+
 fn extract_embedded_subs(
     media_path: &str,
     sub_order_idx: usize,
     mpv_dir: Option<&Path>,
+    stop: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, String> {
     let map_arg = format!("0:s:{sub_order_idx}");
     let ffmpeg = resolve_ffmpeg(mpv_dir);
-    let out = Command::new(ffmpeg)
-        .args([
+    run_ffmpeg(
+        Command::new(ffmpeg).args([
             "-v", "error", "-i", media_path, "-map", &map_arg, "-f", "srt", "pipe:1",
-        ])
-        .output()
-        .map_err(|e| format!("ffmpeg unavailable: {e}"))?;
-
-    if !out.status.success() {
-        return Err("Failed to extract embedded subtitles".to_string());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_subtitles(&text))
+        ]),
+        stop,
+        45,
+    )
 }
 
 fn resolve_ffmpeg(mpv_dir: Option<&Path>) -> PathBuf {
@@ -298,6 +381,7 @@ fn export_ab_clip(
     end_secs: f64,
     out_dir: &Path,
     mpv_dir: Option<&Path>,
+    stop: &AtomicBool,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("Cannot create clip directory: {e}"))?;
 
@@ -329,29 +413,23 @@ fn export_ab_clip(
     let out_path = out_dir.join(out_name);
     let ffmpeg = resolve_ffmpeg(mpv_dir);
 
-    let status = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-ss",
-            &format!("{start_secs:.3}"),
-            "-to",
-            &format!("{end_secs:.3}"),
-            "-i",
-            media_path,
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-        ])
-        .arg(&out_path)
-        .status()
-        .map_err(|e| format!("Failed to invoke ffmpeg: {e}"))?;
-
-    if status.success() {
-        Ok(out_path)
-    } else {
-        Err("ffmpeg clip export failed".to_string())
-    }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-n",
+        "-ss",
+        &format!("{start_secs:.3}"),
+        "-to",
+        &format!("{end_secs:.3}"),
+        "-i",
+        media_path,
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+    ])
+    .arg(&out_path);
+    run_ffmpeg(&mut cmd, stop, 180)?;
+    Ok(out_path)
 }

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 use std::time::Duration;
 
@@ -30,8 +31,8 @@ pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
 }
 
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
-    if expected_hex.trim().is_empty() {
-        return Ok(());
+    if expected_hex.trim().len() != 64 {
+        return Err("Missing or malformed SHA-256".into());
     }
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -125,6 +126,7 @@ pub fn extract_zip_member_safe(
     copy_with_limit(&mut entry, &mut out, 0, max_bytes)
 }
 
+#[cfg(any(windows, test))]
 pub fn extract_7z_safe(
     archive_path: &Path,
     dest_dir: &Path,
@@ -133,31 +135,43 @@ pub fn extract_7z_safe(
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir dest: {e}"))?;
     let mut total_written: u64 = 0;
 
-    sevenz_rust2::decompress_file_with_extract_fn(archive_path, dest_dir, |entry, reader, _| {
-        let rel = validate_relative_path(entry.name())
-            .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
-        // Reject Windows reparse points/symlinks in 7z metadata.
-        if (entry.windows_attributes & 0x0400) != 0 {
-            return Err(sevenz_rust2::Error::Other(std::borrow::Cow::Owned(
-                format!("Symlink/reparse point rejected in 7z: {}", entry.name()),
-            )));
-        }
-        let out_path = dest_dir.join(rel);
-        if entry.is_directory() {
-            std::fs::create_dir_all(&out_path)
+    let archive = File::open(archive_path).map_err(|e| e.to_string())?;
+    let limits = sevenz_rust2::ExtractLimits::new()
+        .max_total_size(max_bytes)
+        .max_entries(16_384)
+        .max_memory_kb(256 * 1024);
+    sevenz_rust2::decompress_with_extract_fn_and_limits(
+        archive,
+        dest_dir,
+        limits,
+        |entry, reader, _| {
+            let rel = validate_relative_path(entry.name())
+                .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
+            // Reject Windows reparse points/symlinks in 7z metadata.
+            if (entry.windows_attributes & 0x0400) != 0 {
+                return Err(sevenz_rust2::Error::Other(std::borrow::Cow::Owned(
+                    format!("Symlink/reparse point rejected in 7z: {}", entry.name()),
+                )));
+            }
+            let out_path = dest_dir.join(rel);
+            if entry.is_directory() {
+                std::fs::create_dir_all(&out_path).map_err(|e| {
+                    sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string()))
+                })?;
+                return Ok(true);
+            }
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string()))
+                })?;
+            }
+            let mut out = File::create(&out_path)
                 .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string())))?;
-            return Ok(true);
-        }
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string())))?;
-        }
-        let mut out = File::create(&out_path)
-            .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string())))?;
-        total_written = copy_with_limit(reader, &mut out, total_written, max_bytes)
-            .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
-        Ok(true)
-    })
+            total_written = copy_with_limit(reader, &mut out, total_written, max_bytes)
+                .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
+            Ok(true)
+        },
+    )
     .map_err(|e| format!("7z extraction failed: {e}"))?;
 
     Ok(total_written)
@@ -203,83 +217,118 @@ pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     resp.body_mut()
         .as_reader()
+        .take(DEFAULT_MAX_EXTRACT_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Read body {url} failed: {e}"))?;
+    if buf.len() as u64 > DEFAULT_MAX_EXTRACT_BYTES {
+        return Err("Download exceeds size limit".into());
+    }
     Ok(buf)
 }
 
-/// Deduplicates downloads by URL so multi-file font zips are fetched once.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Versions {
+    files: BTreeMap<String, (String, String)>,
+    #[serde(skip)]
+    force: bool,
+}
+
+pub(crate) fn digest(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(hex::encode(hash.finalize()));
+        }
+        hash.update(&buf[..n]);
+    }
+}
+
+impl Versions {
+    pub fn load(paths: &InstallPaths, force: bool) -> Self {
+        let mut state: Self = std::fs::read(paths.config_dir.join("installed-versions.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        state.force = force;
+        state
+    }
+
+    pub fn record_install(&mut self) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        self.record("neon", env!("CARGO_PKG_VERSION").into(), &exe)
+    }
+
+    pub fn save(&self, stage: &Path) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(stage.join("installed-versions.json"), json).map_err(|e| e.to_string())
+    }
+
+    fn current(&self, key: &str, source: &str, file: &Path) -> bool {
+        !self.force
+            && self.files.get(key).is_some_and(|(id, hash)| {
+                id == source && digest(file).is_ok_and(|actual| &actual == hash)
+            })
+    }
+
+    fn record(&mut self, key: &str, source: String, file: &Path) -> Result<(), String> {
+        self.files.insert(key.into(), (source, digest(file)?));
+        Ok(())
+    }
+}
+
 pub fn provision_manifest_assets(
     manifest: &Manifest,
     tier: HardwareTier,
-    staging_config_dir: &Path,
+    stage: &Path,
+    paths: &InstallPaths,
+    versions: &mut Versions,
 ) -> Result<usize, String> {
-    let assets: Vec<&ManifestAsset> = manifest.assets_for_tier(tier);
-    let mut by_url: BTreeMap<&str, Vec<&ManifestAsset>> = BTreeMap::new();
+    let assets = manifest.assets_for_tier(tier);
+    let mut groups: BTreeMap<&str, Vec<&ManifestAsset>> = BTreeMap::new();
     for asset in &assets {
-        by_url.entry(asset.url.as_str()).or_default().push(*asset);
+        groups.entry(&asset.url).or_default().push(asset);
     }
-
-    let groups: Vec<(&str, Vec<&ManifestAsset>)> = by_url.into_iter().collect();
-    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = groups
-            .into_iter()
-            .map(|(url, group)| {
-                s.spawn(move || {
-                    let bytes = download_bytes(url)?;
-                    if let Some(expected) = group
-                        .iter()
-                        .map(|a| a.sha256.trim())
-                        .find(|h| !h.is_empty())
-                    {
-                        verify_sha256(&bytes, expected)?;
-                    }
-                    for asset in group {
-                        let dest = staging_config_dir.join(&asset.dest);
-                        if let Some(member) = &asset.archive_member {
-                            extract_zip_member_safe(
-                                &bytes,
-                                member,
-                                &dest,
-                                DEFAULT_MAX_EXTRACT_BYTES,
-                            )?;
-                        } else if asset.url.ends_with(".7z") {
-                            let tmp = staging_config_dir.join(format!("{}.7z", asset.id));
-                            std::fs::write(&tmp, &bytes)
-                                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-                            extract_7z_safe(&tmp, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
-                            let _ = std::fs::remove_file(&tmp);
-                        } else if asset.url.ends_with(".zip") {
-                            let tmp = staging_config_dir.join(format!("{}.zip", asset.id));
-                            std::fs::write(&tmp, &bytes)
-                                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-                            extract_zip_safe(&tmp, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
-                            let _ = std::fs::remove_file(&tmp);
-                        } else {
-                            if let Some(parent) = dest.parent() {
-                                std::fs::create_dir_all(parent)
-                                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-                            }
-                            std::fs::write(&dest, &bytes)
-                                .map_err(|e| format!("write {}: {e}", dest.display()))?;
-                        }
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("worker panicked".to_string()))
-            })
-            .collect()
-    });
-
-    for r in results {
-        r?;
+    for (url, group) in groups {
+        let mut payload = None;
+        for asset in group {
+            let rel = validate_relative_path(&asset.dest)?;
+            if !["scripts", "fonts", "shaders"]
+                .iter()
+                .any(|p| rel.starts_with(p))
+                || rel.components().count() != 2
+                || !url.starts_with("https://")
+                || asset.sha256.len() != 64
+                || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(format!("Invalid path, URL or SHA-256 for {}", asset.id));
+            }
+            let dest = stage.join(&rel);
+            let installed = paths.config_dir.join(&rel);
+            let source = format!("{}:{:?}", asset.sha256, asset.archive_member);
+            std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+            if versions.current(&asset.dest, &source, &installed) {
+                std::fs::copy(installed, &dest).map_err(|e| e.to_string())?;
+            } else {
+                if payload.is_none() {
+                    payload = Some(download_bytes(url)?);
+                }
+                let bytes = payload.as_ref().unwrap();
+                verify_sha256(bytes, &asset.sha256)?;
+                if let Some(member) = &asset.archive_member {
+                    extract_zip_member_safe(bytes, member, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
+                } else {
+                    std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+                }
+            }
+            versions.record(&asset.dest, source, &dest)?;
+        }
     }
+    versions
+        .files
+        .retain(|key, _| !key.contains('/') || assets.iter().any(|asset| &asset.dest == key));
     Ok(assets.len())
 }
 
@@ -287,15 +336,16 @@ pub fn provision_runtime_binaries(
     manifest: &Manifest,
     hw: &HardwareProfile,
     paths: &InstallPaths,
-    force_update: bool,
+    stage: &Path,
+    versions: &mut Versions,
 ) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        provision_windows_binaries(manifest, hw, paths, force_update)
+        provision_windows_binaries(manifest, hw, paths, stage, versions)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(windows))]
     {
-        let _ = (manifest, hw, paths, force_update);
+        let _ = (manifest, hw, paths, stage, versions);
         check_unix_system_binaries();
         Ok(())
     }
@@ -326,133 +376,85 @@ fn provision_windows_binaries(
     manifest: &Manifest,
     hw: &HardwareProfile,
     paths: &InstallPaths,
-    force_update: bool,
+    stage: &Path,
+    versions: &mut Versions,
 ) -> Result<(), String> {
-    let Some(bins) = &manifest.upstream_binaries else {
-        return Ok(());
-    };
-    std::fs::create_dir_all(&paths.root_dir)
-        .map_err(|e| format!("create {}: {e}", paths.root_dir.display()))?;
-
-    if force_update || !paths.mpv_bin.is_file() {
-        let pattern = if hw.avx2 {
-            &bins.mpv_windows.v3_pattern
-        } else {
-            &bins.mpv_windows.baseline_pattern
+    let bins = manifest
+        .upstream_binaries
+        .as_ref()
+        .ok_or("Missing runtime sources")?;
+    let runtime = stage.join("runtime");
+    std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
+    for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
+        let (url, hash) = match name {
+            "yt-dlp.exe" => github_asset("yt-dlp/yt-dlp", name, false)?,
+            "deno.exe" => github_asset("denoland/deno", "deno-x86_64-pc-windows-msvc.zip", false)?,
+            _ => {
+                let source = if name == "mpv.exe" {
+                    &bins.mpv_windows
+                } else {
+                    &bins.ffmpeg_windows
+                };
+                let prefix = if hw.avx2 {
+                    &source.v3_pattern
+                } else {
+                    &source.baseline_pattern
+                };
+                github_asset(&source.primary_repo, prefix, !hw.avx2)
+                    .or_else(|_| github_asset(&source.fallback_repo, prefix, !hw.avx2))?
+            }
         };
-        let url = resolve_github_7z_asset(
-            &bins.mpv_windows.primary_repo,
-            &bins.mpv_windows.fallback_repo,
-            pattern,
-            !hw.avx2,
-        );
-        match url {
-            Some(url) => {
-                println!("Downloading mpv ({pattern})...");
-                let bytes = download_bytes(&url)?;
-                let tmp = paths.root_dir.join("mpv-download.7z");
-                std::fs::write(&tmp, &bytes).map_err(|e| format!("write mpv 7z: {e}"))?;
-                extract_7z_safe(&tmp, &paths.root_dir, DEFAULT_MAX_EXTRACT_BYTES)?;
-                let _ = std::fs::remove_file(&tmp);
-            }
-            None if !paths.mpv_bin.is_file() => {
-                return Err(
-                    "Could not locate upstream mpv Windows build (GitHub API error or rate limit)"
-                        .to_string(),
-                );
-            }
-            None => {}
+        let source = format!("{url}#{hash}");
+        if versions.current(name, &source, &paths.root_dir.join(name)) {
+            continue;
         }
-    }
-
-    let ffmpeg_dest = paths.root_dir.join("ffmpeg.exe");
-    if force_update || !ffmpeg_dest.is_file() {
-        let pattern = if hw.avx2 {
-            &bins.ffmpeg_windows.v3_pattern
-        } else {
-            &bins.ffmpeg_windows.baseline_pattern
-        };
-        if let Some(url) = resolve_github_7z_asset(
-            &bins.ffmpeg_windows.primary_repo,
-            &bins.ffmpeg_windows.fallback_repo,
-            pattern,
-            !hw.avx2,
-        ) {
-            println!("Downloading ffmpeg ({pattern})...");
-            let bytes = download_bytes(&url)?;
-            let tmp = paths.root_dir.join("ffmpeg-download.7z");
-            let stage = paths.root_dir.join("ffmpeg-stage");
-            let _ = std::fs::remove_dir_all(&stage);
-            std::fs::write(&tmp, &bytes).map_err(|e| format!("write ffmpeg 7z: {e}"))?;
-            extract_7z_safe(&tmp, &stage, DEFAULT_MAX_EXTRACT_BYTES)?;
-            if let Some(found) = find_file_recursive(&stage, "ffmpeg.exe") {
-                std::fs::copy(found, &ffmpeg_dest)
-                    .map_err(|e| format!("install ffmpeg.exe: {e}"))?;
+        let bytes = download_bytes(&url)?;
+        verify_sha256(&bytes, &hash)?;
+        let dest = runtime.join(name);
+        match name {
+            "yt-dlp.exe" => std::fs::write(&dest, bytes).map_err(|e| e.to_string())?,
+            "deno.exe" => {
+                extract_zip_member_safe(&bytes, name, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
             }
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_dir_all(&stage);
+            _ => {
+                let tmp = stage.join(format!("{name}.7z"));
+                let dir = stage.join(format!("{name}.unpacked"));
+                std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+                extract_7z_safe(&tmp, &dir, DEFAULT_MAX_EXTRACT_BYTES)?;
+                let src =
+                    find_file_recursive(&dir, name).ok_or_else(|| format!("Missing {name}"))?;
+                std::fs::rename(src, &dest).map_err(|e| e.to_string())?;
+                std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+                std::fs::remove_file(tmp).map_err(|e| e.to_string())?;
+            }
         }
+        versions.record(name, source, &dest)?;
     }
-
-    let ytdlp_dest = paths.root_dir.join("yt-dlp.exe");
-    if force_update || !ytdlp_dest.is_file() {
-        println!("Downloading yt-dlp.exe...");
-        let bytes = download_bytes(&bins.ytdlp_windows_url)?;
-        std::fs::write(&ytdlp_dest, &bytes).map_err(|e| format!("write yt-dlp.exe: {e}"))?;
-    }
-
-    let deno_dest = paths.root_dir.join("deno.exe");
-    if force_update || !deno_dest.is_file() {
-        println!("Downloading deno.exe...");
-        let ver_bytes = download_bytes(&bins.deno_latest_url)?;
-        let ver = String::from_utf8_lossy(&ver_bytes).trim().to_string();
-        if !ver.is_empty() {
-            let zip_url = bins.deno_zip_template.replace("{version}", &ver);
-            let zip_bytes = download_bytes(&zip_url)?;
-            extract_zip_member_safe(
-                &zip_bytes,
-                "deno.exe",
-                &deno_dest,
-                DEFAULT_MAX_EXTRACT_BYTES,
-            )?;
-        }
-    }
-
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn resolve_github_7z_asset(
-    primary_repo: &str,
-    fallback_repo: &str,
-    prefix: &str,
-    exclude_v3: bool,
-) -> Option<String> {
-    for repo in [primary_repo, fallback_repo] {
-        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let Ok(bytes) = download_bytes(&api_url) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let Some(assets) = json.get("assets").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for asset in assets {
-            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if name.starts_with(prefix)
+#[cfg(windows)]
+fn github_asset(repo: &str, pattern: &str, baseline: bool) -> Result<(String, String), String> {
+    let api = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let bytes = download_bytes(&api)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    for asset in json["assets"].as_array().ok_or("Missing release assets")? {
+        let name = asset["name"].as_str().unwrap_or_default();
+        if (name == pattern
+            || (pattern.ends_with('-')
+                && name.starts_with(pattern)
                 && name.ends_with(".7z")
                 && !name.contains("-dev-")
-                && (!exclude_v3 || !name.contains("-v3-"))
-            {
-                if let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) {
-                    return Some(url.to_string());
-                }
-            }
+                && (!baseline || !name.contains("-v3-"))))
+            && let Some(url) = asset["browser_download_url"].as_str()
+            && let Some(hash) = asset["digest"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("sha256:"))
+        {
+            return Ok((url.into(), hash.into()));
         }
     }
-    None
+    Err(format!("No SHA-256 verified {pattern} asset in {repo}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -467,10 +469,10 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
         {
             return Some(p);
         }
-        if p.is_dir() {
-            if let Some(found) = find_file_recursive(&p, filename) {
-                return Some(found);
-            }
+        if p.is_dir()
+            && let Some(found) = find_file_recursive(&p, filename)
+        {
+            return Some(found);
         }
     }
     None
@@ -496,7 +498,12 @@ pub fn current_release_target() -> (&'static str, &'static str) {
 }
 
 /// Downloads, SHA-256 verifies, and extracts the latest Neon release bundle into `dest_dir`.
-pub fn fetch_and_stage_neon_release(channel: UpdateChannel, dest_dir: &Path) -> Result<(), String> {
+pub fn fetch_and_stage_neon_release(
+    channel: UpdateChannel,
+    dest_dir: &Path,
+    root: &Path,
+    versions: &mut Versions,
+) -> Result<(), String> {
     let (target, ext) = current_release_target();
     let archive_name = format!("neon-{target}.{ext}");
     let base_url = match channel {
@@ -509,7 +516,20 @@ pub fn fetch_and_stage_neon_release(channel: UpdateChannel, dest_dir: &Path) -> 
     let expected_hash = parse_sha256sums(&sums_text, &archive_name)
         .ok_or_else(|| format!("SHA-256 entry for {archive_name} missing in SHA256SUMS.txt"))?;
 
-    let archive_bytes = download_bytes(&format!("{base_url}/{archive_name}"))?;
+    let cache = root.join(".neon-release");
+    let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| h == expected_hash) {
+        std::fs::read(&cache).map_err(|e| e.to_string())?
+    } else {
+        let data = download_bytes(&format!("{base_url}/{archive_name}"))?;
+        verify_sha256(&data, &expected_hash)?;
+        if cache.is_file() {
+            std::fs::remove_file(&cache).map_err(|e| e.to_string())?;
+        }
+        File::create_new(&cache)
+            .and_then(|mut f| f.write_all(&data))
+            .map_err(|e| e.to_string())?;
+        data
+    };
     verify_sha256(&archive_bytes, &expected_hash)?;
 
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir {}: {e}", dest_dir.display()))?;
@@ -520,31 +540,64 @@ pub fn fetch_and_stage_neon_release(channel: UpdateChannel, dest_dir: &Path) -> 
     if ext == "zip" {
         extract_zip_safe(&archive_path, dest_dir, DEFAULT_MAX_EXTRACT_BYTES)?;
     } else {
-        let status = Command::new("tar")
-            .args(["-xzf"])
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(dest_dir)
-            .status()
-            .map_err(|e| format!("extract tar.gz: {e}"))?;
-        if !status.success() {
-            return Err(format!("tar failed extracting {archive_name}"));
-        }
+        unpack_tar(&archive_bytes, dest_dir).map_err(|e| format!("Invalid tar.gz: {e}"))?;
     }
+    let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
+    versions.record("neon", expected_hash, &dest_dir.join(bin))?;
     let _ = std::fs::remove_file(&archive_path);
     Ok(())
 }
 
+fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut input = flate2::read::GzDecoder::new(bytes).take(DEFAULT_MAX_EXTRACT_BYTES);
+    let mut header = [0; 512];
+    for _ in 0..1024 {
+        input.read_exact(&mut header)?;
+        if header == [0; 512] {
+            return Ok(());
+        }
+        let field = |raw: &[u8]| {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            String::from_utf8(raw[..end].to_vec()).map_err(|_| invalid())
+        };
+        let size =
+            u64::from_str_radix(field(&header[124..136])?.trim(), 8).map_err(|_| invalid())?;
+        let name = field(&header[..100])?;
+        if header[345..500].iter().any(|&b| b != 0) {
+            return Err(invalid());
+        }
+        match header[156] {
+            b'5' if size == 0 => continue,
+            b'0' | 0 => {}
+            _ => return Err(invalid()),
+        }
+        let path = validate_relative_path(&name).map_err(|_| invalid())?;
+        let out = dest.join(path);
+        std::fs::create_dir_all(out.parent().ok_or_else(invalid)?)?;
+        let mut file = File::create_new(out)?;
+        if io::copy(&mut input.by_ref().take(size), &mut file)? != size {
+            return Err(invalid());
+        }
+        let pad = (512 - size % 512) % 512;
+        input.read_exact(&mut header[..pad as usize])?;
+    }
+    Err(invalid())
+}
+
 pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
-    for line in contents.lines() {
+    let mut matches = contents.lines().filter_map(|line| {
         let mut parts = line.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
-        if name == filename && hash.len() == 64 {
-            return Some(hash.to_string());
-        }
-    }
-    None
+        (name == filename
+            && parts.next().is_none()
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+    });
+    let hash = matches.next()?;
+    matches.next().is_none().then_some(hash)
 }
 
 #[cfg(test)]
@@ -553,11 +606,55 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
+    fn tar_only_materializes_regular_relative_files() {
+        use flate2::{Compression, write::GzEncoder};
+        let dir = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        for (name, kind, valid) in [
+            ("./ui/neon_ui/main.lua", b'0', true),
+            ("../bad", b'0', false),
+            ("link", b'2', false),
+        ] {
+            let mut archive = [0; 1536];
+            archive[..name.len()].copy_from_slice(name.as_bytes());
+            archive[124..135].copy_from_slice(b"00000000001");
+            archive[156] = kind;
+            archive[512] = b'x';
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&archive).unwrap();
+            assert_eq!(unpack_tar(&encoder.finish().unwrap(), &dir).is_ok(), valid);
+        }
+        assert_eq!(
+            std::fs::read(dir.join("ui/neon_ui/main.lua")).unwrap(),
+            b"x"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn current_requires_matching_source_and_installed_bytes() {
+        let dir = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let path = dir.join("asset");
+        std::fs::write(&path, "original").unwrap();
+        let mut state = Versions::default();
+        state.record("asset", "a".into(), &path).unwrap();
+        assert!(state.current("asset", "a", &path));
+        assert!(!state.current("asset", "b", &path));
+        state.force = true;
+        assert!(!state.current("asset", "a", &path));
+        state.force = false;
+        std::fs::write(&path, "changed").unwrap();
+        assert!(!state.current("asset", "a", &path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_path_traversal_and_enforces_byte_limit_in_zip() {
         let base = std::env::temp_dir().join(format!("neon-zip-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
+        assert!(verify_sha256(b"content", "").is_err());
+        assert!(extract_7z_safe(&base.join("missing"), &base.join("out"), 512).is_err());
         let evil_zip = base.join("evil.zip");
         {
             let f = File::create(&evil_zip).unwrap();

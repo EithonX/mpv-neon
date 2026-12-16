@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifies that neon.dll exports mpv_open_cplugin and all 11 pfn_mpv_* symbols."""
+"""Verifies that neon.dll exports mpv_open_cplugin and all declared pfn_mpv_* symbols."""
 
 from __future__ import annotations
 
@@ -9,17 +9,24 @@ from pathlib import Path
 
 REQUIRED_EXPORTS = (
     "mpv_open_cplugin",
+    "pfn_mpv_client_api_version",
+    "pfn_mpv_client_name",
     "pfn_mpv_wait_event",
     "pfn_mpv_wakeup",
+    "pfn_mpv_request_event",
+    "pfn_mpv_request_log_messages",
     "pfn_mpv_command",
     "pfn_mpv_command_string",
     "pfn_mpv_command_node",
+    "pfn_mpv_set_property",
     "pfn_mpv_set_property_string",
-    "pfn_mpv_get_property_string",
     "pfn_mpv_get_property",
+    "pfn_mpv_get_property_string",
     "pfn_mpv_observe_property",
+    "pfn_mpv_unobserve_property",
     "pfn_mpv_free",
     "pfn_mpv_free_node_contents",
+    "pfn_mpv_error_string",
 )
 
 
@@ -38,11 +45,15 @@ def parse_pe_exports(dll_path: Path) -> set[str]:
     if exp_rva == 0:
         raise ValueError("No PE export directory")
 
+    writable = []
     sec_off = opt_off + opt_sz
     sections: list[tuple[int, int, int]] = []
     for i in range(num_sec):
         o = sec_off + i * 40
         vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, o + 8)
+        flags = struct.unpack_from("<I", data, o + 36)[0]
+        if flags & 0x80000000:
+            writable.append((vaddr, vaddr + max(vsize, rsize)))
         sections.append((vaddr, max(vsize, rsize), rptr))
 
     def rva_to_off(rva: int) -> int:
@@ -52,6 +63,9 @@ def parse_pe_exports(dll_path: Path) -> set[str]:
         raise ValueError(f"Unmapped RVA {rva:#x}")
 
     ed = rva_to_off(exp_rva)
+    functions, _, ordinals = struct.unpack_from("<III", data, ed + 28)
+    addresses = rva_to_off(functions)
+    indices = rva_to_off(ordinals)
     num_names = struct.unpack_from("<I", data, ed + 24)[0]
     names_rva = struct.unpack_from("<I", data, ed + 32)[0]
     names_off = rva_to_off(names_rva)
@@ -61,7 +75,13 @@ def parse_pe_exports(dll_path: Path) -> set[str]:
         nrva = struct.unpack_from("<I", data, names_off + i * 4)[0]
         noff = rva_to_off(nrva)
         end = data.index(b"\0", noff)
-        exports.add(data[noff:end].decode("ascii", "ignore"))
+        name = data[noff:end].decode("ascii")
+        if name.startswith("pfn_mpv_"):
+            index = struct.unpack_from("<H", data, indices + 2 * i)[0]
+            address = struct.unpack_from("<I", data, addresses + 4 * index)[0]
+            if address % 8 or not any(lo <= address and address + 8 <= hi for lo, hi in writable):
+                raise ValueError(f"{name} is not aligned writable storage")
+        exports.add(name)
     return exports
 
 

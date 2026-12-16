@@ -18,6 +18,8 @@ Panels use dark charcoal surfaces paired with a warm amber focus accent (`#FF823
 | Accent (`accent`) | `#FF8232` | 3 px focus rail, active `ON`/`NOW` pills, seekbar fill, skip pill border |
 | Shadow (`shadow`) | `#08080A` | Single elevation shadow beneath panels and pills |
 
+The configured `ui.accent_color` replaces the default accent. The selection surface stays fixed. Search accepts text keys, limits queries to 512 UTF-8 bytes and removes one code point per Backspace. File transitions close both overlays.
+
 ## Contrast Targets
 
 - Primary text (`#F3F3F5`) over Panel (`#121214`) exceeds 16.5:1 contrast.
@@ -35,4 +37,4 @@ Panels use dark charcoal surfaces paired with a warm amber focus accent (`#FF823
 - **Transient overlays:** Nothing stays visible during normal viewing except skip pills (auto-dismissed after 6 seconds) or an explicitly toggled Render HUD.
 - **Direct property binding:** Every menu row, toggle, and widget button maps to a real mpv property or `neon` plugin command.
 - **Bounded text and redraws:** Long titles and subtitle lines truncate on UTF-8 boundaries or scroll via a bounded width cache (4096 entries); the marquee timer only redraws when the selected row overflows.
-- **No Lua subprocesses:** Network requests, subtitle extraction, and clip export run on the Rust plugin background worker. Lua renders `user-data/neon/*` state and dispatches user actions via `script-message`.
+- **No Lua subprocesses:** Network requests, subtitle extraction, and clip export run on separate Rust worker threads. Lua renders `user-data/neon/*` state and dispatches user actions via `script-message`.

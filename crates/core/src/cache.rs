@@ -146,7 +146,7 @@ pub fn readjust_upward(
     system_ram_mib: u64,
     ram_override_mib: u64,
 ) -> Option<CacheDecision> {
-    if !current.active || observed_bytes_per_sec <= 0.0 {
+    if !current.active || !observed_bytes_per_sec.is_finite() || observed_bytes_per_sec <= 0.0 {
         return None;
     }
     let observed_mbps = (observed_bytes_per_sec * 8.0) / 1_000_000.0;
@@ -169,6 +169,9 @@ pub fn readjust_upward(
     } else {
         ceilings.max_forward_mib
     };
+    if current.forward_mib > max_cap || current.back_mib > ceilings.max_back_mib {
+        return None;
+    }
     let new_forward = ideal_forward_mib.clamp(current.forward_mib, max_cap);
     let new_back = (new_forward / 3).clamp(current.back_mib, ceilings.max_back_mib);
 

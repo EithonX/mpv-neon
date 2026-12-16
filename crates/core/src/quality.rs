@@ -163,7 +163,7 @@ pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     } else {
         return None;
     };
-    if bitrate_bps <= 0.0 {
+    if !bitrate_bps.is_finite() || !metrics.fps.is_finite() || bitrate_bps <= 0.0 {
         return None;
     }
     let pixels_per_sec = metrics.video_w as f64 * metrics.video_h as f64 * metrics.fps;
@@ -224,8 +224,8 @@ where
         && metrics.video_h > 0
         && metrics.display_w > 0
         && metrics.display_h > 0
-        && ((metrics.display_w as f64 > metrics.video_w as f64 * 1.05)
-            || (metrics.display_h as f64 > metrics.video_h as f64 * 1.05));
+        && metrics.display_w as f64 > metrics.video_w as f64 * 1.05
+        && metrics.display_h as f64 > metrics.video_h as f64 * 1.05;
 
     let downscaling = metrics.video_w > 0
         && metrics.video_h > 0
@@ -332,6 +332,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letterbox_padding_is_not_video_upscaling() {
+        let metrics = VideoMetrics {
+            video_w: 1920,
+            video_h: 800,
+            display_w: 1920,
+            display_h: 1080,
+            ..Default::default()
+        };
+        let plan = build_quality_plan(
+            HardwareTier::High,
+            ShaderMode::Anime,
+            DebandMode::Auto,
+            None,
+            &MediaSignals::default(),
+            &metrics,
+            |_| true,
+        );
+        assert!(!plan.upscaling);
+    }
 
     #[test]
     fn native_1to1_playback_loads_zero_luma_upscalers() {

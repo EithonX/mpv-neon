@@ -16,13 +16,16 @@ struct RawHistoryLine {
     path: Option<String>,
     title: Option<String>,
     #[serde(default)]
-    time: Option<f64>,
+    time_pos: Option<f64>,
     #[serde(default)]
     duration: Option<f64>,
 }
 
 /// Parses mpv's watch-history JSONL file and returns up to `limit` most recent unique entries.
 pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
@@ -45,7 +48,7 @@ pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
             .filter(|t| !t.trim().is_empty())
             .or_else(|| crate::title::clean_local_basename(&path))
             .unwrap_or_else(|| path.clone());
-        let time_pos = raw.time.unwrap_or(0.0).max(0.0);
+        let time_pos = raw.time_pos.unwrap_or(0.0).max(0.0);
         let duration = raw.duration.unwrap_or(0.0).max(0.0);
         let progress = if duration > 0.0 {
             (time_pos / duration).clamp(0.0, 1.0)
@@ -72,11 +75,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watch_timestamp_is_not_a_seek_position() {
+        let line = r#"{"path":"movie.mkv","time":1797440009}"#;
+        assert_eq!(parse_watch_history(line, 1)[0].time_pos, 0.0);
+        assert!(parse_watch_history(line, 0).is_empty());
+    }
+
+    #[test]
     fn deduplicates_most_recent_watch_history_entries() {
         let data = "\
-{\"path\":\"/movies/a.mkv\",\"title\":\"Movie A\",\"time\":120.0,\"duration\":1200.0}
-{\"path\":\"/movies/b.mkv\",\"time\":600.0,\"duration\":1200.0}
-{\"path\":\"/movies/a.mkv\",\"title\":\"Movie A\",\"time\":900.0,\"duration\":1200.0}
+{\"path\":\"/movies/a.mkv\",\"title\":\"Movie A\",\"time_pos\":120.0,\"duration\":1200.0}
+{\"path\":\"/movies/b.mkv\",\"time_pos\":600.0,\"duration\":1200.0}
+{\"path\":\"/movies/a.mkv\",\"title\":\"Movie A\",\"time_pos\":900.0,\"duration\":1200.0}
 not valid json
 ";
         let entries = parse_watch_history(data, 5);

@@ -102,7 +102,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     local lines = {
         R.draw_round_rect(x + 2, y + 4, w, h, 6, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 6, R.TOKENS.panel, "22", R.TOKENS.border, 1),
-        R.draw_text(x + 16, y + 14, "CONTINUE WATCHING", {
+        R.draw_text(x + 16, y + 14, count > 0 and "CONTINUE WATCHING" or "NO RECENT FILES", {
             font = R.FONT_UI,
             size = 13,
             color = R.TOKENS.muted,

@@ -29,6 +29,10 @@ else
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
 fi
 
+BIN_DIR="${HOME}/.local/bin"
+if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" ]]; then
+    exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -36,8 +40,8 @@ echo "Downloading ${ARCHIVE} (${CHANNEL})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
-EXPECTED="$(grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
-[[ -n "$EXPECTED" ]] || { echo "Checksum missing for ${ARCHIVE}" >&2; exit 1; }
+EXPECTED="$(awk -v name="$ARCHIVE" '{sub(/\r$/, ""); sub(/^\*/, "", $2)} NF == 2 && $2 == name {print tolower($1)}' "$TMP_DIR/SHA256SUMS.txt")"
+[[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid checksum entry for $ARCHIVE" >&2; exit 1; }
 
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
@@ -51,8 +55,19 @@ if [[ "$ACTUAL" != "$EXPECTED" ]]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-BIN_DIR="${HOME}/.local/bin"
+mkdir -p "$TMP_DIR/ui/neon_ui"
+case "$OS" in
+    Darwin) PLUGIN=libneon.dylib ;;
+    Linux) PLUGIN=libneon.so ;;
+esac
+for member in neon "$PLUGIN" ui/neon_ui/{main,pages,renderer,widgets}.lua; do
+    tar -xOzf "$TMP_DIR/$ARCHIVE" "./$member" > "$TMP_DIR/$member"
+    [[ -s "$TMP_DIR/$member" ]] || { echo "Missing $member" >&2; exit 1; }
+done
 mkdir -p "$BIN_DIR"
 install -m 0755 "${TMP_DIR}/neon" "${BIN_DIR}/neon"
 "${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --bundle-dir "$TMP_DIR"
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "Add $BIN_DIR to PATH to run neon." ;;
+esac

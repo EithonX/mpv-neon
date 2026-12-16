@@ -18,7 +18,11 @@ irm https://raw.githubusercontent.com/EithonX/neon/main/scripts/install.ps1 | ie
 curl -fsSL https://raw.githubusercontent.com/EithonX/neon/main/scripts/install.sh | bash
 ```
 
-The bootstrapper downloads the pinned release binary for your platform, verifies its SHA-256 digest, provisions pinned shaders, fonts, companion scripts (and on Windows: `mpv`, `ffmpeg`, `yt-dlp`, `deno`), runs a 3-second headless mpv shader benchmark (`neon calibrate`), and compiles `mpv.conf` and `input.conf` from `neon.toml`.
+On Unix, install mpv 0.42+ and FFmpeg first. Install yt-dlp and Deno for online playback. The CLI goes in `~/.local/bin` on Unix or the installation directory on Windows.
+
+The bootstrapper downloads the current release binary for your platform, verifies its SHA-256 digest, provisions pinned shaders, fonts, companion scripts (and on Windows: `mpv`, `ffmpeg`, `yt-dlp`, `deno`), runs a 60-frame mpv benchmark per available tier (`neon calibrate`), and compiles `mpv.conf` and `input.conf` from `neon.toml`.
+
+The Windows runtime source must publish a SHA-256 digest for each selected binary. On Unix these programs remain under your system package manager. Subtitle extraction accepts up to 8 MiB and has a 45-second FFmpeg deadline. Clip exports have a 180-second deadline and refuse to overwrite existing files.
 
 ## Commands
 
@@ -27,13 +31,13 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 | Command | Description |
 | :--- | :--- |
 | `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then calibrate and register |
-| `neon update [--channel <stable\|beta>] [--offline]` | Self-update binary, plugin, UI, and managed assets with automatic snapshot rollback |
+| `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
 | `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
-| `neon calibrate` | Run the 3-second headless mpv shader benchmark and update `calibrated_tier` in `neon.toml` |
+| `neon calibrate` | Run the 60-frame mpv benchmark per available tier and update `calibrated_tier` in `neon.toml` |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
-| `neon register` | Register Windows file associations and `neon-update.bat` / `neon-uninstall.bat` shims |
+| `neon register` | Add a per-user Windows Open with command and `neon-update.bat` / `neon-uninstall.bat` shims |
 | `neon uninstall [--purge-user]` | Remove Neon-managed files (keeps user overrides unless `--purge-user` is passed) |
 
 ## Keybindings
@@ -44,13 +48,20 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 | :--- | :--- |
 | `Right click` | Open or close the cascading menu (in `potplayer` preset, double right-click toggles fullscreen) |
 | `Left click` | Click active skip pill or Continue Watching row; otherwise toggle pause |
+| Double left click | Fullscreen on the default preset |
+| Up / Down or wheel | Volume up / down by 2 |
+| Page Up / Page Down | Next / previous chapter. Hold Shift to seek forward / back five minutes |
+| Ctrl+Alt+Up / Down | Adjust audio delay by +100 / -100 ms |
+| Ctrl+Alt+Left / Right | Adjust subtitle delay by -100 / +100 ms |
+| Ctrl+Alt+Backspace | Reset both delays |
+| Esc / q | Quit during playback |
 | `Left` / `Right` | Seek -5s / +5s |
 | `Ctrl+Left` / `Ctrl+Right` | Seek -30s / +30s |
 | `Shift+Left` / `Shift+Right` | Seek -1m 25s / +1m 25s |
 | `Alt+Left` / `Alt+Right` | Seek -1s / +1s exact |
 | `z` / `x` / `c` | Toggle saved fast speed (`z`), speed -0.1x (`x`), speed +0.1x (`c`), `Backspace` resets to 1.0x |
 | `Tab` | Jump past an active Intro/Outro/Recap skip pill |
-| `Ctrl+F` | Open subtitle dialogue search across active tracks |
+| `Ctrl+F` | Open subtitle dialogue search on the active track |
 | `b` | Toggle debanding override for the current file |
 | `\` (hold) | Hold for live A/B shader comparison (original vs. active stack) |
 | `Ctrl+i` | Toggle the Render Telemetry HUD |
@@ -61,10 +72,28 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 
 `mpv.conf` and `input.conf` are generated deterministically from `neon.toml`. Put personal overrides in:
 
-- `user.conf` (included at the end of `mpv.conf`)
+- `user.conf` (included before conditional profiles in `mpv.conf`)
 - `user-input.conf` (appended to the end of `input.conf`)
 
 Both files, along with `neon.toml`, `watch-history`, and `neon-state.json`, are preserved across updates and rollbacks (up to 3 snapshots retained).
+
+The directories `scripts`, `script-opts`, `shaders` and `fonts` belong to Neon. Back up any additions before an online update. Close mpv and its helpers first. A rollback restores the CLI, plugin, managed config, version records and Windows runtime files from a completed snapshot. Keep the installation in the same location. Older snapshots without an inventory cannot be selected.
+
+### Settings in neon.toml
+
+Keep the top-level `schema_version` generated by the CLI. Run `neon apply` after edits.
+
+| Section | Keys |
+| --- | --- |
+| hardware | tier, calibrated_tier, battery_guard, drop_governor |
+| video | shader_mode, deband_mode, smooth_pans, icc_auto |
+| audio | acoustics, alang, default_volume |
+| subtitles | slang, smart_subs, default_mode, font, font_size |
+| cache | enabled, network_only, ram_override_mib |
+| skip | enabled, aniskip, auto_skip |
+| ui | accent_color, idle_hub, render_hud |
+| input | preset |
+| updates | channel |
 
 ## Documentation
 

@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   gate:
@@ -27,14 +27,14 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.2 mpv ffmpeg
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - run: |
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
       - run: python3 scripts/hygiene_check.py
-      - run: cargo build --workspace
+      - run: cargo build --locked --workspace
       - run: python3 scripts/e2e_smoke.py
 
   package:
@@ -67,13 +67,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - run: python3 scripts/sync_upstream.py --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --workspace --release --target ${{ matrix.target }}
+      - run: cargo build --locked --workspace --release --target ${{ matrix.target }}
       - name: Stage and archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -83,7 +84,7 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ matrix.plugin }} dist/stage/
           cp -r ui/neon_ui dist/stage/ui/
           cp manifest.json LICENSE dist/stage/
-          tar -czf dist/neon-${{ matrix.target }}.tar.gz -C dist/stage .
+          COPYFILE_DISABLE=1 tar --format=ustar -czf dist/neon-${{ matrix.target }}.tar.gz -C dist/stage .
       - name: Stage and archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -94,12 +95,16 @@ jobs:
           Copy-Item -Recurse ui/neon_ui dist/stage/ui/
           Copy-Item manifest.json, LICENSE dist/stage/
           Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-${{ matrix.target }}.zip -Force
+      - if: runner.os == 'Windows'
+        run: python scripts/verify_pe_exports.py target/${{ matrix.target }}/release/neon.dll
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/neon-${{ matrix.target }}.${{ matrix.ext }}
 
   publish:
+    permissions:
+      contents: write
     name: Publish GitHub Release
     needs: package
     runs-on: ubuntu-latest
@@ -108,15 +113,21 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          pattern: release-*
+          digest-mismatch: error
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
+          files=(neon-*.zip neon-*.tar.gz)
+          [[ ${#files[@]} == 4 ]]
           sha256sum neon-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Determine release tag and prerelease flag
         id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || exit 1
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
@@ -128,6 +139,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/neon-*
             dist/SHA256SUMS.txt
