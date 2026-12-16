@@ -84,7 +84,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: python scripts/verify_pe_exports.py target/${{ matrix.target }}/release/neon.dll
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: neon-${{ matrix.target }}
           path: |

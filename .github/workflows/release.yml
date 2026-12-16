@@ -90,7 +90,7 @@ jobs:
           Copy-Item -Recurse ui/neon_ui dist/stage/ui/
           Copy-Item manifest.json, LICENSE dist/stage/
           Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-${{ matrix.target }}.zip -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/neon-${{ matrix.target }}.${{ matrix.ext }}
