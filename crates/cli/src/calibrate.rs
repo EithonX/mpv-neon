@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -11,15 +10,23 @@ use crate::platform::InstallPaths;
 use crate::provision::resolve_tool;
 use crate::ui;
 
-const BENCH_FRAMES_LIMIT: u64 = 30;
-const MAX_STDERR_BYTES: usize = 8 * 1024;
-const MAX_ALLOWED_DROPS: u64 = 3;
+const BENCH_FRAMES_LIMIT: u64 = 65;
+const HIGH_MAX_MS: f64 = 18.0;
+const BALANCED_MAX_MS: f64 = 26.0;
+const HIGH_PROBE_MAX_MS: f64 = 14.0;
+const MAX_BENCH_DROPS: u64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
     pub chosen_tier: HardwareTier,
     pub used_live_benchmark: bool,
     pub summary_detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BenchmarkSample {
+    ms_per_frame: f64,
+    drops: u64,
 }
 
 pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> CalibrationResult {
@@ -30,15 +37,15 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     let sample_path = temp_dir.join("pattern_720p.mkv");
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    ui::status_live("Calibration", "generating 720p test clip...");
-    let ffmpeg_res = generate_test_pattern(&ffmpeg_bin, &sample_path);
+    ui::status_live("Calibration", "generating sample...");
+    let ffmpeg_ok = generate_test_pattern(&ffmpeg_bin, &sample_path);
+    let heuristic = hw.heuristic_tier();
 
-    let mut measured_any = false;
-    let mut chosen: Option<HardwareTier> = None;
-    let mut measurements: Vec<String> = Vec::new();
-    let mut last_skip_reason: Option<String> = None;
+    let mut balanced_sample: Option<BenchmarkSample> = None;
+    let mut high_sample: Option<BenchmarkSample> = None;
+    let mut lite_sample: Option<BenchmarkSample> = None;
 
-    if ffmpeg_res.is_ok() && sample_path.is_file() {
+    if ffmpeg_ok && sample_path.is_file() {
         let gpu_api = match TargetOs::current() {
             TargetOs::Windows => "d3d11",
             TargetOs::Linux | TargetOs::MacOs => "vulkan",
@@ -49,148 +56,128 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
             ":"
         };
 
-        let mut balanced_ms: Option<f64> = None;
-
-        for tier in [
-            HardwareTier::Lite,
+        balanced_sample = run_tier_benchmark(
+            paths,
+            &sample_path,
+            gpu_api,
+            sep,
+            &temp_dir,
+            &shader_cache_dir,
             HardwareTier::Balanced,
-            HardwareTier::High,
-        ] {
-            if tier == HardwareTier::High {
-                let fast_balanced = balanced_ms.is_some_and(|ms| ms < 6.5);
-                if !fast_balanced && hw.heuristic_tier() != HardwareTier::High {
-                    continue;
-                }
-            }
+        );
 
-            let Some(shaders) = tier_benchmark_shaders(&paths.config_dir, tier) else {
-                continue;
-            };
-            let shader_arg = shaders.join(sep);
-            let result_path = temp_dir.join(format!("cal-{}.txt", tier.as_str()));
-            let script_path = temp_dir.join(format!("bench-{}.lua", tier.as_str()));
-            ui::status_live("Calibration", &format!("testing {}...", tier.as_str()));
-            match benchmark_mpv(
-                &paths.mpv_bin,
+        if should_benchmark_high(balanced_sample.as_ref(), heuristic) {
+            high_sample = run_tier_benchmark(
+                paths,
                 &sample_path,
                 gpu_api,
-                &shader_arg,
+                sep,
+                &temp_dir,
                 &shader_cache_dir,
-                &script_path,
-                &result_path,
-            ) {
-                Ok(ms_per_frame) => {
-                    measured_any = true;
-                    measurements.push(format!("{} {:.1}ms", tier.as_str(), ms_per_frame));
-                    if tier == HardwareTier::Balanced {
-                        balanced_ms = Some(ms_per_frame);
-                    }
-                    if ms_per_frame < 12.0 {
-                        chosen = Some(tier);
-                    }
-                }
-                Err(reason) => {
-                    last_skip_reason = Some(format!("{}: {reason}", tier.as_str()));
-                }
-            }
+                HardwareTier::High,
+            );
         }
-    } else if let Err(reason) = ffmpeg_res {
-        last_skip_reason = Some(format!("ffmpeg: {reason}"));
+
+        lite_sample = run_tier_benchmark(
+            paths,
+            &sample_path,
+            gpu_api,
+            sep,
+            &temp_dir,
+            &shader_cache_dir,
+            HardwareTier::Lite,
+        );
     }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     ui::clear_live();
 
-    match chosen {
-        Some(tier) => CalibrationResult {
-            chosen_tier: tier,
-            used_live_benchmark: true,
-            summary_detail: measurements.join(", "),
-        },
-        None if measured_any => CalibrationResult {
-            chosen_tier: HardwareTier::Lite,
-            used_live_benchmark: true,
-            summary_detail: measurements.join(", "),
-        },
-        None => {
-            let reason = last_skip_reason
-                .map(|r| format!("; {r}"))
-                .unwrap_or_default();
-            CalibrationResult {
-                chosen_tier: hw.heuristic_tier(),
-                used_live_benchmark: false,
-                summary_detail: format!("heuristic for {}{reason}", hw.gpu_name),
-            }
-        }
+    let (chosen_tier, used_live_benchmark) = select_calibrated_tier(
+        high_sample.as_ref(),
+        balanced_sample.as_ref(),
+        lite_sample.as_ref(),
+        heuristic,
+    );
+    let summary_detail = format_summary_detail(
+        used_live_benchmark,
+        high_sample.as_ref(),
+        balanced_sample.as_ref(),
+        lite_sample.as_ref(),
+        &hw.gpu_name,
+    );
+    CalibrationResult {
+        chosen_tier,
+        used_live_benchmark,
+        summary_detail,
     }
 }
 
-fn bounded_status(cmd: &mut Command) -> Result<(), String> {
+fn format_summary_detail(
+    used_live_benchmark: bool,
+    high: Option<&BenchmarkSample>,
+    balanced: Option<&BenchmarkSample>,
+    lite: Option<&BenchmarkSample>,
+    gpu_name: &str,
+) -> String {
+    if !used_live_benchmark {
+        return format!("heuristic for {gpu_name}");
+    }
+    let mut parts = Vec::new();
+    for (label, sample) in [("high", high), ("balanced", balanced), ("lite", lite)] {
+        if let Some(s) = sample {
+            parts.push(format!("{label} {:.1}ms", s.ms_per_frame));
+        }
+    }
+    parts.join(", ")
+}
+
+fn run_tier_benchmark(
+    paths: &InstallPaths,
+    sample_path: &Path,
+    gpu_api: &str,
+    sep: &str,
+    temp_dir: &Path,
+    shader_cache_dir: &Path,
+    tier: HardwareTier,
+) -> Option<BenchmarkSample> {
+    // Skip any shader-backed tier whose required GLSL files are not present on disk.
+    let shaders = tier_benchmark_shaders(&paths.config_dir, tier)?;
+    let shader_arg = shaders.join(sep);
+    let result_path = temp_dir.join(format!("cal-{}.txt", tier.as_str()));
+    let script_path = temp_dir.join(format!("bench-{}.lua", tier.as_str()));
+    ui::status_live("Calibration", &format!("benchmarking {}...", tier.as_str()));
+    benchmark_mpv(
+        &paths.mpv_bin,
+        sample_path,
+        gpu_api,
+        &shader_arg,
+        shader_cache_dir,
+        &script_path,
+        &result_path,
+    )
+}
+
+fn bounded_status(cmd: &mut Command) -> bool {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if captured.len() < MAX_STDERR_BYTES {
-                            let rem = MAX_STDERR_BYTES - captured.len();
-                            captured.extend_from_slice(&buf[..n.min(rem)]);
-                        }
-                    }
-                }
-            }
-            captured
-        })
-    });
-
-    let start = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= Duration::from_secs(30) {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
     };
-
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let first_err = String::from_utf8_lossy(&stderr_bytes)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string);
-
-    if timed_out {
-        return Err("timed out".into());
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
     }
-    match status {
-        Some(st) if st.success() => Ok(()),
-        Some(st) => Err(first_err.unwrap_or_else(|| format!("exited with {st}"))),
-        None => Err(first_err.unwrap_or_else(|| "process failed".into())),
-    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
-fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> Result<(), String> {
+fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
     bounded_status(
         Command::new(ffmpeg_bin)
             .args([
@@ -200,7 +187,7 @@ fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> Result<(), String> {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1280x720:rate=24:duration=2.0",
+                "testsrc2=size=1280x720:rate=24:duration=3.0",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
@@ -237,41 +224,57 @@ fn build_bench_lua(result_path: &Path) -> String {
     let path_str = result_path.to_string_lossy();
     format!(
         r#"local out_path = [=[{path_str}]=]
+local samples = {{}}
 local wrote = false
 
-local function sample_and_quit()
+local function write_result()
     if wrote then
         return
     end
     wrote = true
-    local passes = mp.get_property_native("vo-passes")
-    local total_ns = 0
-    if type(passes) == "table" and type(passes.fresh) == "table" then
-        for _, p in ipairs(passes.fresh) do
-            if type(p) == "table" and type(p.avg) == "number" and p.avg > 0 then
-                total_ns = total_ns + p.avg
-            end
+    if #samples > 0 then
+        table.sort(samples)
+        local n = #samples
+        local med_ms = samples[math.ceil(n / 2)]
+        if n % 2 == 0 then
+            med_ms = (samples[n / 2] + samples[n / 2 + 1]) / 2.0
         end
-    end
-    local ms = total_ns / 1000000.0
-    local drops = mp.get_property_number("frame-drop-count", 0) or 0
-    local f = io.open(out_path, "w")
-    if f then
-        f:write(string.format("%.6f %d\n", ms, drops))
-        f:close()
+        local drops = mp.get_property_number("frame-drop-count", 0)
+        local f = io.open(out_path, "w")
+        if f then
+            f:write(string.format("%.6f %d\n", med_ms, drops))
+            f:close()
+        end
     end
     mp.commandv("quit")
 end
 
-mp.observe_property("estimated-frame-number", "number", function(_, val)
-    if not wrote and val ~= nil and val >= 18 then
-        sample_and_quit()
+mp.add_periodic_timer(0.04, function()
+    if wrote then
+        return
+    end
+    local frame = mp.get_property_number("estimated-frame-number", 0)
+    if frame >= 24 and frame <= 48 then
+        local vp = mp.get_property_native("vo-passes")
+        if vp and vp.fresh and #vp.fresh > 0 then
+            local total_ns = 0
+            for _, p in ipairs(vp.fresh) do
+                local t = p.last
+                if not t or t <= 0 then
+                    t = p.avg or 0
+                end
+                total_ns = total_ns + t
+            end
+            if total_ns > 0 then
+                samples[#samples + 1] = total_ns / 1e6
+            end
+        end
+    elseif frame > 48 and #samples > 0 then
+        write_result()
     end
 end)
 
-mp.register_event("end-file", function()
-    sample_and_quit()
-end)
+mp.register_event("end-file", write_result)
 "#
     )
 }
@@ -292,7 +295,7 @@ fn build_mpv_benchmark_args(
         OsString::from("--no-config"),
         OsString::from("--vo=gpu-next"),
         OsString::from(format!("--gpu-api={gpu_api}")),
-        OsString::from("--hwdec=no"),
+        OsString::from("--hwdec=auto-safe"),
         OsString::from("--no-border"),
         OsString::from("--hidpi-window-scale=no"),
         OsString::from("--geometry=1920x1080"),
@@ -312,15 +315,50 @@ fn build_mpv_benchmark_args(
     args
 }
 
-fn parse_benchmark_result(raw: &str) -> Option<f64> {
+fn parse_benchmark_result(raw: &str) -> Option<BenchmarkSample> {
     let line = raw.lines().next()?.trim();
     let mut parts = line.split_whitespace();
-    let ms = parts.next()?.parse::<f64>().ok()?;
+    let ms_per_frame = parts.next()?.parse::<f64>().ok()?;
     let drops = parts.next()?.parse::<u64>().ok()?;
-    if !ms.is_finite() || ms <= 0.0 || drops > MAX_ALLOWED_DROPS {
+    if !ms_per_frame.is_finite() || ms_per_frame <= 0.0 {
         return None;
     }
-    Some(ms)
+    Some(BenchmarkSample {
+        ms_per_frame,
+        drops,
+    })
+}
+
+fn should_benchmark_high(balanced: Option<&BenchmarkSample>, heuristic: HardwareTier) -> bool {
+    heuristic == HardwareTier::High || balanced.is_some_and(|s| s.ms_per_frame < HIGH_PROBE_MAX_MS)
+}
+
+fn tier_accepted(tier: HardwareTier, sample: &BenchmarkSample) -> bool {
+    match tier {
+        HardwareTier::High => sample.ms_per_frame < HIGH_MAX_MS && sample.drops <= MAX_BENCH_DROPS,
+        HardwareTier::Balanced => {
+            sample.ms_per_frame < BALANCED_MAX_MS && sample.drops <= MAX_BENCH_DROPS
+        }
+        HardwareTier::Lite | HardwareTier::Purist => true,
+    }
+}
+
+fn select_calibrated_tier(
+    high: Option<&BenchmarkSample>,
+    balanced: Option<&BenchmarkSample>,
+    lite: Option<&BenchmarkSample>,
+    heuristic: HardwareTier,
+) -> (HardwareTier, bool) {
+    if high.is_some_and(|s| tier_accepted(HardwareTier::High, s)) {
+        return (HardwareTier::High, true);
+    }
+    if balanced.is_some_and(|s| tier_accepted(HardwareTier::Balanced, s)) {
+        return (HardwareTier::Balanced, true);
+    }
+    if high.is_some() || balanced.is_some() || lite.is_some() {
+        return (HardwareTier::Lite, true);
+    }
+    (heuristic, false)
 }
 
 fn benchmark_mpv(
@@ -331,18 +369,17 @@ fn benchmark_mpv(
     shader_cache_dir: &Path,
     script_path: &Path,
     result_path: &Path,
-) -> Result<f64, String> {
+) -> Option<BenchmarkSample> {
     let _ = std::fs::remove_file(result_path);
-    std::fs::write(script_path, build_bench_lua(result_path))
-        .map_err(|e| format!("write bench script: {e}"))?;
+    std::fs::write(script_path, build_bench_lua(result_path)).ok()?;
     let args = build_mpv_benchmark_args(sample, gpu_api, shaders, shader_cache_dir, script_path);
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
-    bounded_status(&mut cmd)?;
-    let raw = std::fs::read_to_string(result_path)
-        .map_err(|_| "no benchmark output produced".to_string())?;
+    if !bounded_status(&mut cmd) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(result_path).ok()?;
     parse_benchmark_result(&raw)
-        .ok_or_else(|| "invalid GPU pass timing or excessive frame drops".to_string())
 }
 
 #[cfg(test)]
@@ -376,9 +413,9 @@ mod tests {
     }
 
     #[test]
-    fn builds_mpv_benchmark_args_with_paced_1080p_flags() {
+    fn builds_mpv_benchmark_args_with_hwdec_and_no_uncapped_flags() {
         let sample = Path::new("/tmp/pattern_720p.mkv");
-        let cache = Path::new("/tmp/config/cache/shaders");
+        let cache = Path::new("/tmp/shader-cache");
         let script = Path::new("/tmp/bench.lua");
 
         let args_with_shaders: Vec<String> = build_mpv_benchmark_args(
@@ -396,7 +433,7 @@ mod tests {
             "--no-config",
             "--vo=gpu-next",
             "--gpu-api=vulkan",
-            "--hwdec=no",
+            "--hwdec=auto-safe",
             "--no-border",
             "--hidpi-window-scale=no",
             "--geometry=1920x1080",
@@ -404,7 +441,7 @@ mod tests {
             "--gpu-shader-cache=yes",
             "--audio=no",
             "--idle=no",
-            "--frames=30",
+            "--frames=65",
         ] {
             assert!(
                 args_with_shaders.contains(&expected.to_string()),
@@ -412,6 +449,7 @@ mod tests {
             );
         }
         for forbidden in [
+            "--hwdec=no",
             "--untimed=yes",
             "--video-sync=display-desync",
             "--d3d11-sync-interval=0",
@@ -420,7 +458,7 @@ mod tests {
         ] {
             assert!(
                 !args_with_shaders.contains(&forbidden.to_string()),
-                "unexpected uncapped flag {forbidden}"
+                "unexpected uncapped/no-hwdec flag {forbidden}"
             );
         }
         assert!(args_with_shaders.contains(&format!("--gpu-shader-cache-dir={}", cache.display())));
@@ -438,30 +476,90 @@ mod tests {
             .collect();
         assert!(!args_lite.iter().any(|a| a.starts_with("--glsl-shaders=")));
         assert!(args_lite.contains(&"--gpu-api=d3d11".to_string()));
-        assert!(!args_lite.contains(&"--d3d11-sync-interval=0".to_string()));
-        assert!(!args_lite.contains(&"--untimed=yes".to_string()));
+        assert!(args_lite.contains(&"--hwdec=auto-safe".to_string()));
     }
 
     #[test]
-    fn parses_benchmark_result_and_rejects_invalid_values() {
-        let ms = parse_benchmark_result("6.400000 0\n").unwrap();
-        assert!((ms - 6.4).abs() < 1e-6);
+    fn parses_median_results_and_enforces_24fps_tier_thresholds() {
+        let sample = parse_benchmark_result("16.500000 1\n").unwrap();
+        assert!((sample.ms_per_frame - 16.5).abs() < 1e-6);
+        assert_eq!(sample.drops, 1);
 
-        let ms_ok_drops = parse_benchmark_result("9.250000 3\n").unwrap();
-        assert!((ms_ok_drops - 9.25).abs() < 1e-6);
-
-        assert!(parse_benchmark_result("6.400000 5\n").is_none());
-        assert!(parse_benchmark_result("6.400000 4\n").is_none());
-        assert!(parse_benchmark_result("0.0 0\n").is_none());
-        assert!(parse_benchmark_result("-2.5 0\n").is_none());
-        assert!(parse_benchmark_result("NaN 0\n").is_none());
-        assert!(parse_benchmark_result("inf 0\n").is_none());
         assert!(parse_benchmark_result("").is_none());
+        assert!(parse_benchmark_result("0.0 0\n").is_none());
+        assert!(parse_benchmark_result("-5.0 0\n").is_none());
+        assert!(parse_benchmark_result("NaN 0\n").is_none());
+        assert!(parse_benchmark_result("12.0\n").is_none());
 
-        let lua = build_bench_lua(Path::new("/tmp/cal.txt"));
-        assert!(lua.contains("val >= 18"));
-        assert!(lua.contains("vo-passes"));
-        assert!(lua.contains("frame-drop-count"));
-        assert_eq!(BENCH_FRAMES_LIMIT, 30);
+        let fast = BenchmarkSample {
+            ms_per_frame: 12.0,
+            drops: 0,
+        };
+        let mid = BenchmarkSample {
+            ms_per_frame: 22.0,
+            drops: 2,
+        };
+        let drop_heavy = BenchmarkSample {
+            ms_per_frame: 15.0,
+            drops: 4,
+        };
+        let slow = BenchmarkSample {
+            ms_per_frame: 30.0,
+            drops: 0,
+        };
+        let lite = BenchmarkSample {
+            ms_per_frame: 5.0,
+            drops: 0,
+        };
+
+        assert!(should_benchmark_high(Some(&fast), HardwareTier::Balanced));
+        assert!(!should_benchmark_high(Some(&mid), HardwareTier::Balanced));
+        assert!(should_benchmark_high(Some(&mid), HardwareTier::High));
+
+        assert_eq!(
+            select_calibrated_tier(Some(&fast), Some(&fast), Some(&lite), HardwareTier::High),
+            (HardwareTier::High, true)
+        );
+        assert_eq!(
+            select_calibrated_tier(None, Some(&mid), Some(&lite), HardwareTier::Balanced),
+            (HardwareTier::Balanced, true)
+        );
+        assert_eq!(
+            select_calibrated_tier(
+                Some(&drop_heavy),
+                Some(&drop_heavy),
+                Some(&lite),
+                HardwareTier::Balanced
+            ),
+            (HardwareTier::Lite, true)
+        );
+        assert_eq!(
+            select_calibrated_tier(None, Some(&slow), Some(&lite), HardwareTier::Balanced),
+            (HardwareTier::Lite, true)
+        );
+        assert_eq!(
+            select_calibrated_tier(None, None, None, HardwareTier::Balanced),
+            (HardwareTier::Balanced, false)
+        );
+        assert_eq!(
+            format_summary_detail(
+                true,
+                None,
+                Some(&BenchmarkSample {
+                    ms_per_frame: 49.6,
+                    drops: 2,
+                }),
+                Some(&BenchmarkSample {
+                    ms_per_frame: 3.6,
+                    drops: 0,
+                }),
+                "Intel Iris Xe",
+            ),
+            "balanced 49.6ms, lite 3.6ms"
+        );
+        assert_eq!(
+            format_summary_detail(false, None, None, None, "Intel(R) Iris(R) Xe Graphics"),
+            "heuristic for Intel(R) Iris(R) Xe Graphics"
+        );
     }
 }
