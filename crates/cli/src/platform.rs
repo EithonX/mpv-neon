@@ -68,6 +68,23 @@ fn default_install_root() -> PathBuf {
     }
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_MEDIA_EXTS: &str =
+    ".mkv .mp4 .webm .avi .mov .m4v .ts .m2ts .flv .wmv .mp3 .flac .opus .m4a .wav";
+
+#[cfg(target_os = "windows")]
+fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
+    let mut cmd = Command::new("reg.exe");
+    cmd.args(["add", key]).args(value_args).arg("/f");
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Register Open with ({key}): {e}"))?;
+    if !status.success() {
+        return Err(format!("reg.exe failed for {key}"));
+    }
+    Ok(())
+}
+
 pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -76,19 +93,19 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         write_windows_shims(&paths.root_dir)?;
         let command = format!(r#""{path}" -- "%1""#);
-        let status = Command::new("reg.exe")
-            .args([
-                "add",
-                r"HKCU\Software\Classes\Applications\neon-mpv.exe\shell\open\command",
-                "/ve",
-                "/d",
-                &command,
-                "/f",
-            ])
-            .status()
-            .map_err(|e| format!("Register Open with: {e}"))?;
-        if !status.success() {
-            return Err("Could not register Neon for Open with".into());
+        let icon = format!("{path},0");
+        let prog_id = r"HKCU\Software\Classes\Neon.Media";
+        let app_key = r"HKCU\Software\Classes\Neon.Media\Application";
+        let icon_key = r"HKCU\Software\Classes\Neon.Media\DefaultIcon";
+        let cmd_key = r"HKCU\Software\Classes\Neon.Media\shell\open\command";
+        let app_args = ["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"];
+        reg_add(prog_id, &["/ve", "/d", "Neon Media File"])?;
+        reg_add(app_key, &app_args)?;
+        reg_add(icon_key, &["/ve", "/d", &icon])?;
+        reg_add(cmd_key, &["/ve", "/d", &command])?;
+        for ext in WINDOWS_MEDIA_EXTS.split_whitespace() {
+            let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
+            reg_add(&key, &["/v", "Neon.Media", "/t", "REG_NONE"])?;
         }
         Ok(())
     }
@@ -105,8 +122,18 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let key = r"HKCU\Software\Classes\Applications\neon-mpv.exe";
-        let _ = Command::new("reg.exe").args(["delete", key, "/f"]).status();
+        for key in [
+            r"HKCU\Software\Classes\Neon.Media",
+            r"HKCU\Software\Classes\Applications\neon-mpv.exe",
+        ] {
+            let _ = Command::new("reg.exe").args(["delete", key, "/f"]).status();
+        }
+        for ext in WINDOWS_MEDIA_EXTS.split_whitespace() {
+            let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
+            let _ = Command::new("reg.exe")
+                .args(["delete", &key, "/v", "Neon.Media", "/f"])
+                .status();
+        }
         for file in ["neon-update.bat", "neon-uninstall.bat"] {
             let _ = std::fs::remove_file(paths.root_dir.join(file));
         }

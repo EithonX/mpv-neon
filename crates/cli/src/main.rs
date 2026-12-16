@@ -122,6 +122,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    atomic::cleanup_removable_swaps(&paths.root_dir, &paths.config_dir);
     let res = match cli.command {
         Commands::Install {
             tier,
@@ -174,6 +175,23 @@ fn load_or_create_config(paths: &InstallPaths) -> Result<NeonConfig, String> {
         cfg.hardware.calibrated_tier = hw.heuristic_tier();
         save_config(paths, &cfg)?;
         Ok(cfg)
+    }
+}
+
+fn load_or_default_config(
+    paths: &InstallPaths,
+    hw: &HardwareProfile,
+) -> Result<(NeonConfig, bool), String> {
+    let toml_path = paths.neon_toml_path();
+    if toml_path.is_file() {
+        let raw = std::fs::read_to_string(&toml_path)
+            .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
+        let cfg = NeonConfig::from_toml_str(&raw).map_err(|e| e.to_string())?;
+        Ok((cfg, false))
+    } else {
+        let mut cfg = NeonConfig::default();
+        cfg.hardware.calibrated_tier = hw.heuristic_tier();
+        Ok((cfg, true))
     }
 }
 
@@ -301,7 +319,7 @@ fn cmd_install(
     skip_calibrate: bool,
 ) -> Result<(), String> {
     let hw = HardwareProfile::detect();
-    let mut cfg = load_or_create_config(paths)?;
+    let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
     if let Some(t) = tier {
         cfg.hardware.tier = match t {
             CliTier::Auto => TierSetting::Auto,
@@ -324,11 +342,14 @@ fn cmd_install(
     }
 
     stage_bundled_plugin_and_ui(paths, bundle_dir, &staging)?;
-    if tier.is_some() || preset.is_some() {
+    if created_new || tier.is_some() || preset.is_some() {
         stage_config(&cfg, &staging)?;
     }
 
     if !offline {
+        for dir in ["fonts", "shaders"] {
+            std::fs::create_dir_all(staging.join(dir)).map_err(|e| e.to_string())?;
+        }
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
         if !skip_binaries {
             provision::provision_runtime_binaries(&manifest, &hw, paths, &staging, &mut versions)?;

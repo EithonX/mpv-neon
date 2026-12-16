@@ -64,7 +64,6 @@ pub fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     // Leave target-colorspace-hint-mode at default 'target' to avoid black-level lift on letterbox bars.
     // hdr-compute-peak=auto lets mpv 0.42 gpu-next honor HDR10+ and Dolby Vision dynamic metadata natively.
     out.push_str("target-colorspace-hint=auto\n");
-    out.push_str("sub-hdr-peak=auto\n");
     out.push_str("tone-mapping=spline\n");
     out.push_str("hdr-compute-peak=auto\n");
     if cfg.video.icc_auto {

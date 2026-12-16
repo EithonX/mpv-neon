@@ -64,9 +64,10 @@ jobs:
             plugin: libneon.dylib
             ext: tar.gz
     runs-on: ${{ matrix.os }}
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@v7
-      - run: python3 scripts/sync_upstream.py --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

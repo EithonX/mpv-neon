@@ -30,7 +30,7 @@ else
 fi
 
 BIN_DIR="${HOME}/.local/bin"
-if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" ]]; then
+if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
     exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
 fi
 TMP_DIR="$(mktemp -d)"

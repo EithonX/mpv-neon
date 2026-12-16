@@ -15,6 +15,13 @@ $BaseUrl = if ($Channel -eq "beta") {
     "https://github.com/$Repo/releases/latest/download"
 }
 
+$ExePath = Join-Path $Dir "neon.exe"
+if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
+    & $ExePath --dir $Dir update --channel $Channel
+    if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
+    return
+}
+
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
 $BundleDir = Join-Path $Tmp "bundle"
 New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
@@ -38,11 +45,6 @@ try {
 
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    if ((Test-Path -LiteralPath (Join-Path $Dir "neon.exe")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml"))) {
-        & (Join-Path $Dir "neon.exe") --dir $Dir update --channel $Channel
-        if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
-        return
-    }
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination (Join-Path $Dir "neon.exe") -Force
     & (Join-Path $Dir "neon.exe") --dir $Dir install --bundle-dir $BundleDir
     if ($LASTEXITCODE -ne 0) { throw "Neon install failed ($LASTEXITCODE)." }

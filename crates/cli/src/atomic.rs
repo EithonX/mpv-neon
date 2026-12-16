@@ -34,6 +34,31 @@ pub fn staging(root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub fn cleanup_removable_swaps(root: &Path, config: &Path) {
+    let mut parents = vec![root.to_path_buf(), config.to_path_buf()];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+        && !parents.iter().any(|p| p == parent)
+    {
+        parents.push(parent.to_path_buf());
+    }
+    for dir in parents {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let is_swap = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(".neon-swap-"));
+            if is_swap && !p.is_symlink() && p.join(".removable").is_file() {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+}
+
 const MANAGED_ITEMS: &[&str] = &[
     "mpv.conf",
     "input.conf",
@@ -170,7 +195,9 @@ fn swap(plan: &[(PathBuf, PathBuf)]) -> Result<(), String> {
         }
     }
     for path in scratch {
-        let _ = fs::remove_dir_all(path);
+        if fs::remove_dir_all(&path).is_err() && result.is_ok() {
+            let _ = fs::write(path.join(".removable"), b"");
+        }
     }
     result
 }

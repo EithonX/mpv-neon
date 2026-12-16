@@ -575,7 +575,7 @@ mp.register_script_message("neon-potplayer-rclick", function()
         mp.commandv("cycle", "fullscreen")
         return
     end
-    rclick_timer = mp.add_timeout(0.30, function()
+    rclick_timer = mp.add_timeout(0.18, function()
         rclick_timer = nil
         if menu_open then
             close_menu()
@@ -586,7 +586,7 @@ mp.register_script_message("neon-potplayer-rclick", function()
 end)
 
 -- Primary left-click handler bound via input.conf (neon-primary-click).
-mp.register_script_message("neon-primary-click", function()
+mp.register_script_message("neon-primary-click", function(mode)
     if menu_open or search_open then
         return
     end
@@ -602,10 +602,14 @@ mp.register_script_message("neon-primary-click", function()
             return
         end
     end
+    if mode == "instant" then
+        mp.commandv("cycle", "pause")
+        return
+    end
     if mp.get_time() < pause_suppress_until or pause_timer then
         return
     end
-    pause_timer = mp.add_timeout(0.30, function()
+    pause_timer = mp.add_timeout(0.18, function()
         pause_timer = nil
         if not menu_open and not search_open then
             mp.commandv("cycle", "pause")
