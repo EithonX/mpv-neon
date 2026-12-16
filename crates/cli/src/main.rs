@@ -189,7 +189,9 @@ fn main() -> ExitCode {
         Commands::Preset { name } => cmd_preset(&paths, name),
         Commands::Doctor { markdown, json } => return cmd_doctor(&paths, markdown, json),
         Commands::Register => cmd_register(&paths),
-        Commands::Uninstall { purge_user } => cmd_uninstall(&paths, purge_user, guard.take()),
+        Commands::Uninstall { purge_user } => {
+            cmd_uninstall(&paths, purge_user, guard.take(), !explicit_dir)
+        }
     };
 
     match res {
@@ -579,8 +581,11 @@ fn cmd_update(
 }
 
 fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), String> {
+    ui::header("Neon Rollback");
+    ui::section("Snapshot");
     let restored = atomic::rollback(&paths.root_dir, &paths.config_dir, snapshot)?;
     ui::ok(&format!("rolled back to {}", restored.display()));
+    ui::outro("Rollback complete.");
     Ok(())
 }
 
@@ -752,8 +757,9 @@ fn schedule_windows_self_cleanup(root_dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let cmd_line =
-        format!(r#"/C ping 127.0.0.1 -n 2 >NUL & del /F /Q "{exe_clean}" & rmdir "{root_clean}""#);
+        format!(r#"/C ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_clean}" & rmdir "{root_clean}""#);
     Command::new("cmd.exe")
+        .current_dir(std::env::temp_dir())
         .raw_arg(&cmd_line)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -844,7 +850,14 @@ fn run_uninstall(
         ui::ok("removed managed and user files");
     } else {
         ui::ok("removed managed files");
-        ui::info("kept user overrides (pass --purge-user to remove them)");
+        if touch_host_integration {
+            ui::info(&format!(
+                "kept user overrides in {} (delete manually if no longer needed)",
+                paths.config_dir.display()
+            ));
+        } else {
+            ui::info("kept user overrides (pass --purge-user to remove them)");
+        }
     }
 
     drop(guard);
@@ -858,7 +871,10 @@ fn run_uninstall(
             let expected = PathBuf::from(home).join(".local").join("bin").join("neon");
             let same_bin = exe == expected
                 || (exe.file_name().is_some_and(|n| n == "neon")
-                    && exe.canonicalize().ok() == expected.canonicalize().ok());
+                    && matches!(
+                        (exe.canonicalize(), expected.canonicalize()),
+                        (Ok(a), Ok(b)) if a == b
+                    ));
             if same_bin {
                 remove_path(&exe, &mut failures);
                 ui::ok(&format!("removed {}", exe.display()));
@@ -888,8 +904,9 @@ fn cmd_uninstall(
     paths: &InstallPaths,
     purge_user: bool,
     guard: Option<std::fs::File>,
+    touch_host_integration: bool,
 ) -> Result<(), String> {
-    run_uninstall(paths, purge_user, guard, true)
+    run_uninstall(paths, purge_user, guard, touch_host_integration)
 }
 
 #[cfg(test)]

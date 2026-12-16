@@ -608,7 +608,8 @@ pub fn select_subtitles(
         }
     }
 
-    if audio_class == AudioClass::English && ctx.preferred_langs.iter().any(|l| l == "en") {
+    if audio_class == AudioClass::English && ctx.preferred_langs.first().is_some_and(|l| l == "en")
+    {
         let best_dub = featured
             .iter()
             .map(|(t, f)| (t.id, score_dubbed_primary(t, f, &ctx)))
@@ -873,6 +874,44 @@ mod tests {
             None,
             &learner,
             &["es".to_string()],
+        );
+        assert_eq!(sel.primary_sid, Some(2));
+    }
+
+    #[test]
+    fn secondary_english_in_slang_still_picks_primary_spanish_dialogue_on_english_audio() {
+        let audio = AudioTrack {
+            id: 1,
+            lang: "en".to_string(),
+            title: "English".to_string(),
+            selected: true,
+        };
+        let tracks = vec![
+            SubTrack {
+                id: 1,
+                lang: "en".to_string(),
+                title: "Signs & Songs".to_string(),
+                codec: "ass".to_string(),
+                forced: true,
+                ..Default::default()
+            },
+            SubTrack {
+                id: 2,
+                lang: "es".to_string(),
+                title: "Spanish Full Dialogue".to_string(),
+                codec: "ass".to_string(),
+                ..Default::default()
+            },
+        ];
+        let learner = SessionSubLearner::default();
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &tracks,
+            None,
+            None,
+            &learner,
+            &["es".to_string(), "en".to_string()],
         );
         assert_eq!(sel.primary_sid, Some(2));
     }

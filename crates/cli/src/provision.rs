@@ -283,7 +283,9 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
     }
     let mut resp = req.call().map_err(|e| {
         if url.starts_with("https://api.github.com/")
-            && (matches!(e, ureq::Error::StatusCode(403)) || e.to_string().contains("403"))
+            && (matches!(e, ureq::Error::StatusCode(403 | 429))
+                || e.to_string().contains("403")
+                || e.to_string().contains("429"))
         {
             format!(
                 "HTTP GET {url} failed: {e} (GitHub API rate limit may be exceeded; set GITHUB_TOKEN or retry later)"

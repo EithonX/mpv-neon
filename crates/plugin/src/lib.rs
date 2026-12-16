@@ -58,6 +58,7 @@ struct TrackedMedia {
 struct PluginRuntime {
     config_dir: Option<PathBuf>,
     volume_initialized: bool,
+    save_watch_history: bool,
     cfg: NeonConfig,
     governor: Governor,
     prefs: PrefsStore,
@@ -151,12 +152,14 @@ impl PluginRuntime {
             let _ = mpv.set_property_string("video-sync", "audio");
         }
         let system_ram_mib = power::probe_total_ram_mib();
+        let save_watch_history = mpv.get_property_flag("save-watch-history").unwrap_or(true);
         let worker = BackgroundWorker::spawn(mpv.waker());
         let now = Instant::now();
 
         let rt = Self {
             config_dir,
             volume_initialized: false,
+            save_watch_history,
             shader_mode: cfg.video.shader_mode,
             acoustics_mode: cfg.audio.acoustics,
             smooth_pans: cfg.video.smooth_pans,
@@ -252,6 +255,9 @@ impl PluginRuntime {
     }
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
+        self.save_watch_history = mpv
+            .get_property_flag("save-watch-history")
+            .unwrap_or(self.save_watch_history);
         self.persist_current_history();
         let _ = mpv.set_property_string("force-media-title", "");
         self.file_loaded_at = None;
@@ -537,6 +543,9 @@ impl PluginRuntime {
                 let cur = mpv.get_property_flag("deband").unwrap_or(false);
                 let next = !cur;
                 self.manual_deband = Some(next);
+                if let Some(plan) = &mut self.active_plan {
+                    plan.deband = next;
+                }
                 let _ = mpv.set_property_string("deband", if next { "yes" } else { "no" });
                 mpv.show_text(if next { "Deband: ON" } else { "Deband: OFF" }, 1200);
                 self.publish_telemetry(mpv);
@@ -938,6 +947,9 @@ impl PluginRuntime {
         let Some(media) = self.current_media.take() else {
             return;
         };
+        if !self.save_watch_history {
+            return;
+        }
         let Some(dir) = &self.config_dir else {
             return;
         };
