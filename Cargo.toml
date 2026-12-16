@@ -20,7 +20,7 @@ sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
 ureq = { version = "3", features = ["json"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "7", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"
