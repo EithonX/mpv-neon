@@ -137,7 +137,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
                         name = "loadfile",
                         url = e.path,
                         flags = "replace",
-                        options = { start = tostring(e.time_pos) },
+                        options = { start = string.format("%.2f", e.time_pos) },
                     })
                 else
                     mp.commandv("loadfile", e.path, "replace")
@@ -189,11 +189,17 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local x = math.floor((osd_w - w) / 2)
     local y = math.max(40, math.floor(osd_h * 0.16))
 
+    local display_q = query or ""
+    local q_chars = R.utf8_chars(display_q)
+    if #q_chars > 46 then
+        display_q = "..." .. table.concat(q_chars, "", #q_chars - 42)
+    end
+
     local lines = {
         R.draw_round_rect(x + 2, y + 4, w, h, 6, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 6, R.TOKENS.panel, "18", R.TOKENS.border, 1),
         R.draw_round_rect(x + 12, y + 12, w - 24, 34, 4, R.TOKENS.surface, "00", accent, 1),
-        R.draw_text(x + 22, y + 20, "Search: " .. (query or "") .. "_", {
+        R.draw_text(x + 22, y + 20, "Search: " .. display_q .. "_", {
             font = R.FONT_UI,
             size = 15,
             color = R.TOKENS.text,

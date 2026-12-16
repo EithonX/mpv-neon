@@ -74,7 +74,7 @@ impl SessionSubLearner {
         self.prefs.insert(
             audio_class,
             LearnedSubPref {
-                lang: normalize_lang(&track.lang),
+                lang: canonical_lang(&track.lang),
                 features,
             },
         );
@@ -353,7 +353,7 @@ fn session_boost(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i
         return 0;
     };
     let mut score = 0;
-    let lang = normalize_lang(&track.lang);
+    let lang = canonical_lang(&track.lang);
     if !pref.lang.is_empty() && lang == pref.lang {
         score += 500;
     }
@@ -914,5 +914,52 @@ mod tests {
             &["es".to_string(), "en".to_string()],
         );
         assert_eq!(sel.primary_sid, Some(2));
+    }
+
+    #[test]
+    fn session_learner_canonicalizes_iso_language_codes() {
+        let mut learner = SessionSubLearner::default();
+        let learned_track = SubTrack {
+            id: 2,
+            lang: "jpn".to_string(),
+            title: "Japanese".to_string(),
+            codec: "ass".to_string(),
+            ..Default::default()
+        };
+        learner.on_user_sid_change(AudioClass::Original, &learned_track);
+
+        let audio = AudioTrack {
+            id: 1,
+            lang: "ja".to_string(),
+            title: "Japanese".to_string(),
+            selected: true,
+        };
+        let subs = vec![
+            SubTrack {
+                id: 10,
+                lang: "en".to_string(),
+                title: "English".to_string(),
+                codec: "ass".to_string(),
+                default: true,
+                ..Default::default()
+            },
+            SubTrack {
+                id: 11,
+                lang: "ja".to_string(),
+                title: "Japanese".to_string(),
+                codec: "ass".to_string(),
+                ..Default::default()
+            },
+        ];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &subs,
+            None,
+            None,
+            &learner,
+            &["en".to_string()],
+        );
+        assert_eq!(sel.primary_sid, Some(11));
     }
 }

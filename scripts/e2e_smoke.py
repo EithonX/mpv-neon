@@ -80,7 +80,7 @@ def generate_synthetic_clips(work_dir: Path) -> list[tuple[Path, str]]:
     clip_1080 = work_dir / "low_bpp_1080p.mkv"
     res = run([
         "ffmpeg", "-y", "-v", "error",
-        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=1",
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=2",
         "-c:v", "libx264", "-b:v", "800k", "-preset", "ultrafast", str(clip_1080),
     ])
     if res.returncode != 0:
@@ -146,7 +146,7 @@ def generate_synthetic_clips(work_dir: Path) -> list[tuple[Path, str]]:
 def parse_telemetry_snapshots(output: str) -> list[dict]:
     snapshots: list[dict] = []
     for line in output.splitlines():
-        match = re.search(r"(?:^|\] )NEON_TELEMETRY:(?:obs|loaded|end):(.+)$", line)
+        match = re.search(r"(?:^|\] )NEON_TELEMETRY:(?:obs|loaded|after_msg|end):(.+)$", line)
         if match:
             parsed = json.loads(match[1])
             if not isinstance(parsed, dict):
@@ -258,6 +258,37 @@ def smoke() -> int:
                 f"E2E clip OK: {clip.name} -> content={state['content_kind']} "
                 f"deband={state['deband']} bpp={state.get('effective_bpp')}"
             )
+
+        # Verify save-watch-history=no in user.conf prevents neon-history.jsonl creation.
+        no_hist_dir = tmp / "cfg_no_hist"
+        no_hist_scripts = no_hist_dir / "scripts"
+        no_hist_scripts.mkdir(parents=True, exist_ok=True)
+        res_nh = run([str(cli_bin), "--dir", str(no_hist_dir), "apply"])
+        if res_nh.returncode != 0:
+            print(f"neon apply (no_hist) failed:\n{res_nh.stdout}\n{res_nh.stderr}", file=sys.stderr)
+            return 1
+        shutil.copy2(plugin_bin, no_hist_scripts / plugin_bin.name)
+        shutil.copytree(ROOT / "ui" / "neon_ui", no_hist_scripts / "neon_ui")
+        (no_hist_dir / "user.conf").write_text("save-watch-history=no\n", encoding="utf-8")
+        nh_res = run([
+            "mpv",
+            "--keep-open=no",
+            "--autocreate-playlist=no",
+            "--hwdec=no",
+            "--save-position-on-quit=no",
+            f"--config-dir={no_hist_dir}",
+            "--vo=null",
+            "--ao=null",
+            "--frames=15",
+            "--idle=no",
+            str(clips[0][0]),
+        ])
+        if nh_res.returncode != 0:
+            print(f"mpv failed in save-watch-history=no check:\n{nh_res.stdout}\n{nh_res.stderr}", file=sys.stderr)
+            return 1
+        if (no_hist_dir / "neon-history.jsonl").exists():
+            print("error: neon-history.jsonl was created despite save-watch-history=no", file=sys.stderr)
+            return 1
 
         doc_res = run([str(cli_bin), "--dir", str(cfg_dir), "doctor"])
         print(doc_res.stdout)

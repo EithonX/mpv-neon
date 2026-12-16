@@ -20,6 +20,10 @@ pub enum ConfigError {
     InvalidVolume(u32),
     #[error("subtitle font_size {0} out of range 12..=120")]
     InvalidFontSize(u32),
+    #[error("invalid subtitle font '{0}': must not contain newlines or single quotes")]
+    InvalidFont(String),
+    #[error("invalid language code '{0}': must not contain newlines or commas")]
+    InvalidLang(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -196,6 +200,14 @@ impl NeonConfig {
         }
         if !(12..=120).contains(&self.subtitles.font_size) {
             return Err(ConfigError::InvalidFontSize(self.subtitles.font_size));
+        }
+        if self.subtitles.font.contains(['\r', '\n', '\'']) {
+            return Err(ConfigError::InvalidFont(self.subtitles.font.clone()));
+        }
+        for lang in self.audio.alang.iter().chain(self.subtitles.slang.iter()) {
+            if lang.contains(['\r', '\n', ',']) {
+                return Err(ConfigError::InvalidLang(lang.clone()));
+            }
         }
         Ok(())
     }
@@ -414,5 +426,36 @@ mod tests {
 
         cfg.hardware.tier = TierSetting::High;
         assert_eq!(cfg.effective_tier(), HardwareTier::High);
+    }
+
+    #[test]
+    fn validates_font_and_language_codes_against_injection() {
+        let mut bad_font_nl = NeonConfig::default();
+        bad_font_nl.subtitles.font = "Noto Sans\nvo=null".to_string();
+        assert!(matches!(
+            bad_font_nl.validate(),
+            Err(ConfigError::InvalidFont(_))
+        ));
+
+        let mut bad_font_quote = NeonConfig::default();
+        bad_font_quote.subtitles.font = "Noto'Sans".to_string();
+        assert!(matches!(
+            bad_font_quote.validate(),
+            Err(ConfigError::InvalidFont(_))
+        ));
+
+        let mut bad_alang = NeonConfig::default();
+        bad_alang.audio.alang = vec!["ja,en".to_string()];
+        assert!(matches!(
+            bad_alang.validate(),
+            Err(ConfigError::InvalidLang(_))
+        ));
+
+        let mut bad_slang = NeonConfig::default();
+        bad_slang.subtitles.slang = vec!["en\nfoo".to_string()];
+        assert!(matches!(
+            bad_slang.validate(),
+            Err(ConfigError::InvalidLang(_))
+        ));
     }
 }

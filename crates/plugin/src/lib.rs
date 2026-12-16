@@ -7,6 +7,7 @@ mod worker;
 #[cfg(target_os = "windows")]
 pub use crate::mpv_abi::win_symbols::*;
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -89,6 +90,7 @@ struct PluginRuntime {
     active_cache: CacheDecision,
     skip_intervals: Vec<SkipInterval>,
     last_skip_key: Option<String>,
+    auto_skipped_keys: HashSet<String>,
     cached_cues: Option<Vec<SubtitleCue>>,
     pending_query: Option<String>,
     current_media: Option<TrackedMedia>,
@@ -195,6 +197,7 @@ impl PluginRuntime {
             },
             skip_intervals: Vec::new(),
             last_skip_key: None,
+            auto_skipped_keys: HashSet::new(),
             cached_cues: None,
             pending_query: None,
             current_media: None,
@@ -226,19 +229,26 @@ impl PluginRuntime {
         self.pending_query = None;
         self.skip_intervals.clear();
         self.last_skip_key = None;
+        self.auto_skipped_keys.clear();
+        self.auto_skipped_keys.clear();
 
         let drops = mpv.get_property_i64("frame-drop-count").unwrap_or(0).max(0) as u64;
         self.governor.on_file_loaded(self.elapsed_secs(), drops);
 
         let path = mpv.get_property_string("path").unwrap_or_default();
         let is_net = is_network_path(&path);
-        if is_net {
-            self.worker.send(WorkerTask::ResolveHttpTitle {
-                gen_id: self.gen_id,
-                url: path.clone(),
-            });
-        } else if let Some(base) = clean_local_basename(&path) {
-            let _ = mpv.set_property_string("force-media-title", &base);
+        let has_forced_title = mpv
+            .get_property_string("force-media-title")
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_forced_title {
+            if is_net {
+                self.worker.send(WorkerTask::ResolveHttpTitle {
+                    gen_id: self.gen_id,
+                    url: path.clone(),
+                });
+            } else if let Some(base) = clean_local_basename(&path) {
+                let _ = mpv.set_property_string("force-media-title", &base);
+            }
         }
 
         self.apply_quality_plan(mpv);
@@ -498,12 +508,18 @@ impl PluginRuntime {
         }
         let pos = mpv.get_property_f64("time-pos").unwrap_or(0.0);
         if let Some(interval) = active_skip_at(&self.skip_intervals, pos).cloned() {
+            let key = format!("{}:{:.1}", interval.label, interval.end_secs);
             if self.cfg.skip.auto_skip {
-                let _ = mpv.command(&["seek", &format!("{:.3}", interval.end_secs), "absolute"]);
-                mpv.show_text(&format!("Skipped: {}", interval.label), 1400);
+                if self.auto_skipped_keys.insert(key) {
+                    let _ = mpv.command(&[
+                        "seek",
+                        &format!("{:.3}", interval.end_secs),
+                        "absolute+exact",
+                    ]);
+                    mpv.show_text(&format!("Skipped: {}", interval.label), 1400);
+                }
                 return;
             }
-            let key = format!("{}:{:.1}", interval.label, interval.end_secs);
             if self.last_skip_key.as_deref() != Some(key.as_str()) {
                 self.last_skip_key = Some(key);
                 publish_skip(
@@ -629,8 +645,11 @@ impl PluginRuntime {
             "neon-skip-accept" => {
                 let pos = mpv.get_property_f64("time-pos").unwrap_or(0.0);
                 if let Some(interval) = active_skip_at(&self.skip_intervals, pos).cloned() {
-                    let _ =
-                        mpv.command(&["seek", &format!("{:.3}", interval.end_secs), "absolute"]);
+                    let _ = mpv.command(&[
+                        "seek",
+                        &format!("{:.3}", interval.end_secs),
+                        "absolute+exact",
+                    ]);
                     mpv.show_text(&interval.label, 1200);
                 }
             }
@@ -736,6 +755,9 @@ impl PluginRuntime {
             match res {
                 WorkerResult::HttpTitle { gen_id, title } if gen_id == self.gen_id => {
                     let _ = mpv.set_property_string("force-media-title", &title);
+                    if let Some(media) = &mut self.current_media {
+                        media.title = title;
+                    }
                 }
                 WorkerResult::AniSkip { gen_id, intervals } if gen_id == self.gen_id => {
                     if self.skip_intervals.is_empty() {

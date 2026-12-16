@@ -36,7 +36,10 @@ pub fn title_from_url(url: &str) -> Option<String> {
     }
     let decoded = percent_decode_utf8(seg);
     let sanitized = sanitize_filename(&decoded);
-    if sanitized.is_empty() {
+    let has_ext = sanitized.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    if sanitized.is_empty() || !has_ext {
         None
     } else {
         Some(sanitized)
@@ -129,6 +132,20 @@ mod tests {
         assert_eq!(
             parse_content_disposition("attachment; filename=Episode_02.mp4").as_deref(),
             Some("Episode_02.mp4")
+        );
+    }
+
+    #[test]
+    fn title_from_url_requires_file_extension() {
+        assert_eq!(
+            title_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(title_from_url("https://example.com/embed"), None);
+        assert_eq!(title_from_url("https://example.com/stream"), None);
+        assert_eq!(
+            title_from_url("https://cdn.example.com/Anime%2001.mkv").as_deref(),
+            Some("Anime 01.mkv")
         );
     }
 }

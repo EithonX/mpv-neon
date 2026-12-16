@@ -11,29 +11,33 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Write-Header {
-    param([string]$Title)
+    param([string]$Title, [string]$Detail)
     Write-Host "┌  $Title" -ForegroundColor DarkYellow
-    Write-Host "│" -ForegroundColor DarkGray
+    Write-Host "│  $Detail" -ForegroundColor DarkGray
 }
 
-function Write-Section {
-    param([string]$Title)
-    Write-Host "│" -ForegroundColor DarkGray
-    Write-Host "◇  $Title" -ForegroundColor DarkYellow
+function Write-StatusLive {
+    param([string]$Phase, [string]$Detail)
+    if (-not [Console]::IsOutputRedirected) {
+        $Padded = $Phase.PadRight(13)
+        Write-Host ("`r" + [char]27 + "[2K") -NoNewline
+        Write-Host "◇  " -ForegroundColor DarkYellow -NoNewline
+        Write-Host "$Padded $Detail" -NoNewline
+    }
 }
 
-function Write-Ok {
-    param([string]$Message)
-    Write-Host "│  " -ForegroundColor DarkGray -NoNewline
-    Write-Host "● " -ForegroundColor Green -NoNewline
-    Write-Host $Message
+function Clear-StatusLive {
+    if (-not [Console]::IsOutputRedirected) {
+        Write-Host ("`r" + [char]27 + "[2K") -NoNewline
+    }
 }
 
-function Write-Info {
-    param([string]$Message)
-    Write-Host "│  " -ForegroundColor DarkGray -NoNewline
-    Write-Host "○ " -ForegroundColor DarkGray -NoNewline
-    Write-Host $Message
+function Write-PhaseDone {
+    param([string]$Phase, [string]$Summary)
+    Clear-StatusLive
+    $Padded = $Phase.PadRight(13)
+    Write-Host "●  " -ForegroundColor Green -NoNewline
+    Write-Host "$Padded $Summary"
 }
 
 function Download-File {
@@ -71,7 +75,7 @@ function Ensure-UserPath {
     if (-not $Present) {
         $NewUserPath = if ($Entries.Count -gt 0) { ($Entries + $Normalized) -join ';' } else { $Normalized }
         [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        Write-Ok "Added $Normalized to user PATH"
+        Write-PhaseDone "PATH" "added $Normalized to user PATH"
         try {
             if (-not ("Neon.NeonEnvBroadcast" -as [type])) {
                 $Sig = '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
@@ -81,8 +85,6 @@ function Ensure-UserPath {
             $null = [Neon.NeonEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 1000, [ref]$Result)
         } catch {
         }
-    } else {
-        Write-Info "PATH already contains $Normalized"
     }
     $SessionEntries = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $InSession = $false
@@ -108,15 +110,13 @@ $BaseUrl = if ($Channel -eq "beta") {
 }
 
 Write-Host ""
-Write-Header "Neon ($Channel)"
-Write-Info "target: $Target"
-Write-Info "dir:    $Dir"
+Write-Header "Neon ($Channel)" "$Target · $Dir"
 
 $ExePath = Join-Path $Dir "neon.exe"
 if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
-    Write-Section "Existing installation"
     if (-not $NoPath) { Ensure-UserPath -TargetDir $Dir }
-    & $ExePath --dir $Dir update --channel $Channel --no-header
+    $env:NEON_NO_HEADER = "1"
+    & $ExePath --dir $Dir update --channel $Channel
     if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
     return
 }
@@ -128,30 +128,30 @@ New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
 try {
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
-    Write-Section "Downloading release ($Channel)"
-    Write-Info "fetching $Archive..."
+    Write-StatusLive "Release" "downloading $Archive..."
     Download-File -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Download-File -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
-    Write-Ok "$Archive  $SizeMiB MiB"
 
     $Pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Archive) + '$'
     $Entries = @(Get-Content $SumsPath | Where-Object { $_ -cmatch $Pattern })
-    if ($Entries.Count -ne 1) { throw "Expected one checksum for $Archive." }
+    if ($Entries.Count -ne 1) { Clear-StatusLive; throw "Expected one checksum for $Archive." }
     $Expected = $Entries[0].Substring(0, 64)
 
     $Actual = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected.ToLowerInvariant()) {
+        Clear-StatusLive
         throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)."
     }
-    Write-Ok "SHA-256 verified ($($Actual.Substring(0, 12)))"
 
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $ExePath -Force
+    Write-PhaseDone "Release" "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if (-not $NoPath) { Ensure-UserPath -TargetDir $Dir }
 
-    & $ExePath --dir $Dir install --channel $Channel --bundle-dir $BundleDir --no-header
+    $env:NEON_NO_HEADER = "1"
+    & $ExePath --dir $Dir install --channel $Channel --bundle-dir $BundleDir
     if ($LASTEXITCODE -ne 0) { throw "Neon install failed ($LASTEXITCODE)." }
 } finally {
     Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue

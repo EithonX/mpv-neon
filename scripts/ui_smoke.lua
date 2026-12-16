@@ -40,12 +40,20 @@ local handlers, keys, events, props = {}, {}, {}, {
 local function noop() end
 local last = {}
 local timer
+local observers = {}
+local overlays = {}
+local mouse_x, mouse_y = 20, 25
+local mock_json = nil
 package.loaded["mp"] = {
-    create_osd_overlay = function() return { update = noop, remove = noop, data = "" } end,
+    create_osd_overlay = function()
+        local ov = { update = noop, remove = noop, data = "" }
+        overlays[#overlays + 1] = ov
+        return ov
+    end,
     register_script_message = function(n, f) handlers[n] = f end,
     register_event = function(n, f) events[n] = f end,
     add_key_binding = noop,
-    observe_property = noop,
+    observe_property = function(n, _, f) observers[n] = f end,
     add_forced_key_binding = function(k, n, f) keys[n] = f end,
     remove_key_binding = function(n) keys[n] = nil end,
     get_osd_size = function() return 1280, 720 end,
@@ -56,7 +64,7 @@ package.loaded["mp"] = {
     set_property = function(k, v) props[k] = v end,
     osd_message = noop,
     get_time = function() return 5 end,
-    get_mouse_pos = function() return 20, 25 end,
+    get_mouse_pos = function() return mouse_x, mouse_y end,
     add_timeout = function(_, f)
         timer = f
         return { kill = function() timer = nil end }
@@ -66,7 +74,7 @@ package.loaded["mp"] = {
     command_native = noop,
 }
 package.loaded["mp.utils"] = {
-    parse_json = function() return nil end,
+    parse_json = function() return mock_json end,
 }
 
 local R = require "renderer"
@@ -197,3 +205,47 @@ events["end-file"]()
 handlers["neon-primary-click"]()
 events["start-file"]()
 assert(not timer)
+
+-- Clicking separator or disabled rows must not close the menu or run actions.
+local orig_build_2 = Pages.build_page
+local disabled_ran = false
+Pages.build_page = function()
+    return {
+        title = "CLICKTEST",
+        width = 240,
+        items = {
+            { kind = "separator" },
+            { label = "Disabled", disabled = true, action = function() disabled_ran = true end },
+            { label = "Active", action = function() last = { "active" } end },
+        },
+    }
+end
+mouse_x, mouse_y = 20, 25
+handlers["neon-menu-open-here"]()
+-- Panel starts at x=20, y=25, pad=6, header_h=24, row_h=26 -> row 1 y=[55..81), row 2 y=[81..107)
+mouse_x, mouse_y = 40, 60
+keys["neon-menu-click"]()
+assert(keys["neon-menu-click"] ~= nil, "clicking separator closed menu")
+assert(not disabled_ran, "separator click ran disabled action")
+mouse_x, mouse_y = 40, 90
+keys["neon-menu-click"]()
+assert(keys["neon-menu-click"] ~= nil, "clicking disabled row closed menu")
+assert(not disabled_ran, "clicking disabled row ran its action")
+keys["neon-menu-esc"]()
+Pages.build_page = orig_build_2
+
+-- open_search preserves loading status across keystrokes.
+handlers["neon-sub-search-toggle"]()
+mock_json = { query = "", status = "loading", results = {} }
+observers["user-data/neon/search_results"]("user-data/neon/search_results", "{}")
+mock_json = nil
+keys["neon-search-unicode"]({ event = "press", key_text = "a" })
+assert(overlays[2].data:find("loading", 1, true), "loading status lost after keystroke")
+keys["neon-search-bs"]()
+assert(overlays[2].data:find("loading", 1, true), "loading status lost after backspace")
+keys["neon-search-esc"]()
+
+-- Long search queries truncate with leading ellipsis.
+local long_q = string.rep("x", 120)
+local long_ass, _ = Widgets.render_search_overlay(long_q, { status = "ready", results = {} }, 1, 1280, 720, sample_state)
+assert(long_ass:find("Search: ..." .. string.rep("x", 43) .. "_", 1, true), "long search query was not truncated with ellipsis")

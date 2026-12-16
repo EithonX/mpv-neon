@@ -373,7 +373,7 @@ local function handle_menu_mouse_move()
                 return
             end
             local row = math.floor(rel_y / p.row_h) + p.scroll
-            if row >= 1 and row <= #p.items and p.items[row].kind ~= "separator" then
+            if row >= 1 and row <= #p.items and p.items[row].kind ~= "separator" and not p.items[row].disabled then
                 if p.hovered ~= row then
                     p.hovered = row
                     p.selected = row
@@ -406,7 +406,7 @@ local function handle_menu_click()
                 return
             end
             local row = math.floor(rel_y / p.row_h) + p.scroll
-            if row >= 1 and row <= #p.items then
+            if row >= 1 and row <= #p.items and p.items[row].kind ~= "separator" and not p.items[row].disabled then
                 p.selected = row
                 while #panels > pi do
                     table.remove(panels)
@@ -479,7 +479,11 @@ local function open_search()
         if #search_query + #ch > 512 then
             return
         end
-        search_state = nil
+        if search_state and search_state.status == "loading" then
+            search_state = { status = "loading", results = {} }
+        else
+            search_state = nil
+        end
         search_query = search_query .. ch
         search_selected = 1
         mp.commandv("script-message", "neon-sub-search", search_query)
@@ -500,7 +504,11 @@ local function open_search()
             local chars = R.utf8_chars(search_query)
             table.remove(chars)
             search_query = table.concat(chars)
-            search_state = nil
+            if search_state and search_state.status == "loading" then
+                search_state = { status = "loading", results = {} }
+            else
+                search_state = nil
+            end
             search_selected = 1
             mp.commandv("script-message", "neon-sub-search", search_query)
             render_widgets()

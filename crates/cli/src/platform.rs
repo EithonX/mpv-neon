@@ -456,10 +456,63 @@ fn macos_app_bundle_path() -> PathBuf {
 #[cfg(target_os = "windows")]
 fn write_windows_shims(root_dir: &Path) -> Result<(), String> {
     let update_bat = "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" update\r\npause\r\n";
-    let uninstall_bat = "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" uninstall\r\npause\r\n";
+    let uninstall_bat = "@echo off\r\ncd /d \"%TEMP%\"\r\n(\"%~dp0neon.exe\" --dir \"%~dp0.\" uninstall & exit /b)\r\n";
     std::fs::write(root_dir.join("neon-update.bat"), update_bat)
         .map_err(|e| format!("Failed to write update shim: {e}"))?;
     std::fs::write(root_dir.join("neon-uninstall.bat"), uninstall_bat)
         .map_err(|e| format!("Failed to write uninstall shim: {e}"))?;
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_win_path(p: &Path) -> String {
+    strip_unc_prefix(p)
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+#[cfg(target_os = "windows")]
+fn registered_install_location() -> Option<PathBuf> {
+    let out = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon",
+            "/v",
+            "InstallLocation",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some((_, rest)) = line.split_once("REG_SZ") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    None
+}
+
+pub fn is_registered_install(root_dir: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let target = normalize_win_path(root_dir);
+        if target == normalize_win_path(&default_install_root()) {
+            return true;
+        }
+        registered_install_location().is_some_and(|loc| normalize_win_path(&loc) == target)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let default_root = default_install_root();
+        root_dir == default_root
+            || matches!(
+                (root_dir.canonicalize(), default_root.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
 }

@@ -295,6 +295,9 @@ fn fetch_aniskip(
 const MAX_SUBS: u64 = 8 * 1024 * 1024;
 
 fn read_external(path: &str) -> Result<Vec<SubtitleCue>, String> {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return Err("Remote subtitle tracks cannot be searched".into());
+    }
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > MAX_SUBS {
         return Err("Expected a subtitle file of at most 8 MiB".into());
@@ -418,6 +421,13 @@ fn export_ab_clip(
     mpv_dir: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    let clean = media_path.strip_prefix("ytdl://").unwrap_or(media_path);
+    if clean.starts_with("http://")
+        || clean.starts_with("https://")
+        || media_path.starts_with("ytdl://")
+    {
+        return Err("A-B clip export requires a local file".into());
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("Cannot create clip directory: {e}"))?;
 
     let src = Path::new(media_path);

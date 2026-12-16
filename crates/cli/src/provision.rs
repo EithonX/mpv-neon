@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
@@ -217,7 +217,15 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
-fn format_size(bytes: u64) -> String {
+#[derive(Debug, Clone, Default)]
+pub struct ProvisionSummary {
+    pub count: usize,
+    pub downloaded_count: usize,
+    pub total_bytes: u64,
+    pub elapsed_secs: f64,
+}
+
+pub fn format_size(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
     if bytes >= 1024 * 1024 {
@@ -230,11 +238,11 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn render_progress(
+    phase: &str,
     label: &str,
     downloaded: u64,
     total: Option<u64>,
     elapsed_secs: f64,
-    ansi: bool,
 ) {
     let rate = if elapsed_secs > 0.05 {
         downloaded as f64 / elapsed_secs
@@ -242,38 +250,29 @@ fn render_progress(
         0.0
     };
     let speed = format!("{}/s", format_size(rate as u64));
-    let prefix = if ansi {
-        "\r\x1b[2K\x1b[90m│\x1b[0m  \x1b[33m◇\x1b[0m"
-    } else {
-        "\r\x1b[2K│  ◇"
-    };
-    let mut err = io::stderr();
-    if let Some(tot) = total
+    let detail = if let Some(tot) = total
         && tot > 0
     {
         let pct = ((downloaded.min(tot) as f64 / tot as f64) * 100.0).round() as usize;
         let filled = (pct * 16) / 100;
         let bar = format!("{}{}", "█".repeat(filled), "░".repeat(16 - filled));
-        let _ = write!(
-            err,
-            "{prefix} {:<24} [{bar}] {:>3}%  {} / {}  {speed}",
-            label,
+        format!(
+            "{label} [{bar}] {:>3}%  {} / {}  {speed}",
             pct,
             format_size(downloaded),
             format_size(tot)
-        );
+        )
     } else {
-        let _ = write!(
-            err,
-            "{prefix} {:<24} {}  {speed}",
-            label,
-            format_size(downloaded)
-        );
-    }
-    let _ = err.flush();
+        format!("{label} {}  {speed}", format_size(downloaded))
+    };
+    ui::status_live(phase, &detail);
 }
 
-pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>, String> {
+pub fn download_bytes_labeled(
+    url: &str,
+    phase: Option<&str>,
+    label: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut req = http_agent().get(url).header("User-Agent", "neon-cli/0.1");
     if url.starts_with("https://api.github.com/")
         && let Ok(token) = std::env::var("GITHUB_TOKEN")
@@ -282,6 +281,7 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
         req = req.header("Authorization", &format!("Bearer {}", token.trim()));
     }
     let mut resp = req.call().map_err(|e| {
+        ui::clear_live();
         if url.starts_with("https://api.github.com/")
             && (matches!(e, ureq::Error::StatusCode(403 | 429))
                 || e.to_string().contains("403")
@@ -299,8 +299,6 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
-    let is_tty = io::stderr().is_terminal();
-    let ansi = is_tty && std::env::var_os("NO_COLOR").is_none();
 
     let mut reader = resp.body_mut().as_reader();
     let mut buf = Vec::with_capacity(total.unwrap_or(0).min(16 * 1024 * 1024) as usize);
@@ -308,49 +306,40 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
     let started = Instant::now();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| format!("Read body {url} failed: {e}"))?;
+        let n = reader.read(&mut chunk).map_err(|e| {
+            ui::clear_live();
+            format!("Read body {url} failed: {e}")
+        })?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() as u64 > DEFAULT_MAX_EXTRACT_BYTES {
-            if label.is_some() && is_tty {
-                let _ = writeln!(io::stderr());
-            }
+            ui::clear_live();
             return Err("Download exceeds size limit".into());
         }
-        if let Some(name) = label
-            && is_tty
-            && last_draw.elapsed() >= Duration::from_millis(100)
+        if let (Some(ph), Some(name)) = (phase, label)
+            && ui::is_tty()
+            && last_draw.elapsed() >= Duration::from_millis(80)
         {
             render_progress(
+                ph,
                 name,
                 buf.len() as u64,
                 total,
                 started.elapsed().as_secs_f64(),
-                ansi,
             );
             last_draw = Instant::now();
         }
     }
-    if let Some(name) = label {
-        let secs = started.elapsed().as_secs_f64();
-        let size = format_size(buf.len() as u64);
-        if is_tty {
-            let _ = write!(io::stderr(), "\r\x1b[2K");
-            let _ = io::stderr().flush();
-            ui::ok(&format!("{:<24} {}  {:.1}s", name, size, secs));
-        } else {
-            ui::ok(&format!("{name} ({size} in {secs:.1}s)"));
-        }
+    if phase.is_some() && label.is_some() {
+        ui::clear_live();
     }
     Ok(buf)
 }
 
 pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    download_bytes_labeled(url, None)
+    download_bytes_labeled(url, None, None)
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -412,8 +401,11 @@ pub fn provision_manifest_assets(
     stage: &Path,
     paths: &InstallPaths,
     versions: &mut Versions,
-) -> Result<usize, String> {
+) -> Result<ProvisionSummary, String> {
+    let started = Instant::now();
     let assets = manifest.assets_for_tier(tier);
+    let mut downloaded_count = 0usize;
+    let mut total_bytes = 0u64;
     let mut groups: BTreeMap<&str, Vec<&ManifestAsset>> = BTreeMap::new();
     for asset in &assets {
         groups.entry(&asset.url).or_default().push(asset);
@@ -437,13 +429,16 @@ pub fn provision_manifest_assets(
             let source = format!("{}:{:?}", asset.sha256, asset.archive_member);
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
             if versions.current(&asset.dest, &source, &installed) {
+                ui::status_live("Assets", &format!("verifying {}...", asset.dest));
                 std::fs::copy(installed, &dest).map_err(|e| e.to_string())?;
-                ui::info(&format!("{} (up to date)", asset.dest));
             } else {
                 if payload.is_none() {
                     let url_name = url.rsplit('/').next().unwrap_or(&asset.id);
-                    payload = Some(download_bytes_labeled(url, Some(url_name))?);
+                    let data = download_bytes_labeled(url, Some("Assets"), Some(url_name))?;
+                    total_bytes = total_bytes.saturating_add(data.len() as u64);
+                    payload = Some(data);
                 }
+                downloaded_count += 1;
                 let bytes = payload.as_ref().unwrap();
                 verify_sha256(bytes, &asset.sha256)?;
                 if let Some(member) = &asset.archive_member {
@@ -455,10 +450,16 @@ pub fn provision_manifest_assets(
             versions.record(&asset.dest, source, &dest)?;
         }
     }
+    ui::clear_live();
     versions
         .files
         .retain(|key, _| !key.contains('/') || assets.iter().any(|asset| &asset.dest == key));
-    Ok(assets.len())
+    Ok(ProvisionSummary {
+        count: assets.len(),
+        downloaded_count,
+        total_bytes,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+    })
 }
 
 pub fn provision_runtime_binaries(
@@ -467,7 +468,7 @@ pub fn provision_runtime_binaries(
     paths: &InstallPaths,
     stage: &Path,
     versions: &mut Versions,
-) -> Result<(), String> {
+) -> Result<ProvisionSummary, String> {
     #[cfg(windows)]
     {
         provision_windows_binaries(manifest, avx2, paths, stage, versions)
@@ -475,13 +476,12 @@ pub fn provision_runtime_binaries(
     #[cfg(not(windows))]
     {
         let _ = (manifest, avx2, paths, stage, versions);
-        check_unix_system_binaries();
-        Ok(())
+        Ok(check_unix_system_binaries())
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn check_unix_system_binaries() {
+fn check_unix_system_binaries() -> ProvisionSummary {
     let mpv_ok = Command::new("mpv")
         .arg("--version")
         .output()
@@ -496,7 +496,14 @@ fn check_unix_system_binaries() {
         } else {
             "sudo apt-get install mpv ffmpeg yt-dlp"
         };
-        println!("mpv was not found on PATH. Install it with:\n  {hint}");
+        ui::phase_warn("Runtime", &format!("mpv not on PATH; run: {hint}"));
+        return ProvisionSummary::default();
+    }
+    ProvisionSummary {
+        count: 1,
+        downloaded_count: 0,
+        total_bytes: 0,
+        elapsed_secs: 0.0,
     }
 }
 
@@ -507,7 +514,8 @@ fn provision_windows_binaries(
     paths: &InstallPaths,
     stage: &Path,
     versions: &mut Versions,
-) -> Result<(), String> {
+) -> Result<ProvisionSummary, String> {
+    let started = Instant::now();
     let bins = manifest
         .upstream_binaries
         .as_ref()
@@ -515,7 +523,10 @@ fn provision_windows_binaries(
     let runtime = stage.join("runtime");
     std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
     let mut release_cache: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
+    let names = ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"];
+    let mut downloaded_count = 0usize;
+    let mut total_bytes = 0u64;
+    for name in names {
         let (url, hash) = match name {
             "yt-dlp.exe" => github_asset("yt-dlp/yt-dlp", name, false, &mut release_cache)?,
             "deno.exe" => github_asset(
@@ -542,20 +553,22 @@ fn provision_windows_binaries(
         };
         let source = format!("{url}#{hash}");
         if versions.current(name, &source, &paths.root_dir.join(name)) {
-            ui::info(&format!("{name} (up to date)"));
+            ui::status_live("Runtime", &format!("{name} (up to date)"));
             continue;
         }
-        let bytes = download_bytes_labeled(&url, Some(name))?;
+        let bytes = download_bytes_labeled(&url, Some("Runtime"), Some(name))?;
+        downloaded_count += 1;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         verify_sha256(&bytes, &hash)?;
         let dest = runtime.join(name);
         match name {
             "yt-dlp.exe" => std::fs::write(&dest, bytes).map_err(|e| e.to_string())?,
             "deno.exe" => {
-                ui::info(&format!("extracting {name}..."));
+                ui::status_live("Runtime", &format!("extracting {name}..."));
                 extract_zip_member_safe(&bytes, name, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
             }
             _ => {
-                ui::info(&format!("extracting {name}..."));
+                ui::status_live("Runtime", &format!("extracting {name}..."));
                 let tmp = stage.join(format!("{name}.7z"));
                 let dir = stage.join(format!("{name}.unpacked"));
                 std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
@@ -569,7 +582,13 @@ fn provision_windows_binaries(
         }
         versions.record(name, source, &dest)?;
     }
-    Ok(())
+    ui::clear_live();
+    Ok(ProvisionSummary {
+        count: names.len(),
+        downloaded_count,
+        total_bytes,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+    })
 }
 
 #[cfg(windows)]
@@ -580,7 +599,7 @@ fn github_asset(
     cache: &mut BTreeMap<String, serde_json::Value>,
 ) -> Result<(String, String), String> {
     if !cache.contains_key(repo) {
-        ui::info(&format!("checking {repo}..."));
+        ui::status_live("Runtime", &format!("checking {repo}..."));
         let api = format!("https://api.github.com/repos/{repo}/releases/latest");
         let bytes = download_bytes(&api)?;
         let parsed: serde_json::Value =
@@ -653,7 +672,8 @@ pub fn fetch_and_stage_neon_release(
     dest_dir: &Path,
     root: &Path,
     versions: &mut Versions,
-) -> Result<(), String> {
+) -> Result<ProvisionSummary, String> {
+    let started = Instant::now();
     let (target, ext) = current_release_target();
     let archive_name = format!("neon-{target}.{ext}");
     let base_url = match channel {
@@ -661,18 +681,24 @@ pub fn fetch_and_stage_neon_release(
         UpdateChannel::Beta => format!("{NEON_RELEASES_BASE}/download/beta"),
     };
 
+    ui::status_live("Release", "checking checksums...");
     let sums_bytes = download_bytes(&format!("{base_url}/SHA256SUMS.txt"))?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected_hash = parse_sha256sums(&sums_text, &archive_name)
         .ok_or_else(|| format!("SHA-256 entry for {archive_name} missing in SHA256SUMS.txt"))?;
 
     let cache = root.join(".neon-release");
+    let mut downloaded_count = 0usize;
     let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| h == expected_hash) {
-        ui::info(&format!("cached {archive_name}"));
+        ui::status_live("Release", &format!("using cached {archive_name}..."));
         std::fs::read(&cache).map_err(|e| e.to_string())?
     } else {
-        let data =
-            download_bytes_labeled(&format!("{base_url}/{archive_name}"), Some(&archive_name))?;
+        let data = download_bytes_labeled(
+            &format!("{base_url}/{archive_name}"),
+            Some("Release"),
+            Some(&archive_name),
+        )?;
+        downloaded_count = 1;
         verify_sha256(&data, &expected_hash)?;
         if cache.is_file() {
             std::fs::remove_file(&cache).map_err(|e| e.to_string())?;
@@ -682,8 +708,10 @@ pub fn fetch_and_stage_neon_release(
             .map_err(|e| e.to_string())?;
         data
     };
+    let total_bytes = archive_bytes.len() as u64;
     verify_sha256(&archive_bytes, &expected_hash)?;
 
+    ui::status_live("Release", &format!("extracting {archive_name}..."));
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir {}: {e}", dest_dir.display()))?;
     let archive_path = dest_dir.join(&archive_name);
     std::fs::write(&archive_path, &archive_bytes)
@@ -697,7 +725,13 @@ pub fn fetch_and_stage_neon_release(
     let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
     versions.record("neon", expected_hash, &dest_dir.join(bin))?;
     let _ = std::fs::remove_file(&archive_path);
-    Ok(())
+    ui::clear_live();
+    Ok(ProvisionSummary {
+        count: 1,
+        downloaded_count,
+        total_bytes,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+    })
 }
 
 fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {

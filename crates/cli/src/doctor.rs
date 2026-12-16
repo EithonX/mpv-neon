@@ -116,6 +116,25 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         }
     });
 
+    let ui_entry = paths
+        .config_dir
+        .join("scripts")
+        .join("neon_ui")
+        .join("main.lua");
+    checks.push(if ui_entry.is_file() {
+        CheckItem {
+            component: "ui".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("present ({})", ui_entry.display()),
+        }
+    } else {
+        CheckItem {
+            component: "ui".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("not found at {}", ui_entry.display()),
+        }
+    });
+
     checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
     checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
     checks.push(check_tool(&paths.root_dir, "deno", &["--version"]));
@@ -128,9 +147,10 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
                     component: "neon.toml".to_string(),
                     status: CheckStatus::Ok,
                     detail: format!(
-                        "valid (tier={}, preset={:?})",
+                        "valid (tier={}, preset={:?}, channel={:?})",
                         c.effective_tier().as_str(),
-                        c.input.preset
+                        c.input.preset,
+                        c.updates.channel
                     ),
                 });
                 Some(c)

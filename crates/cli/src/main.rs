@@ -181,7 +181,7 @@ fn main() -> ExitCode {
             offline,
             force,
             no_header,
-        } => cmd_update(&paths, channel, offline, force, no_header),
+        } => cmd_update(&paths, explicit_dir, channel, offline, force, no_header),
         Commands::Open { .. } => unreachable!(),
         Commands::Rollback { snapshot } => cmd_rollback(&paths, snapshot.as_deref()),
         Commands::Calibrate => cmd_calibrate(&paths),
@@ -190,7 +190,8 @@ fn main() -> ExitCode {
         Commands::Doctor { markdown, json } => return cmd_doctor(&paths, markdown, json),
         Commands::Register => cmd_register(&paths),
         Commands::Uninstall { purge_user } => {
-            cmd_uninstall(&paths, purge_user, guard.take(), !explicit_dir)
+            let touch_host = !explicit_dir || platform::is_registered_install(&paths.root_dir);
+            cmd_uninstall(&paths, purge_user, guard.take(), touch_host)
         }
     };
 
@@ -378,10 +379,40 @@ fn cmd_open(
     Ok(())
 }
 
-fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
-    if !opts.no_header {
-        ui::header("Neon");
+fn format_runtime_summary(summary: &provision::ProvisionSummary) -> String {
+    if summary.downloaded_count > 0 {
+        format!(
+            "{} binaries ({} in {:.1}s)",
+            summary.count,
+            provision::format_size(summary.total_bytes),
+            summary.elapsed_secs
+        )
+    } else if cfg!(windows) {
+        format!("{} binaries (up to date)", summary.count)
+    } else {
+        "system mpv ready".to_string()
     }
+}
+
+fn format_assets_summary(tier: HardwareTier, summary: &provision::ProvisionSummary) -> String {
+    if summary.downloaded_count > 0 {
+        format!(
+            "{} assets ({}, {} in {:.1}s)",
+            summary.count,
+            tier.as_str(),
+            provision::format_size(summary.total_bytes),
+            summary.elapsed_secs
+        )
+    } else {
+        format!("{} assets ({}, up to date)", summary.count, tier.as_str())
+    }
+}
+
+fn suppress_header(flag: bool) -> bool {
+    flag || std::env::var_os("NEON_NO_HEADER").is_some()
+}
+
+fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
     if let Some(t) = opts.tier {
@@ -404,6 +435,19 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
             CliChannel::Beta => UpdateChannel::Beta,
         };
     }
+    let ch_label = match cfg.updates.channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Beta => "beta",
+    };
+    if !suppress_header(opts.no_header) {
+        ui::header(&format!("Neon ({ch_label})"));
+        ui::subtitle(&format!(
+            "{} · {}",
+            provision::current_release_target().0,
+            paths.root_dir.display()
+        ));
+    }
+
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     let mut versions = provision::Versions::load(paths, false);
@@ -411,12 +455,14 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         return Err("Use update --offline to preserve installed assets".into());
     }
 
-    ui::section("Plugin and UI");
+    ui::status_live("Plugin", "staging plugin and UI...");
     stage_bundled_plugin_and_ui(paths, opts.bundle_dir.as_deref(), &staging)?;
-    ui::ok(&format!("staged {} and neon_ui", paths.plugin_filename));
+    ui::phase_done("Plugin", &format!("{} + neon_ui", paths.plugin_filename));
     if created_new || opts.tier.is_some() || opts.preset.is_some() || opts.channel.is_some() {
         stage_config(&cfg, &staging)?;
     }
+
+    let explicit_fixed_tier = opts.tier.is_some_and(|t| !matches!(t, CliTier::Auto));
 
     if !opts.offline {
         for dir in ["fonts", "shaders"] {
@@ -424,22 +470,26 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         }
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
         if !opts.skip_binaries {
-            ui::section("Runtime binaries");
-            provision::provision_runtime_binaries(
+            let rt = provision::provision_runtime_binaries(
                 &manifest,
                 hw.avx2,
                 paths,
                 &staging,
                 &mut versions,
             )?;
+            if rt.count > 0 {
+                ui::phase_done("Runtime", &format_runtime_summary(&rt));
+            }
         }
-        let provision_tier = if cfg.hardware.tier == TierSetting::Auto && !opts.skip_calibrate {
+        let provision_tier = if cfg.hardware.tier == TierSetting::Auto
+            && !opts.skip_calibrate
+            && !explicit_fixed_tier
+        {
             HardwareTier::High
         } else {
             cfg.effective_tier()
         };
-        ui::section(&format!("Upstream assets ({})", provision_tier.as_str()));
-        let count = provision::provision_manifest_assets(
+        let assets = provision::provision_manifest_assets(
             &manifest,
             provision_tier,
             &staging,
@@ -448,29 +498,30 @@ fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
         )?;
         versions.record_install()?;
         versions.save(&staging)?;
-        ui::ok(&format!("{count} assets ready"));
+        ui::phase_done("Assets", &format_assets_summary(provision_tier, &assets));
     }
 
-    ui::section("Configuration");
+    ui::status_live("Config", "compiling configuration...");
     compile_stage(&cfg, paths, &staging)?;
     if paths.config_dir.join("mpv.conf").exists() {
         let _ = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     }
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
-    ui::ok(&format!("wrote configs to {}", paths.config_dir.display()));
+    ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
 
-    if !opts.offline && !opts.skip_calibrate {
-        ui::section("GPU calibration");
-        if let Err(e) = apply_calibration(paths, &hw) {
-            ui::warn(&format!("calibration skipped ({e})"));
-        }
+    if !opts.offline
+        && !opts.skip_calibrate
+        && !explicit_fixed_tier
+        && let Err(e) = apply_calibration(paths, &hw)
+    {
+        ui::phase_warn("Calibration", &format!("skipped ({e})"));
     }
 
     if !opts.offline && (!cfg!(windows) || !opts.skip_binaries) {
-        ui::section("Desktop integration");
+        ui::status_live("Desktop", "registering file associations...");
         match platform::register_file_associations(paths) {
-            Ok(()) => ui::ok("registered Neon desktop entry and file associations"),
-            Err(e) => ui::warn(&format!("desktop registration skipped ({e})")),
+            Ok(()) => ui::phase_done("Desktop", "registered app entry and file associations"),
+            Err(e) => ui::phase_warn("Desktop", &format!("skipped ({e})")),
         }
     }
 
@@ -502,20 +553,30 @@ fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result
 
 fn cmd_update(
     paths: &InstallPaths,
+    explicit_dir: bool,
     channel: Option<CliChannel>,
     offline: bool,
     force: bool,
     no_header: bool,
 ) -> Result<(), String> {
-    if !no_header {
-        ui::header("Neon Update");
-    }
     let mut cfg = load_or_create_config(paths)?;
     if let Some(ch) = channel {
         cfg.updates.channel = match ch {
             CliChannel::Stable => UpdateChannel::Stable,
             CliChannel::Beta => UpdateChannel::Beta,
         };
+    }
+    let ch_label = match cfg.updates.channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Beta => "beta",
+    };
+    if !suppress_header(no_header) {
+        ui::header(&format!("Neon Update ({ch_label})"));
+        ui::subtitle(&format!(
+            "{} · {}",
+            provision::current_release_target().0,
+            paths.root_dir.display()
+        ));
     }
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
@@ -525,17 +586,22 @@ fn cmd_update(
         }
         let release = staging.join("bundle");
         let mut versions = provision::Versions::load(paths, force);
-        let ch_label = match cfg.updates.channel {
-            UpdateChannel::Stable => "stable",
-            UpdateChannel::Beta => "beta",
-        };
-        ui::section(&format!("Downloading release ({ch_label})"));
-        provision::fetch_and_stage_neon_release(
+        let rel = provision::fetch_and_stage_neon_release(
             cfg.updates.channel,
             &release,
             &paths.root_dir,
             &mut versions,
         )?;
+        let rel_summary = if rel.downloaded_count > 0 {
+            format!(
+                "{ch_label} ({} in {:.1}s)",
+                provision::format_size(rel.total_bytes),
+                rel.elapsed_secs
+            )
+        } else {
+            format!("{ch_label} (up to date)")
+        };
+        ui::phase_done("Release", &rel_summary);
         if !release.join(paths.plugin_filename).is_file()
             || !release.join("ui/neon_ui/main.lua").is_file()
         {
@@ -545,46 +611,53 @@ fn cmd_update(
         let raw = std::fs::read_to_string(release.join("manifest.json"))
             .map_err(|e| format!("Missing release manifest: {e}"))?;
         let manifest = Manifest::from_json_str(&raw).map_err(|e| e.to_string())?;
-        ui::section("Runtime binaries");
-        provision::provision_runtime_binaries(
+        let rt = provision::provision_runtime_binaries(
             &manifest,
             hardware::detect_avx2(),
             paths,
             &staging,
             &mut versions,
         )?;
-        ui::section(&format!(
-            "Upstream assets ({})",
-            cfg.effective_tier().as_str()
-        ));
-        provision::provision_manifest_assets(
-            &manifest,
-            cfg.effective_tier(),
-            &staging,
-            paths,
-            &mut versions,
-        )?;
+        if rt.count > 0 {
+            ui::phase_done("Runtime", &format_runtime_summary(&rt));
+        }
+        let tier = cfg.effective_tier();
+        let assets =
+            provision::provision_manifest_assets(&manifest, tier, &staging, paths, &mut versions)?;
+        ui::phase_done("Assets", &format_assets_summary(tier, &assets));
         versions.save(&staging)?;
         let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
         std::fs::rename(release.join(bin), staging.join("manager")).map_err(|e| e.to_string())?;
     }
-    ui::section("Applying update");
+    ui::status_live("Config", "compiling and snapshotting...");
     compile_stage(&cfg, paths, &staging)?;
     if channel.is_some() {
         stage_config(&cfg, &staging)?;
     }
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
-    ui::ok(&format!("snapshot saved: {}", snap.display()));
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
+    let snap_name = snap
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| snap.display().to_string());
+    ui::phase_done("Config", &format!("applied (snapshot {snap_name})"));
+
+    if !offline && (!explicit_dir || platform::is_registered_install(&paths.root_dir)) {
+        ui::status_live("Desktop", "refreshing file associations...");
+        match platform::register_file_associations(paths) {
+            Ok(()) => ui::phase_done("Desktop", "refreshed desktop integration"),
+            Err(e) => ui::phase_warn("Desktop", &format!("skipped ({e})")),
+        }
+    }
+
     ui::outro("Update complete.");
     Ok(())
 }
 
 fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), String> {
     ui::header("Neon Rollback");
-    ui::section("Snapshot");
     let restored = atomic::rollback(&paths.root_dir, &paths.config_dir, snapshot)?;
-    ui::ok(&format!("rolled back to {}", restored.display()));
+    ui::phase_done("Snapshot", &format!("restored {}", restored.display()));
     ui::outro("Rollback complete.");
     Ok(())
 }
@@ -598,16 +671,23 @@ fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<(), S
     compile_into_dir(&cfg, &paths.config_dir)?;
 
     if result.used_live_benchmark {
-        ui::ok(&format!(
-            "selected: {} (live benchmark)",
-            result.chosen_tier.as_str()
-        ));
+        ui::phase_done(
+            "Calibration",
+            &format!(
+                "{} ({})",
+                result.chosen_tier.as_str(),
+                result.summary_detail
+            ),
+        );
     } else {
-        ui::info(&format!(
-            "selected: {} (heuristic fallback for {})",
-            result.chosen_tier.as_str(),
-            hw.gpu_name
-        ));
+        ui::phase_info(
+            "Calibration",
+            &format!(
+                "{} ({})",
+                result.chosen_tier.as_str(),
+                result.summary_detail
+            ),
+        );
     }
 
     if result.chosen_tier != prev_tier
@@ -621,11 +701,14 @@ fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<(), S
             .map(|a| a.dest.as_str())
             .collect();
         if !missing.is_empty() {
-            ui::warn(&format!(
-                "tier '{}' needs shaders ({}) - run `neon update` or `neon install`",
-                result.chosen_tier.as_str(),
-                missing.join(", ")
-            ));
+            ui::phase_warn(
+                "Shaders",
+                &format!(
+                    "tier '{}' needs {} - run `neon update`",
+                    result.chosen_tier.as_str(),
+                    missing.join(", ")
+                ),
+            );
         }
     }
     Ok(())
@@ -634,7 +717,6 @@ fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<(), S
 fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
     ui::header("Neon Calibrate");
     let hw = HardwareProfile::detect();
-    ui::section("GPU calibration");
     apply_calibration(paths, &hw)?;
     ui::outro("Calibration applied.");
     Ok(())
@@ -642,20 +724,18 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
 
 fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
     ui::header("Neon Apply");
-    ui::section("Configuration");
     let cfg = load_or_create_config(paths)?;
     compile_into_dir(&cfg, &paths.config_dir)?;
-    ui::ok(&format!(
-        "applied neon.toml to {}",
-        paths.config_dir.display()
-    ));
+    ui::phase_done(
+        "Config",
+        &format!("applied neon.toml to {}", paths.config_dir.display()),
+    );
     ui::outro("Configuration updated.");
     Ok(())
 }
 
 fn cmd_preset(paths: &InstallPaths, name: CliPreset) -> Result<(), String> {
     ui::header("Neon Preset");
-    ui::section("Input bindings");
     let mut cfg = load_or_create_config(paths)?;
     cfg.input.preset = match name {
         CliPreset::Default => InputPreset::Default,
@@ -667,16 +747,15 @@ fn cmd_preset(paths: &InstallPaths, name: CliPreset) -> Result<(), String> {
         InputPreset::Default => "default",
         InputPreset::Potplayer => "potplayer",
     };
-    ui::ok(&format!("switched input preset to {label}"));
+    ui::phase_done("Preset", &format!("switched input bindings to {label}"));
     ui::outro("Preset applied.");
     Ok(())
 }
 
 fn cmd_register(paths: &InstallPaths) -> Result<(), String> {
     ui::header("Neon Register");
-    ui::section("Desktop integration");
     platform::register_file_associations(paths)?;
-    ui::ok("registered Neon desktop entry and file associations");
+    ui::phase_done("Desktop", "registered app entry and file associations");
     ui::outro("Registration complete.");
     Ok(())
 }
@@ -780,15 +859,17 @@ fn run_uninstall(
     atomic::verify_unlocked_for_uninstall(&paths.root_dir, &paths.config_dir)?;
 
     if touch_host_integration {
-        ui::section("Desktop integration");
         platform::unregister_file_associations(paths)?;
-        ui::ok("removed desktop entry and file associations");
         platform::remove_from_user_path(&paths.root_dir)?;
         #[cfg(target_os = "windows")]
-        ui::ok("removed Neon from User PATH");
+        ui::phase_done(
+            "Desktop",
+            "removed registry entries, shortcut, and User PATH",
+        );
+        #[cfg(not(target_os = "windows"))]
+        ui::phase_done("Desktop", "removed desktop entry");
     }
 
-    ui::section("Managed files");
     let mut failures = Vec::new();
     for rel in [
         "mpv.conf",
@@ -836,8 +917,22 @@ fn run_uninstall(
             "neon-state.json",
             "neon-history.jsonl",
             "watch-history",
+            "watch_later",
         ] {
             remove_path(&paths.config_dir.join(rel), &mut failures);
+        }
+        if let Ok(entries) = std::fs::read_dir(&paths.config_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let is_neon_tmp = p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    name.ends_with(".tmp")
+                        && (name.starts_with("neon-state.json.")
+                            || name.starts_with("neon-history.jsonl."))
+                });
+                if is_neon_tmp {
+                    remove_path(&p, &mut failures);
+                }
+            }
         }
         if paths.config_dir != paths.root_dir
             && paths.config_dir.is_dir()
@@ -847,16 +942,22 @@ fn run_uninstall(
         {
             failures.push(format!("{}: {e}", paths.config_dir.display()));
         }
-        ui::ok("removed managed and user files");
+        ui::phase_done("Files", "removed managed and user files");
     } else {
-        ui::ok("removed managed files");
+        ui::phase_done("Files", "removed managed files");
         if touch_host_integration {
-            ui::info(&format!(
-                "kept user overrides in {} (delete manually if no longer needed)",
-                paths.config_dir.display()
-            ));
+            ui::phase_info(
+                "User config",
+                &format!(
+                    "kept in {} (delete manually if no longer needed)",
+                    paths.config_dir.display()
+                ),
+            );
         } else {
-            ui::info("kept user overrides (pass --purge-user to remove them)");
+            ui::phase_info(
+                "User config",
+                "kept overrides (pass --purge-user to remove)",
+            );
         }
     }
 
@@ -877,12 +978,12 @@ fn run_uninstall(
                     ));
             if same_bin {
                 remove_path(&exe, &mut failures);
-                ui::ok(&format!("removed {}", exe.display()));
+                ui::phase_done("Binary", &format!("removed {}", exe.display()));
             }
         }
         #[cfg(target_os = "windows")]
         if failures.is_empty() && schedule_windows_self_cleanup(&paths.root_dir)? {
-            ui::ok("scheduled neon.exe and install directory cleanup");
+            ui::phase_done("Binary", "scheduled neon.exe and install directory cleanup");
         }
     }
 
@@ -982,6 +1083,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let paths = InstallPaths::resolve(Some(&base));
         seed_install(&paths.root_dir, &paths.config_dir);
+        std::fs::create_dir_all(paths.config_dir.join("watch_later")).unwrap();
+        std::fs::write(paths.config_dir.join("watch_later/abc"), "start=10").unwrap();
+        std::fs::write(paths.config_dir.join("neon-state.json.123.tmp"), "{}").unwrap();
+        std::fs::write(paths.config_dir.join("neon-history.jsonl.456.tmp"), "{}").unwrap();
 
         let guard = atomic::lock(&paths.root_dir).unwrap();
         run_uninstall(&paths, true, Some(guard), false).unwrap();
@@ -999,8 +1104,17 @@ mod tests {
             paths.config_dir.join("neon-state.json"),
             paths.config_dir.join("neon-history.jsonl"),
             paths.config_dir.join("watch-history"),
+            paths.config_dir.join("watch_later"),
+            paths.config_dir.join("neon-state.json.123.tmp"),
+            paths.config_dir.join("neon-history.jsonl.456.tmp"),
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
+        }
+        if paths.config_dir != paths.root_dir {
+            assert!(
+                !paths.config_dir.exists(),
+                "expected empty config_dir removed"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&base);
