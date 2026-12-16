@@ -77,7 +77,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --workspace --release --target ${{ matrix.target }}
+      - run: cargo build --locked -p neon-cli --release --target ${{ matrix.target }}
+      - run: cargo build --locked -p neon-plugin --release --target ${{ matrix.target }}
       - name: Stage and archive (Unix)
         if: runner.os != 'Windows'
         shell: bash

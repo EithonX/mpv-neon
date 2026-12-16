@@ -98,7 +98,8 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
           cargo test --locked --workspace --target ${{ matrix.target }}
-      - run: cargo build --locked --workspace --release --target ${{ matrix.target }}
+      - run: cargo build --locked -p neon-cli --release --target ${{ matrix.target }}
+      - run: cargo build --locked -p neon-plugin --release --target ${{ matrix.target }}
       - name: Verify Windows DLL export table
         if: runner.os == 'Windows'
         shell: pwsh
