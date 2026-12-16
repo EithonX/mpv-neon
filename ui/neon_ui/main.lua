@@ -131,6 +131,13 @@ local function layout_panel(page_id, anchor_x, anchor_y)
     local h = (pad * 2) + header_h + (max_rows * row_h)
     local x = math.max(12, math.min(anchor_x, osd_w - w - 12))
     local y = math.max(12, math.min(anchor_y, osd_h - h - 12))
+    local first_sel = 1
+    for i = 1, #page.items do
+        if page.items[i].kind ~= "separator" and not page.items[i].disabled then
+            first_sel = i
+            break
+        end
+    end
     return {
         id = page_id,
         title = page.title,
@@ -144,7 +151,7 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         header_h = header_h,
         max_rows = max_rows,
         scroll = 1,
-        selected = 1,
+        selected = first_sel,
         hovered = nil,
     }
 end
@@ -518,7 +525,10 @@ local function open_search()
 
     mp.add_forced_key_binding("ANY_UNICODE", "neon-search-unicode", function(ev)
         if ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
-            push_char(ev.key_text)
+            local b = ev.key_text:byte(1)
+            if b and b >= 32 and b ~= 127 then
+                push_char(ev.key_text)
+            end
         end
     end, { complex = true, repeatable = true })
 

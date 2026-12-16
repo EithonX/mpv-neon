@@ -12,13 +12,19 @@ Neon selects shaders, debanding, and cache budgets at runtime from stream metada
 irm https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.ps1 | iex
 ```
 
+For the beta channel:
+
+```powershell
+$env:NEON_CHANNEL = "beta"; irm https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.ps1 | iex
+```
+
 ### Linux and macOS
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash
 ```
 
-On Unix, install mpv 0.42+ and FFmpeg first. Install yt-dlp and Deno for online playback. The CLI goes in `~/.local/bin` on Unix or the installation directory on Windows.
+On Unix, install mpv 0.42+ and FFmpeg first. Install yt-dlp and Deno for online playback. The Windows installer adds the installation directory to your user `PATH` automatically, and the Unix installer places `neon` in `~/.local/bin`.
 
 The bootstrapper downloads the current release binary for your platform, verifies its SHA-256 digest, provisions pinned shaders, fonts, companion scripts (and on Windows: `mpv`, `ffmpeg`, `yt-dlp`, `deno`), runs a 60-frame mpv benchmark per available tier (`neon calibrate`), and compiles `mpv.conf` and `input.conf` from `neon.toml`.
 
@@ -30,7 +36,7 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 
 | Command | Description |
 | :--- | :--- |
-| `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then calibrate and register |
+| `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then calibrate and register |
 | `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
 | `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
 | `neon calibrate` | Run the 60-frame mpv benchmark per available tier and update `calibrated_tier` in `neon.toml` |

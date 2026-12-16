@@ -1,15 +1,7 @@
 local mp = require "mp"
+local R = require "renderer"
 
 local M = {}
-
-local function clean_clipboard_path(text)
-    if not text then
-        return ""
-    end
-    local trimmed = text:match("^%s*(.-)%s*$") or ""
-    local unquoted = trimmed:match('^"(.*)"$')
-    return unquoted or trimmed
-end
 
 local function format_time(sec)
     if not sec or sec < 0 then
@@ -495,7 +487,7 @@ local function build_tools(state)
             {
                 label = "Open Clipboard",
                 action = function()
-                    local text = clean_clipboard_path(mp.get_property("clipboard/text"))
+                    local text = R.clean_clipboard_path(mp.get_property("clipboard/text"))
                     if text ~= "" then
                         mp.commandv("loadfile", text, "replace")
                     else

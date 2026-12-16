@@ -98,6 +98,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     let hardware = HardwareProfile::detect();
     let mut checks = Vec::new();
 
+    checks.push(check_neon_on_path(&paths.root_dir));
     checks.push(check_mpv(&paths.mpv_bin));
 
     let plugin_path = paths.plugin_dest();
@@ -251,13 +252,39 @@ fn version_at_least_042(line: &str) -> bool {
         .nth(1)
         .unwrap_or("")
         .trim_start_matches('v');
-    if token.starts_with("0.") {
-        let parts: Vec<&str> = token.split('.').collect();
-        if let Some(minor) = parts.get(1).and_then(|s| s.parse::<u32>().ok()) {
-            return minor >= 42;
-        }
+    let clean = token.split('-').next().unwrap_or(token);
+    let mut parts = clean.split('.');
+    if let (Some(maj), Some(min)) = (
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+    ) {
+        return maj >= 1 || min >= 42;
     }
     token.contains("git")
+}
+
+fn check_neon_on_path(root_dir: &Path) -> CheckItem {
+    let bin_name = if cfg!(windows) { "neon.exe" } else { "neon" };
+    let found = std::env::var_os("PATH")
+        .is_some_and(|raw| std::env::split_paths(&raw).any(|dir| dir.join(bin_name).is_file()));
+    if found {
+        CheckItem {
+            component: "path".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("{bin_name} is reachable on PATH"),
+        }
+    } else {
+        let hint = if cfg!(windows) {
+            root_dir.display().to_string()
+        } else {
+            "~/.local/bin".to_string()
+        };
+        CheckItem {
+            component: "path".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("{bin_name} not found on PATH (add {hint})"),
+        }
+    }
 }
 
 fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
@@ -318,5 +345,18 @@ fn check_mpv_config_syntax(mpv_bin: &Path, config_dir: &Path) -> CheckItem {
             status: CheckStatus::Warn,
             detail: format!("skipped ({e})"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mpv_versions_with_suffixes_and_major_bumps() {
+        assert!(version_at_least_042("mpv v0.42.0-dirty Copyright"));
+        assert!(version_at_least_042("mpv 1.0.0 Copyright"));
+        assert!(version_at_least_042("mpv git-2026-01-01 Copyright"));
+        assert!(!version_at_least_042("mpv 0.40.0 Copyright"));
     }
 }

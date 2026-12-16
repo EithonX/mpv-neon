@@ -107,8 +107,10 @@ impl Drop for BackgroundWorker {
         for tx in &self.tx {
             let _ = tx.send(WorkerTask::Shutdown);
         }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        for (idx, handle) in self.handles.drain(..).enumerate() {
+            if idx > 0 {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -121,6 +123,10 @@ fn spawn_lane(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut mal_id_cache: HashMap<String, Option<u64>> = HashMap::new();
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(4)))
+            .build()
+            .new_agent();
 
         while let Ok(task) = task_rx.recv() {
             if stop.load(Ordering::Relaxed) {
@@ -129,7 +135,7 @@ fn spawn_lane(
             match task {
                 WorkerTask::Shutdown => break,
                 WorkerTask::ResolveHttpTitle { gen_id, url } => {
-                    if let Some(title) = fetch_http_title(&url) {
+                    if let Some(title) = fetch_http_title(&agent, &url) {
                         let _ = res_tx.send(WorkerResult::HttpTitle { gen_id, title });
                         waker.wakeup();
                     }
@@ -144,10 +150,10 @@ fn spawn_lane(
                     let resolved_mal = mal_id.or_else(|| {
                         anime_title
                             .as_deref()
-                            .and_then(|t| resolve_mal_id_cached(t, &mut mal_id_cache))
+                            .and_then(|t| resolve_mal_id_cached(&agent, t, &mut mal_id_cache))
                     });
                     if let Some(id) = resolved_mal {
-                        let intervals = fetch_aniskip(id, episode, duration_secs);
+                        let intervals = fetch_aniskip(&agent, id, episode, duration_secs);
                         if !intervals.is_empty() {
                             let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
                             waker.wakeup();
@@ -209,7 +215,11 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
-fn resolve_mal_id_cached(title: &str, cache: &mut HashMap<String, Option<u64>>) -> Option<u64> {
+fn resolve_mal_id_cached(
+    agent: &ureq::Agent,
+    title: &str,
+    cache: &mut HashMap<String, Option<u64>>,
+) -> Option<u64> {
     let key = title.trim().to_ascii_lowercase();
     if key.is_empty() {
         return None;
@@ -217,18 +227,14 @@ fn resolve_mal_id_cached(title: &str, cache: &mut HashMap<String, Option<u64>>) 
     if let Some(cached) = cache.get(&key) {
         return *cached;
     }
-    let resolved = fetch_jikan_mal_id(title);
+    let resolved = fetch_jikan_mal_id(agent, title);
     cache.insert(key, resolved);
     resolved
 }
 
-fn fetch_jikan_mal_id(title: &str) -> Option<u64> {
+fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str) -> Option<u64> {
     let encoded = percent_encode_query(title.trim());
     let url = format!("https://api.jikan.moe/v4/anime?q={encoded}&limit=1");
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .build()
-        .new_agent();
 
     let mut resp = agent
         .get(&url)
@@ -245,16 +251,11 @@ fn fetch_jikan_mal_id(title: &str) -> Option<u64> {
         .and_then(|v| v.as_u64())
 }
 
-fn fetch_http_title(raw_url: &str) -> Option<String> {
+fn fetch_http_title(agent: &ureq::Agent, raw_url: &str) -> Option<String> {
     let url = raw_url.strip_prefix("ytdl://").unwrap_or(raw_url);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
-
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .new_agent();
 
     if let Ok(resp) = agent.get(url).header("Range", "bytes=0-0").call()
         && let Some(cd) = resp.headers().get("content-disposition")
@@ -267,14 +268,15 @@ fn fetch_http_title(raw_url: &str) -> Option<String> {
     title_from_url(url)
 }
 
-fn fetch_aniskip(mal_id: u64, episode: u32, duration_secs: f64) -> Vec<SkipInterval> {
+fn fetch_aniskip(
+    agent: &ureq::Agent,
+    mal_id: u64,
+    episode: u32,
+    duration_secs: f64,
+) -> Vec<SkipInterval> {
     let url = format!(
         "https://api.aniskip.com/v2/skip-times/{mal_id}/{episode}?types=op&types=ed&types=recap&episodeLength={duration_secs:.0}"
     );
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .build()
-        .new_agent();
 
     let Ok(mut resp) = agent.get(&url).call() else {
         return Vec::new();
@@ -349,6 +351,10 @@ fn extract_embedded_subs(
     mpv_dir: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, String> {
+    let clean = media_path.strip_prefix("ytdl://").unwrap_or(media_path);
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        return Err("Embedded subtitle search requires a local file".into());
+    }
     let map_arg = format!("0:s:{sub_order_idx}");
     let ffmpeg = resolve_ffmpeg(mpv_dir);
     run_ffmpeg(
@@ -358,6 +364,30 @@ fn extract_embedded_subs(
         stop,
         45,
     )
+}
+
+fn run_ffmpeg_status(cmd: &mut Command, stop: &AtomicBool, timeout: u64) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffmpeg unavailable: {e}"))?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("ffmpeg exited with {status}")),
+            Err(e) => return Err(e.to_string()),
+            Ok(None) => {}
+        }
+        if stop.load(Ordering::Relaxed) || start.elapsed().as_secs() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ffmpeg stopped or timed out".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn resolve_ffmpeg(mpv_dir: Option<&Path>) -> PathBuf {
@@ -390,10 +420,12 @@ fn export_ab_clip(
     let safe_stem: String = raw_stem
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
-                c
-            } else {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
                 '_'
+            } else {
+                c
             }
         })
         .collect();
@@ -403,14 +435,20 @@ fn export_ab_clip(
         .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("mkv");
 
-    let out_name = format!(
-        "{}_{:.0}-{:.0}.{}",
-        safe_stem.trim(),
+    let stem = safe_stem.trim();
+    let stem = if stem.is_empty() { "clip" } else { stem };
+    let base_name = format!(
+        "{}_{:.0}-{:.0}",
+        stem,
         start_secs.max(0.0),
-        end_secs.max(0.0),
-        ext
+        end_secs.max(0.0)
     );
-    let out_path = out_dir.join(out_name);
+    let mut out_path = out_dir.join(format!("{base_name}.{ext}"));
+    let mut suffix = 2u32;
+    while out_path.exists() {
+        out_path = out_dir.join(format!("{base_name}_{suffix}.{ext}"));
+        suffix += 1;
+    }
     let ffmpeg = resolve_ffmpeg(mpv_dir);
 
     let mut cmd = Command::new(ffmpeg);
@@ -423,13 +461,17 @@ fn export_ab_clip(
         "-i",
         media_path,
         "-map",
-        "0",
+        "0:v?",
+        "-map",
+        "0:a?",
+        "-map",
+        "0:s?",
         "-c",
         "copy",
         "-avoid_negative_ts",
         "make_zero",
     ])
     .arg(&out_path);
-    run_ffmpeg(&mut cmd, stop, 180)?;
+    run_ffmpeg_status(&mut cmd, stop, 180)?;
     Ok(out_path)
 }

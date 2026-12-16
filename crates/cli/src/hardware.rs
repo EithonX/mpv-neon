@@ -49,7 +49,8 @@ impl HardwareProfile {
             || gpu.contains("apple m2 pro")
             || gpu.contains("apple m2 max")
             || gpu.contains("apple m3")
-            || gpu.contains("apple m4");
+            || gpu.contains("apple m4")
+            || gpu.contains("apple m5");
 
         if is_high && self.ram_mib >= 12 * 1024 {
             return HardwareTier::High;
@@ -57,6 +58,10 @@ impl HardwareProfile {
 
         let is_balanced = gpu.contains("iris xe")
             || gpu.contains("radeon graphics")
+            || gpu.contains("radeon 780m")
+            || gpu.contains("radeon 880m")
+            || gpu.contains("radeon 890m")
+            || gpu.contains("arc 140v")
             || gpu.contains("gtx 16")
             || gpu.contains("gtx 106")
             || gpu.contains("gtx 107")
@@ -72,7 +77,7 @@ impl HardwareProfile {
     }
 }
 
-fn detect_avx2() -> bool {
+pub fn detect_avx2() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         std::arch::is_x86_feature_detected!("avx2")
@@ -185,12 +190,27 @@ fn probe_gpu_name() -> String {
     {
         if let Ok(out) = Command::new("lspci").output() {
             let text = String::from_utf8_lossy(&out.stdout);
+            let mut first_gpu: Option<String> = None;
             for line in text.lines() {
                 if (line.contains("VGA") || line.contains("3D controller"))
                     && let Some((_, rhs)) = line.split_once(": ")
                 {
-                    return rhs.trim().to_string();
+                    let name = rhs.trim().to_string();
+                    let low = name.to_ascii_lowercase();
+                    if low.contains("nvidia")
+                        || low.contains("rtx")
+                        || low.contains("gtx")
+                        || low.contains("rx ")
+                    {
+                        return name;
+                    }
+                    if first_gpu.is_none() {
+                        first_gpu = Some(name);
+                    }
                 }
+            }
+            if let Some(name) = first_gpu {
+                return name;
             }
         }
         if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {

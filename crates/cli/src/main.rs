@@ -5,6 +5,7 @@ mod hardware;
 mod platform;
 mod provision;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -49,6 +50,16 @@ enum CliTier {
     High,
 }
 
+struct InstallOpts {
+    tier: Option<CliTier>,
+    preset: Option<CliPreset>,
+    channel: Option<CliChannel>,
+    bundle_dir: Option<PathBuf>,
+    offline: bool,
+    skip_binaries: bool,
+    skip_calibrate: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Install Neon config, plugin, UI, shaders, scripts, fonts, and Windows runtime binaries.
@@ -57,6 +68,8 @@ enum Commands {
         tier: Option<CliTier>,
         #[arg(long, value_enum)]
         preset: Option<CliPreset>,
+        #[arg(long, value_enum)]
+        channel: Option<CliChannel>,
         /// Directory containing extracted release bundle (plugin + ui/neon_ui).
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
@@ -127,18 +140,22 @@ fn main() -> ExitCode {
         Commands::Install {
             tier,
             preset,
+            channel,
             bundle_dir,
             offline,
             skip_binaries,
             skip_calibrate,
         } => cmd_install(
             &paths,
-            tier,
-            preset,
-            bundle_dir.as_deref(),
-            offline,
-            skip_binaries,
-            skip_calibrate,
+            InstallOpts {
+                tier,
+                preset,
+                channel,
+                bundle_dir,
+                offline,
+                skip_binaries,
+                skip_calibrate,
+            },
         ),
         Commands::Update {
             channel,
@@ -309,18 +326,15 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_install(
-    paths: &InstallPaths,
-    tier: Option<CliTier>,
-    preset: Option<CliPreset>,
-    bundle_dir: Option<&Path>,
-    offline: bool,
-    skip_binaries: bool,
-    skip_calibrate: bool,
-) -> Result<(), String> {
+fn print_stage(label: &str) {
+    println!("\n==> {label}");
+    let _ = std::io::stdout().flush();
+}
+
+fn cmd_install(paths: &InstallPaths, opts: InstallOpts) -> Result<(), String> {
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
-    if let Some(t) = tier {
+    if let Some(t) = opts.tier {
         cfg.hardware.tier = match t {
             CliTier::Auto => TierSetting::Auto,
             CliTier::Lite => TierSetting::Lite,
@@ -328,37 +342,55 @@ fn cmd_install(
             CliTier::High => TierSetting::High,
         };
     }
-    if let Some(p) = preset {
+    if let Some(p) = opts.preset {
         cfg.input.preset = match p {
             CliPreset::Default => InputPreset::Default,
             CliPreset::Potplayer => InputPreset::Potplayer,
         };
     }
+    if let Some(ch) = opts.channel {
+        cfg.updates.channel = match ch {
+            CliChannel::Stable => UpdateChannel::Stable,
+            CliChannel::Beta => UpdateChannel::Beta,
+        };
+    }
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     let mut versions = provision::Versions::load(paths, false);
-    if offline && paths.config_dir.join("scripts").exists() {
+    if opts.offline && paths.config_dir.join("scripts").exists() {
         return Err("Use update --offline to preserve installed assets".into());
     }
 
-    stage_bundled_plugin_and_ui(paths, bundle_dir, &staging)?;
-    if created_new || tier.is_some() || preset.is_some() {
+    print_stage("Staging plugin and UI");
+    stage_bundled_plugin_and_ui(paths, opts.bundle_dir.as_deref(), &staging)?;
+    if created_new || opts.tier.is_some() || opts.preset.is_some() || opts.channel.is_some() {
         stage_config(&cfg, &staging)?;
     }
 
-    if !offline {
+    if !opts.offline {
         for dir in ["fonts", "shaders"] {
             std::fs::create_dir_all(staging.join(dir)).map_err(|e| e.to_string())?;
         }
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
-        if !skip_binaries {
-            provision::provision_runtime_binaries(&manifest, &hw, paths, &staging, &mut versions)?;
+        if !opts.skip_binaries {
+            print_stage("Provisioning runtime binaries");
+            provision::provision_runtime_binaries(
+                &manifest,
+                hw.avx2,
+                paths,
+                &staging,
+                &mut versions,
+            )?;
         }
-        let provision_tier = if cfg.hardware.tier == TierSetting::Auto && !skip_calibrate {
+        let provision_tier = if cfg.hardware.tier == TierSetting::Auto && !opts.skip_calibrate {
             HardwareTier::High
         } else {
             cfg.effective_tier()
         };
+        print_stage(&format!(
+            "Provisioning upstream assets (tier: {})",
+            provision_tier.as_str()
+        ));
         let count = provision::provision_manifest_assets(
             &manifest,
             provision_tier,
@@ -374,25 +406,26 @@ fn cmd_install(
         );
     }
 
+    print_stage("Compiling configuration");
     compile_stage(&cfg, paths, &staging)?;
     if paths.config_dir.join("mpv.conf").exists() {
         let _ = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     }
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
 
-    if !offline
-        && !skip_calibrate
-        && let Err(e) = cmd_calibrate(paths)
-    {
-        eprintln!("warn: calibration skipped ({e})");
+    if !opts.offline && !opts.skip_calibrate {
+        print_stage("Calibrating GPU shader tier");
+        if let Err(e) = cmd_calibrate(paths) {
+            eprintln!("warn: calibration skipped ({e})");
+        }
     }
 
     #[cfg(target_os = "windows")]
-    if !offline
-        && !skip_binaries
-        && let Err(e) = platform::register_file_associations(paths)
-    {
-        eprintln!("warn: file association registration skipped ({e})");
+    if !opts.offline && !opts.skip_binaries {
+        print_stage("Registering Windows file associations");
+        if let Err(e) = platform::register_file_associations(paths) {
+            eprintln!("warn: file association registration skipped ({e})");
+        }
     }
 
     println!("Neon installed to {}", paths.config_dir.display());
@@ -442,6 +475,7 @@ fn cmd_update(
         }
         let release = staging.join("bundle");
         let mut versions = provision::Versions::load(paths, force);
+        print_stage("Fetching Neon release bundle");
         provision::fetch_and_stage_neon_release(
             cfg.updates.channel,
             &release,
@@ -457,8 +491,18 @@ fn cmd_update(
         let raw = std::fs::read_to_string(release.join("manifest.json"))
             .map_err(|e| format!("Missing release manifest: {e}"))?;
         let manifest = Manifest::from_json_str(&raw).map_err(|e| e.to_string())?;
-        let hw = HardwareProfile::detect();
-        provision::provision_runtime_binaries(&manifest, &hw, paths, &staging, &mut versions)?;
+        print_stage("Checking runtime binaries");
+        provision::provision_runtime_binaries(
+            &manifest,
+            hardware::detect_avx2(),
+            paths,
+            &staging,
+            &mut versions,
+        )?;
+        print_stage(&format!(
+            "Checking upstream assets (tier: {})",
+            cfg.effective_tier().as_str()
+        ));
         provision::provision_manifest_assets(
             &manifest,
             cfg.effective_tier(),
@@ -470,6 +514,7 @@ fn cmd_update(
         let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
         std::fs::rename(release.join(bin), staging.join("manager")).map_err(|e| e.to_string())?;
     }
+    print_stage("Compiling configuration and applying update");
     compile_stage(&cfg, paths, &staging)?;
     if channel.is_some() {
         stage_config(&cfg, &staging)?;

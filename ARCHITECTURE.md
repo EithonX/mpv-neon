@@ -56,7 +56,6 @@ Single static-friendly binary (`neon` / `neon.exe`) handling lifecycle managemen
 
 All builds and releases run in GitHub Actions:
 
-- `ci.yml`: Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, Lua 5.2 syntax checks, `scripts/hygiene_check.py`, and `scripts/e2e_smoke.py` on Linux. Windows builds check PE exports and writable sections with `scripts/verify_pe_exports.py`. Native Rust checks also run on Windows and Apple Silicon. Intel macOS is cross-built.
-- `release.yml`: Triggered by `v*` tags; builds Windows (`x86_64`), Linux (`x86_64`), and macOS (`arm64` and `x86_64`) binaries and plugins, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
-- `nightly-beta.yml`: Builds prerelease artifacts on `main` for `neon update --channel beta`.
+- `ci.yml`: Runs Linux checks (fmt, clippy, unit tests, Lua 5.2 syntax and UI smoke, manifest check, hygiene check, headless E2E), cached Rust 1.93 MSRV verification, Windows tests + PE export verification, and combined Apple Silicon + Intel macOS checks on a single macOS runner.
+- `release.yml`: Handles both `v*` stable/prerelease tags and weekly `beta` builds in a single pass without duplicate artifacts, building both macOS targets on one runner, generating `SHA256SUMS.txt`, and pruning stale assets before uploading.
 - `upstream-sync.yml`: Scheduled weekly check (`scripts/sync_upstream.py`) that opens a PR for eligible upstream releases and missing hashes. Pinned versions stay fixed.

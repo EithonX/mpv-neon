@@ -21,6 +21,14 @@ local width_cache = {}
 local width_cache_count = 0
 local WIDTH_CACHE_LIMIT = 4096
 
+function M.clean_clipboard_path(text)
+    if not text then
+        return ""
+    end
+    local trimmed = text:match("^%s*(.-)%s*$") or ""
+    return trimmed:match('^"(.*)"$') or trimmed
+end
+
 function M.hex_to_bgr(hex)
     local h = tostring(hex or "#FFFFFF"):gsub("^#", "")
     if #h ~= 6 then
@@ -201,6 +209,15 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             color = M.TOKENS.muted,
             bold = true,
         })
+        local items = panel.items or {}
+        if #items > (panel.max_rows or 10) then
+            lines[#lines + 1] = M.draw_text(x + w - pad - 4, y + pad, string.format("%d/%d", panel.selected or 1, #items), {
+                font = M.FONT_MONO,
+                size = 11,
+                color = M.TOKENS.muted,
+                align = 9,
+            })
+        end
     end
 
     local start_idx = panel.scroll or 1

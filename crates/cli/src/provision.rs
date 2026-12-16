@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use neon_core::config::{HardwareTier, UpdateChannel};
 use neon_core::manifest::{Manifest, ManifestAsset};
 use sha2::{Digest, Sha256};
 
-use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
@@ -204,26 +204,130 @@ fn copy_with_limit<R: Read + ?Sized, W: Write>(
     Ok(total)
 }
 
-pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(120)))
-        .build()
-        .new_agent();
-    let mut resp = agent
-        .get(url)
-        .header("User-Agent", "neon-cli/0.1")
-        .call()
-        .map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
-    let mut buf = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(DEFAULT_MAX_EXTRACT_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Read body {url} failed: {e}"))?;
-    if buf.len() as u64 > DEFAULT_MAX_EXTRACT_BYTES {
-        return Err("Download exceeds size limit".into());
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_recv_body(Some(Duration::from_secs(600)))
+            .build()
+            .new_agent()
+    })
+}
+
+fn format_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_progress(label: &str, downloaded: u64, total: Option<u64>, elapsed_secs: f64) {
+    let rate = if elapsed_secs > 0.05 {
+        downloaded as f64 / elapsed_secs
+    } else {
+        0.0
+    };
+    let speed = format!("{}/s", format_size(rate as u64));
+    let mut err = io::stderr();
+    if let Some(tot) = total
+        && tot > 0
+    {
+        let pct = ((downloaded.min(tot) as f64 / tot as f64) * 100.0).round() as usize;
+        let filled = (pct * 20) / 100;
+        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(20 - filled));
+        let _ = write!(
+            err,
+            "\r  downloading {:<24} [{bar}] {:>3}%  {} / {}  {speed}   ",
+            label,
+            pct,
+            format_size(downloaded),
+            format_size(tot)
+        );
+    } else {
+        let _ = write!(
+            err,
+            "\r  downloading {:<24} {}  {speed}   ",
+            label,
+            format_size(downloaded)
+        );
+    }
+    let _ = err.flush();
+}
+
+pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut req = http_agent().get(url).header("User-Agent", "neon-cli/0.1");
+    if url.starts_with("https://api.github.com/")
+        && let Ok(token) = std::env::var("GITHUB_TOKEN")
+        && !token.trim().is_empty()
+    {
+        req = req.header("Authorization", &format!("Bearer {}", token.trim()));
+    }
+    let mut resp = req.call().map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
+    let total = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let is_tty = io::stderr().is_terminal();
+    if let Some(name) = label
+        && !is_tty
+    {
+        println!("  downloading {name}...");
+        let _ = io::stdout().flush();
+    }
+
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = Vec::with_capacity(total.unwrap_or(0).min(16 * 1024 * 1024) as usize);
+    let mut chunk = [0u8; 32 * 1024];
+    let started = Instant::now();
+    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("Read body {url} failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > DEFAULT_MAX_EXTRACT_BYTES {
+            if label.is_some() && is_tty {
+                let _ = writeln!(io::stderr());
+            }
+            return Err("Download exceeds size limit".into());
+        }
+        if let Some(name) = label
+            && is_tty
+            && last_draw.elapsed() >= Duration::from_millis(100)
+        {
+            render_progress(name, buf.len() as u64, total, started.elapsed().as_secs_f64());
+            last_draw = Instant::now();
+        }
+    }
+    if let Some(name) = label {
+        let secs = started.elapsed().as_secs_f64();
+        let size = format_size(buf.len() as u64);
+        if is_tty {
+            let _ = writeln!(
+                io::stderr(),
+                "\r  ok          {:<24} ({size} in {secs:.1}s)                         ",
+                name
+            );
+        } else {
+            println!("  ok          {name} ({size} in {secs:.1}s)");
+        }
     }
     Ok(buf)
+}
+
+pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
+    download_bytes_labeled(url, None)
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -311,9 +415,11 @@ pub fn provision_manifest_assets(
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
             if versions.current(&asset.dest, &source, &installed) {
                 std::fs::copy(installed, &dest).map_err(|e| e.to_string())?;
+                println!("  up to date  {}", asset.dest);
             } else {
                 if payload.is_none() {
-                    payload = Some(download_bytes(url)?);
+                    let url_name = url.rsplit('/').next().unwrap_or(&asset.id);
+                    payload = Some(download_bytes_labeled(url, Some(url_name))?);
                 }
                 let bytes = payload.as_ref().unwrap();
                 verify_sha256(bytes, &asset.sha256)?;
@@ -334,18 +440,18 @@ pub fn provision_manifest_assets(
 
 pub fn provision_runtime_binaries(
     manifest: &Manifest,
-    hw: &HardwareProfile,
+    avx2: bool,
     paths: &InstallPaths,
     stage: &Path,
     versions: &mut Versions,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        provision_windows_binaries(manifest, hw, paths, stage, versions)
+        provision_windows_binaries(manifest, avx2, paths, stage, versions)
     }
     #[cfg(not(windows))]
     {
-        let _ = (manifest, hw, paths, stage, versions);
+        let _ = (manifest, avx2, paths, stage, versions);
         check_unix_system_binaries();
         Ok(())
     }
@@ -374,7 +480,7 @@ fn check_unix_system_binaries() {
 #[cfg(target_os = "windows")]
 fn provision_windows_binaries(
     manifest: &Manifest,
-    hw: &HardwareProfile,
+    avx2: bool,
     paths: &InstallPaths,
     stage: &Path,
     versions: &mut Versions,
@@ -385,38 +491,51 @@ fn provision_windows_binaries(
         .ok_or("Missing runtime sources")?;
     let runtime = stage.join("runtime");
     std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
+    let mut release_cache: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
         let (url, hash) = match name {
-            "yt-dlp.exe" => github_asset("yt-dlp/yt-dlp", name, false)?,
-            "deno.exe" => github_asset("denoland/deno", "deno-x86_64-pc-windows-msvc.zip", false)?,
+            "yt-dlp.exe" => github_asset("yt-dlp/yt-dlp", name, false, &mut release_cache)?,
+            "deno.exe" => github_asset(
+                "denoland/deno",
+                "deno-x86_64-pc-windows-msvc.zip",
+                false,
+                &mut release_cache,
+            )?,
             _ => {
                 let source = if name == "mpv.exe" {
                     &bins.mpv_windows
                 } else {
                     &bins.ffmpeg_windows
                 };
-                let prefix = if hw.avx2 {
+                let prefix = if avx2 {
                     &source.v3_pattern
                 } else {
                     &source.baseline_pattern
                 };
-                github_asset(&source.primary_repo, prefix, !hw.avx2)
-                    .or_else(|_| github_asset(&source.fallback_repo, prefix, !hw.avx2))?
+                github_asset(&source.primary_repo, prefix, !avx2, &mut release_cache)
+                    .or_else(|_| {
+                        github_asset(&source.fallback_repo, prefix, !avx2, &mut release_cache)
+                    })?
             }
         };
         let source = format!("{url}#{hash}");
         if versions.current(name, &source, &paths.root_dir.join(name)) {
+            println!("  up to date  {name}");
             continue;
         }
-        let bytes = download_bytes(&url)?;
+        let bytes = download_bytes_labeled(&url, Some(name))?;
         verify_sha256(&bytes, &hash)?;
         let dest = runtime.join(name);
         match name {
             "yt-dlp.exe" => std::fs::write(&dest, bytes).map_err(|e| e.to_string())?,
             "deno.exe" => {
+                println!("  extracting  {name}...");
+                let _ = io::stdout().flush();
                 extract_zip_member_safe(&bytes, name, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
             }
             _ => {
+                println!("  extracting  {name}...");
+                let _ = io::stdout().flush();
                 let tmp = stage.join(format!("{name}.7z"));
                 let dir = stage.join(format!("{name}.unpacked"));
                 std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
@@ -434,10 +553,21 @@ fn provision_windows_binaries(
 }
 
 #[cfg(windows)]
-fn github_asset(repo: &str, pattern: &str, baseline: bool) -> Result<(String, String), String> {
-    let api = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let bytes = download_bytes(&api)?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+fn github_asset(
+    repo: &str,
+    pattern: &str,
+    baseline: bool,
+    cache: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<(String, String), String> {
+    if !cache.contains_key(repo) {
+        println!("  checking    {repo}...");
+        let _ = io::stdout().flush();
+        let api = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let bytes = download_bytes(&api)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        cache.insert(repo.to_string(), parsed);
+    }
+    let json = &cache[repo];
     for asset in json["assets"].as_array().ok_or("Missing release assets")? {
         let name = asset["name"].as_str().unwrap_or_default();
         if (name == pattern
@@ -518,9 +648,11 @@ pub fn fetch_and_stage_neon_release(
 
     let cache = root.join(".neon-release");
     let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| h == expected_hash) {
+        println!("  cached      {archive_name}");
         std::fs::read(&cache).map_err(|e| e.to_string())?
     } else {
-        let data = download_bytes(&format!("{base_url}/{archive_name}"))?;
+        let data =
+            download_bytes_labeled(&format!("{base_url}/{archive_name}"), Some(&archive_name))?;
         verify_sha256(&data, &expected_hash)?;
         if cache.is_file() {
             std::fs::remove_file(&cache).map_err(|e| e.to_string())?;
@@ -552,6 +684,7 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let mut input = flate2::read::GzDecoder::new(bytes).take(DEFAULT_MAX_EXTRACT_BYTES);
     let mut header = [0; 512];
+    let mut pax_path: Option<String> = None;
     for _ in 0..1024 {
         input.read_exact(&mut header)?;
         if header == [0; 512] {
@@ -564,15 +697,34 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
         let size =
             u64::from_str_radix(field(&header[124..136])?.trim(), 8).map_err(|_| invalid())?;
         let name = field(&header[..100])?;
-        if header[345..500].iter().any(|&b| b != 0) {
-            return Err(invalid());
-        }
-        match header[156] {
+        let prefix = field(&header[345..500])?;
+        let full_name = if let Some(p) = pax_path.take() {
+            p
+        } else if !prefix.is_empty() {
+            format!("{prefix}/{name}")
+        } else {
+            name
+        };
+        let kind = header[156];
+        match kind {
+            b'x' | b'g' => {
+                if size > 64 * 1024 {
+                    return Err(invalid());
+                }
+                let mut pax = vec![0u8; size as usize];
+                input.read_exact(&mut pax)?;
+                let pad = (512 - size % 512) % 512;
+                input.read_exact(&mut header[..pad as usize])?;
+                if kind == b'x' {
+                    pax_path = parse_pax_path(&pax);
+                }
+                continue;
+            }
             b'5' if size == 0 => continue,
             b'0' | 0 => {}
             _ => return Err(invalid()),
         }
-        let path = validate_relative_path(&name).map_err(|_| invalid())?;
+        let path = validate_relative_path(&full_name).map_err(|_| invalid())?;
         let out = dest.join(path);
         std::fs::create_dir_all(out.parent().ok_or_else(invalid)?)?;
         let mut file = File::create_new(out)?;
@@ -583,6 +735,24 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
         input.read_exact(&mut header[..pad as usize])?;
     }
     Err(invalid())
+}
+
+fn parse_pax_path(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space = rest.find(' ')?;
+        let len: usize = rest[..space].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            return None;
+        }
+        let record = &rest[space + 1..len];
+        if let Some(val) = record.strip_prefix("path=") {
+            return Some(val.trim_end_matches('\n').to_string());
+        }
+        rest = &rest[len..];
+    }
+    None
 }
 
 pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {

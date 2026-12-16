@@ -132,11 +132,12 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        for path in TOOLS
-            .iter()
-            .map(|name| root.join(name))
-            .chain([config.join("scripts/neon.dll")])
-        {
+        for (_, dst) in &plan {
+            let path = if dst == &config.join("scripts") {
+                dst.join("neon.dll")
+            } else {
+                dst.clone()
+            };
             if path.is_file() {
                 fs::OpenOptions::new()
                     .write(true)

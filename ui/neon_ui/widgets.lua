@@ -10,15 +10,6 @@ local function resolve_accent(state)
     return R.TOKENS.accent
 end
 
-local function clean_clipboard_path(text)
-    if not text then
-        return ""
-    end
-    local trimmed = text:match("^%s*(.-)%s*$") or ""
-    local unquoted = trimmed:match('^"(.*)"$')
-    return unquoted or trimmed
-end
-
 function M.render_hud(state, osd_w, osd_h)
     local _ = osd_w
     local _2 = osd_h
@@ -176,7 +167,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         w = btn_rect.w,
         h = btn_rect.h,
         action = function()
-            local clip = clean_clipboard_path(mp.get_property("clipboard/text"))
+            local clip = R.clean_clipboard_path(mp.get_property("clipboard/text"))
             if clip ~= "" then
                 mp.commandv("loadfile", clip, "replace")
             else

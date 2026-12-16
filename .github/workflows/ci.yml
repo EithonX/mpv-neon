@@ -1,7 +1,6 @@
 name: CI
 
 on:
-  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -15,15 +14,8 @@ permissions:
   contents: read
 
 jobs:
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.93.0
-      - run: cargo check --locked --workspace --all-targets
-
-  rust-check:
-    name: Rust fmt, clippy, and tests
+  linux:
+    name: Linux checks, Lua, hygiene, and E2E
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,56 +24,46 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          key: linux-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-
-  lua-and-hygiene:
-    name: Lua syntax and repo hygiene
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Lua 5.2
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.2
-      - name: Validate Lua syntax
+      - name: Install Lua 5.2, mpv, and ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lua5.2 mpv ffmpeg
+      - name: Lua syntax, UI smoke, manifest, and hygiene
         run: |
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
-      - run: lua5.2 scripts/ui_smoke.lua
-      - run: python3 scripts/sync_upstream.py --check
-      - name: Repo hygiene check
-        run: python3 scripts/hygiene_check.py
+          lua5.2 scripts/ui_smoke.lua
+          python3 scripts/sync_upstream.py --check
+          python3 scripts/hygiene_check.py
+      - name: Rust fmt, clippy, and unit tests
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Build workspace and run headless mpv E2E
+        run: |
+          cargo build --locked --workspace
+          python3 scripts/e2e_smoke.py
 
-  build-matrix:
-    name: Build (${{ matrix.target }})
-    needs: [rust-check, lua-and-hygiene]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            cli: neon.exe
-            plugin: neon.dll
-            native: true
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            cli: neon
-            plugin: libneon.so
-            native: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            cli: neon
-            plugin: libneon.dylib
-            native: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            cli: neon
-            plugin: libneon.dylib
-            native: false
-    runs-on: ${{ matrix.os }}
+  msrv:
+    name: MSRV (Rust 1.93.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.93
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --locked --workspace --all-targets
+
+  windows:
+    name: Windows (x86_64)
+    needs: [linux]
+    runs-on: windows-latest
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
@@ -89,39 +71,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
+          key: windows-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy and unit tests (native targets)
-        if: matrix.native
-        run: |
-          cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
-          cargo test --locked --workspace --target ${{ matrix.target }}
-      - run: cargo build --locked -p neon-cli --release --target ${{ matrix.target }}
-      - run: cargo build --locked -p neon-plugin --release --target ${{ matrix.target }}
-      - name: Verify Windows DLL export table
-        if: runner.os == 'Windows'
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p neon-plugin
+      - name: Verify PE exports
         shell: pwsh
-        run: python scripts/verify_pe_exports.py target/${{ matrix.target }}/release/neon.dll
-      - uses: actions/upload-artifact@v7
-        with:
-          name: neon-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/${{ matrix.cli }}
-            target/${{ matrix.target }}/release/${{ matrix.plugin }}
+        run: python scripts/verify_pe_exports.py target/release/neon.dll
 
-  e2e-headless-mpv:
-    name: Headless mpv E2E smoke test
-    needs: [rust-check, lua-and-hygiene]
-    runs-on: ubuntu-latest
+  macos:
+    name: macOS (arm64 + x86_64)
+    needs: [linux]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
+          key: macos-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install mpv and ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq mpv ffmpeg
-      - run: cargo build --locked --workspace
-      - run: python3 scripts/e2e_smoke.py
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --target aarch64-apple-darwin
+      - name: Cross-check Intel macOS (x86_64)
+        run: cargo check --locked --workspace --target x86_64-apple-darwin

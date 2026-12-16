@@ -651,8 +651,19 @@ impl PluginRuntime {
         if self.pending_query.replace(query.clone()).is_some() {
             return;
         }
+        let Some((external_path, sub_order_idx, is_bitmap)) = active_sub_extract_info(mpv) else {
+            self.pending_query = None;
+            publish_search(
+                mpv,
+                &SearchTelemetry {
+                    query,
+                    status: "No active subtitle track".to_string(),
+                    results: Vec::new(),
+                },
+            );
+            return;
+        };
         let media_path = mpv.get_property_string("path").unwrap_or_default();
-        let (external_path, sub_order_idx, is_bitmap) = active_sub_extract_info(mpv);
         publish_search(
             mpv,
             &SearchTelemetry {
@@ -1045,13 +1056,9 @@ fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<SubTrack>) {
     (selected_audio, subs)
 }
 
-fn active_sub_extract_info(mpv: &MpvHandle) -> (Option<String>, usize, bool) {
-    let Some(val) = mpv.get_property_json("track-list") else {
-        return (None, 0, false);
-    };
-    let Some(arr) = val.as_array() else {
-        return (None, 0, false);
-    };
+fn active_sub_extract_info(mpv: &MpvHandle) -> Option<(Option<String>, usize, bool)> {
+    let val = mpv.get_property_json("track-list")?;
+    let arr = val.as_array()?;
     let mut embedded_idx = 0usize;
     for item in arr {
         if item.get("type").and_then(|v| v.as_str()) != Some("sub") {
@@ -1080,15 +1087,15 @@ fn active_sub_extract_info(mpv: &MpvHandle) -> (Option<String>, usize, bool) {
                     .get("external-filename")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                return (ext_path, 0, is_bitmap);
+                return Some((ext_path, 0, is_bitmap));
             }
-            return (None, embedded_idx, is_bitmap);
+            return Some((None, embedded_idx, is_bitmap));
         }
         if !external {
             embedded_idx += 1;
         }
     }
-    (None, 0, false)
+    None
 }
 
 fn parse_chapters(mpv: &MpvHandle) -> Vec<Chapter> {

@@ -4,18 +4,87 @@ on:
   push:
     tags:
       - "v*"
+  schedule:
+    - cron: "0 3 * * 0"
   workflow_dispatch:
     inputs:
+      channel:
+        description: Release channel to publish
+        type: choice
+        default: beta
+        options:
+          - beta
+          - stable
       tag:
-        description: Release tag (e.g. v0.1.0 or v0.1.0-beta.1)
-        required: true
+        description: Release tag when channel is stable (for example v0.1.1)
+        type: string
+        required: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.meta.outputs.should_run }}
+      tag: ${{ steps.meta.outputs.tag }}
+      title: ${{ steps.meta.outputs.title }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: meta
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+            [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || exit 1
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "title=$TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANNEL="${{ inputs.channel || 'beta' }}"
+          if [[ "$CHANNEL" == "stable" ]]; then
+            TAG="${{ inputs.tag }}"
+            [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo "Valid vX.Y.Z tag required" >&2; exit 1; }
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "title=$TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            PREV_BETA="$(git ls-remote origin refs/tags/beta | awk '{print $1}')"
+            if [[ -n "$PREV_BETA" && "$PREV_BETA" == "$(git rev-parse HEAD)" ]]; then
+              echo "No new commits on main since last beta ($SHORT_SHA)."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "tag=beta" >> "$GITHUB_OUTPUT"
+          echo "title=Beta ($SHORT_SHA)" >> "$GITHUB_OUTPUT"
+          echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
   gate:
     name: Pre-release verification
+    needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -24,95 +93,129 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.2 mpv ffmpeg
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: |
+          key: linux-ci
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
+      - name: Install Lua 5.2, mpv, and ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lua5.2 mpv ffmpeg
+      - name: Run full verification gate
+        run: |
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
-      - run: lua5.2 scripts/ui_smoke.lua
-      - run: python3 scripts/sync_upstream.py --check
-      - run: python3 scripts/hygiene_check.py
-      - run: cargo build --locked --workspace
-      - run: python3 scripts/e2e_smoke.py
+          lua5.2 scripts/ui_smoke.lua
+          python3 scripts/sync_upstream.py --check
+          python3 scripts/hygiene_check.py
+          cargo fmt --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo build --locked --workspace
+          python3 scripts/e2e_smoke.py
 
-  package:
-    name: Package (${{ matrix.target }})
-    needs: gate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            cli: neon.exe
-            plugin: neon.dll
-            ext: zip
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            cli: neon
-            plugin: libneon.so
-            ext: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            cli: neon
-            plugin: libneon.dylib
-            ext: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            cli: neon
-            plugin: libneon.dylib
-            ext: tar.gz
-    runs-on: ${{ matrix.os }}
+  package-linux:
+    name: Package Linux (x86_64)
+    needs: [prepare, gate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
+      - name: Build and archive x86_64-unknown-linux-gnu
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-gnu -p neon-cli -p neon-plugin
+          mkdir -p dist/stage/ui
+          cp target/x86_64-unknown-linux-gnu/release/neon dist/stage/
+          cp target/x86_64-unknown-linux-gnu/release/libneon.so dist/stage/
+          cp -r ui/neon_ui dist/stage/ui/
+          cp manifest.json LICENSE dist/stage/
+          chmod 755 dist/stage/neon
+          tar --format=ustar -czf dist/neon-x86_64-unknown-linux-gnu.tar.gz -C dist/stage .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: dist/neon-x86_64-unknown-linux-gnu.tar.gz
+          retention-days: 1
+
+  package-windows:
+    name: Package Windows (x86_64)
+    needs: [prepare, gate]
+    runs-on: windows-latest
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked -p neon-cli --release --target ${{ matrix.target }}
-      - run: cargo build --locked -p neon-plugin --release --target ${{ matrix.target }}
-      - name: Stage and archive (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          mkdir -p dist/stage/ui
-          cp target/${{ matrix.target }}/release/${{ matrix.cli }} dist/stage/
-          cp target/${{ matrix.target }}/release/${{ matrix.plugin }} dist/stage/
-          cp -r ui/neon_ui dist/stage/ui/
-          cp manifest.json LICENSE dist/stage/
-          COPYFILE_DISABLE=1 tar --format=ustar -czf dist/neon-${{ matrix.target }}.tar.gz -C dist/stage .
-      - name: Stage and archive (Windows)
-        if: runner.os == 'Windows'
+          key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc -p neon-cli
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc -p neon-plugin
+      - name: Verify PE exports and archive x86_64-pc-windows-msvc
         shell: pwsh
         run: |
+          python scripts/verify_pe_exports.py target/x86_64-pc-windows-msvc/release/neon.dll
           New-Item -ItemType Directory -Force -Path dist/stage/ui | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.cli }} dist/stage/
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.plugin }} dist/stage/
+          Copy-Item target/x86_64-pc-windows-msvc/release/neon.exe dist/stage/
+          Copy-Item target/x86_64-pc-windows-msvc/release/neon.dll dist/stage/
           Copy-Item -Recurse ui/neon_ui dist/stage/ui/
           Copy-Item manifest.json, LICENSE dist/stage/
-          Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-${{ matrix.target }}.zip -Force
-      - if: runner.os == 'Windows'
-        run: python scripts/verify_pe_exports.py target/${{ matrix.target }}/release/neon.dll
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-x86_64-pc-windows-msvc.zip -Force
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.target }}
-          path: dist/neon-${{ matrix.target }}.${{ matrix.ext }}
+          name: release-windows
+          path: dist/neon-x86_64-pc-windows-msvc.zip
+          retention-days: 1
+
+  package-macos:
+    name: Package macOS (arm64 + x86_64)
+    needs: [prepare, gate]
+    runs-on: macos-latest
+    env:
+      COPYFILE_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-release
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
+      - name: Build and archive both Apple targets in one runner
+        run: |
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --target "$target" -p neon-cli -p neon-plugin
+            rm -rf dist/stage
+            mkdir -p dist/stage/ui
+            cp "target/$target/release/neon" dist/stage/
+            cp "target/$target/release/libneon.dylib" dist/stage/
+            cp -r ui/neon_ui dist/stage/ui/
+            cp manifest.json LICENSE dist/stage/
+            chmod 755 dist/stage/neon
+            tar --format=ustar -czf "dist/neon-${target}.tar.gz" -C dist/stage .
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/neon-*-apple-darwin.tar.gz
+          retention-days: 1
 
   publish:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: package
+    needs: [prepare, package-linux, package-windows, package-macos]
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -126,24 +229,32 @@ jobs:
           [[ ${#files[@]} == 4 ]]
           sha256sum neon-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Determine release tag and prerelease flag
-        id: meta
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+      - name: Publish release without duplicate assets
         run: |
-          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || exit 1
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" == *-* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          TITLE="${{ needs.prepare.outputs.title }}"
+          PRE="${{ needs.prepare.outputs.prerelease }}"
+          SHORT_SHA="${{ needs.prepare.outputs.short_sha }}"
+
+          if [[ "$TAG" == "beta" ]]; then
+            git tag -f beta HEAD
+            git push -f origin refs/tags/beta
           fi
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ steps.meta.outputs.prerelease }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/neon-*
-            dist/SHA256SUMS.txt
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            while IFS= read -r asset; do
+              [[ -n "$asset" ]] && gh release delete-asset "$TAG" "$asset" --yes
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+            gh release upload "$TAG" dist/* --clobber
+            if [[ "$PRE" == "true" ]]; then
+              gh release edit "$TAG" --title "$TITLE" --notes "Commit \`$SHORT_SHA\`." --prerelease --latest=false
+            else
+              gh release edit "$TAG" --title "$TITLE" --prerelease=false --latest
+            fi
+          else
+            if [[ "$PRE" == "true" ]]; then
+              gh release create "$TAG" dist/* --title "$TITLE" --notes "Commit \`$SHORT_SHA\`." --prerelease --latest=false
+            else
+              gh release create "$TAG" dist/* --title "$TITLE" --generate-notes --latest
+            fi
+          fi
