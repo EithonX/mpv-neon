@@ -9,13 +9,13 @@ Neon selects shaders, debanding, and cache budgets at runtime from stream metada
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/EithonX/neon/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.ps1 | iex
 ```
 
 ### Linux and macOS
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/EithonX/neon/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash
 ```
 
 On Unix, install mpv 0.42+ and FFmpeg first. Install yt-dlp and Deno for online playback. The CLI goes in `~/.local/bin` on Unix or the installation directory on Windows.

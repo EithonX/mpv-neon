@@ -15,7 +15,7 @@ use crate::platform::InstallPaths;
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
-const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/neon/releases";
+const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/mpv-neon/releases";
 
 pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
     let bin_name = if cfg!(target_os = "windows") && !name.ends_with(".exe") {

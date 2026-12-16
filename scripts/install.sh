@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="EithonX/neon"
+REPO="EithonX/mpv-neon"
 CHANNEL="stable"
 INSTALL_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mpv"
 

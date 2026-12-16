@@ -19,7 +19,7 @@ Watch history can contain filenames and URLs. Set `save-watch-history=no` in `us
 
 ## Reporting a Vulnerability
 
-Do not open a public GitHub issue for security vulnerabilities. Report them privately through GitHub Security Advisories on `https://github.com/EithonX/neon/security/advisories/new`.
+Do not open a public GitHub issue for security vulnerabilities. Report them privately through GitHub Security Advisories on `https://github.com/EithonX/mpv-neon/security/advisories/new`.
 
 Include:
 

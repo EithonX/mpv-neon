@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Repo = "EithonX/neon"
+$Repo = "EithonX/mpv-neon"
 # Windows ARM64 uses x86_64 emulation until native aarch64-pc-windows-msvc releases are published.
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "neon-$Target.zip"
