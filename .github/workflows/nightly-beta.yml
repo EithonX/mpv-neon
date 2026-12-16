@@ -1,0 +1,113 @@
+name: Weekly Beta Build
+
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-commits:
+    name: Check for new commits on main
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.chk.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: chk
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          if [[ -z "$LAST_TAG" ]] || [[ "$(git rev-list --count "${LAST_TAG}..HEAD")" -gt 0 ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build beta (${{ matrix.target }})
+    needs: check-commits
+    if: needs.check-commits.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cli: neon.exe
+            plugin: neon.dll
+            ext: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cli: neon
+            plugin: libneon.so
+            ext: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            cli: neon
+            plugin: libneon.dylib
+            ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cli: neon
+            plugin: libneon.dylib
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --release --target ${{ matrix.target }}
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/stage/ui
+          cp target/${{ matrix.target }}/release/${{ matrix.cli }} dist/stage/
+          cp target/${{ matrix.target }}/release/${{ matrix.plugin }} dist/stage/
+          cp -r ui/neon_ui dist/stage/ui/
+          cp manifest.json LICENSE dist/stage/
+          tar -czf dist/neon-${{ matrix.target }}.tar.gz -C dist/stage .
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage/ui | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.cli }} dist/stage/
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.plugin }} dist/stage/
+          Copy-Item -Recurse ui/neon_ui dist/stage/ui/
+          Copy-Item manifest.json, LICENSE dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-${{ matrix.target }}.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beta-${{ matrix.target }}
+          path: dist/neon-${{ matrix.target }}.${{ matrix.ext }}
+
+  publish-beta:
+    name: Update rolling beta prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum neon-* > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: beta
+          name: Neon Rolling Beta
+          prerelease: true
+          make_latest: "false"
+          files: |
+            dist/neon-*
+            dist/SHA256SUMS.txt

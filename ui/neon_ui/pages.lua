@@ -1,0 +1,553 @@
+local mp = require "mp"
+
+local M = {}
+
+local function format_time(sec)
+    if not sec or sec < 0 then
+        return "00:00"
+    end
+    local total = math.floor(sec)
+    local h = math.floor(total / 3600)
+    local m = math.floor((total % 3600) / 60)
+    local s = total % 60
+    if h > 0 then
+        return string.format("%02d:%02d:%02d", h, m, s)
+    end
+    return string.format("%02d:%02d", m, s)
+end
+
+local function build_root()
+    return {
+        title = "NEON",
+        width = 250,
+        items = {
+            { label = "Playlist", submenu = "playlist" },
+            { label = "Chapters", submenu = "chapters" },
+            { label = "Audio", submenu = "audio" },
+            { label = "Subtitles", submenu = "subtitles" },
+            { label = "Video", submenu = "video" },
+            { label = "Playback", submenu = "playback" },
+            { label = "Window", submenu = "window" },
+            { label = "Tools", submenu = "tools" },
+            { kind = "separator" },
+            { label = "Quit", action = function() mp.commandv("quit") end },
+        },
+    }
+end
+
+local function build_playlist()
+    local items = {}
+    local pl = mp.get_property_native("playlist") or {}
+    local pos = mp.get_property_number("playlist-pos", -1)
+    for i, entry in ipairs(pl) do
+        local idx = i - 1
+        local name = entry.title or (entry.filename and entry.filename:match("([^/\\]+)$")) or ("Item " .. i)
+        items[#items + 1] = {
+            label = name,
+            pill = (idx == pos) and "NOW" or nil,
+            pill_active = (idx == pos),
+            action = function() mp.set_property_number("playlist-pos", idx) end,
+        }
+    end
+    if #items > 0 then
+        items[#items + 1] = { kind = "separator" }
+    end
+    local loop_pl = mp.get_property("loop-playlist", "no")
+    items[#items + 1] = {
+        label = "Previous Item",
+        action = function() mp.commandv("playlist-prev", "weak") end,
+    }
+    items[#items + 1] = {
+        label = "Next Item",
+        action = function() mp.commandv("playlist-next", "weak") end,
+    }
+    items[#items + 1] = {
+        label = "Loop Playlist",
+        pill = (loop_pl ~= "no") and "ON" or nil,
+        pill_active = (loop_pl ~= "no"),
+        action = function() mp.commandv("cycle-values", "loop-playlist", "inf", "no") end,
+    }
+    items[#items + 1] = {
+        label = "Shuffle Playlist",
+        action = function() mp.commandv("playlist-shuffle") end,
+    }
+    items[#items + 1] = {
+        label = "Unshuffle Playlist",
+        action = function() mp.commandv("playlist-unshuffle") end,
+    }
+    return { title = "PLAYLIST", width = 360, items = items }
+end
+
+local function build_chapters()
+    local items = {}
+    local chaps = mp.get_property_native("chapter-list") or {}
+    local cur = mp.get_property_number("chapter", -1)
+    for i, ch in ipairs(chaps) do
+        local idx = i - 1
+        items[#items + 1] = {
+            label = (ch.title and ch.title ~= "") and ch.title or ("Chapter " .. i),
+            value = format_time(ch.time),
+            pill = (idx == cur) and "NOW" or nil,
+            pill_active = (idx == cur),
+            action = function() mp.set_property_number("chapter", idx) end,
+        }
+    end
+    if #items == 0 then
+        items[#items + 1] = { label = "No chapters", disabled = true }
+    end
+    return { title = "CHAPTERS", width = 340, items = items }
+end
+
+local function build_audio_devices()
+    local items = {}
+    local devices = mp.get_property_native("audio-device-list") or {}
+    local cur = mp.get_property("audio-device", "auto")
+    for _, dev in ipairs(devices) do
+        local active = (dev.name == cur)
+        items[#items + 1] = {
+            label = (dev.description and dev.description ~= "") and dev.description or dev.name,
+            pill = active and "ON" or nil,
+            pill_active = active,
+            action = function() mp.set_property("audio-device", dev.name) end,
+        }
+    end
+    if #items == 0 then
+        items[#items + 1] = { label = "Auto", pill = "ON", pill_active = true }
+    end
+    return { title = "AUDIO DEVICE", width = 340, items = items }
+end
+
+local function build_acoustics(state)
+    local cur = (state and state.acoustics) or "reference"
+    local modes = {
+        { id = "reference", label = "Reference" },
+        { id = "night", label = "Night Cinema" },
+        { id = "headphones", label = "Headphone Crossfeed" },
+    }
+    local items = {}
+    for _, m in ipairs(modes) do
+        local active = (cur == m.id)
+        items[#items + 1] = {
+            label = m.label,
+            pill = active and "ON" or nil,
+            pill_active = active,
+            action = function() mp.commandv("script-message", "neon-set-acoustics", m.id) end,
+        }
+    end
+    return { title = "ACOUSTICS", width = 260, items = items }
+end
+
+local function build_audio(state)
+    local items = {}
+    local tracks = mp.get_property_native("track-list") or {}
+    local aid = mp.get_property_number("aid", 0)
+    for _, t in ipairs(tracks) do
+        if t.type == "audio" then
+            local parts = {}
+            if t.title and t.title ~= "" then parts[#parts + 1] = t.title end
+            if t.lang and t.lang ~= "" then parts[#parts + 1] = "[" .. t.lang .. "]" end
+            local label = (#parts > 0) and table.concat(parts, " ") or ("Track " .. t.id)
+            local active = (t.id == aid)
+            items[#items + 1] = {
+                label = label,
+                pill = active and "ON" or nil,
+                pill_active = active,
+                action = function() mp.set_property_number("aid", t.id) end,
+            }
+        end
+    end
+    items[#items + 1] = { kind = "separator" }
+    items[#items + 1] = { label = "Output Device", submenu = "audio_devices" }
+    items[#items + 1] = {
+        label = "Acoustics",
+        value = (state and state.acoustics) or "reference",
+        submenu = "acoustics",
+    }
+    local muted = mp.get_property_bool("mute", false)
+    items[#items + 1] = {
+        label = "Mute",
+        pill = muted and "ON" or nil,
+        pill_active = muted,
+        action = function() mp.commandv("cycle", "mute") end,
+    }
+    items[#items + 1] = {
+        label = "Volume +5",
+        value = tostring(math.floor(mp.get_property_number("volume", 70))) .. "%",
+        action = function() mp.commandv("add", "volume", "5") end,
+    }
+    items[#items + 1] = {
+        label = "Volume -5",
+        action = function() mp.commandv("add", "volume", "-5") end,
+    }
+    items[#items + 1] = {
+        label = "Audio Delay +0.1s",
+        value = string.format("%.1fs", mp.get_property_number("audio-delay", 0)),
+        action = function() mp.commandv("add", "audio-delay", "0.1") end,
+    }
+    items[#items + 1] = {
+        label = "Audio Delay -0.1s",
+        action = function() mp.commandv("add", "audio-delay", "-0.1") end,
+    }
+    return { title = "AUDIO", width = 330, items = items }
+end
+
+local function build_sub_tracks(is_secondary)
+    local items = {}
+    local tracks = mp.get_property_native("track-list") or {}
+    local prop = is_secondary and "secondary-sid" or "sid"
+    local cur = mp.get_property_number(prop, 0)
+    items[#items + 1] = {
+        label = "None",
+        pill = (cur == 0) and "ON" or nil,
+        pill_active = (cur == 0),
+        action = function() mp.set_property(prop, "no") end,
+    }
+    for _, t in ipairs(tracks) do
+        if t.type == "sub" then
+            local parts = {}
+            if t.title and t.title ~= "" then parts[#parts + 1] = t.title end
+            if t.lang and t.lang ~= "" then parts[#parts + 1] = "[" .. t.lang .. "]" end
+            local label = (#parts > 0) and table.concat(parts, " ") or ("Subtitle " .. t.id)
+            local active = (t.id == cur)
+            items[#items + 1] = {
+                label = label,
+                pill = active and "ON" or nil,
+                pill_active = active,
+                action = function() mp.set_property_number(prop, t.id) end,
+            }
+        end
+    end
+    return {
+        title = is_secondary and "SECONDARY SUBTITLE" or "PRIMARY SUBTITLE",
+        width = 340,
+        items = items,
+    }
+end
+
+local function build_subtitles(state)
+    local mode = (state and state.sub_mode) or "primary"
+    local vis = mp.get_property_bool("sub-visibility", true)
+    return {
+        title = "SUBTITLES",
+        width = 300,
+        items = {
+            {
+                label = "Mode: Primary",
+                pill = (mode == "primary") and "ON" or nil,
+                pill_active = (mode == "primary"),
+                action = function() mp.commandv("script-message", "neon-set-sub-mode", "primary") end,
+            },
+            {
+                label = "Mode: Dual",
+                value = (state and state.dual_available == false) and "n/a" or nil,
+                pill = (mode == "dual") and "ON" or nil,
+                pill_active = (mode == "dual"),
+                disabled = (state and state.dual_available == false) or false,
+                action = function() mp.commandv("script-message", "neon-set-sub-mode", "dual") end,
+            },
+            {
+                label = "Mode: Off",
+                pill = (mode == "off") and "ON" or nil,
+                pill_active = (mode == "off"),
+                action = function() mp.commandv("script-message", "neon-set-sub-mode", "off") end,
+            },
+            { kind = "separator" },
+            { label = "Primary Track", submenu = "sub_primary" },
+            { label = "Secondary Track", submenu = "sub_secondary" },
+            {
+                label = "Search Dialogue",
+                value = "Ctrl+F",
+                action = function() mp.commandv("script-message", "neon-sub-search-toggle") end,
+            },
+            { kind = "separator" },
+            {
+                label = "Visibility",
+                pill = vis and "ON" or nil,
+                pill_active = vis,
+                action = function() mp.commandv("cycle", "sub-visibility") end,
+            },
+            {
+                label = "Sub Delay +0.1s",
+                value = string.format("%.1fs", mp.get_property_number("sub-delay", 0)),
+                action = function() mp.commandv("add", "sub-delay", "0.1") end,
+            },
+            {
+                label = "Sub Delay -0.1s",
+                action = function() mp.commandv("add", "sub-delay", "-0.1") end,
+            },
+            {
+                label = "Sub Scale +0.1",
+                value = string.format("%.1f", mp.get_property_number("sub-scale", 1.0)),
+                action = function() mp.commandv("add", "sub-scale", "0.1") end,
+            },
+            {
+                label = "Sub Scale -0.1",
+                action = function() mp.commandv("add", "sub-scale", "-0.1") end,
+            },
+        },
+    }
+end
+
+local function build_shader_modes(state)
+    local cur = (state and state.shader_mode) or "auto"
+    local modes = {
+        { id = "auto", label = "Auto" },
+        { id = "purist", label = "Purist (No Shaders)" },
+        { id = "anime", label = "Anime" },
+        { id = "cinema", label = "Cinema" },
+    }
+    local items = {}
+    for _, m in ipairs(modes) do
+        local active = (cur == m.id)
+        items[#items + 1] = {
+            label = m.label,
+            pill = active and "ON" or nil,
+            pill_active = active,
+            action = function() mp.commandv("script-message", "neon-set-shader-mode", m.id) end,
+        }
+    end
+    return { title = "SHADER MODE", width = 260, items = items }
+end
+
+local function build_video(state)
+    local deband = mp.get_property_bool("deband", false)
+    local bpp_str = (state and state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
+    local smooth = (state and state.smooth_pans) or false
+    return {
+        title = "VIDEO",
+        width = 300,
+        items = {
+            {
+                label = "Shader Mode",
+                value = (state and state.shader_mode) or "auto",
+                submenu = "shader_modes",
+            },
+            {
+                label = "Deband",
+                value = bpp_str,
+                pill = deband and "ON" or nil,
+                pill_active = deband,
+                action = function() mp.commandv("script-message", "neon-deband-toggle") end,
+            },
+            {
+                label = "Smooth Pans",
+                pill = smooth and "ON" or nil,
+                pill_active = smooth,
+                action = function() mp.commandv("script-message", "neon-toggle-smooth-pans") end,
+            },
+            { kind = "separator" },
+            {
+                label = "Cycle Aspect Ratio",
+                action = function() mp.commandv("cycle-values", "video-aspect-override", "16:9", "4:3", "2.35:1", "-1") end,
+            },
+            {
+                label = "Rotate 90 deg",
+                action = function() mp.commandv("cycle-values", "video-rotate", "90", "180", "270", "0") end,
+            },
+            {
+                label = "Screenshot (with subs)",
+                action = function() mp.commandv("screenshot", "subtitles") end,
+            },
+            {
+                label = "Screenshot (video only)",
+                action = function() mp.commandv("screenshot", "video") end,
+            },
+        },
+    }
+end
+
+local function build_speed()
+    local cur = mp.get_property_number("speed", 1.0)
+    local presets = { 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0 }
+    local items = {}
+    for _, sp in ipairs(presets) do
+        local active = math.abs(cur - sp) < 0.02
+        items[#items + 1] = {
+            label = string.format("%.2fx", sp),
+            pill = active and "ON" or nil,
+            pill_active = active,
+            action = function() mp.set_property_number("speed", sp) end,
+        }
+    end
+    return { title = "SPEED", width = 200, items = items }
+end
+
+local function build_playback()
+    local paused = mp.get_property_bool("pause", false)
+    local loop_f = mp.get_property("loop-file", "no")
+    return {
+        title = "PLAYBACK",
+        width = 270,
+        items = {
+            {
+                label = paused and "Resume" or "Pause",
+                action = function() mp.commandv("cycle", "pause") end,
+            },
+            {
+                label = "Speed",
+                value = string.format("%.2fx", mp.get_property_number("speed", 1.0)),
+                submenu = "speed",
+            },
+            {
+                label = "A-B Loop",
+                action = function() mp.commandv("ab-loop") end,
+            },
+            {
+                label = "Loop File",
+                pill = (loop_f ~= "no") and "ON" or nil,
+                pill_active = (loop_f ~= "no"),
+                action = function() mp.commandv("cycle-values", "loop-file", "inf", "no") end,
+            },
+            {
+                label = "Reload Current",
+                action = function()
+                    local path = mp.get_property("path")
+                    if path then mp.commandv("loadfile", path, "replace") end
+                end,
+            },
+        },
+    }
+end
+
+local function build_window()
+    local fs = mp.get_property_bool("fullscreen", false)
+    local ontop = mp.get_property_bool("ontop", false)
+    local border = mp.get_property_bool("border", true)
+    local tbar = mp.get_property_bool("title-bar", true)
+    return {
+        title = "WINDOW",
+        width = 250,
+        items = {
+            {
+                label = "Fullscreen",
+                pill = fs and "ON" or nil,
+                pill_active = fs,
+                action = function() mp.commandv("cycle", "fullscreen") end,
+            },
+            {
+                label = "Always On Top",
+                pill = ontop and "ON" or nil,
+                pill_active = ontop,
+                action = function() mp.commandv("cycle", "ontop") end,
+            },
+            {
+                label = "Window Border",
+                pill = border and "ON" or nil,
+                pill_active = border,
+                action = function() mp.commandv("cycle", "border") end,
+            },
+            {
+                label = "Title Bar",
+                pill = tbar and "ON" or nil,
+                pill_active = tbar,
+                action = function() mp.commandv("cycle", "title-bar") end,
+            },
+        },
+    }
+end
+
+local function build_tools(state)
+    local hud = (state and state.hud_visible) or false
+    local cache_val = "idle"
+    if state and state.cache and state.cache.active then
+        local mode = state.cache.use_disk and "Disk" or "RAM"
+        cache_val = string.format("%s %d MiB (%.1f Mbps)", mode, state.cache.forward_mib or 0, state.cache.bitrate_mbps or 0)
+    end
+    return {
+        title = "TOOLS",
+        width = 330,
+        items = {
+            {
+                label = "Open Clipboard",
+                action = function()
+                    local text = mp.get_property("clipboard/text")
+                    if text and text ~= "" then
+                        mp.commandv("loadfile", text, "replace")
+                    else
+                        mp.osd_message("Clipboard is empty", 1.5)
+                    end
+                end,
+            },
+            {
+                label = "Copy Path / URL",
+                action = function()
+                    local p = mp.get_property("path", "")
+                    if p ~= "" then
+                        mp.set_property("clipboard/text", p)
+                        mp.osd_message("Copied path", 1.2)
+                    end
+                end,
+            },
+            {
+                label = "Copy Title",
+                action = function()
+                    local t = mp.get_property("media-title", "")
+                    if t ~= "" then
+                        mp.set_property("clipboard/text", t)
+                        mp.osd_message("Copied title", 1.2)
+                    end
+                end,
+            },
+            {
+                label = "Copy Subtitle",
+                action = function()
+                    local s = mp.get_property("sub-text", "")
+                    if s ~= "" then
+                        mp.set_property("clipboard/text", s)
+                        mp.osd_message("Copied subtitle", 1.2)
+                    end
+                end,
+            },
+            { kind = "separator" },
+            {
+                label = "Export Lossless A-B Clip",
+                action = function() mp.commandv("script-message", "neon-export-ab-clip") end,
+            },
+            {
+                label = "Render HUD",
+                pill = hud and "ON" or nil,
+                pill_active = hud,
+                action = function() mp.commandv("script-message", "neon-hud-toggle") end,
+            },
+            {
+                label = "Cache Status",
+                value = cache_val,
+                disabled = true,
+            },
+            { kind = "separator" },
+            {
+                label = "Stats Overlay",
+                action = function() mp.commandv("script-binding", "stats/display-stats-toggle") end,
+            },
+            {
+                label = "File Info",
+                action = function() mp.commandv("script-binding", "stats/display-page-1") end,
+            },
+            {
+                label = "Keybinds",
+                action = function() mp.commandv("script-binding", "stats/display-page-4") end,
+            },
+        },
+    }
+end
+
+function M.build_page(id, state)
+    if id == "root" then return build_root() end
+    if id == "playlist" then return build_playlist() end
+    if id == "chapters" then return build_chapters() end
+    if id == "audio" then return build_audio(state) end
+    if id == "audio_devices" then return build_audio_devices() end
+    if id == "acoustics" then return build_acoustics(state) end
+    if id == "subtitles" then return build_subtitles(state) end
+    if id == "sub_primary" then return build_sub_tracks(false) end
+    if id == "sub_secondary" then return build_sub_tracks(true) end
+    if id == "video" then return build_video(state) end
+    if id == "shader_modes" then return build_shader_modes(state) end
+    if id == "playback" then return build_playback() end
+    if id == "speed" then return build_speed() end
+    if id == "window" then return build_window() end
+    if id == "tools" then return build_tools(state) end
+    return build_root()
+end
+
+return M

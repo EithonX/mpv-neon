@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check:
+    name: Rust fmt, clippy, and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  lua-and-hygiene:
+    name: Lua syntax and anti-slop check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.2
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.2
+      - name: Validate Lua syntax
+        run: |
+          for f in ui/neon_ui/*.lua; do
+            luac5.2 -p "$f"
+          done
+      - name: Anti-slop and hygiene gate
+        run: python3 scripts/anti_slop_check.py
+
+  build-matrix:
+    name: Build (${{ matrix.target }})
+    needs: [rust-check, lua-and-hygiene]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cli: neon.exe
+            plugin: neon.dll
+            native: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cli: neon
+            plugin: libneon.so
+            native: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            cli: neon
+            plugin: libneon.dylib
+            native: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cli: neon
+            plugin: libneon.dylib
+            native: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy and unit tests (native targets)
+        if: matrix.native
+        run: |
+          cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo test --workspace --target ${{ matrix.target }}
+      - run: cargo build --workspace --release --target ${{ matrix.target }}
+      - name: Verify Windows DLL export table
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -c "
+          import struct, sys
+          data = open(r'target/${{ matrix.target }}/release/neon.dll', 'rb').read()
+          pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+          assert data[pe_off:pe_off+4] == b'PE\0\0', 'Invalid PE header'
+          num_sec = struct.unpack_from('<H', data, pe_off + 6)[0]
+          opt_sz = struct.unpack_from('<H', data, pe_off + 20)[0]
+          opt_off = pe_off + 24
+          magic = struct.unpack_from('<H', data, opt_off)[0]
+          exp_dir_off = opt_off + (112 if magic == 0x20b else 96)
+          exp_rva, exp_sz = struct.unpack_from('<II', data, exp_dir_off)
+          assert exp_rva != 0, 'No PE export directory'
+          sec_off = opt_off + opt_sz
+          sections = []
+          for i in range(num_sec):
+              o = sec_off + i * 40
+              vsize, vaddr, rsize, rptr = struct.unpack_from('<IIII', data, o + 8)
+              sections.append((vaddr, max(vsize, rsize), rptr))
+          def rva_to_off(rva):
+              for va, sz, rp in sections:
+                  if va <= rva < va + sz:
+                      return rp + (rva - va)
+              raise ValueError(f'Unmapped RVA {rva:#x}')
+          ed = rva_to_off(exp_rva)
+          num_names = struct.unpack_from('<I', data, ed + 24)[0]
+          names_rva = struct.unpack_from('<I', data, ed + 32)[0]
+          names_off = rva_to_off(names_rva)
+          exports = set()
+          for i in range(num_names):
+              nrva = struct.unpack_from('<I', data, names_off + i * 4)[0]
+              noff = rva_to_off(nrva)
+              end = data.index(b'\0', noff)
+              exports.add(data[noff:end].decode('ascii', 'ignore'))
+          for req in ('mpv_open_cplugin', 'pfn_mpv_wait_event', 'pfn_mpv_command_node'):
+              assert req in exports, f'Missing DLL export: {req}'
+          print(f'Verified {len(exports)} DLL exports including mpv_open_cplugin and pfn_mpv_*')
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neon-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/${{ matrix.cli }}
+            target/${{ matrix.target }}/release/${{ matrix.plugin }}
+
+  e2e-headless-mpv:
+    name: Headless mpv E2E smoke test
+    needs: [rust-check, lua-and-hygiene]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mpv and ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mpv ffmpeg
+      - run: cargo build --workspace
+      - run: python3 scripts/e2e_smoke.py

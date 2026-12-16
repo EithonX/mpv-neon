@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a playback, UI, plugin, or CLI bug in Neon.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the command, media type (anime, live action, HDR, SDR), and exact steps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `neon doctor --markdown`
+      description: Run `neon doctor --markdown` in a terminal and paste the output here.
+      render: markdown
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and OS
+      placeholder: "Windows 11, Intel i5-1135G7, Intel Iris Xe, 8 GB RAM"
+    validations:
+      required: true

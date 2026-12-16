@@ -1,0 +1,285 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub start_sec: f64,
+    pub timestamp_str: String,
+    pub snippet: String,
+}
+
+pub fn format_timestamp(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn strip_ass_and_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_brace = false;
+    let mut in_angle = false;
+
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => in_brace = true,
+            '}' if in_brace => in_brace = false,
+            '<' if !in_brace => in_angle = true,
+            '>' if in_angle => in_angle = false,
+            '\\' if !in_brace && !in_angle => {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, 'N' | 'n' | 'h') {
+                        chars.next();
+                        out.push(' ');
+                    } else {
+                        out.push(c);
+                    }
+                }
+            }
+            _ if !in_brace && !in_angle => out.push(c),
+            _ => {}
+        }
+    }
+
+    collapse_ws(&out)
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.contains("[Events]") || trimmed.starts_with("[Script Info]") {
+        parse_ass(trimmed)
+    } else {
+        parse_srt_or_vtt(trimmed)
+    }
+}
+
+pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
+    let mut cues = Vec::new();
+    let mut in_events = false;
+    let mut start_idx: Option<usize> = None;
+    let mut end_idx: Option<usize> = None;
+    let mut text_idx: Option<usize> = None;
+    let mut total_cols: usize = 0;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Format:") {
+            let cols: Vec<String> = rest
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
+            total_cols = cols.len();
+            start_idx = cols.iter().position(|c| c == "start");
+            end_idx = cols.iter().position(|c| c == "end");
+            text_idx = cols.iter().position(|c| c == "text");
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Dialogue:") {
+            let (Some(si), Some(ei), Some(ti)) = (start_idx, end_idx, text_idx) else {
+                continue;
+            };
+            if total_cols == 0 || ti + 1 != total_cols {
+                continue;
+            }
+            let parts: Vec<&str> = rest.splitn(total_cols, ',').collect();
+            if parts.len() < total_cols {
+                continue;
+            }
+            let Some(start) = parse_ass_time(parts[si].trim()) else {
+                continue;
+            };
+            let end = parse_ass_time(parts[ei].trim()).unwrap_or(start + 2.0);
+            let text = strip_ass_and_html_tags(parts[ti]);
+            if !text.is_empty() {
+                cues.push(SubtitleCue {
+                    start_secs: start,
+                    end_secs: end,
+                    text,
+                });
+            }
+        }
+    }
+    cues
+}
+
+pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
+    let mut cues = Vec::new();
+    let normalized = content.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+        let Some(first) = lines.next() else {
+            continue;
+        };
+        let timing_line = if first.contains("-->") {
+            first
+        } else {
+            match lines.next() {
+                Some(l) if l.contains("-->") => l,
+                _ => continue,
+            }
+        };
+        let Some((lhs, rhs)) = timing_line.split_once("-->") else {
+            continue;
+        };
+        let Some(start) = parse_srt_vtt_time(lhs.trim()) else {
+            continue;
+        };
+        let rhs_time = rhs.split_whitespace().next().unwrap_or("");
+        let end = parse_srt_vtt_time(rhs_time).unwrap_or(start + 2.0);
+        let joined: String = lines.collect::<Vec<_>>().join(" ");
+        let text = strip_ass_and_html_tags(&joined);
+        if !text.is_empty() {
+            cues.push(SubtitleCue {
+                start_secs: start,
+                end_secs: end,
+                text,
+            });
+        }
+    }
+    cues
+}
+
+fn parse_ass_time(s: &str) -> Option<f64> {
+    let mut parts = s.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+fn parse_srt_vtt_time(s: &str) -> Option<f64> {
+    let clean = s.replace(',', ".");
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.len() {
+        3 => {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let sec: f64 = parts[2].parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + sec)
+        }
+        2 => {
+            let m: f64 = parts[0].parse().ok()?;
+            let sec: f64 = parts[1].parse().ok()?;
+            Some(m * 60.0 + sec)
+        }
+        _ => None,
+    }
+}
+
+pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<SearchMatch> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let mut exact = Vec::new();
+    let mut token_hits = Vec::new();
+
+    for cue in cues {
+        let low = cue.text.to_ascii_lowercase();
+        if low.contains(&q) {
+            exact.push(cue);
+        } else if tokens.len() > 1 && tokens.iter().all(|tok| low.contains(tok)) {
+            token_hits.push(cue);
+        }
+    }
+
+    exact
+        .into_iter()
+        .chain(token_hits)
+        .take(limit)
+        .map(|c| SearchMatch {
+            start_sec: c.start_secs,
+            timestamp_str: format_timestamp(c.start_secs),
+            snippet: c.text.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ass_with_custom_format_order_and_strips_tags() {
+        let ass = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Text
+Dialogue: 0,0:01:12.50,0:01:15.00,Default,{\\i1\\pos(320,240)}Hello\\N{\\b1}World!
+Dialogue: 0,0:02:00.00,0:02:03.00,Default,Find the hidden key quickly.
+";
+        let cues = parse_subtitles(ass);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Hello World!");
+        assert!((cues[0].start_secs - 72.5).abs() < 0.01);
+
+        let hits = search_cues(&cues, "hidden key", 12);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].timestamp_str, "02:00");
+    }
+
+    #[test]
+    fn parses_srt_and_vtt_and_ranks_exact_phrase_first() {
+        let vtt = "\
+WEBVTT
+
+00:10.000 --> 00:12.000
+The <i>red</i> door and the blue key.
+
+00:20.000 --> 00:22.000
+Open the blue key box now.
+";
+        let cues = parse_subtitles(vtt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "The red door and the blue key.");
+
+        let hits = search_cues(&cues, "blue key", 12);
+        assert_eq!(hits.len(), 2);
+
+        let ranked = search_cues(&cues, "red key", 12);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].timestamp_str, "00:10");
+    }
+}

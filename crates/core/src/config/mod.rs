@@ -1,0 +1,418 @@
+pub mod compiler;
+pub mod presets;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to parse neon.toml: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("failed to serialize neon.toml: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("unsupported schema_version {0}, expected {CURRENT_SCHEMA_VERSION}")]
+    UnsupportedSchema(u32),
+    #[error("invalid accent_color '{0}', expected #RRGGBB hex")]
+    InvalidAccentColor(String),
+    #[error("default_volume {0} out of range 0..=200")]
+    InvalidVolume(u32),
+    #[error("subtitle font_size {0} out of range 12..=120")]
+    InvalidFontSize(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HardwareTier {
+    Purist,
+    Lite,
+    Balanced,
+    High,
+}
+
+impl HardwareTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Purist => "purist",
+            Self::Lite => "lite",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+
+    pub fn step_down(self) -> Option<Self> {
+        match self {
+            Self::High => Some(Self::Balanced),
+            Self::Balanced => Some(Self::Lite),
+            Self::Lite => Some(Self::Purist),
+            Self::Purist => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TierSetting {
+    #[default]
+    Auto,
+    Lite,
+    Balanced,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShaderMode {
+    #[default]
+    Auto,
+    Purist,
+    Anime,
+    Cinema,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DebandMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AcousticsMode {
+    #[default]
+    Reference,
+    Night,
+    Headphones,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleMode {
+    #[default]
+    Primary,
+    Dual,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InputPreset {
+    #[default]
+    Default,
+    Potplayer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOs {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl TargetOs {
+    pub fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeonConfig {
+    pub schema_version: u32,
+    pub hardware: HardwareConfig,
+    pub video: VideoConfig,
+    pub audio: AudioConfig,
+    pub subtitles: SubtitlesConfig,
+    pub cache: CacheConfig,
+    pub skip: SkipConfig,
+    pub ui: UiConfig,
+    pub input: InputConfig,
+    pub updates: UpdatesConfig,
+}
+
+impl Default for NeonConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            hardware: HardwareConfig::default(),
+            video: VideoConfig::default(),
+            audio: AudioConfig::default(),
+            subtitles: SubtitlesConfig::default(),
+            cache: CacheConfig::default(),
+            skip: SkipConfig::default(),
+            ui: UiConfig::default(),
+            input: InputConfig::default(),
+            updates: UpdatesConfig::default(),
+        }
+    }
+}
+
+impl NeonConfig {
+    pub fn from_toml_str(src: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(src)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchema(self.schema_version));
+        }
+        if !is_valid_hex_color(&self.ui.accent_color) {
+            return Err(ConfigError::InvalidAccentColor(
+                self.ui.accent_color.clone(),
+            ));
+        }
+        if self.audio.default_volume > 200 {
+            return Err(ConfigError::InvalidVolume(self.audio.default_volume));
+        }
+        if !(12..=120).contains(&self.subtitles.font_size) {
+            return Err(ConfigError::InvalidFontSize(self.subtitles.font_size));
+        }
+        Ok(())
+    }
+
+    pub fn effective_tier(&self) -> HardwareTier {
+        match self.hardware.tier {
+            TierSetting::Auto => self.hardware.calibrated_tier,
+            TierSetting::Lite => HardwareTier::Lite,
+            TierSetting::Balanced => HardwareTier::Balanced,
+            TierSetting::High => HardwareTier::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareConfig {
+    pub tier: TierSetting,
+    pub calibrated_tier: HardwareTier,
+    pub battery_guard: bool,
+    pub drop_governor: bool,
+}
+
+impl Default for HardwareConfig {
+    fn default() -> Self {
+        Self {
+            tier: TierSetting::Auto,
+            calibrated_tier: HardwareTier::Balanced,
+            battery_guard: true,
+            drop_governor: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    pub shader_mode: ShaderMode,
+    pub deband_mode: DebandMode,
+    pub smooth_pans: bool,
+    pub icc_auto: bool,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            shader_mode: ShaderMode::Auto,
+            deband_mode: DebandMode::Auto,
+            smooth_pans: false,
+            icc_auto: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub acoustics: AcousticsMode,
+    pub alang: Vec<String>,
+    pub default_volume: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            acoustics: AcousticsMode::Reference,
+            alang: vec!["en".to_string(), "ja".to_string()],
+            default_volume: 70,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitlesConfig {
+    pub slang: Vec<String>,
+    pub smart_subs: bool,
+    pub default_mode: SubtitleMode,
+    pub font: String,
+    pub font_size: u32,
+}
+
+impl Default for SubtitlesConfig {
+    fn default() -> Self {
+        Self {
+            slang: vec!["en".to_string()],
+            smart_subs: true,
+            default_mode: SubtitleMode::Primary,
+            font: "Inter Medium".to_string(),
+            font_size: 40,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    pub network_only: bool,
+    pub ram_override_mib: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            network_only: true,
+            ram_override_mib: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkipConfig {
+    pub enabled: bool,
+    pub aniskip: bool,
+    pub auto_skip: bool,
+}
+
+impl Default for SkipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            aniskip: true,
+            auto_skip: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub accent_color: String,
+    pub idle_hub: bool,
+    pub render_hud: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            accent_color: "#FF8232".to_string(),
+            idle_hub: true,
+            render_hud: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputConfig {
+    pub preset: InputPreset,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            preset: InputPreset::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub channel: UpdateChannel,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            channel: UpdateChannel::Stable,
+        }
+    }
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_round_trips_toml() {
+        let cfg = NeonConfig::default();
+        let serialized = cfg.to_toml_string().expect("serialize default");
+        let parsed = NeonConfig::from_toml_str(&serialized).expect("parse serialized");
+        assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn rejects_invalid_accent_color_and_schema() {
+        let mut cfg = NeonConfig::default();
+        cfg.ui.accent_color = "FF8232".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidAccentColor(_))
+        ));
+
+        cfg.ui.accent_color = "#FF8232".to_string();
+        cfg.schema_version = 99;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::UnsupportedSchema(99))
+        ));
+    }
+
+    #[test]
+    fn effective_tier_respects_override_and_auto() {
+        let mut cfg = NeonConfig::default();
+        cfg.hardware.calibrated_tier = HardwareTier::Lite;
+        assert_eq!(cfg.effective_tier(), HardwareTier::Lite);
+
+        cfg.hardware.tier = TierSetting::High;
+        assert_eq!(cfg.effective_tier(), HardwareTier::High);
+    }
+}

@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a change or addition to Neon.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What playback, workflow, or setup issue does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how this should behave in the CLI, plugin, or Lua UI.
+    validations:
+      required: true
+
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Performance and accuracy tradeoffs
+      description: Does this affect frame timing on integrated GPUs, memory footprint, or creator-intent video accuracy?
+    validations:
+      required: false

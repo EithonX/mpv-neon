@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Checks upstream GitHub releases for manifest.json entries and refreshes SHA-256 hashes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = ROOT / "manifest.json"
+USER_AGENT = "neon-upstream-sync/1.0"
+
+
+def http_get(url: str) -> bytes:
+    headers = {"User-Agent": USER_AGENT}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and "api.github.com" in url:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
+
+
+def latest_release_tag(repo: str) -> str | None:
+    if "/" not in repo:
+        return None
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    try:
+        data = json.loads(http_get(url).decode("utf-8"))
+        return data.get("tag_name")
+    except (urllib.error.URLError, json.JSONDecodeError):
+        return None
+
+
+def major_version(tag: str) -> int | None:
+    m = re.search(r"(\d+)\.", tag)
+    return int(m.group(1)) if m else None
+
+
+def sha256_url(url: str, cache: dict[str, str]) -> str:
+    if url in cache:
+        return cache[url]
+    payload = http_get(url)
+    digest = hashlib.sha256(payload).hexdigest()
+    cache[url] = digest
+    return digest
+
+
+def main() -> int:
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    changed = False
+    breaking = False
+    tag_cache: dict[str, str | None] = {}
+    hash_cache: dict[str, str] = {}
+
+    for asset in manifest.get("assets", []):
+        repo = asset.get("repo", "")
+        old_ver = asset.get("version", "")
+        is_pinned = bool(asset.get("pinned", False))
+
+        if not is_pinned:
+            if repo not in tag_cache:
+                tag_cache[repo] = latest_release_tag(repo)
+            new_ver = tag_cache[repo]
+
+            if new_ver and new_ver != old_ver and old_ver in asset.get("url", ""):
+                old_maj = major_version(old_ver)
+                new_maj = major_version(new_ver)
+                if old_maj is not None and new_maj is not None and new_maj > old_maj:
+                    breaking = True
+                asset["version"] = new_ver
+                asset["url"] = asset["url"].replace(old_ver, new_ver)
+                asset["sha256"] = ""
+                changed = True
+
+        if not asset.get("sha256"):
+            try:
+                asset["sha256"] = sha256_url(asset["url"], hash_cache)
+                changed = True
+            except urllib.error.URLError as exc:
+                print(f"warn: could not hash {asset['id']}: {exc}", file=sys.stderr)
+
+    if changed:
+        MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"changed={'true' if changed else 'false'}\n")
+            fh.write(f"breaking={'true' if breaking else 'false'}\n")
+
+    print(f"sync complete: changed={changed} breaking={breaking}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

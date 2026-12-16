@@ -1,0 +1,265 @@
+use crate::config::HardwareTier;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernorAction {
+    None,
+    StepDown {
+        new_tier: HardwareTier,
+        toast: String,
+    },
+    BatteryMode {
+        new_tier: HardwareTier,
+        disable_interpolation: bool,
+        toast: String,
+    },
+    AcRestored {
+        new_tier: HardwareTier,
+        restore_smooth_pans: bool,
+        toast: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Governor {
+    base_tier: HardwareTier,
+    current_tier: HardwareTier,
+    drop_governor_enabled: bool,
+    battery_guard_enabled: bool,
+    power_source: PowerSource,
+    file_loaded_at: f64,
+    last_seek_at: f64,
+    last_sample_drops: Option<u64>,
+    prev_delta: u64,
+    stepped_down_this_file: bool,
+}
+
+impl Governor {
+    pub fn new(
+        base_tier: HardwareTier,
+        drop_governor_enabled: bool,
+        battery_guard_enabled: bool,
+    ) -> Self {
+        Self {
+            base_tier,
+            current_tier: base_tier,
+            drop_governor_enabled,
+            battery_guard_enabled,
+            power_source: PowerSource::Ac,
+            file_loaded_at: 0.0,
+            last_seek_at: -10.0,
+            last_sample_drops: None,
+            prev_delta: 0,
+            stepped_down_this_file: false,
+        }
+    }
+
+    pub fn current_tier(&self) -> HardwareTier {
+        self.current_tier
+    }
+
+    pub fn power_source(&self) -> PowerSource {
+        self.power_source
+    }
+
+    pub fn set_base_tier(&mut self, tier: HardwareTier) {
+        self.base_tier = tier;
+        if self.power_source == PowerSource::Battery && self.battery_guard_enabled {
+            self.current_tier = HardwareTier::Lite.min(tier);
+        } else {
+            self.current_tier = tier;
+        }
+        self.stepped_down_this_file = false;
+    }
+
+    pub fn on_file_loaded(&mut self, now_secs: f64, current_drops: u64) {
+        self.file_loaded_at = now_secs;
+        self.last_seek_at = -10.0;
+        self.last_sample_drops = Some(current_drops);
+        self.prev_delta = 0;
+        self.stepped_down_this_file = false;
+        if self.power_source == PowerSource::Battery && self.battery_guard_enabled {
+            self.current_tier = HardwareTier::Lite.min(self.base_tier);
+        } else {
+            self.current_tier = self.base_tier;
+        }
+    }
+
+    pub fn on_seek(&mut self, now_secs: f64, current_drops: u64) {
+        self.last_seek_at = now_secs;
+        self.last_sample_drops = Some(current_drops);
+        self.prev_delta = 0;
+    }
+
+    pub fn on_power_update(
+        &mut self,
+        new_source: PowerSource,
+        smooth_pans_pref: bool,
+    ) -> GovernorAction {
+        if !self.battery_guard_enabled || new_source == self.power_source {
+            self.power_source = new_source;
+            return GovernorAction::None;
+        }
+        let prev = self.power_source;
+        self.power_source = new_source;
+
+        match (prev, new_source) {
+            (_, PowerSource::Battery) => {
+                let target = HardwareTier::Lite.min(self.current_tier);
+                self.current_tier = target;
+                GovernorAction::BatteryMode {
+                    new_tier: target,
+                    disable_interpolation: true,
+                    toast: "Neon: Battery mode (Lite)".to_string(),
+                }
+            }
+            (PowerSource::Battery, PowerSource::Ac) => {
+                let target = if self.stepped_down_this_file {
+                    self.current_tier
+                } else {
+                    self.base_tier
+                };
+                self.current_tier = target;
+                GovernorAction::AcRestored {
+                    new_tier: target,
+                    restore_smooth_pans: smooth_pans_pref,
+                    toast: format!("Neon: AC power restored ({})", tier_label(target)),
+                }
+            }
+            _ => GovernorAction::None,
+        }
+    }
+
+    /// Expected to be called every ~2.0 seconds with current mpv frame-drop-count.
+    pub fn on_sample(
+        &mut self,
+        now_secs: f64,
+        paused: bool,
+        idle: bool,
+        total_drops: u64,
+    ) -> GovernorAction {
+        if !self.drop_governor_enabled || paused || idle {
+            self.last_sample_drops = Some(total_drops);
+            return GovernorAction::None;
+        }
+
+        // Ignore transient drops during file startup and immediately after seeks.
+        if (now_secs - self.file_loaded_at) < 3.0 || (now_secs - self.last_seek_at) < 1.5 {
+            self.last_sample_drops = Some(total_drops);
+            self.prev_delta = 0;
+            return GovernorAction::None;
+        }
+
+        let delta = match self.last_sample_drops {
+            Some(prev) => total_drops.saturating_sub(prev),
+            None => 0,
+        };
+        self.last_sample_drops = Some(total_drops);
+
+        let window_drops = self.prev_delta.saturating_add(delta);
+        self.prev_delta = delta;
+
+        if window_drops >= 4 {
+            if let Some(next_tier) = self.current_tier.step_down() {
+                self.current_tier = next_tier;
+                self.stepped_down_this_file = true;
+                self.prev_delta = 0;
+                return GovernorAction::StepDown {
+                    new_tier: next_tier,
+                    toast: format!(
+                        "Neon: switched to {} to prevent frame drops",
+                        tier_label(next_tier)
+                    ),
+                };
+            }
+        }
+
+        GovernorAction::None
+    }
+}
+
+fn tier_label(tier: HardwareTier) -> &'static str {
+    match tier {
+        HardwareTier::Purist => "Purist",
+        HardwareTier::Lite => "Lite",
+        HardwareTier::Balanced => "Balanced",
+        HardwareTier::High => "High",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_warmup_and_seek_grace_windows() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(10.0, 0);
+
+        // Within 3.0s warmup: even 10 drops must not step down.
+        assert_eq!(gov.on_sample(12.0, false, false, 10), GovernorAction::None);
+        assert_eq!(gov.current_tier(), HardwareTier::High);
+
+        // Seek resets grace window for 1.5s.
+        gov.on_seek(20.0, 10);
+        assert_eq!(gov.on_sample(21.0, false, false, 18), GovernorAction::None);
+        assert_eq!(gov.current_tier(), HardwareTier::High);
+    }
+
+    #[test]
+    fn steps_down_on_sustained_drops_and_does_not_oscillate_up() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(0.0, 0);
+
+        assert_eq!(gov.on_sample(4.0, false, false, 2), GovernorAction::None);
+        let act = gov.on_sample(6.0, false, false, 4);
+        assert!(matches!(
+            act,
+            GovernorAction::StepDown {
+                new_tier: HardwareTier::Balanced,
+                ..
+            }
+        ));
+
+        // Zero drops later must never auto-step back up on the same file.
+        for t in [8.0, 10.0, 12.0, 14.0] {
+            assert_eq!(gov.on_sample(t, false, false, 4), GovernorAction::None);
+            assert_eq!(gov.current_tier(), HardwareTier::Balanced);
+        }
+
+        // Next file resets cleanly to base tier.
+        gov.on_file_loaded(20.0, 0);
+        assert_eq!(gov.current_tier(), HardwareTier::High);
+    }
+
+    #[test]
+    fn switches_to_lite_on_battery_and_restores_on_ac() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        let bat = gov.on_power_update(PowerSource::Battery, true);
+        assert!(matches!(
+            bat,
+            GovernorAction::BatteryMode {
+                new_tier: HardwareTier::Lite,
+                disable_interpolation: true,
+                ..
+            }
+        ));
+        assert_eq!(gov.current_tier(), HardwareTier::Lite);
+
+        let ac = gov.on_power_update(PowerSource::Ac, true);
+        assert!(matches!(
+            ac,
+            GovernorAction::AcRestored {
+                new_tier: HardwareTier::High,
+                restore_smooth_pans: true,
+                ..
+            }
+        ));
+    }
+}

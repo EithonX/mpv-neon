@@ -1,0 +1,111 @@
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedPrefs {
+    pub volume: Option<f64>,
+    pub saved_speed: Option<f64>,
+}
+
+pub struct PrefsStore {
+    path: PathBuf,
+    state: PersistedPrefs,
+    dirty: bool,
+    last_change: Option<Instant>,
+}
+
+impl PrefsStore {
+    pub fn load(config_dir: &Path) -> Self {
+        let path = config_dir.join("neon-state.json");
+        let state = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PersistedPrefs>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            state,
+            dirty: false,
+            last_change: None,
+        }
+    }
+
+    pub fn volume(&self) -> Option<f64> {
+        self.state.volume
+    }
+
+    pub fn set_volume(&mut self, vol: f64) {
+        let clamped = vol.clamp(0.0, 200.0);
+        if self
+            .state
+            .volume
+            .is_some_and(|v| (v - clamped).abs() < 0.01)
+        {
+            return;
+        }
+        self.state.volume = Some(clamped);
+        self.dirty = true;
+        self.last_change = Some(Instant::now());
+    }
+
+    pub fn toggle_speed(&mut self, current_speed: f64) -> f64 {
+        if (current_speed - 1.0).abs() > 0.01 {
+            self.state.saved_speed = Some(current_speed);
+            self.dirty = true;
+            self.last_change = Some(Instant::now());
+            1.0
+        } else {
+            self.state.saved_speed.unwrap_or(1.5)
+        }
+    }
+
+    pub fn flush_if_due(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(t) = self.last_change {
+            if t.elapsed().as_millis() >= 800 {
+                self.flush_now();
+            }
+        }
+    }
+
+    pub fn flush_now(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Ok(json) = serde_json::to_string_pretty(&self.state) else {
+            return;
+        };
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+            self.dirty = false;
+            self.last_change = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_toggle_and_atomic_persistence_work() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = PrefsStore::load(&dir);
+        store.set_volume(82.0);
+        assert!((store.toggle_speed(1.5) - 1.0).abs() < 0.001);
+        assert!((store.toggle_speed(1.0) - 1.5).abs() < 0.001);
+        store.flush_now();
+
+        let reloaded = PrefsStore::load(&dir);
+        assert_eq!(reloaded.volume(), Some(82.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

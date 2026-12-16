@@ -1,0 +1,33 @@
+name: Upstream Asset Sync
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    name: Check upstream shaders, scripts, and fonts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync manifest.json and SHA-256 hashes
+        id: sync
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/sync_upstream.py
+      - name: Open pull request
+        if: steps.sync.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/upstream-sync
+          commit-message: "chore: sync upstream manifest assets"
+          title: "chore: sync upstream manifest assets"
+          body: |
+            Automated upstream check for pinned shaders, scripts, and fonts in `manifest.json`.
+            Major version bumps are labeled `breaking-manual-review` and require manual review.
+          labels: ${{ steps.sync.outputs.breaking == 'true' && 'dependencies,breaking-manual-review' || 'dependencies' }}
