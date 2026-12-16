@@ -318,7 +318,17 @@ local function rebuild_panels()
     for i = 1, #panels do
         local old = panels[i]
         local fresh = layout_panel(old.id, old.x, old.y)
-        fresh.selected = math.max(1, math.min(old.selected, #fresh.items))
+        local sel = math.max(1, math.min(old.selected, #fresh.items))
+        if not fresh.items[sel] or fresh.items[sel].kind == "separator" or fresh.items[sel].disabled then
+            sel = 1
+            for j = 1, #fresh.items do
+                if fresh.items[j].kind ~= "separator" and not fresh.items[j].disabled then
+                    sel = j
+                    break
+                end
+            end
+        end
+        fresh.selected = sel
         fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
         fresh.hovered = old.hovered and math.min(old.hovered, #fresh.items) or nil
         ensure_scroll(fresh)

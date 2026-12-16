@@ -10,7 +10,7 @@ use crate::platform::InstallPaths;
 use crate::provision::resolve_tool;
 use crate::ui;
 
-const BENCH_FRAMES_LIMIT: u64 = 150;
+const BENCH_FRAMES_LIMIT: u64 = 220;
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
@@ -125,7 +125,7 @@ fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1280x720:rate=60:duration=3.0",
+                "testsrc2=size=1280x720:rate=60:duration=4.0",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
@@ -166,7 +166,27 @@ local start_frame = nil
 local start_time = nil
 local last_frame = nil
 local last_time = nil
+local last_vo_avg_ms = nil
 local wrote = false
+
+local function sample_vo_passes()
+    local passes = mp.get_property_native("vo-passes")
+    if type(passes) ~= "table" or type(passes.fresh) ~= "table" then
+        return nil
+    end
+    local total_ns = 0
+    for _, p in ipairs(passes.fresh) do
+        if type(p) == "table" and type(p.avg) == "number" and p.avg > 0 then
+            total_ns = total_ns + p.avg
+        end
+    end
+    if total_ns > 0 then
+        local ms = total_ns / 1000000.0
+        last_vo_avg_ms = ms
+        return ms
+    end
+    return nil
+end
 
 local function write_result(frames, elapsed_ms)
     if wrote then
@@ -188,8 +208,9 @@ mp.observe_property("estimated-frame-number", "number", function(_, val)
     local now = mp.get_time()
     last_frame = val
     last_time = now
+    sample_vo_passes()
     if not start_frame then
-        if val >= 10 then
+        if val >= 5 then
             start_frame = val
             start_time = now
         end
@@ -202,11 +223,19 @@ mp.observe_property("estimated-frame-number", "number", function(_, val)
 end)
 
 mp.register_event("end-file", function()
-    if not wrote and start_frame and last_frame and last_time then
+    if wrote then
+        return
+    end
+    if start_frame and last_frame and last_time then
         local delta = last_frame - start_frame
         if delta >= 15 then
             write_result(delta, (last_time - start_time) * 1000.0)
+            return
         end
+    end
+    local avg_ms = sample_vo_passes() or last_vo_avg_ms
+    if avg_ms and avg_ms > 0 then
+        write_result(1, avg_ms)
     end
 end)
 "#
@@ -231,6 +260,7 @@ fn build_mpv_benchmark_args(
         OsString::from(format!("--gpu-api={gpu_api}")),
         OsString::from("--hwdec=no"),
         OsString::from("--no-border"),
+        OsString::from("--hidpi-window-scale=no"),
         OsString::from("--geometry=1920x1080"),
         OsString::from("--title=Neon GPU Calibration"),
         OsString::from("--gpu-shader-cache=yes"),
@@ -344,6 +374,7 @@ mod tests {
             "--gpu-api=vulkan",
             "--hwdec=no",
             "--no-border",
+            "--hidpi-window-scale=no",
             "--geometry=1920x1080",
             "--title=Neon GPU Calibration",
             "--gpu-shader-cache=yes",
@@ -394,5 +425,15 @@ mod tests {
         assert!(parse_benchmark_result("60 0.0\n").is_none());
         assert!(parse_benchmark_result("60 -5.0\n").is_none());
         assert!(compute_ms_per_frame(f64::NAN, 60).is_none());
+
+        let ms_fallback = parse_benchmark_result("1 4.250000\n").unwrap();
+        assert!((ms_fallback - 4.25).abs() < 1e-6);
+
+        let lua = build_bench_lua(Path::new("/tmp/cal.txt"));
+        assert!(lua.contains("val >= 5"));
+        assert!(lua.contains("delta >= 60"));
+        assert!(lua.contains("vo-passes"));
+        assert!(lua.contains("write_result(1, avg_ms)"));
+        assert_eq!(BENCH_FRAMES_LIMIT, 220);
     }
 }

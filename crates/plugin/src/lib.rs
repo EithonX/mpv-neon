@@ -28,9 +28,10 @@ use neon_core::subs::search::{SubtitleCue, search_cues};
 use neon_core::title::clean_local_basename;
 
 use crate::mpv_abi::{
-    MPV_EVENT_CLIENT_MESSAGE, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE,
-    MPV_EVENT_SEEK, MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvHandle, read_client_message, read_property_name,
+    MPV_EVENT_CLIENT_MESSAGE, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
+    MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK, MPV_EVENT_SHUTDOWN,
+    MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvHandle,
+    read_client_message, read_property_name,
 };
 use crate::prefs::PrefsStore;
 use crate::state::{
@@ -113,7 +114,11 @@ impl PluginRuntime {
             .as_deref()
             .map(PrefsStore::load)
             .unwrap_or_else(PrefsStore::in_memory);
-        if let Some(vol) = prefs.volume() {
+        if let Some(vol) = prefs.volume()
+            && mpv
+                .get_property_f64("volume")
+                .is_some_and(|cur| (cur - cfg.audio.default_volume as f64).abs() < 1e-6)
+        {
             let _ = mpv.set_property_string("volume", &format!("{vol:.0}"));
         }
 
@@ -657,7 +662,7 @@ impl PluginRuntime {
                         });
                     }
                     _ => {
-                        mpv.show_text("Set A-B loop points first (L)", 1800);
+                        mpv.show_text("Set A-B loop points first (Playback -> A-B Loop)", 1800);
                     }
                 }
             }
@@ -939,10 +944,13 @@ impl PluginRuntime {
         if !dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == *dir) {
             return;
         }
-        if media.path.is_empty() || media.duration <= 30.0 || media.time_pos <= 5.0 {
+        if media.path.is_empty() || media.duration <= 0.0 {
             return;
         }
-        let saved_pos = if media.time_pos < media.duration * 0.95 {
+        let saved_pos = if media.duration > 30.0
+            && media.time_pos > 5.0
+            && media.time_pos < media.duration * 0.95
+        {
             media.time_pos
         } else {
             0.0
@@ -1271,6 +1279,10 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             MPV_EVENT_SEEK => {
                 let drops = mpv.get_property_i64("frame-drop-count").unwrap_or(0).max(0) as u64;
                 rt.governor.on_seek(rt.elapsed_secs(), drops);
+                rt.update_tracked_media(&mpv);
+            }
+            MPV_EVENT_PLAYBACK_RESTART => {
+                rt.update_tracked_media(&mpv);
             }
             MPV_EVENT_PROPERTY_CHANGE => {
                 if let Some(name) = unsafe { read_property_name(ev) } {

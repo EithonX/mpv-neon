@@ -151,7 +151,7 @@ fn create_windows_shortcut(mpv_path: &str, root_path: &str) -> Result<(), String
 }
 
 #[cfg(target_os = "windows")]
-fn strip_unc_prefix(path: &Path) -> String {
+pub(crate) fn strip_unc_prefix(path: &Path) -> String {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let raw = resolved.to_string_lossy();
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
@@ -223,7 +223,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         )?;
 
         let uninstall_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon";
-        let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall"#);
+        let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall --purge-user"#);
         reg_add(
             uninstall_key,
             &["/v", "DisplayName", "/t", "REG_SZ", "/d", "Neon"],
@@ -359,9 +359,7 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> 
             let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
             reg_delete_quiet(&[&key, "/v", "Neon.Media", "/f"]);
         }
-        for file in ["neon-update.bat", "neon-uninstall.bat"] {
-            let _ = std::fs::remove_file(paths.root_dir.join(file));
-        }
+        let _ = paths;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -377,6 +375,57 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> 
         if app.exists() {
             let _ = std::fs::remove_dir_all(app);
         }
+        Ok(())
+    }
+}
+
+pub fn remove_from_user_path(root_dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let root_str = strip_unc_prefix(root_dir);
+        let ps = concat!(
+            "$norm=[System.IO.Path]::GetFullPath($env:NEON_ROOT).TrimEnd('\\');",
+            "$userPath=[Environment]::GetEnvironmentVariable('Path','User');",
+            "if([string]::IsNullOrWhiteSpace($userPath)){exit 0}",
+            "$entries=@($userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) });",
+            "$kept=@($entries | Where-Object { $_.Trim().TrimEnd('\\') -ine $norm });",
+            "if($kept.Count -ne $entries.Count){",
+            "  [Environment]::SetEnvironmentVariable('Path',($kept -join ';'),'User');",
+            "  try {",
+            "    if(-not ('Neon.NeonEnvBroadcast' -as [type])){",
+            r#"      $sig='[DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);';"#,
+            "      $null=Add-Type -MemberDefinition $sig -Name 'NeonEnvBroadcast' -Namespace 'Neon' -PassThru;",
+            "    }",
+            "    $res=[UIntPtr]::Zero;",
+            "    $null=[Neon.NeonEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',0x0002,1000,[ref]$res);",
+            "  } catch {}",
+            "}"
+        );
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps,
+            ])
+            .env("NEON_ROOT", &root_str)
+            .output()
+            .map_err(|e| format!("Remove from User PATH: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Failed to update User PATH".into()
+            } else {
+                format!("Failed to update User PATH: {stderr}")
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = root_dir;
         Ok(())
     }
 }

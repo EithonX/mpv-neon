@@ -152,6 +152,34 @@ end
 handlers["neon-menu-open-here"]()
 keys["neon-menu-enter"]()
 assert(last[1] == "picked")
+
+local rebuilt = false
+Pages.build_page = function()
+    if not rebuilt then
+        return {
+            title = "REBUILD",
+            width = 240,
+            items = {
+                { label = "Keep Open", keep_open = true, action = function() rebuilt = true end },
+                { label = "Fallback", action = function() last = { "fallback" } end },
+            },
+        }
+    end
+    return {
+        title = "REBUILD",
+        width = 240,
+        items = {
+            { kind = "separator" },
+            { label = "Disabled", disabled = true },
+            { label = "Fallback", action = function() last = { "fallback" } end },
+        },
+    }
+end
+handlers["neon-menu-open-here"]()
+keys["neon-menu-enter"]()
+assert(rebuilt)
+keys["neon-menu-enter"]()
+assert(last[1] == "fallback")
 Pages.build_page = orig_build
 
 handlers["neon-sub-search-toggle"]()

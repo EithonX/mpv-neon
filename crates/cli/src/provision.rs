@@ -281,9 +281,17 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
     {
         req = req.header("Authorization", &format!("Bearer {}", token.trim()));
     }
-    let mut resp = req
-        .call()
-        .map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
+    let mut resp = req.call().map_err(|e| {
+        if url.starts_with("https://api.github.com/")
+            && (matches!(e, ureq::Error::StatusCode(403)) || e.to_string().contains("403"))
+        {
+            format!(
+                "HTTP GET {url} failed: {e} (GitHub API rate limit may be exceeded; set GITHUB_TOKEN or retry later)"
+            )
+        } else {
+            format!("HTTP GET {url} failed: {e}")
+        }
+    })?;
     let total = resp
         .headers()
         .get("content-length")
@@ -329,18 +337,9 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
         let secs = started.elapsed().as_secs_f64();
         let size = format_size(buf.len() as u64);
         if is_tty {
-            let done_prefix = if ansi {
-                "\r\x1b[2K\x1b[90m│\x1b[0m  \x1b[32m●\x1b[0m"
-            } else {
-                "\r\x1b[2K│  ●"
-            };
-            let _ = writeln!(
-                io::stderr(),
-                "{done_prefix} {:<24} {}  {:.1}s",
-                name,
-                size,
-                secs
-            );
+            let _ = write!(io::stderr(), "\r\x1b[2K");
+            let _ = io::stderr().flush();
+            ui::ok(&format!("{:<24} {}  {:.1}s", name, size, secs));
         } else {
             ui::ok(&format!("{name} ({size} in {secs:.1}s)"));
         }
@@ -766,6 +765,9 @@ fn parse_pax_path(payload: &[u8]) -> Option<String> {
             return None;
         }
         let record = &rest[space + 1..len];
+        if !record.ends_with('\n') {
+            return None;
+        }
         if let Some(val) = record.strip_prefix("path=") {
             return Some(val.trim_end_matches('\n').to_string());
         }
@@ -884,6 +886,7 @@ mod tests {
     #[test]
     fn parses_pax_paths_and_rejects_malformed_lengths() {
         assert_eq!(parse_pax_path(b"1 x"), None);
+        assert_eq!(parse_pax_path("8 path=é\n".as_bytes()), None);
         assert_eq!(parse_pax_path("9 path=é".as_bytes()), None);
         let body = "path=dir/a\n";
         let payload = format!("{} {body}", body.len() + 3);

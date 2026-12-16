@@ -45,7 +45,7 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
 | `neon register` | Register Neon as a desktop app (Start Menu shortcut and file associations on Windows, `.desktop` on Linux, `~/Applications/Neon.app` on macOS) |
-| `neon uninstall [--purge-user]` | Remove Neon-managed files and desktop integration (keeps user overrides unless `--purge-user` is passed) |
+| `neon uninstall [--purge-user]` | Remove Neon-managed files, snapshots, caches, Windows runtime binaries, desktop integration, User `PATH` entry, and the `neon` CLI binary (keeps `neon.toml`, user overrides, and history unless `--purge-user` is passed) |
 
 ## Keybindings
 

@@ -21,6 +21,34 @@ pub fn lock(root: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
+pub fn verify_unlocked_for_uninstall(root: &Path, config: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut targets: Vec<PathBuf> = TOOLS.iter().map(|t| root.join(t)).collect();
+        targets.push(config.join("scripts").join("neon.dll"));
+        for path in targets {
+            if path.is_file() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .map_err(|e| {
+                        format!(
+                            "Close mpv and helpers before uninstalling ({}): {e}",
+                            path.display()
+                        )
+                    })?;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, config);
+    }
+    Ok(())
+}
+
 fn stamp() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
