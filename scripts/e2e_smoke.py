@@ -215,6 +215,9 @@ def main() -> int:
                 if state.get("content_kind") != "anime":
                     print(f"error: expected content_kind='anime' on {clip.name}, got {state}", file=sys.stderr)
                     return 1
+                if state.get("dual_available") is not True:
+                    print(f"error: expected dual_available=True on {clip.name}, got {state}", file=sys.stderr)
+                    return 1
             if label == "low_bpp_1080p":
                 bpp = state.get("effective_bpp")
                 if bpp is None or bpp <= 0.0:

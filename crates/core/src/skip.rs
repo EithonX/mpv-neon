@@ -122,12 +122,12 @@ pub fn parse_anime_title_and_episode(filename: &str) -> Option<(String, u32)> {
 
     for (i, tok) in tokens.iter().enumerate() {
         let up = tok.to_ascii_uppercase();
-        if let Some(rest) = up.strip_prefix("EP").or_else(|| up.strip_prefix('E')) {
-            if let Some(ep) = parse_episode_number(rest) {
-                let title = clean_title_tokens(&tokens[..i]);
-                if !title.is_empty() {
-                    return Some((title, ep));
-                }
+        if let Some(rest) = up.strip_prefix("EP").or_else(|| up.strip_prefix('E'))
+            && let Some(ep) = parse_episode_number(rest)
+        {
+            let title = clean_title_tokens(&tokens[..i]);
+            if !title.is_empty() {
+                return Some((title, ep));
             }
         }
     }

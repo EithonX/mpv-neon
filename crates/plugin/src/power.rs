@@ -120,10 +120,10 @@ fn linux_power_source() -> PowerSource {
         let kind = std::fs::read_to_string(p.join("type")).unwrap_or_default();
         if kind.trim() == "Mains" {
             saw_mains = true;
-            if let Ok(online) = std::fs::read_to_string(p.join("online")) {
-                if online.trim() == "1" {
-                    return PowerSource::Ac;
-                }
+            if let Ok(online) = std::fs::read_to_string(p.join("online"))
+                && online.trim() == "1"
+            {
+                return PowerSource::Ac;
             }
         }
     }
@@ -140,12 +140,11 @@ fn linux_total_ram_mib() -> u64 {
         return 8192;
     };
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kb_str) = rest.split_whitespace().next() {
-                if let Ok(kb) = kb_str.parse::<u64>() {
-                    return (kb / 1024).max(1024);
-                }
-            }
+        if let Some(rest) = line.strip_prefix("MemTotal:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            return (kb / 1024).max(1024);
         }
     }
     8192

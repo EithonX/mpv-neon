@@ -80,11 +80,15 @@ pub fn extract_zip_safe(
     let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
+        let entry_name = entry
+            .name()
+            .map(|n| n.into_owned())
+            .unwrap_or_else(|_| "<invalid utf-8>".to_string());
         let Some(enclosed) = entry.enclosed_name() else {
-            return Err(format!("Unsafe zip path rejected: {}", entry.name()));
+            return Err(format!("Unsafe zip path rejected: {entry_name}"));
         };
         if entry.is_symlink() {
-            return Err(format!("Symlink rejected in zip: {}", entry.name()));
+            return Err(format!("Symlink rejected in zip: {entry_name}"));
         }
         let out_path = dest_dir.join(enclosed);
         if entry.is_dir() {

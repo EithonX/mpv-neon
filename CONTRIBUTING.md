@@ -4,7 +4,7 @@ Contributions are welcome. Keep changes focused, verifiable, and aligned with Ne
 
 ## Prerequisites
 
-- Rust 1.85+ (`rustfmt` and `clippy` components installed)
+- Rust 1.93+ (`rustfmt` and `clippy` components installed)
 - Lua 5.2 (`luac5.2` for syntax verification)
 - Python 3.11+
 - `mpv` and `ffmpeg` (for the headless end-to-end smoke test)

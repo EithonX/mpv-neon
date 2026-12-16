@@ -533,23 +533,23 @@ pub fn select_subtitles(
             .map(|(t, f)| (t.id, score_signs_primary(t, f, &ctx)))
             .max_by_key(|(_, s)| *s);
 
-        if let Some((primary_id, signs_score)) = best_signs {
-            if signs_score >= 150 {
-                let best_dialogue = featured
-                    .iter()
-                    .filter(|(t, _)| t.id != primary_id)
-                    .map(|(t, f)| (t.id, score_dialogue_secondary(t, f, &ctx)))
-                    .max_by_key(|(_, s)| *s);
+        if let Some((primary_id, signs_score)) = best_signs
+            && signs_score >= 150
+        {
+            let best_dialogue = featured
+                .iter()
+                .filter(|(t, _)| t.id != primary_id)
+                .map(|(t, f)| (t.id, score_dialogue_secondary(t, f, &ctx)))
+                .max_by_key(|(_, s)| *s);
 
-                if let Some((sec_id, dlg_score)) = best_dialogue {
-                    if dlg_score >= 120 {
-                        return SubSelection {
-                            mode: SubtitleMode::Dual,
-                            primary_sid: Some(primary_id),
-                            secondary_sid: Some(sec_id),
-                        };
-                    }
-                }
+            if let Some((sec_id, dlg_score)) = best_dialogue
+                && dlg_score >= 120
+            {
+                return SubSelection {
+                    mode: SubtitleMode::Dual,
+                    primary_sid: Some(primary_id),
+                    secondary_sid: Some(sec_id),
+                };
             }
         }
     }
@@ -559,14 +559,14 @@ pub fn select_subtitles(
             .iter()
             .map(|(t, f)| (t.id, score_dubbed_primary(t, f, &ctx)))
             .max_by_key(|(_, s)| *s);
-        if let Some((id, score)) = best_dub {
-            if score >= 150 {
-                return SubSelection {
-                    mode: SubtitleMode::Primary,
-                    primary_sid: Some(id),
-                    secondary_sid: None,
-                };
-            }
+        if let Some((id, score)) = best_dub
+            && score >= 150
+        {
+            return SubSelection {
+                mode: SubtitleMode::Primary,
+                primary_sid: Some(id),
+                secondary_sid: None,
+            };
         }
     }
 

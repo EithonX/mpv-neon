@@ -73,10 +73,10 @@ impl PrefsStore {
         if !self.dirty {
             return;
         }
-        if let Some(t) = self.last_change {
-            if t.elapsed().as_millis() >= 800 {
-                self.flush_now();
-            }
+        if let Some(t) = self.last_change
+            && t.elapsed().as_millis() >= 800
+        {
+            self.flush_now();
         }
     }
 

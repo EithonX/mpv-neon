@@ -165,19 +165,19 @@ impl Governor {
         let window_drops = self.prev_delta.saturating_add(delta);
         self.prev_delta = delta;
 
-        if window_drops >= 4 {
-            if let Some(next_tier) = self.current_tier.step_down() {
-                self.current_tier = next_tier;
-                self.stepped_down_this_file = true;
-                self.prev_delta = 0;
-                return GovernorAction::StepDown {
-                    new_tier: next_tier,
-                    toast: format!(
-                        "Neon: switched to {} to prevent frame drops",
-                        tier_label(next_tier)
-                    ),
-                };
-            }
+        if window_drops >= 4
+            && let Some(next_tier) = self.current_tier.step_down()
+        {
+            self.current_tier = next_tier;
+            self.stepped_down_this_file = true;
+            self.prev_delta = 0;
+            return GovernorAction::StepDown {
+                new_tier: next_tier,
+                toast: format!(
+                    "Neon: switched to {} to prevent frame drops",
+                    tier_label(next_tier)
+                ),
+            };
         }
 
         GovernorAction::None

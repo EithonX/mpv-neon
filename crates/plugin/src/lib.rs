@@ -66,6 +66,7 @@ struct PluginRuntime {
     smooth_pans: bool,
     sub_mode: SubtitleMode,
     dual_available: bool,
+    subs_ready_for_file: bool,
     manual_deband: Option<bool>,
     hud_visible: bool,
     ab_bypass: bool,
@@ -133,6 +134,7 @@ impl PluginRuntime {
             smooth_pans: cfg.video.smooth_pans,
             sub_mode: cfg.subtitles.default_mode,
             dual_available: false,
+            subs_ready_for_file: false,
             hud_visible: cfg.ui.render_hud,
             cfg,
             governor,
@@ -212,6 +214,7 @@ impl PluginRuntime {
         } else {
             self.refresh_dual_available(mpv);
         }
+        self.subs_ready_for_file = true;
         self.init_skip_intervals(mpv);
         self.publish_telemetry(mpv);
     }
@@ -220,6 +223,7 @@ impl PluginRuntime {
         self.file_loaded_at = None;
         self.pending_resize_at = None;
         self.dual_available = false;
+        self.subs_ready_for_file = false;
         self.skip_intervals.clear();
         self.last_skip_key = None;
         publish_skip(
@@ -477,7 +481,13 @@ impl PluginRuntime {
             }
             "neon-sub-mode-cycle" => {
                 self.sub_mode = match self.sub_mode {
-                    SubtitleMode::Primary => SubtitleMode::Dual,
+                    SubtitleMode::Primary => {
+                        if self.dual_available {
+                            SubtitleMode::Dual
+                        } else {
+                            SubtitleMode::Off
+                        }
+                    }
                     SubtitleMode::Dual => SubtitleMode::Off,
                     SubtitleMode::Off => SubtitleMode::Primary,
                 };
@@ -696,19 +706,19 @@ impl PluginRuntime {
         self.prefs.flush_if_due();
         self.check_active_skip(mpv);
 
-        if let Some(t) = self.pending_resize_at {
-            if t.elapsed() >= Duration::from_millis(250) {
-                self.pending_resize_at = None;
-                let cur_dims = (
-                    mpv.get_property_i64("osd-width").unwrap_or(0),
-                    mpv.get_property_i64("osd-height").unwrap_or(0),
-                );
-                if cur_dims != self.last_osd_dims && cur_dims.0 > 0 && cur_dims.1 > 0 {
-                    self.last_osd_dims = cur_dims;
-                    if self.file_loaded_at.is_some() {
-                        self.apply_quality_plan(mpv);
-                        self.publish_telemetry(mpv);
-                    }
+        if let Some(t) = self.pending_resize_at
+            && t.elapsed() >= Duration::from_millis(250)
+        {
+            self.pending_resize_at = None;
+            let cur_dims = (
+                mpv.get_property_i64("osd-width").unwrap_or(0),
+                mpv.get_property_i64("osd-height").unwrap_or(0),
+            );
+            if cur_dims != self.last_osd_dims && cur_dims.0 > 0 && cur_dims.1 > 0 {
+                self.last_osd_dims = cur_dims;
+                if self.file_loaded_at.is_some() {
+                    self.apply_quality_plan(mpv);
+                    self.publish_telemetry(mpv);
                 }
             }
         }
@@ -771,18 +781,17 @@ impl PluginRuntime {
                 .is_some_and(|t| t.elapsed().as_secs() >= 30)
         {
             self.cache_readjusted = true;
-            if let Some(state) = mpv.get_property_json("demuxer-cache-state") {
-                if let Some(rate) = state.get("raw-input-rate").and_then(|v| v.as_f64()) {
-                    if let Some(updated) = cache::readjust_upward(
-                        &self.active_cache,
-                        rate,
-                        self.system_ram_mib,
-                        self.cfg.cache.ram_override_mib,
-                    ) {
-                        self.apply_cache_decision(mpv, updated);
-                        self.publish_telemetry(mpv);
-                    }
-                }
+            if let Some(state) = mpv.get_property_json("demuxer-cache-state")
+                && let Some(rate) = state.get("raw-input-rate").and_then(|v| v.as_f64())
+                && let Some(updated) = cache::readjust_upward(
+                    &self.active_cache,
+                    rate,
+                    self.system_ram_mib,
+                    self.cfg.cache.ram_override_mib,
+                )
+            {
+                self.apply_cache_decision(mpv, updated);
+                self.publish_telemetry(mpv);
             }
         }
     }
@@ -1117,7 +1126,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                             }
                         }
                         "sid" => {
-                            if let Some(sid) = mpv.get_property_i64("sid") {
+                            if rt.subs_ready_for_file
+                                && let Some(sid) = mpv.get_property_i64("sid")
+                            {
                                 let (audio, subs) = parse_track_list(&mpv);
                                 if let Some(track) = subs.iter().find(|s| s.id == sid) {
                                     let cls = classify_audio(audio.as_ref());
@@ -1127,7 +1138,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                             }
                         }
                         "aid" => {
-                            if rt.cfg.subtitles.smart_subs {
+                            if rt.subs_ready_for_file && rt.cfg.subtitles.smart_subs {
                                 rt.apply_smart_subtitles(&mpv);
                                 rt.publish_telemetry(&mpv);
                             }

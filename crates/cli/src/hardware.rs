@@ -122,14 +122,13 @@ fn probe_ram_mib() -> u64 {
     {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
             for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest
                         .split_whitespace()
                         .next()
                         .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        return (kb / 1024).max(1024);
-                    }
+                {
+                    return (kb / 1024).max(1024);
                 }
             }
         }
@@ -179,10 +178,10 @@ fn probe_gpu_name() -> String {
         if let Ok(out) = Command::new("lspci").output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                if line.contains("VGA") || line.contains("3D controller") {
-                    if let Some((_, rhs)) = line.split_once(": ") {
-                        return rhs.trim().to_string();
-                    }
+                if (line.contains("VGA") || line.contains("3D controller"))
+                    && let Some((_, rhs)) = line.split_once(": ")
+                {
+                    return rhs.trim().to_string();
                 }
             }
         }

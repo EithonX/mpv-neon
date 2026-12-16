@@ -199,10 +199,10 @@ fn stage_bundled_plugin_and_ui(
     if let Some(dir) = bundle_dir {
         candidates.push(dir.to_path_buf());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.to_path_buf());
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.to_path_buf());
     }
     candidates.push(paths.root_dir.clone());
 
@@ -313,10 +313,11 @@ fn cmd_install(
     atomic::apply_staged_config(&staging, &paths.config_dir)?;
     let _ = std::fs::remove_dir_all(&staging);
 
-    if !offline && !skip_calibrate {
-        if let Err(e) = cmd_calibrate(paths) {
-            eprintln!("warn: calibration skipped ({e})");
-        }
+    if !offline
+        && !skip_calibrate
+        && let Err(e) = cmd_calibrate(paths)
+    {
+        eprintln!("warn: calibration skipped ({e})");
     }
 
     #[cfg(target_os = "windows")]
@@ -390,10 +391,10 @@ fn cmd_update(
     atomic::apply_staged_config(&staging, &paths.config_dir)?;
 
     let staged_bin = release_stage.join(bin_name);
-    if staged_bin.is_file() {
-        if let Ok(cur_exe) = std::env::current_exe() {
-            atomic::replace_self_binary(&staged_bin, &cur_exe)?;
-        }
+    if staged_bin.is_file()
+        && let Ok(cur_exe) = std::env::current_exe()
+    {
+        atomic::replace_self_binary(&staged_bin, &cur_exe)?;
     }
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&release_stage);
@@ -433,22 +434,22 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<(), String> {
         );
     }
 
-    if result.chosen_tier != prev_tier {
-        if let Ok(manifest) = Manifest::from_json_str(EMBEDDED_MANIFEST) {
-            let missing: Vec<&str> = manifest
-                .assets_for_tier(result.chosen_tier)
-                .into_iter()
-                .filter(|a| a.kind == AssetKind::Shader)
-                .filter(|a| !paths.config_dir.join(&a.dest).is_file())
-                .map(|a| a.dest.as_str())
-                .collect();
-            if !missing.is_empty() {
-                println!(
-                    "Note: tier '{}' requires shaders not yet downloaded ({}). Run `neon update` or `neon install` to fetch them.",
-                    result.chosen_tier.as_str(),
-                    missing.join(", ")
-                );
-            }
+    if result.chosen_tier != prev_tier
+        && let Ok(manifest) = Manifest::from_json_str(EMBEDDED_MANIFEST)
+    {
+        let missing: Vec<&str> = manifest
+            .assets_for_tier(result.chosen_tier)
+            .into_iter()
+            .filter(|a| a.kind == AssetKind::Shader)
+            .filter(|a| !paths.config_dir.join(&a.dest).is_file())
+            .map(|a| a.dest.as_str())
+            .collect();
+        if !missing.is_empty() {
+            println!(
+                "Note: tier '{}' requires shaders not yet downloaded ({}). Run `neon update` or `neon install` to fetch them.",
+                result.chosen_tier.as_str(),
+                missing.join(", ")
+            );
         }
     }
     Ok(())

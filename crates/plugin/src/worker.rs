@@ -227,14 +227,12 @@ fn fetch_http_title(raw_url: &str) -> Option<String> {
         .build()
         .new_agent();
 
-    if let Ok(resp) = agent.get(url).header("Range", "bytes=0-0").call() {
-        if let Some(cd) = resp.headers().get("content-disposition") {
-            if let Ok(cd_str) = cd.to_str() {
-                if let Some(name) = parse_content_disposition(cd_str) {
-                    return Some(name);
-                }
-            }
-        }
+    if let Ok(resp) = agent.get(url).header("Range", "bytes=0-0").call()
+        && let Some(cd) = resp.headers().get("content-disposition")
+        && let Ok(cd_str) = cd.to_str()
+        && let Some(name) = parse_content_disposition(cd_str)
+    {
+        return Some(name);
     }
 
     title_from_url(url)

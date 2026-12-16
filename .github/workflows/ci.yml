@@ -15,11 +15,13 @@ jobs:
     name: Rust fmt, clippy, and tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -28,7 +30,7 @@ jobs:
     name: Lua syntax and repo hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Lua 5.2
         run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.2
       - name: Validate Lua syntax
@@ -68,12 +70,14 @@ jobs:
             native: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy and unit tests (native targets)
         if: matrix.native
         run: |
@@ -84,7 +88,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: python scripts/verify_pe_exports.py target/${{ matrix.target }}/release/neon.dll
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: neon-${{ matrix.target }}
           path: |
@@ -96,9 +100,11 @@ jobs:
     needs: [rust-check, lua-and-hygiene]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install mpv and ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mpv ffmpeg
       - run: cargo build --workspace
