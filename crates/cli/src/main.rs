@@ -97,9 +97,7 @@ enum Commands {
         no_header: bool,
     },
     /// Launch Neon in GUI mode with optional files or URLs.
-    Open {
-        paths: Vec<String>,
-    },
+    Open { paths: Vec<String> },
     /// Roll back to a previous snapshot.
     Rollback {
         /// Optional snapshot directory name.
@@ -553,7 +551,10 @@ fn cmd_update(
             &staging,
             &mut versions,
         )?;
-        ui::section(&format!("Upstream assets ({})", cfg.effective_tier().as_str()));
+        ui::section(&format!(
+            "Upstream assets ({})",
+            cfg.effective_tier().as_str()
+        ));
         provision::provision_manifest_assets(
             &manifest,
             cfg.effective_tier(),
@@ -592,7 +593,10 @@ fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<(), S
     compile_into_dir(&cfg, &paths.config_dir)?;
 
     if result.used_live_benchmark {
-        ui::ok(&format!("selected: {} (live benchmark)", result.chosen_tier.as_str()));
+        ui::ok(&format!(
+            "selected: {} (live benchmark)",
+            result.chosen_tier.as_str()
+        ));
     } else {
         ui::info(&format!(
             "selected: {} (heuristic fallback for {})",

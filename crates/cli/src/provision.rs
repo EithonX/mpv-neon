@@ -334,7 +334,13 @@ pub fn download_bytes_labeled(url: &str, label: Option<&str>) -> Result<Vec<u8>,
             } else {
                 "\r\x1b[2K│  ●"
             };
-            let _ = writeln!(io::stderr(), "{done_prefix} {:<24} {}  {:.1}s", name, size, secs);
+            let _ = writeln!(
+                io::stderr(),
+                "{done_prefix} {:<24} {}  {:.1}s",
+                name,
+                size,
+                secs
+            );
         } else {
             ui::ok(&format!("{name} ({size} in {secs:.1}s)"));
         }

@@ -174,13 +174,19 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         let icon_key = r"HKCU\Software\Classes\Neon.Media\DefaultIcon";
         let cmd_key = r"HKCU\Software\Classes\Neon.Media\shell\open\command";
         reg_add(prog_id, &["/ve", "/d", "Neon Media File"])?;
-        reg_add(app_key, &["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            app_key,
+            &["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"],
+        )?;
         reg_add(icon_key, &["/ve", "/d", &icon])?;
         reg_add(cmd_key, &["/ve", "/d", &command])?;
 
         let cap_key = r"HKCU\Software\Neon\Capabilities";
         let cap_assoc_key = r"HKCU\Software\Neon\Capabilities\FileAssociations";
-        reg_add(cap_key, &["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            cap_key,
+            &["/v", "ApplicationName", "/t", "REG_SZ", "/d", "Neon"],
+        )?;
         reg_add(
             cap_key,
             &[
@@ -195,7 +201,10 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         for ext in WINDOWS_MEDIA_EXTS.split_whitespace() {
             let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
             reg_add(&key, &["/v", "Neon.Media", "/t", "REG_NONE"])?;
-            reg_add(cap_assoc_key, &["/v", ext, "/t", "REG_SZ", "/d", "Neon.Media"])?;
+            reg_add(
+                cap_assoc_key,
+                &["/v", ext, "/t", "REG_SZ", "/d", "Neon.Media"],
+            )?;
         }
         reg_add(
             r"HKCU\Software\RegisteredApplications",
@@ -215,7 +224,10 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 
         let uninstall_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon";
         let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall"#);
-        reg_add(uninstall_key, &["/v", "DisplayName", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            uninstall_key,
+            &["/v", "DisplayName", "/t", "REG_SZ", "/d", "Neon"],
+        )?;
         reg_add(
             uninstall_key,
             &[
@@ -227,18 +239,37 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                 env!("CARGO_PKG_VERSION"),
             ],
         )?;
-        reg_add(uninstall_key, &["/v", "Publisher", "/t", "REG_SZ", "/d", "Neon"])?;
+        reg_add(
+            uninstall_key,
+            &["/v", "Publisher", "/t", "REG_SZ", "/d", "Neon"],
+        )?;
         reg_add(
             uninstall_key,
             &["/v", "InstallLocation", "/t", "REG_SZ", "/d", &root_str],
         )?;
-        reg_add(uninstall_key, &["/v", "DisplayIcon", "/t", "REG_SZ", "/d", &icon])?;
         reg_add(
             uninstall_key,
-            &["/v", "UninstallString", "/t", "REG_SZ", "/d", &uninstall_cmd],
+            &["/v", "DisplayIcon", "/t", "REG_SZ", "/d", &icon],
         )?;
-        reg_add(uninstall_key, &["/v", "NoModify", "/t", "REG_DWORD", "/d", "1"])?;
-        reg_add(uninstall_key, &["/v", "NoRepair", "/t", "REG_DWORD", "/d", "1"])?;
+        reg_add(
+            uninstall_key,
+            &[
+                "/v",
+                "UninstallString",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &uninstall_cmd,
+            ],
+        )?;
+        reg_add(
+            uninstall_key,
+            &["/v", "NoModify", "/t", "REG_DWORD", "/d", "1"],
+        )?;
+        reg_add(
+            uninstall_key,
+            &["/v", "NoRepair", "/t", "REG_DWORD", "/d", "1"],
+        )?;
 
         create_windows_shortcut(&path, &root_str)?;
         Ok(())
@@ -323,12 +354,7 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<(), String> 
         ] {
             reg_delete_quiet(&[key, "/f"]);
         }
-        reg_delete_quiet(&[
-            r"HKCU\Software\RegisteredApplications",
-            "/v",
-            "Neon",
-            "/f",
-        ]);
+        reg_delete_quiet(&[r"HKCU\Software\RegisteredApplications", "/v", "Neon", "/f"]);
         for ext in WINDOWS_MEDIA_EXTS.split_whitespace() {
             let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
             reg_delete_quiet(&[&key, "/v", "Neon.Media", "/f"]);

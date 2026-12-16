@@ -62,7 +62,11 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
                 &script_path,
                 &result_path,
             ) {
-                ui::ok(&format!("{:<10} {:>5.2} ms/frame", tier.as_str(), ms_per_frame));
+                ui::ok(&format!(
+                    "{:<10} {:>5.2} ms/frame",
+                    tier.as_str(),
+                    ms_per_frame
+                ));
                 measured_any = true;
                 if chosen.is_none() && ms_per_frame < 12.0 {
                     chosen = Some(tier);
