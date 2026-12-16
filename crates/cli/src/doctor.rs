@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
-use crate::provision::{EMBEDDED_MANIFEST, resolve_tool};
+use crate::provision::EMBEDDED_MANIFEST;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -117,10 +117,10 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         }
     });
 
-    // 3. External tools (portable root_dir first, then PATH)
-    checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
-    checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
-    checks.push(check_tool(&paths.root_dir, "deno", &["--version"]));
+    // 3. External tools
+    checks.push(check_tool("ffmpeg", &["-version"]));
+    checks.push(check_tool("yt-dlp", &["--version"]));
+    checks.push(check_tool("deno", &["--version"]));
 
     // 4. neon.toml
     let toml_path = paths.neon_toml_path();
@@ -216,7 +216,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         },
     });
 
-    // 7. Quick mpv syntax validation (loads mpv.conf without executing scripts)
+    // 7. Quick mpv syntax validation
     if paths.config_dir.join("mpv.conf").is_file() {
         checks.push(check_mpv_config_syntax(&paths.mpv_bin, &paths.config_dir));
     }
@@ -267,9 +267,8 @@ fn version_at_least_042(line: &str) -> bool {
     token.contains("git")
 }
 
-fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
-    let bin = resolve_tool(root_dir, name);
-    match Command::new(&bin).args(args).output() {
+fn check_tool(name: &str, args: &[&str]) -> CheckItem {
+    match Command::new(name).args(args).output() {
         Ok(out) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -286,7 +285,7 @@ fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
         _ => CheckItem {
             component: name.to_string(),
             status: CheckStatus::Warn,
-            detail: "not found in install dir or PATH (optional)".to_string(),
+            detail: "not found on PATH (optional)".to_string(),
         },
     }
 }
@@ -294,8 +293,8 @@ fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
 fn check_mpv_config_syntax(mpv_bin: &Path, config_dir: &Path) -> CheckItem {
     let out = Command::new(mpv_bin)
         .args([
+            "--no-config",
             &format!("--config-dir={}", config_dir.display()),
-            "--load-scripts=no",
             "--frames=0",
             "--vo=null",
             "--ao=null",

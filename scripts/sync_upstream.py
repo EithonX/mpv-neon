@@ -43,13 +43,9 @@ def major_version(tag: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def sha256_url(url: str, cache: dict[str, str]) -> str:
-    if url in cache:
-        return cache[url]
+def sha256_url(url: str) -> str:
     payload = http_get(url)
-    digest = hashlib.sha256(payload).hexdigest()
-    cache[url] = digest
-    return digest
+    return hashlib.sha256(payload).hexdigest()
 
 
 def main() -> int:
@@ -57,31 +53,27 @@ def main() -> int:
     changed = False
     breaking = False
     tag_cache: dict[str, str | None] = {}
-    hash_cache: dict[str, str] = {}
 
     for asset in manifest.get("assets", []):
         repo = asset.get("repo", "")
         old_ver = asset.get("version", "")
-        is_pinned = bool(asset.get("pinned", False))
+        if repo not in tag_cache:
+            tag_cache[repo] = latest_release_tag(repo)
+        new_ver = tag_cache[repo]
 
-        if not is_pinned:
-            if repo not in tag_cache:
-                tag_cache[repo] = latest_release_tag(repo)
-            new_ver = tag_cache[repo]
-
-            if new_ver and new_ver != old_ver and old_ver in asset.get("url", ""):
-                old_maj = major_version(old_ver)
-                new_maj = major_version(new_ver)
-                if old_maj is not None and new_maj is not None and new_maj > old_maj:
-                    breaking = True
-                asset["version"] = new_ver
-                asset["url"] = asset["url"].replace(old_ver, new_ver)
-                asset["sha256"] = ""
-                changed = True
+        if new_ver and new_ver != old_ver and old_ver in asset.get("url", ""):
+            old_maj = major_version(old_ver)
+            new_maj = major_version(new_ver)
+            if old_maj is not None and new_maj is not None and new_maj > old_maj:
+                breaking = True
+            asset["version"] = new_ver
+            asset["url"] = asset["url"].replace(old_ver, new_ver)
+            asset["sha256"] = ""
+            changed = True
 
         if not asset.get("sha256"):
             try:
-                asset["sha256"] = sha256_url(asset["url"], hash_cache)
+                asset["sha256"] = sha256_url(asset["url"])
                 changed = True
             except urllib.error.URLError as exc:
                 print(f"warn: could not hash {asset['id']}: {exc}", file=sys.stderr)

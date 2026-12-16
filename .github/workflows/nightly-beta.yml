@@ -54,7 +54,7 @@ jobs:
             cli: neon
             plugin: libneon.dylib
             ext: tar.gz
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             cli: neon
             plugin: libneon.dylib

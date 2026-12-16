@@ -6,7 +6,6 @@ use neon_core::config::{HardwareTier, TargetOs};
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
-use crate::provision::resolve_tool;
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
@@ -20,8 +19,7 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     let _ = std::fs::create_dir_all(&temp_dir);
     let sample_path = temp_dir.join("pattern_1080p10.mkv");
 
-    let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    let ffmpeg_ok = generate_test_pattern(&ffmpeg_bin, &sample_path);
+    let ffmpeg_ok = generate_test_pattern(&sample_path);
     let mut measurements = Vec::new();
     let mut chosen: Option<HardwareTier> = None;
 
@@ -70,8 +68,8 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     }
 }
 
-fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
-    Command::new(ffmpeg_bin)
+fn generate_test_pattern(out: &Path) -> bool {
+    Command::new("ffmpeg")
         .args([
             "-y",
             "-v",

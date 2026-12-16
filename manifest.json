@@ -1,52 +1,35 @@
 {
   "schema_version": 1,
-  "upstream_binaries": {
-    "mpv_windows": {
-      "primary_repo": "zhongfly/mpv-winbuild",
-      "fallback_repo": "shinchiro/mpv-winbuild-cmake",
-      "v3_pattern": "mpv-x86_64-v3-",
-      "baseline_pattern": "mpv-x86_64-"
-    },
-    "ffmpeg_windows": {
-      "primary_repo": "zhongfly/mpv-winbuild",
-      "fallback_repo": "shinchiro/mpv-winbuild-cmake",
-      "v3_pattern": "ffmpeg-x86_64-v3-",
-      "baseline_pattern": "ffmpeg-x86_64-"
-    },
-    "ytdlp_windows_url": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-    "deno_latest_url": "https://dl.deno.land/release-latest.txt",
-    "deno_zip_template": "https://dl.deno.land/release/{version}/deno-x86_64-pc-windows-msvc.zip"
-  },
   "assets": [
     {
       "id": "artcnn_c4f16",
       "kind": "shader",
       "repo": "Artoriuz/ArtCNN",
       "version": "v1.6.2",
-      "url": "https://github.com/Artoriuz/ArtCNN/releases/download/v1.6.2/ArtCNN_C4F16.glsl",
+      "url": "https://raw.githubusercontent.com/Artoriuz/ArtCNN/v1.6.2/GLSL/ArtCNN_C4F16.glsl",
       "dest": "shaders/ArtCNN_C4F16.glsl",
       "tiers": ["balanced", "high"],
-      "sha256": "03d0b3d31cb82c898a94a46663021a3e8f02c5a21d69c5cfdf0208de4bfd453e"
+      "sha256": ""
     },
     {
       "id": "artcnn_c4f16_dn",
       "kind": "shader",
       "repo": "Artoriuz/ArtCNN",
       "version": "v1.6.2",
-      "url": "https://github.com/Artoriuz/ArtCNN/releases/download/v1.6.2/ArtCNN_C4F16_DN.glsl",
+      "url": "https://raw.githubusercontent.com/Artoriuz/ArtCNN/v1.6.2/GLSL/ArtCNN_C4F16_DN.glsl",
       "dest": "shaders/ArtCNN_C4F16_DN.glsl",
       "tiers": ["balanced", "high"],
-      "sha256": "047f33cd43ca3751b00c7c81206e076ac921c1fbc06d49f23010a0b428271acf"
+      "sha256": ""
     },
     {
       "id": "artcnn_c4f32",
       "kind": "shader",
       "repo": "Artoriuz/ArtCNN",
       "version": "v1.6.2",
-      "url": "https://github.com/Artoriuz/ArtCNN/releases/download/v1.6.2/ArtCNN_C4F32.glsl",
+      "url": "https://raw.githubusercontent.com/Artoriuz/ArtCNN/v1.6.2/GLSL/ArtCNN_C4F32.glsl",
       "dest": "shaders/ArtCNN_C4F32.glsl",
       "tiers": ["high"],
-      "sha256": "f773bce6cf5fe7e5e5d599a695edd40df5cd7a20c3d08c4d164d07591d5bead3"
+      "sha256": ""
     },
     {
       "id": "cfl_prediction_lite",
@@ -56,8 +39,7 @@
       "url": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff9/CfL_Prediction_Lite.glsl",
       "dest": "shaders/CfL_Prediction_Lite.glsl",
       "tiers": ["balanced", "high"],
-      "sha256": "",
-      "pinned": true
+      "sha256": ""
     },
     {
       "id": "cfl_prediction",
@@ -67,8 +49,7 @@
       "url": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff9/CfL_Prediction.glsl",
       "dest": "shaders/CfL_Prediction.glsl",
       "tiers": ["high"],
-      "sha256": "",
-      "pinned": true
+      "sha256": ""
     },
     {
       "id": "ssim_downscaler",
@@ -78,8 +59,7 @@
       "url": "https://gist.githubusercontent.com/igv/36508af3ffc84410fe39761d6969be10/raw/575d13567bbe3caa778310bd3b2a4c516c445039/SSimDownscaler.glsl",
       "dest": "shaders/SSimDownscaler.glsl",
       "tiers": ["high"],
-      "sha256": "",
-      "pinned": true
+      "sha256": ""
     },
     {
       "id": "fsrcnnx_8",
@@ -129,8 +109,7 @@
       "url": "https://raw.githubusercontent.com/po5/thumbfast/master/thumbfast.lua",
       "dest": "scripts/thumbfast.lua",
       "tiers": ["lite", "balanced", "high"],
-      "sha256": "",
-      "pinned": true
+      "sha256": ""
     },
     {
       "id": "inter_regular",

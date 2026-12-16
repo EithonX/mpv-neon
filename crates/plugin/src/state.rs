@@ -18,8 +18,6 @@ pub struct LiveTelemetry {
     pub acoustics: String,
     pub smooth_pans: bool,
     pub sub_mode: String,
-    pub dual_available: bool,
-    pub idle_hub: bool,
     pub hud_visible: bool,
     pub ab_bypass: bool,
     pub hwdec: String,

@@ -73,7 +73,6 @@ type FnWaitEvent = unsafe extern "C" fn(*mut c_void, c_double) -> *mut MpvEvent;
 type FnWakeup = unsafe extern "C" fn(*mut c_void);
 type FnCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
 type FnCommandString = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
-type FnCommandNode = unsafe extern "C" fn(*mut c_void, *mut MpvNode, *mut MpvNode) -> c_int;
 type FnSetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
 type FnGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
 type FnGetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
@@ -82,54 +81,46 @@ type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnFreeNodeContents = unsafe extern "C" fn(*mut MpvNode);
 
 // Windows mpv cplugins loader patches exported pfn_mpv_* globals before calling mpv_open_cplugin.
-// AtomicPtr prevents LLVM/LTO from folding these globals to null or stripping them from exports.
 #[cfg(target_os = "windows")]
-pub mod win_symbols {
-    use core::sync::atomic::AtomicPtr;
+mod win_symbols {
     use std::ffi::c_void;
 
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_client_api_version: AtomicPtr<c_void> =
-        AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_client_api_version: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_client_name: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_client_name: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_wait_event: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_wait_event: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_wakeup: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_wakeup: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_request_event: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_request_event: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_request_log_messages: AtomicPtr<c_void> =
-        AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_request_log_messages: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_command: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_command: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_command_string: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_command_string: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_command_node: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_command_node: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_set_property: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_set_property: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_set_property_string: AtomicPtr<c_void> =
-        AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_set_property_string: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_get_property: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_get_property: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_get_property_string: AtomicPtr<c_void> =
-        AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_get_property_string: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_observe_property: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_observe_property: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_unobserve_property: AtomicPtr<c_void> =
-        AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_unobserve_property: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_free: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_free: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_free_node_contents: AtomicPtr<c_void> =
-        AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_free_node_contents: *const c_void = core::ptr::null();
     #[unsafe(no_mangle)]
-    pub static pfn_mpv_error_string: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    pub static mut pfn_mpv_error_string: *const c_void = core::ptr::null();
 }
 
 #[cfg(unix)]
@@ -155,7 +146,6 @@ pub struct MpvApi {
     wakeup: FnWakeup,
     command: FnCommand,
     command_string: FnCommandString,
-    command_node: FnCommandNode,
     set_property_string: FnSetPropertyString,
     get_property_string: FnGetPropertyString,
     get_property: FnGetProperty,
@@ -174,11 +164,11 @@ impl MpvApi {
             #[cfg(target_os = "windows")]
             macro_rules! load_fn {
                 ($pfn:ident, $name:literal, $ty:ty) => {{
-                    let ptr = win_symbols::$pfn.load(core::sync::atomic::Ordering::Acquire);
+                    let ptr = win_symbols::$pfn;
                     if ptr.is_null() {
                         return None;
                     }
-                    core::mem::transmute::<*mut c_void, $ty>(ptr)
+                    core::mem::transmute::<*const c_void, $ty>(ptr)
                 }};
             }
 
@@ -205,7 +195,6 @@ impl MpvApi {
                     "mpv_command_string",
                     FnCommandString
                 ),
-                command_node: load_fn!(pfn_mpv_command_node, "mpv_command_node", FnCommandNode),
                 set_property_string: load_fn!(
                     pfn_mpv_set_property_string,
                     "mpv_set_property_string",
@@ -307,43 +296,6 @@ impl MpvHandle {
         unsafe { (self.api.command)(self.raw, ptrs.as_ptr()) }
     }
 
-    pub fn command_node(&self, args: &[&str]) -> Option<serde_json::Value> {
-        let mut c_args: Vec<CString> = Vec::with_capacity(args.len());
-        for a in args {
-            c_args.push(CString::new(*a).ok()?);
-        }
-        let mut nodes: Vec<MpvNode> = c_args
-            .iter()
-            .map(|cs| MpvNode {
-                u: MpvNodeUnion {
-                    string: cs.as_ptr() as *mut c_char,
-                },
-                format: MPV_FORMAT_STRING,
-            })
-            .collect();
-        let mut list = MpvNodeList {
-            num: nodes.len() as c_int,
-            values: nodes.as_mut_ptr(),
-            keys: core::ptr::null_mut(),
-        };
-        let mut arg_node = MpvNode {
-            u: MpvNodeUnion { list: &mut list },
-            format: MPV_FORMAT_NODE_ARRAY,
-        };
-        let mut result_node = MpvNode {
-            u: MpvNodeUnion { int64: 0 },
-            format: MPV_FORMAT_NONE,
-        };
-
-        let rc = unsafe { (self.api.command_node)(self.raw, &mut arg_node, &mut result_node) };
-        if rc != 0 {
-            return None;
-        }
-        let val = unsafe { node_to_json(&result_node) };
-        unsafe { (self.api.free_node_contents)(&mut result_node) };
-        Some(val)
-    }
-
     pub fn set_property_string(&self, name: &str, value: &str) -> c_int {
         let (Ok(c_name), Ok(c_val)) = (CString::new(name), CString::new(value)) else {
             return -4;
@@ -429,8 +381,18 @@ impl MpvHandle {
     }
 
     pub fn expand_path(&self, path: &str) -> Option<String> {
-        let val = self.command_node(&["expand-path", path])?;
-        val.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = escaped;
+        // Read config-dir fallback or expand via standard mpv tilde rules.
+        if let Some(rest) = path.strip_prefix("~~/") {
+            let base = self.get_property_string("config-dir")?;
+            return Some(format!("{base}/{rest}"));
+        }
+        if let Some(rest) = path.strip_prefix("~~cache/") {
+            let base = self.get_property_string("config-dir")?;
+            return Some(format!("{base}/cache/{rest}"));
+        }
+        Some(path.to_string())
     }
 
     pub fn show_text(&self, text: &str, duration_ms: u32) {

@@ -69,10 +69,7 @@ function M.render_skip_pill(skip, osd_w, osd_h)
     return table.concat(lines, "\n"), { x = x, y = y, w = w, h = h }
 end
 
-function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
-    if telemetry and telemetry.idle_hub == false then
-        return "", {}
-    end
+function M.render_idle_hub(entries, selected_idx, osd_w, osd_h)
     local w = math.min(540, math.max(360, math.floor(osd_w * 0.55)))
     local row_h = 42
     local count = entries and #entries or 0
@@ -123,15 +120,9 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
             w = rw,
             h = rh,
             action = function()
+                mp.commandv("loadfile", e.path, "replace")
                 if e.time_pos and e.time_pos > 5 then
-                    mp.command_native({
-                        name = "loadfile",
-                        url = e.path,
-                        flags = "replace",
-                        options = { start = tostring(e.time_pos) },
-                    })
-                else
-                    mp.commandv("loadfile", e.path, "replace")
+                    mp.set_property_number("start", e.time_pos)
                 end
             end,
         }

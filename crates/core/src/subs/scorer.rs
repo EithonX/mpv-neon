@@ -68,8 +68,6 @@ impl SessionSubLearner {
         if self.last_auto_sid == Some(track.id) {
             return;
         }
-        // Clear last_auto_sid once a manual override occurs so switching back is also learned.
-        self.last_auto_sid = None;
         let features = extract_sub_features(track);
         self.prefs.insert(
             audio_class,
@@ -482,24 +480,6 @@ pub fn score_dialogue_secondary(track: &SubTrack, f: &SubFeatures, ctx: &Selecti
     score
 }
 
-pub fn is_dual_available(
-    audio: Option<&AudioTrack>,
-    subs: &[SubTrack],
-    current_sid: Option<i64>,
-    current_secondary_sid: Option<i64>,
-    learner: &SessionSubLearner,
-) -> bool {
-    let sel = select_subtitles(
-        SubtitleMode::Dual,
-        audio,
-        subs,
-        current_sid,
-        current_secondary_sid,
-        learner,
-    );
-    sel.mode == SubtitleMode::Dual && sel.secondary_sid.is_some()
-}
-
 pub fn select_subtitles(
     mode: SubtitleMode,
     audio: Option<&AudioTrack>,
@@ -665,13 +645,6 @@ mod tests {
             selected: true,
         };
         let learner = SessionSubLearner::default();
-        assert!(is_dual_available(
-            Some(&audio),
-            &sample_tracks(),
-            None,
-            None,
-            &learner
-        ));
         let sel = select_subtitles(
             SubtitleMode::Dual,
             Some(&audio),
@@ -686,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn session_override_learning_remembers_manual_choice_and_switch_back() {
+    fn session_override_learning_remembers_manual_choice() {
         let audio = AudioTrack {
             id: 1,
             lang: "ja".to_string(),
@@ -716,7 +689,6 @@ mod tests {
         learner.record_auto_selection(Some(1));
         // User switches manually to Japanese SDH track.
         learner.on_user_sid_change(AudioClass::Original, &tracks[1]);
-        assert!(learner.last_auto_sid.is_none());
 
         let next_sel = select_subtitles(
             SubtitleMode::Primary,
@@ -727,17 +699,5 @@ mod tests {
             &learner,
         );
         assert_eq!(next_sel.primary_sid, Some(2));
-
-        // Switching back to track 1 must also be learned because last_auto_sid was cleared.
-        learner.on_user_sid_change(AudioClass::Original, &tracks[0]);
-        let back_sel = select_subtitles(
-            SubtitleMode::Primary,
-            Some(&audio),
-            &tracks,
-            None,
-            None,
-            &learner,
-        );
-        assert_eq!(back_sel.primary_sid, Some(1));
     }
 }

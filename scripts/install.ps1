@@ -6,8 +6,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Repo = "EithonX/neon"
-# Windows ARM64 uses x86_64 emulation until native aarch64-pc-windows-msvc releases are published.
-$Target = "x86_64-pc-windows-msvc"
+$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
+$Target = "$Arch-pc-windows-msvc"
 $Archive = "neon-$Target.zip"
 $BaseUrl = if ($Channel -eq "beta") {
     "https://github.com/$Repo/releases/download/beta"
@@ -35,7 +35,7 @@ try {
 
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     Expand-Archive -Path $ArchivePath -DestinationPath $Dir -Force
-    & (Join-Path $Dir "neon.exe") --dir $Dir install --bundle-dir $Dir
+    & (Join-Path $Dir "neon.exe") --dir $Dir install
 } finally {
     Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

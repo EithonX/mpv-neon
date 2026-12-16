@@ -55,4 +55,4 @@ tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 BIN_DIR="${HOME}/.local/bin"
 mkdir -p "$BIN_DIR"
 install -m 0755 "${TMP_DIR}/neon" "${BIN_DIR}/neon"
-"${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --bundle-dir "$TMP_DIR"
+"${BIN_DIR}/neon" --dir "$INSTALL_DIR" install

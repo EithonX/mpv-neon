@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,8 +17,7 @@ pub enum WorkerTask {
     },
     LookupAniSkip {
         gen_id: u64,
-        mal_id: Option<u64>,
-        anime_title: Option<String>,
+        mal_id: u64,
         episode: u32,
         duration_secs: f64,
     },
@@ -29,7 +27,6 @@ pub enum WorkerTask {
         external_path: Option<String>,
         sub_order_idx: usize,
         is_bitmap: bool,
-        mpv_dir: Option<PathBuf>,
     },
     ExportAbClip {
         media_path: String,
@@ -71,8 +68,6 @@ impl BackgroundWorker {
         let (res_tx, res_rx) = mpsc::channel::<WorkerResult>();
 
         let handle = thread::spawn(move || {
-            let mut mal_id_cache: HashMap<String, Option<u64>> = HashMap::new();
-
             while let Ok(task) = task_rx.recv() {
                 match task {
                     WorkerTask::Shutdown => break,
@@ -85,21 +80,13 @@ impl BackgroundWorker {
                     WorkerTask::LookupAniSkip {
                         gen_id,
                         mal_id,
-                        anime_title,
                         episode,
                         duration_secs,
                     } => {
-                        let resolved_mal = mal_id.or_else(|| {
-                            anime_title
-                                .as_deref()
-                                .and_then(|t| resolve_mal_id_cached(t, &mut mal_id_cache))
-                        });
-                        if let Some(id) = resolved_mal {
-                            let intervals = fetch_aniskip(id, episode, duration_secs);
-                            if !intervals.is_empty() {
-                                let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
-                                waker.wakeup();
-                            }
+                        let intervals = fetch_aniskip(mal_id, episode, duration_secs);
+                        if !intervals.is_empty() {
+                            let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
+                            waker.wakeup();
                         }
                     }
                     WorkerTask::ExtractSubtitles {
@@ -108,7 +95,6 @@ impl BackgroundWorker {
                         external_path,
                         sub_order_idx,
                         is_bitmap,
-                        mpv_dir,
                     } => {
                         let cues = if is_bitmap {
                             Err("Bitmap subtitles cannot be searched".to_string())
@@ -117,7 +103,7 @@ impl BackgroundWorker {
                                 .map(|s| parse_subtitles(&s))
                                 .map_err(|e| format!("Failed to read subtitle file: {e}"))
                         } else {
-                            extract_embedded_subs(&media_path, sub_order_idx, mpv_dir.as_deref())
+                            extract_embedded_subs(&media_path, sub_order_idx)
                         };
                         let _ = res_tx.send(WorkerResult::SubtitlesReady { gen_id, cues });
                         waker.wakeup();
@@ -166,56 +152,6 @@ impl BackgroundWorker {
     }
 }
 
-fn percent_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push_str("%20");
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn resolve_mal_id_cached(title: &str, cache: &mut HashMap<String, Option<u64>>) -> Option<u64> {
-    let key = title.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return None;
-    }
-    if let Some(cached) = cache.get(&key) {
-        return *cached;
-    }
-    let resolved = fetch_jikan_mal_id(title);
-    cache.insert(key, resolved);
-    resolved
-}
-
-fn fetch_jikan_mal_id(title: &str) -> Option<u64> {
-    let encoded = percent_encode_query(title.trim());
-    let url = format!("https://api.jikan.moe/v4/anime?q={encoded}&limit=1");
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .build()
-        .new_agent();
-
-    let mut resp = agent
-        .get(&url)
-        .header("User-Agent", "neon-plugin/0.1")
-        .call()
-        .ok()?;
-    let body = resp.body_mut().read_to_string().ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
-    parsed
-        .get("data")
-        .and_then(|d| d.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("mal_id"))
-        .and_then(|v| v.as_u64())
-}
-
 fn fetch_http_title(raw_url: &str) -> Option<String> {
     let url = raw_url.strip_prefix("ytdl://").unwrap_or(raw_url);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -261,11 +197,9 @@ fn fetch_aniskip(mal_id: u64, episode: u32, duration_secs: f64) -> Vec<SkipInter
 fn extract_embedded_subs(
     media_path: &str,
     sub_order_idx: usize,
-    mpv_dir: Option<&Path>,
 ) -> Result<Vec<SubtitleCue>, String> {
     let map_arg = format!("0:s:{sub_order_idx}");
-    let ffmpeg = resolve_ffmpeg(mpv_dir);
-    let out = Command::new(ffmpeg)
+    let out = Command::new("ffmpeg")
         .args([
             "-v", "error", "-i", media_path, "-map", &map_arg, "-f", "srt", "pipe:1",
         ])

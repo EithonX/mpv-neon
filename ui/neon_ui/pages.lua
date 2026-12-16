@@ -239,10 +239,8 @@ local function build_subtitles(state)
             },
             {
                 label = "Mode: Dual",
-                value = (state and state.dual_available == false) and "n/a" or nil,
                 pill = (mode == "dual") and "ON" or nil,
                 pill_active = (mode == "dual"),
-                disabled = (state and state.dual_available == false) or false,
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "dual") end,
             },
             {
