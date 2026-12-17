@@ -17,17 +17,37 @@ local function format_time(sec)
     return string.format("%02d:%02d", m, s)
 end
 
-local function build_root()
+local function current_track_label(kind, prop)
+    local cur = mp.get_property_number(prop, 0)
+    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type == kind and t.id == cur then
+            if t.title and t.title ~= "" then return t.title end
+            if t.lang and t.lang ~= "" then return t.lang end
+            if t.codec and t.codec ~= "" then return t.codec end
+            return "Track " .. t.id
+        end
+    end
+    return "Off"
+end
+
+local function build_root(state)
+    local playlist = mp.get_property_native("playlist") or {}
+    local chapters = mp.get_property_native("chapter-list") or {}
+    local chapter = mp.get_property_number("chapter", -1)
+    local chapter_value = nil
+    if chapters[chapter + 1] then
+        chapter_value = chapters[chapter + 1].title
+    end
     return {
-        title = "NEON",
-        width = 250,
+        title = nil,
+        width = 370,
         items = {
-            { label = "Playlist", submenu = "playlist" },
-            { label = "Chapters", submenu = "chapters" },
-            { label = "Audio", submenu = "audio" },
-            { label = "Subtitles", submenu = "subtitles" },
-            { label = "Video", submenu = "video" },
-            { label = "Playback", submenu = "playback" },
+            { label = "Playlist", value = tostring(#playlist), submenu = "playlist" },
+            { label = "Chapters", value = chapter_value, submenu = "chapters" },
+            { label = "Audio", value = current_track_label("audio", "aid"), submenu = "audio" },
+            { label = "Subtitles", value = current_track_label("sub", "sid"), submenu = "subtitles" },
+            { label = "Video", value = (state and state.shader_mode) or "auto", submenu = "video" },
+            { label = "Playback", value = string.format("%.2fx", mp.get_property_number("speed", 1.0)), submenu = "playback" },
             { label = "Window", submenu = "window" },
             { label = "Tools", submenu = "tools" },
             { kind = "separator" },
@@ -77,7 +97,7 @@ local function build_playlist()
         label = "Unshuffle Playlist",
         action = function() mp.commandv("playlist-unshuffle") end,
     }
-    return { title = "PLAYLIST", width = 360, items = items }
+    return { title = "Playlist", width = 400, items = items }
 end
 
 local function build_chapters()
@@ -97,7 +117,7 @@ local function build_chapters()
     if #items == 0 then
         items[#items + 1] = { label = "No chapters", disabled = true }
     end
-    return { title = "CHAPTERS", width = 340, items = items }
+    return { title = "Chapters", width = 390, items = items }
 end
 
 local function build_audio_devices()
@@ -116,7 +136,7 @@ local function build_audio_devices()
     if #items == 0 then
         items[#items + 1] = { label = "Auto", pill = "ON", pill_active = true }
     end
-    return { title = "AUDIO DEVICE", width = 340, items = items }
+    return { title = "Output device", width = 390, items = items }
 end
 
 local function build_acoustics(state)
@@ -137,7 +157,7 @@ local function build_acoustics(state)
             action = function() mp.commandv("script-message", "neon-set-acoustics", m.id) end,
         }
     end
-    return { title = "ACOUSTICS", width = 260, items = items }
+    return { title = "Acoustics", width = 310, items = items }
 end
 
 local function build_audio(state)
@@ -151,10 +171,16 @@ local function build_audio(state)
             if t.lang and t.lang ~= "" then parts[#parts + 1] = "[" .. t.lang .. "]" end
             local label = (#parts > 0) and table.concat(parts, " ") or ("Track " .. t.id)
             local active = (t.id == aid)
+            local meta = {}
+            if t.codec and t.codec ~= "" then meta[#meta + 1] = t.codec end
+            if t["demux-channel-count"] then meta[#meta + 1] = tostring(t["demux-channel-count"]) .. "ch" end
+            if t["demux-samplerate"] then
+                meta[#meta + 1] = string.format("%g kHz", t["demux-samplerate"] / 1000)
+            end
             items[#items + 1] = {
                 label = label,
-                pill = active and "ON" or nil,
-                pill_active = active,
+                value = (#meta > 0) and table.concat(meta, " · ") or nil,
+                checked = active,
                 action = function() mp.set_property_number("aid", t.id) end,
             }
         end
@@ -174,16 +200,16 @@ local function build_audio(state)
         keep_open = true,
         action = function() mp.commandv("cycle", "mute") end,
     }
+    local volume = mp.get_property_number("volume", 70)
     items[#items + 1] = {
-        label = "Volume +5",
-        value = tostring(math.floor(mp.get_property_number("volume", 70))) .. "%",
+        kind = "slider",
+        label = "Volume",
+        value = tostring(math.floor(volume + 0.5)) .. "%",
+        slider_value = math.max(0, volume / 100),
         keep_open = true,
-        action = function() mp.commandv("add", "volume", "5") end,
-    }
-    items[#items + 1] = {
-        label = "Volume -5",
-        keep_open = true,
-        action = function() mp.commandv("add", "volume", "-5") end,
+        on_slider = function(frac)
+            mp.set_property_number("volume", math.max(0, math.min(200, math.floor(frac * 100 + 0.5))))
+        end,
     }
     items[#items + 1] = {
         label = "Audio Delay +0.1s",
@@ -196,7 +222,7 @@ local function build_audio(state)
         keep_open = true,
         action = function() mp.commandv("add", "audio-delay", "-0.1") end,
     }
-    return { title = "AUDIO", width = 330, items = items }
+    return { title = "Audio", width = 410, items = items }
 end
 
 local function build_sub_tracks(is_secondary)
@@ -230,7 +256,7 @@ local function build_sub_tracks(is_secondary)
     end
     return {
         title = is_secondary and "SECONDARY SUBTITLE" or "PRIMARY SUBTITLE",
-        width = 340,
+        width = 410,
         items = items,
     }
 end
@@ -239,8 +265,8 @@ local function build_subtitles(state)
     local mode = (state and state.sub_mode) or "primary"
     local vis = mp.get_property_bool("sub-visibility", true)
     return {
-        title = "SUBTITLES",
-        width = 300,
+        title = "Subtitles",
+        width = 370,
         items = {
             {
                 label = "Mode: Primary",
@@ -326,7 +352,7 @@ local function build_shader_modes(state)
             action = function() mp.commandv("script-message", "neon-set-shader-mode", m.id) end,
         }
     end
-    return { title = "SHADER MODE", width = 260, items = items }
+    return { title = "Shader mode", width = 310, items = items }
 end
 
 local function build_video(state)
@@ -334,8 +360,8 @@ local function build_video(state)
     local bpp_str = (state and state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
     return {
-        title = "VIDEO",
-        width = 300,
+        title = "Video",
+        width = 370,
         items = {
             {
                 label = "Shader Mode",
@@ -391,15 +417,15 @@ local function build_speed()
             action = function() mp.set_property_number("speed", sp) end,
         }
     end
-    return { title = "SPEED", width = 200, items = items }
+    return { title = "Speed", width = 240, items = items }
 end
 
 local function build_playback()
     local paused = mp.get_property_bool("pause", false)
     local loop_f = mp.get_property("loop-file", "no")
     return {
-        title = "PLAYBACK",
-        width = 270,
+        title = "Playback",
+        width = 320,
         items = {
             {
                 label = paused and "Resume" or "Pause",
@@ -438,8 +464,8 @@ local function build_window()
     local border = mp.get_property_bool("border", true)
     local tbar = mp.get_property_bool("title-bar", true)
     return {
-        title = "WINDOW",
-        width = 250,
+        title = "Window",
+        width = 300,
         items = {
             {
                 label = "Fullscreen",
@@ -481,8 +507,8 @@ local function build_tools(state)
         cache_val = string.format("%s %d MiB (%.1f Mbps)", mode, state.cache.forward_mib or 0, state.cache.bitrate_mbps or 0)
     end
     return {
-        title = "TOOLS",
-        width = 330,
+        title = "Tools",
+        width = 390,
         items = {
             {
                 label = "Open Clipboard",
@@ -560,7 +586,7 @@ local function build_tools(state)
 end
 
 function M.build_page(id, state)
-    if id == "root" then return build_root() end
+    if id == "root" then return build_root(state) end
     if id == "playlist" then return build_playlist() end
     if id == "chapters" then return build_chapters() end
     if id == "audio" then return build_audio(state) end
@@ -575,7 +601,7 @@ function M.build_page(id, state)
     if id == "speed" then return build_speed() end
     if id == "window" then return build_window() end
     if id == "tools" then return build_tools(state) end
-    return build_root()
+    return build_root(state)
 end
 
 return M

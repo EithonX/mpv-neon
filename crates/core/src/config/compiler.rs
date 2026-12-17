@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::acoustics;
 
-use super::{NeonConfig, TargetOs, presets};
+use super::{NeonConfig, SecondarySubPosition, TargetOs, presets};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledFiles {
@@ -136,7 +136,12 @@ pub fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     out.push_str("sub-auto=fuzzy\n");
     out.push_str("sub-pos=100\n");
     out.push_str("secondary-sid=no\n");
-    out.push_str("secondary-sub-pos=0\n");
+    // No sub-ass-override is set, so positioned ASS signs keep their placement.
+    let secondary_pos = match cfg.subtitles.secondary_position {
+        SecondarySubPosition::Bottom => 85,
+        SecondarySubPosition::Top => 0,
+    };
+    out.push_str(&format!("secondary-sub-pos={secondary_pos}\n"));
     out.push_str(&format!("sub-font='{}'\n", cfg.subtitles.font));
     out.push_str(&format!("sub-font-size={}\n", cfg.subtitles.font_size));
     out.push_str("sub-color='#FFFFFFFF'\n");
@@ -254,7 +259,7 @@ mod tests {
         for os in [TargetOs::Windows, TargetOs::Linux, TargetOs::MacOs] {
             let conf = compile_mpv_conf(&cfg, os);
             assert!(conf.contains("vo=gpu-next"));
-            assert!(conf.contains("secondary-sub-pos=0\n"));
+            assert!(conf.contains("secondary-sub-pos=85\n"));
             assert!(conf.contains("target-colorspace-hint=auto"));
             assert!(conf.contains("hdr-compute-peak=auto"));
             assert!(conf.contains("load-context-menu=no"));
@@ -268,6 +273,14 @@ mod tests {
             assert!(!conf.contains("target-trc=scrgb"));
             assert!(!conf.contains("icc-profile-auto=yes"));
         }
+    }
+
+    #[test]
+    fn secondary_sub_position_top_restores_top_placement() {
+        let mut cfg = NeonConfig::default();
+        cfg.subtitles.secondary_position = SecondarySubPosition::Top;
+        let conf = compile_mpv_conf(&cfg, TargetOs::Linux);
+        assert!(conf.contains("secondary-sub-pos=0\n"));
     }
 
     #[test]

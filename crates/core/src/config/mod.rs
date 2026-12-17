@@ -104,6 +104,14 @@ pub enum SubtitleMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum SecondarySubPosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum InputPreset {
     #[default]
     Default,
@@ -286,6 +294,7 @@ pub struct SubtitlesConfig {
     pub slang: Vec<String>,
     pub smart_subs: bool,
     pub default_mode: SubtitleMode,
+    pub secondary_position: SecondarySubPosition,
     pub font: String,
     pub font_size: u32,
 }
@@ -296,6 +305,7 @@ impl Default for SubtitlesConfig {
             slang: vec!["en".to_string()],
             smart_subs: true,
             default_mode: SubtitleMode::Primary,
+            secondary_position: SecondarySubPosition::Bottom,
             font: "Inter Medium".to_string(),
             font_size: 40,
         }
@@ -343,6 +353,7 @@ impl Default for SkipConfig {
 pub struct UiConfig {
     pub accent_color: String,
     pub idle_hub: bool,
+    pub hub_history: bool,
     pub render_hud: bool,
 }
 
@@ -351,6 +362,7 @@ impl Default for UiConfig {
         Self {
             accent_color: "#FF8232".to_string(),
             idle_hub: true,
+            hub_history: true,
             render_hud: false,
         }
     }

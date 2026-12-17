@@ -27,6 +27,29 @@ local skip_hide_timer = nil
 
 local marquee_offset = 0
 local marquee_timer = nil
+local hover_timer = nil
+local hover_pending = nil
+local slider_drag = nil
+-- A resting mouse must not steal selection from keyboard navigation.
+local mouse_anchor_x, mouse_anchor_y = nil, nil
+local typeahead_buffer = ""
+local typeahead_until = 0
+
+local function note_keyboard_input()
+    mouse_anchor_x, mouse_anchor_y = mp.get_mouse_pos()
+end
+
+local function mouse_moved_since_keyboard()
+    if mouse_anchor_x == nil then
+        return true
+    end
+    local mx, my = mp.get_mouse_pos()
+    if math.abs(mx - mouse_anchor_x) > 4 or math.abs(my - mouse_anchor_y) > 4 then
+        mouse_anchor_x, mouse_anchor_y = nil, nil
+        return true
+    end
+    return false
+end
 
 local pause_timer = nil
 local pause_suppress_until = 0
@@ -72,7 +95,7 @@ local function selected_needs_marquee()
     if not item or not item.label then
         return false
     end
-    local max_chars = math.max(12, math.floor((p.w - 110) / 8.5))
+    local max_chars = math.max(12, math.floor((p.w - 130 * (p.scale or 1)) / (9.5 * (p.scale or 1))))
     return #R.utf8_chars(item.label) > max_chars
 end
 
@@ -81,7 +104,11 @@ local function remove_hub_keys()
         return
     end
     hub_keys_bound = false
-    for _, name in ipairs({ "neon-hub-up", "neon-hub-down", "neon-hub-enter", "neon-hub-kp-enter" }) do
+    for _, name in ipairs({
+        "neon-hub-up", "neon-hub-down", "neon-hub-enter", "neon-hub-kp-enter",
+        "neon-hub-home", "neon-hub-end", "neon-hub-left", "neon-hub-right",
+        "neon-hub-wheel-up", "neon-hub-wheel-down", "neon-hub-move",
+    }) do
         mp.remove_key_binding(name)
     end
 end
@@ -104,18 +131,42 @@ local function sync_hub_keys(hub_visible)
             hit.action()
         end
     end
-    mp.add_forced_key_binding("UP", "neon-hub-up", function()
+    local function hub_step(delta)
         if #hub_hits > 0 then
-            hub_selected = ((hub_selected - 2) % #hub_hits) + 1
+            note_keyboard_input()
+            hub_selected = ((hub_selected - 1 + delta) % #hub_hits) + 1
             render_widgets()
         end
-    end, { repeatable = true })
-    mp.add_forced_key_binding("DOWN", "neon-hub-down", function()
-        if #hub_hits > 0 then
-            hub_selected = (hub_selected % #hub_hits) + 1
-            render_widgets()
+    end
+    mp.add_forced_key_binding("UP", "neon-hub-up", function() hub_step(-1) end, { repeatable = true })
+    mp.add_forced_key_binding("DOWN", "neon-hub-down", function() hub_step(1) end, { repeatable = true })
+    mp.add_forced_key_binding("LEFT", "neon-hub-left", function() hub_step(-1) end, { repeatable = true })
+    mp.add_forced_key_binding("RIGHT", "neon-hub-right", function() hub_step(1) end, { repeatable = true })
+    mp.add_forced_key_binding("HOME", "neon-hub-home", function()
+        note_keyboard_input()
+        hub_selected = 1
+        render_widgets()
+    end)
+    mp.add_forced_key_binding("END", "neon-hub-end", function()
+        note_keyboard_input()
+        hub_selected = math.max(1, #hub_hits)
+        render_widgets()
+    end)
+    mp.add_forced_key_binding("WHEEL_UP", "neon-hub-wheel-up", function() hub_step(-1) end)
+    mp.add_forced_key_binding("WHEEL_DOWN", "neon-hub-wheel-down", function() hub_step(1) end)
+    mp.add_forced_key_binding("mouse_move", "neon-hub-move", function()
+        if not mouse_moved_since_keyboard() then
+            return
         end
-    end, { repeatable = true })
+        local mx, my = mp.get_mouse_pos()
+        for i, hit in ipairs(hub_hits) do
+            if R.point_in_rect(mx, my, hit) and hub_selected ~= i then
+                hub_selected = i
+                render_widgets()
+                return
+            end
+        end
+    end, { complex = true })
     mp.add_forced_key_binding("ENTER", "neon-hub-enter", activate_hub)
     mp.add_forced_key_binding("KP_ENTER", "neon-hub-kp-enter", activate_hub)
 end
@@ -123,11 +174,12 @@ end
 local function layout_panel(page_id, anchor_x, anchor_y)
     local page = Pages.build_page(page_id, telemetry)
     local osd_w, osd_h = osd_dims()
-    local row_h = 30
-    local pad = 8
-    local header_h = page.title and 30 or 0
+    local scale = R.scale_for(osd_h)
+    local row_h = R.scaled(44, scale)
+    local pad = R.scaled(10, scale)
+    local header_h = page.title and R.scaled(40, scale) or 0
     local max_rows = math.max(1, math.min(11, #page.items, math.floor((osd_h - 24 - pad * 2 - header_h) / row_h)))
-    local w = math.min(page.width or 260, math.max(1, osd_w - 24))
+    local w = math.min(R.scaled(page.width or 310, scale), math.max(1, osd_w - 24))
     local h = (pad * 2) + header_h + (max_rows * row_h)
     local x = math.max(12, math.min(anchor_x, osd_w - w - 12))
     local y = math.max(12, math.min(anchor_y, osd_h - h - 12))
@@ -148,6 +200,7 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         h = h,
         row_h = row_h,
         pad = pad,
+        scale = scale,
         header_h = header_h,
         max_rows = max_rows,
         scroll = 1,
@@ -176,7 +229,7 @@ render_widgets = function()
     elseif not menu_open then
         local idle = mp.get_property_bool("idle-active", false)
         if idle and idle_hub_enabled() then
-            if hub_selected > (#history_entries + 1) then
+            if hub_selected < 1 then
                 hub_selected = 1
             end
             local txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry)
@@ -184,6 +237,12 @@ render_widgets = function()
                 parts[#parts + 1] = txt
                 hub_hits = hits
                 hub_visible = true
+                if hub_selected > #hub_hits then
+                    hub_selected = math.max(1, #hub_hits)
+                    txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry)
+                    parts[#parts] = txt
+                    hub_hits = hits
+                end
             end
         elseif skip_state and skip_state.active then
             local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
@@ -225,6 +284,7 @@ local function remove_menu_keys()
         "neon-menu-up", "neon-menu-down", "neon-menu-left", "neon-menu-right",
         "neon-menu-enter", "neon-menu-kp-enter", "neon-menu-esc", "neon-menu-click",
         "neon-menu-rclick", "neon-menu-wheel-up", "neon-menu-wheel-down", "neon-menu-move",
+        "neon-menu-home", "neon-menu-end", "neon-menu-pgup", "neon-menu-pgdn", "neon-menu-typeahead",
     }
     for _, n in ipairs(names) do
         mp.remove_key_binding(n)
@@ -237,6 +297,12 @@ local function close_menu()
     end
     menu_open = false
     panels = {}
+    slider_drag = nil
+    if hover_timer then
+        hover_timer:kill()
+        hover_timer = nil
+    end
+    hover_pending = nil
     remove_menu_keys()
     if marquee_timer then
         marquee_timer:kill()
@@ -250,6 +316,8 @@ local function remove_search_keys()
     local names = {
         "neon-search-esc", "neon-search-enter", "neon-search-kp-enter", "neon-search-bs",
         "neon-search-up", "neon-search-down", "neon-search-click", "neon-search-space",
+        "neon-search-wheel-up", "neon-search-wheel-down",
+        "neon-search-home", "neon-search-end", "neon-search-pgup", "neon-search-pgdn", "neon-search-move",
     }
     for _, n in ipairs(names) do
         mp.remove_key_binding(n)
@@ -276,6 +344,7 @@ local function ensure_scroll(panel)
 end
 
 local function step_selection(delta)
+    note_keyboard_input()
     local p = panels[#panels]
     if not p or #p.items == 0 then
         return
@@ -292,6 +361,61 @@ local function step_selection(delta)
     end
     marquee_offset = 0
     render_menus()
+end
+
+local function jump_selection(target)
+    note_keyboard_input()
+    local p = panels[#panels]
+    if not p or #p.items == 0 then
+        return
+    end
+    local function selectable(i)
+        return p.items[i] and p.items[i].kind ~= "separator" and not p.items[i].disabled
+    end
+    local idx = math.max(1, math.min(target, #p.items))
+    local dir = (target >= p.selected) and 1 or -1
+    while idx >= 1 and idx <= #p.items and not selectable(idx) do
+        idx = idx + dir
+    end
+    if idx < 1 or idx > #p.items then
+        idx = math.max(1, math.min(target, #p.items))
+        while idx >= 1 and idx <= #p.items and not selectable(idx) do
+            idx = idx - dir
+        end
+    end
+    if selectable(idx) then
+        p.selected = idx
+        ensure_scroll(p)
+        marquee_offset = 0
+        render_menus()
+    end
+end
+
+local function typeahead(char)
+    note_keyboard_input()
+    local now = mp.get_time()
+    if now > typeahead_until then
+        typeahead_buffer = ""
+    end
+    typeahead_until = now + 0.8
+    typeahead_buffer = typeahead_buffer .. char:lower()
+    local p = panels[#panels]
+    if not p then
+        return
+    end
+    local n = #p.items
+    for step = 1, n do
+        local idx = ((p.selected - 1 + step) % n) + 1
+        local item = p.items[idx]
+        if item.kind ~= "separator" and not item.disabled and item.label
+            and item.label:lower():sub(1, #typeahead_buffer) == typeahead_buffer then
+            p.selected = idx
+            ensure_scroll(p)
+            marquee_offset = 0
+            render_menus()
+            return
+        end
+    end
 end
 
 local function open_child_submenu(parent_idx, item_idx)
@@ -319,7 +443,19 @@ local function rebuild_panels()
     for i = 1, #panels do
         local old = panels[i]
         local fresh = layout_panel(old.id, old.x, old.y)
-        local sel = math.max(1, math.min(old.selected, #fresh.items))
+        local old_item = old.items[old.selected]
+        local sel = nil
+        if old_item and old_item.label then
+            for j = 1, #fresh.items do
+                local it = fresh.items[j]
+                if it.label == old_item.label and it.submenu == old_item.submenu
+                    and it.kind == old_item.kind and not it.disabled then
+                    sel = j
+                    break
+                end
+            end
+        end
+        sel = sel or math.max(1, math.min(old.selected, #fresh.items))
         if not fresh.items[sel] or fresh.items[sel].kind == "separator" or fresh.items[sel].disabled then
             sel = 0
             for j = 1, #fresh.items do
@@ -361,33 +497,105 @@ local function activate_selected()
     end
 end
 
+local function cancel_hover_switch()
+    if hover_timer then
+        hover_timer:kill()
+        hover_timer = nil
+    end
+    hover_pending = nil
+end
+
+local function row_at(panel, mx, my)
+    if not R.point_in_rect(mx, my, panel) then
+        return nil
+    end
+    local rel_y = my - (panel.y + panel.pad + panel.header_h)
+    if rel_y < 0 or rel_y >= panel.row_h * panel.max_rows then
+        return nil
+    end
+    local row = math.floor(rel_y / panel.row_h) + panel.scroll
+    if row < 1 or row > #panel.items then
+        return nil
+    end
+    return row
+end
+
+local function apply_slider(panel, item, mx)
+    if not item._track_x or not item._track_w or item._track_w <= 0 then
+        return
+    end
+    local frac = (mx - item._track_x) / item._track_w
+    frac = math.max(0, math.min(1, frac))
+    if item.on_slider then
+        item.on_slider(frac)
+    end
+    rebuild_panels()
+    render_menus()
+end
+
 local function handle_menu_mouse_move()
     if not menu_open then
         return
     end
+    if not slider_drag and not mouse_moved_since_keyboard() then
+        return
+    end
     local mx, my = mp.get_mouse_pos()
+    if slider_drag then
+        local panel = panels[slider_drag.panel]
+        local item = panel and panel.items[slider_drag.row]
+        if item and item.kind == "slider" then
+            apply_slider(panel, item, mx)
+        end
+        return
+    end
     for pi = #panels, 1, -1 do
         local p = panels[pi]
-        if R.point_in_rect(mx, my, p) then
-            local rel_y = my - (p.y + p.pad + p.header_h)
-            if rel_y < 0 or rel_y >= p.row_h * p.max_rows then
+        local row = row_at(p, mx, my)
+        if row then
+            local item = p.items[row]
+            if item.kind == "separator" or item.disabled then
+                cancel_hover_switch()
                 return
             end
-            local row = math.floor(rel_y / p.row_h) + p.scroll
-            if row >= 1 and row <= #p.items and p.items[row].kind ~= "separator" and not p.items[row].disabled then
-                if p.hovered ~= row then
-                    p.hovered = row
-                    p.selected = row
-                    marquee_offset = 0
-                    if p.items[row].submenu then
-                        open_child_submenu(pi, row)
-                    elseif pi < #panels then
-                        while #panels > pi do
-                            table.remove(panels)
+            if p.hovered ~= row or p.selected ~= row then
+                p.hovered = row
+                p.selected = row
+                marquee_offset = 0
+                render_menus()
+            end
+            -- 120 ms hover intent keeps diagonal travel from collapsing submenus.
+            local wants_switch = (item.submenu and pi == #panels)
+                or (item.submenu and panels[pi + 1] and panels[pi + 1].id ~= item.submenu)
+                or (not item.submenu and pi < #panels)
+            if wants_switch then
+                if not (hover_pending and hover_pending.panel == pi and hover_pending.row == row) then
+                    cancel_hover_switch()
+                    hover_pending = { panel = pi, row = row }
+                    hover_timer = mp.add_timeout(0.12, function()
+                        hover_timer = nil
+                        local pending = hover_pending
+                        hover_pending = nil
+                        if not menu_open or not pending then
+                            return
                         end
-                    end
-                    render_menus()
+                        local panel = panels[pending.panel]
+                        local it = panel and panel.items[pending.row]
+                        if not it or panel.selected ~= pending.row then
+                            return
+                        end
+                        if it.submenu then
+                            open_child_submenu(pending.panel, pending.row)
+                        elseif pending.panel < #panels then
+                            while #panels > pending.panel do
+                                table.remove(panels)
+                            end
+                            render_menus()
+                        end
+                    end)
                 end
+            else
+                cancel_hover_switch()
             end
             return
         end
@@ -395,25 +603,42 @@ local function handle_menu_mouse_move()
             return
         end
     end
+    cancel_hover_switch()
 end
 
-local function handle_menu_click()
+local function handle_menu_click(ev)
     local mx, my = mp.get_mouse_pos()
+    if ev and ev.event == "up" then
+        slider_drag = nil
+        return
+    end
+    cancel_hover_switch()
     for pi = #panels, 1, -1 do
         local p = panels[pi]
-        if R.point_in_rect(mx, my, p) then
-            local rel_y = my - (p.y + p.pad + p.header_h)
-            if rel_y < 0 or rel_y >= p.row_h * p.max_rows then
+        local row = row_at(p, mx, my)
+        if row then
+            local item = p.items[row]
+            if item.kind == "separator" or item.disabled then
                 return
             end
-            local row = math.floor(rel_y / p.row_h) + p.scroll
-            if row >= 1 and row <= #p.items and p.items[row].kind ~= "separator" and not p.items[row].disabled then
-                p.selected = row
-                while #panels > pi do
-                    table.remove(panels)
-                end
-                activate_selected()
+            p.selected = row
+            p.hovered = row
+            if item.kind == "slider" then
+                slider_drag = { panel = pi, row = row }
+                apply_slider(p, item, mx)
+                return
             end
+            if item.submenu then
+                open_child_submenu(pi, row)
+                return
+            end
+            while #panels > pi do
+                table.remove(panels)
+            end
+            activate_selected()
+            return
+        end
+        if R.point_in_rect(mx, my, p) then
             return
         end
     end
@@ -434,6 +659,34 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("UP", "neon-menu-up", function() step_selection(-1) end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-menu-down", function() step_selection(1) end, { repeatable = true })
     mp.add_forced_key_binding("LEFT", "neon-menu-left", function()
+        local p = panels[#panels]
+        local item = p and p.items[p.selected]
+        if item and item.kind == "slider" and item.on_slider then
+            item.on_slider(math.max(0, (item.slider_value or 0) - 0.05))
+            rebuild_panels()
+            render_menus()
+        elseif #panels > 1 then
+            table.remove(panels)
+            marquee_offset = 0
+            render_menus()
+        end
+    end)
+    mp.add_forced_key_binding("RIGHT", "neon-menu-right", function()
+        local p = panels[#panels]
+        local item = p and p.items[p.selected]
+        if item and item.kind == "slider" and item.on_slider then
+            local cur = item.slider_value or 0
+            -- Keyboard steps past 100 only when volume already is, capped at 200.
+            item.on_slider(cur <= 1 and math.min(1, cur + 0.05) or math.min(2, cur + 0.05))
+            rebuild_panels()
+            render_menus()
+        elseif item and item.submenu then
+            open_child_submenu(#panels, p.selected)
+        end
+    end)
+    mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
+    mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
+    mp.add_forced_key_binding("ESC", "neon-menu-esc", function()
         if #panels > 1 then
             table.remove(panels)
             marquee_offset = 0
@@ -442,19 +695,45 @@ local function open_menu(page_id, at_mouse)
             close_menu()
         end
     end)
-    mp.add_forced_key_binding("RIGHT", "neon-menu-right", function()
-        local p = panels[#panels]
-        if p and p.items[p.selected] and p.items[p.selected].submenu then
-            open_child_submenu(#panels, p.selected)
-        end
-    end)
-    mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
-    mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
-    mp.add_forced_key_binding("ESC", "neon-menu-esc", close_menu)
-    mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click)
+    mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click, { complex = true })
     mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", close_menu)
-    mp.add_forced_key_binding("WHEEL_UP", "neon-menu-wheel-up", function() step_selection(-1) end)
-    mp.add_forced_key_binding("WHEEL_DOWN", "neon-menu-wheel-down", function() step_selection(1) end)
+    local function wheel_scroll(delta)
+        local mx, my = mp.get_mouse_pos()
+        for pi = #panels, 1, -1 do
+            local p = panels[pi]
+            if R.point_in_rect(mx, my, p) then
+                local max_scroll = math.max(1, #p.items - p.max_rows + 1)
+                p.scroll = math.max(1, math.min(max_scroll, p.scroll + delta))
+                if p.selected < p.scroll or p.selected >= p.scroll + p.max_rows then
+                    jump_selection(p.scroll)
+                else
+                    render_menus()
+                end
+                return
+            end
+        end
+        step_selection(delta > 0 and 1 or -1)
+    end
+    mp.add_forced_key_binding("WHEEL_UP", "neon-menu-wheel-up", function() wheel_scroll(-3) end)
+    mp.add_forced_key_binding("WHEEL_DOWN", "neon-menu-wheel-down", function() wheel_scroll(3) end)
+    mp.add_forced_key_binding("HOME", "neon-menu-home", function() jump_selection(1) end)
+    mp.add_forced_key_binding("END", "neon-menu-end", function()
+        local p = panels[#panels]
+        if p then jump_selection(#p.items) end
+    end)
+    mp.add_forced_key_binding("PGUP", "neon-menu-pgup", function()
+        local p = panels[#panels]
+        if p then jump_selection(p.selected - p.max_rows) end
+    end)
+    mp.add_forced_key_binding("PGDWN", "neon-menu-pgdn", function()
+        local p = panels[#panels]
+        if p then jump_selection(p.selected + p.max_rows) end
+    end)
+    mp.add_forced_key_binding("ANY_UNICODE", "neon-menu-typeahead", function(ev)
+        if ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
+            typeahead(ev.key_text)
+        end
+    end, { complex = true })
     mp.add_forced_key_binding("mouse_move", "neon-menu-move", handle_menu_mouse_move, { complex = true })
 
     marquee_timer = mp.add_periodic_timer(0.25, function()
@@ -492,6 +771,9 @@ local function open_search()
         render_widgets()
     end
 
+    local function result_count()
+        return (search_state and search_state.results and #search_state.results) or 0
+    end
     local function accept_search()
         local hit = search_hits[search_selected]
         if hit then
@@ -518,22 +800,57 @@ local function open_search()
     end, { repeatable = true })
     mp.add_forced_key_binding("SPACE", "neon-search-space", function() push_char(" ") end)
     mp.add_forced_key_binding("UP", "neon-search-up", function()
-        if #search_hits > 0 then
-            search_selected = ((search_selected - 2) % #search_hits) + 1
+        local n = result_count()
+        if n > 0 then
+            search_selected = ((search_selected - 2) % n) + 1
             render_widgets()
         end
     end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-search-down", function()
-        if #search_hits > 0 then
-            search_selected = (search_selected % #search_hits) + 1
+        local n = result_count()
+        if n > 0 then
+            search_selected = (search_selected % n) + 1
             render_widgets()
         end
     end, { repeatable = true })
+    mp.add_forced_key_binding("WHEEL_UP", "neon-search-wheel-up", function()
+        search_selected = math.max(1, search_selected - 3)
+        render_widgets()
+    end)
+    mp.add_forced_key_binding("WHEEL_DOWN", "neon-search-wheel-down", function()
+        search_selected = math.min(math.max(1, result_count()), search_selected + 3)
+        render_widgets()
+    end)
+    local function search_jump(target)
+        note_keyboard_input()
+        local n = result_count()
+        if n > 0 then
+            search_selected = math.max(1, math.min(target, n))
+            render_widgets()
+        end
+    end
+    mp.add_forced_key_binding("HOME", "neon-search-home", function() search_jump(1) end)
+    mp.add_forced_key_binding("END", "neon-search-end", function() search_jump(result_count()) end)
+    mp.add_forced_key_binding("PGUP", "neon-search-pgup", function() search_jump(search_selected - 10) end)
+    mp.add_forced_key_binding("PGDWN", "neon-search-pgdn", function() search_jump(search_selected + 10) end)
+    mp.add_forced_key_binding("mouse_move", "neon-search-move", function()
+        if not mouse_moved_since_keyboard() then
+            return
+        end
+        local mx, my = mp.get_mouse_pos()
+        for i, hit in pairs(search_hits) do
+            if R.point_in_rect(mx, my, hit) and search_selected ~= i then
+                search_selected = i
+                render_widgets()
+                return
+            end
+        end
+    end, { complex = true })
     mp.add_forced_key_binding("ENTER", "neon-search-enter", accept_search)
     mp.add_forced_key_binding("KP_ENTER", "neon-search-kp-enter", accept_search)
     mp.add_forced_key_binding("MBTN_LEFT", "neon-search-click", function()
         local mx, my = mp.get_mouse_pos()
-        for _, hit in ipairs(search_hits) do
+        for _, hit in pairs(search_hits) do
             if R.point_in_rect(mx, my, hit) then
                 mp.commandv("seek", tostring(hit.start_sec), "absolute")
                 close_search()

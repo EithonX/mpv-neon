@@ -1088,6 +1088,7 @@ impl PluginRuntime {
                 sub_mode: format!("{:?}", self.sub_mode).to_ascii_lowercase(),
                 dual_available: self.dual_available,
                 idle_hub: self.cfg.ui.idle_hub,
+                hub_history: self.cfg.ui.hub_history,
                 accent_color: self.cfg.ui.accent_color.clone(),
                 hud_visible: self.hud_visible,
                 ab_bypass: self.ab_bypass,

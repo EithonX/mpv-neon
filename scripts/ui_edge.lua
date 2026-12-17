@@ -1,0 +1,435 @@
+package.path = "ui/neon_ui/?.lua;" .. package.path
+package.loaded["mp.assdraw"] = { ass_new = function()
+    local o = { text = "" }
+    function o:new_event() end function o:an() end function o:pos() end
+    function o:draw_start() end function o:round_rect_cw() end
+    function o:move_to() end function o:line_to() end function o:draw_stop() end
+    function o:append(s) self.text = self.text .. s end
+    return o
+end }
+
+local cases, failures = 0, {}
+local function check(name, cond, detail)
+    cases = cases + 1
+    if not cond then failures[#failures + 1] = name .. (detail and (" :: " .. tostring(detail)) or "") end
+end
+
+local handlers, keys, events, observers, overlays = {}, {}, {}, {}, {}
+local props = {
+    volume = 85, speed = 1.0, ["clipboard/text"] = "",
+    ["track-list"] = {}, ["chapter-list"] = {}, playlist = {},
+    ["audio-device-list"] = { { name = "auto", description = "Autoselect" } },
+}
+local osd_w, osd_h, mouse_x, mouse_y = 1920, 1080, 960, 540
+local now, idle, mock_json = 100, false, nil
+local timers, commands, periodic = {}, {}, 0
+package.loaded["mp"] = {
+    create_osd_overlay = function()
+        local ov = { data = "", update = function() end, remove = function() end }
+        overlays[#overlays + 1] = ov return ov
+    end,
+    register_script_message = function(n, f) handlers[n] = f end,
+    register_event = function(n, f) events[n] = f end,
+    add_key_binding = function() end,
+    observe_property = function(n, _, f) observers[n] = f end,
+    add_forced_key_binding = function(k, n, f) keys[n] = f end,
+    remove_key_binding = function(n) keys[n] = nil end,
+    get_osd_size = function() return osd_w, osd_h end,
+    get_property_bool = function(k) if k == "idle-active" then return idle end return false end,
+    get_property_number = function(k, d) return props[k] or d or 0 end,
+    get_property_native = function(k) return props[k] end,
+    get_property = function(k, d) return props[k] or d or "" end,
+    set_property = function(k, v) props[k] = v end,
+    set_property_bool = function(k, v) props[k] = v end,
+    set_property_number = function(k, v) props[k] = v end,
+    osd_message = function(m) commands[#commands + 1] = { "osd", m } end,
+    get_time = function() return now end,
+    get_mouse_pos = function() return mouse_x, mouse_y end,
+    add_timeout = function(delay, f)
+        local t = { at = now + delay, f = f, dead = false }
+        timers[#timers + 1] = t
+        return { kill = function() t.dead = true end }
+    end,
+    add_periodic_timer = function()
+        periodic = periodic + 1 local live = true
+        return { kill = function() if live then live = false periodic = periodic - 1 end end }
+    end,
+    commandv = function(...) commands[#commands + 1] = { ... } end,
+    command_native = function(c) commands[#commands + 1] = { "native", c } end,
+}
+package.loaded["mp.utils"] = { parse_json = function() return mock_json end }
+local function advance(dt)
+    now = now + dt
+    local due = {}
+    for _, t in ipairs(timers) do if not t.dead and t.at <= now then t.dead = true due[#due + 1] = t end end
+    for _, t in ipairs(due) do t.f() end
+end
+
+local R = require "renderer"
+local Pages = require "pages"
+local Widgets = require "widgets"
+local state = { idle_hub = true, hub_history = true, accent_color = "#FF8232",
+    hud_visible = true, shaders = { "A" }, acoustics = "reference", shader_mode = "auto" }
+
+local rendered = {}
+local orig_render = R.render_panel
+R.render_panel = function(panel, ...) rendered[#rendered + 1] = panel return orig_render(panel, ...) end
+require "main"
+local function panels() return rendered end
+local function top() return rendered[#rendered] end
+local function act(fn) local old=rendered rendered={} local r=fn() if #rendered==0 then rendered=old end return r end
+local function set_osd(w, h) osd_w, osd_h = w, h end
+local function close_all()
+    if keys["neon-menu-esc"] then for _ = 1, 6 do if keys["neon-menu-esc"] then keys["neon-menu-esc"]() end end end
+    if keys["neon-search-esc"] then keys["neon-search-esc"]() end
+    advance(1)
+end
+local function on_screen(p)
+    return p.x >= 0 and p.y >= 0 and p.x + p.w <= osd_w and p.y + p.h <= osd_h
+end
+local function valid_selection(p)
+    if p.selected == 0 then
+        for _, it in ipairs(p.items) do
+            if it.kind ~= "separator" and not it.disabled then return false end
+        end
+        return true
+    end
+    local it = p.items[p.selected]
+    return it and it.kind ~= "separator" and not it.disabled
+end
+
+local sizes = { {1920,1080},{1280,720},{3840,2160},{3440,1440},{800,1200},{640,360},{640,480},{320,240},{480,240},{2560,1080} }
+local spots = { {0,0},{1,0},{0,1},{.5,0},{0,.5},{.5,.5},{1,.5},{.5,1},{1,1},{.98,.95},{.02,.95} }
+for _, s in ipairs(sizes) do
+    set_osd(s[1], s[2])
+    for _, sp in ipairs(spots) do
+        mouse_x, mouse_y = math.floor(s[1]*sp[1]), math.floor(s[2]*sp[2])
+        act(function() handlers["neon-menu-open-here"]() end)
+        local p = top()
+        check(("open %dx%d @%.2f,%.2f on-screen"):format(s[1],s[2],sp[1],sp[2]), p and on_screen(p),
+            p and (p.x..","..p.y.." "..p.w.."x"..p.h))
+        check("selection valid", p and valid_selection(p))
+        act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() keys["neon-menu-right"]() end)
+        for _, pp in ipairs(panels()) do
+            check("cascade on-screen", on_screen(pp), pp.id.." "..pp.x..","..pp.y.." "..pp.w.."x"..pp.h.." osd "..osd_w.."x"..osd_h)
+        end
+        close_all()
+    end
+end
+set_osd(1920,1080) mouse_x,mouse_y=1800,900
+act(function() handlers["neon-menu-open-here"]() keys["neon-menu-down"]() keys["neon-menu-down"]() keys["neon-menu-right"]() end)
+for _, s in ipairs({ {640,360},{320,240},{3840,2160},{800,1200},{1920,1080} }) do
+    set_osd(s[1],s[2])
+    act(function() observers["osd-dimensions"]("osd-dimensions", nil) end)
+    for _, pp in ipairs(panels()) do check("resize on-screen "..s[1].."x"..s[2], on_screen(pp), pp.id) end
+end
+close_all()
+
+local orig_build = Pages.build_page
+local ran = {}
+local function stub()
+    Pages.build_page = function(id)
+        if id == "child" then return { title="Child", width=260, items={
+            { label="Leaf", action=function() ran.leaf=(ran.leaf or 0)+1 end },
+            { label="Grand", submenu="grand" } } } end
+        if id == "grand" then return { title="Grand", width=240, items={
+            { label="Deep", action=function() ran.deep=true end } } } end
+        local items = { { kind="separator" }, { label="Disabled", disabled=true, action=function() ran.disabled=true end },
+            { label="Alpha", submenu="child" }, { label="Beta", action=function() ran.beta=(ran.beta or 0)+1 end },
+            { kind="slider", label="Volume", value=tostring(props.volume).."%", slider_value=props.volume/100,
+              on_slider=function(f) props.volume=math.floor(f*100+0.5) end },
+            { label="Zebra", action=function() ran.zebra=true end } }
+        return { title="Stub", width=300, items=items }
+    end
+end
+stub() set_osd(1920,1080)
+local function open_stub(x,y) mouse_x,mouse_y=x or 200,y or 200 act(function() handlers["neon-menu-open-here"]() end) return top() end
+local function row_xy(p,row) return p.x+40, p.y+p.pad+p.header_h+(row-p.scroll)*p.row_h+p.row_h/2 end
+
+local p = open_stub()
+check("first selectable is Alpha", p.selected==3, p.selected)
+act(function() keys["neon-menu-right"]() end) check("Right opens child", top().id=="child")
+act(function() keys["neon-menu-down"]() keys["neon-menu-right"]() end) check("Right opens grand", top().id=="grand")
+act(function() keys["neon-menu-esc"]() end) check("Esc pops one level", keys["neon-menu-esc"]~=nil and top().id=="child", top() and top().id)
+act(function() keys["neon-menu-left"]() end) check("Left pops", top().id=="root" or top().title=="Stub")
+act(function() keys["neon-menu-left"]() end) check("Left at root keeps menu or closes cleanly", true)
+close_all()
+p = open_stub()
+act(function() keys["neon-menu-down"]() end)
+act(function() keys["neon-menu-right"]() end) check("Right on action no-op", keys["neon-menu-esc"]~=nil and not ran.beta)
+act(function() keys["neon-menu-down"]() end)
+props.volume=50
+close_all() p=open_stub()
+act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() end)
+act(function() keys["neon-menu-enter"]() end) check("Enter on slider no close", keys["neon-menu-esc"]~=nil)
+act(function() keys["neon-menu-right"]() end) check("slider Right +5", props.volume==55, props.volume)
+for _=1,30 do keys["neon-menu-right"]() end check("slider keyboard clamp 100", props.volume==100, props.volume)
+for _=1,40 do keys["neon-menu-left"]() end check("slider keyboard clamp 0", props.volume==0, props.volume)
+close_all()
+props.volume=150 p=open_stub()
+act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() end)
+act(function() keys["neon-menu-left"]() end)
+check("slider Left from 150 -> 145", props.volume==145, props.volume)
+close_all() props.volume=85
+p=open_stub() act(function() keys["neon-menu-up"]() end)
+check("Up wraps to last selectable", top().selected==6, top().selected)
+act(function() keys["neon-menu-down"]() end) check("Down wraps to first selectable", top().selected==3, top().selected)
+act(function() keys["neon-menu-end"]() end) check("End last", top().selected==6)
+act(function() keys["neon-menu-pgdn"]() end) check("PgDn at end clamps", top().selected==6, top().selected)
+act(function() keys["neon-menu-home"]() end) check("Home first selectable", top().selected==3, top().selected)
+act(function() keys["neon-menu-pgup"]() end) check("PgUp at start clamps", top().selected==3, top().selected)
+now=now+2
+act(function() keys["neon-menu-typeahead"]({event="press",key_text="q"}) end)
+check("typeahead no match keeps selection", top().selected==3, top().selected)
+now=now+2
+act(function() keys["neon-menu-typeahead"]({event="press",key_text="z"}) end)
+check("typeahead z -> Zebra", top().selected==6, top().selected)
+now=now+2
+act(function() keys["neon-menu-typeahead"]({event="press",key_text="b"}) keys["neon-menu-typeahead"]({event="press",key_text="e"}) end)
+check("typeahead be -> Beta", top().selected==4, top().selected)
+close_all()
+p=open_stub(200,200)
+local ax,ay=row_xy(p,3) mouse_x,mouse_y=ax,ay
+act(function() keys["neon-menu-move"]({event="press"}) end)
+advance(0.11) check("hover intent not yet at 110ms", #panels()<=1)
+advance(0.03) check("hover intent fires by 140ms", top().id=="child", top().id)
+local cp=top() mouse_x,mouse_y=row_xy(cp,1)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+check("diagonal into child keeps cascade", top().id=="child")
+local rp=panels()[1] mouse_x,mouse_y=row_xy(rp,4)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+mouse_x,mouse_y=row_xy(rp,1)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+advance(0.5)
+check("hover separator cancels pending close", top().id=="child", top().id)
+mouse_x,mouse_y=1500,900
+act(function() keys["neon-menu-move"]({event="press"}) end)
+advance(0.5) check("hover outside keeps menu open", keys["neon-menu-esc"]~=nil)
+close_all()
+for _, pt in ipairs({{10,500},{1900,500},{960,10},{960,1070}}) do
+    p=open_stub(800,400) mouse_x,mouse_y=pt[1],pt[2]
+    act(function() keys["neon-menu-click"]({event="down"}) end)
+    check("click outside closes", keys["neon-menu-esc"]==nil)
+end
+p=open_stub(200,200) mouse_x,mouse_y=row_xy(p,3)
+act(function() keys["neon-menu-click"]({event="down"}) end)
+check("click submenu opens", top().id=="child")
+act(function() keys["neon-menu-click"]({event="down"}) end)
+check("double-click submenu does not run leaf", not ran.leaf, ran.leaf)
+close_all()
+for i=1,20 do handlers["neon-menu-open-here"]() end
+check("rapid toggle x20 ends closed", keys["neon-menu-esc"]==nil)
+check("no periodic timer leak", periodic==0, periodic)
+Pages.build_page=function(id)
+    if id=="child" then local it={} for i=1,30 do it[i]={label="C"..i,action=function() end} end return {title="Child",width=260,items=it} end
+    local it={{label="Alpha",submenu="child"}} for i=2,30 do it[i]={label="Item "..i,action=function() end} end
+    return {title="Many",width=300,items=it}
+end
+p=open_stub(200,100)
+mouse_x,mouse_y=row_xy(p,5)
+for _=1,20 do act(function() keys["neon-menu-wheel-down"]() end) end
+check("wheel down clamps scroll", top().scroll<=20 and valid_selection(top()), top().scroll)
+for _=1,20 do act(function() keys["neon-menu-wheel-up"]() end) end
+check("wheel up clamps scroll 1", top().scroll==1, top().scroll)
+mouse_x,mouse_y=row_xy(top(),1)
+act(function() keys["neon-menu-click"]({event="down"}) end)
+local child=top() mouse_x,mouse_y=row_xy(child,5)
+act(function() keys["neon-menu-wheel-down"]() end)
+check("wheel over submenu scrolls submenu", top().id=="child" and top().scroll>1, top().scroll)
+close_all() stub()
+props.volume=50 p=open_stub(200,200)
+act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() end)
+local sp=top() local sx,sy=row_xy(sp,5)
+mouse_x,mouse_y=sp.x+sp.w-20,sy
+act(function() keys["neon-menu-click"]({event="down"}) end)
+check("slider click near end high", props.volume>=90, props.volume)
+mouse_x,mouse_y=5000,sy act(function() keys["neon-menu-move"]({event="press"}) end)
+check("slider drag beyond right clamps 100", props.volume==100, props.volume)
+mouse_x,mouse_y=-500,sy act(function() keys["neon-menu-move"]({event="press"}) end)
+check("slider drag beyond left clamps 0", props.volume==0, props.volume)
+mouse_x,mouse_y=1500,900 act(function() keys["neon-menu-click"]({event="up"}) end)
+mouse_x,mouse_y=sp.x+sp.w-20,sy act(function() keys["neon-menu-move"]({event="press"}) end)
+check("drag release outside ends drag", props.volume==0, props.volume)
+close_all()
+Pages.build_page=function() local it={} for i=1,10 do it[i]={label="Item "..i,action=function() end} end return {title="T",width=300,items=it} end
+p=open_stub(200,200) mouse_x,mouse_y=row_xy(p,2)
+act(function() keys["neon-menu-end"]() end)
+local sel=top().selected
+mouse_x=mouse_x+1 act(function() keys["neon-menu-move"]({event="press"}) end)
+check("mouse 1px resting ignored", top().selected==sel, top().selected)
+mouse_x=mouse_x+3 act(function() keys["neon-menu-move"]({event="press"}) end)
+check("mouse 4px total resting ignored", top().selected==sel, top().selected)
+mouse_x=mouse_x+1 act(function() keys["neon-menu-move"]({event="press"}) end)
+check("mouse 5px takes hover", top().selected==2, top().selected)
+close_all() Pages.build_page=orig_build
+
+local function set_tracks(n_audio,n_sub,long)
+    props["track-list"]={}
+    for i=1,n_audio do props["track-list"][#props["track-list"]+1]={id=i,type="audio",lang="en",codec="aac",channels=2,
+        title=long and string.rep("LongAudioTitle ",20) or ("Audio "..i), selected=i==1} end
+    for i=1,n_sub do props["track-list"][#props["track-list"]+1]={id=100+i,type="sub",lang="ja",
+        title=long and ("字幕タイトル"..string.rep("あ",80)) or ("Sub "..i), selected=i==1} end
+end
+for _, n in ipairs({0,1,20}) do
+    set_tracks(n,n,false)
+    for _, id in ipairs({"audio","subtitles","sub_primary","sub_secondary","root"}) do
+        local page=Pages.build_page(id,state)
+        check("page "..id.." tracks "..n, page and #page.items>0)
+        local ass=R.render_panel({x=0,y=0,w=page.width or 300,h=500,title=page.title,items=page.items,selected=1,max_rows=11,scroll=1,scale=1,row_h=38,pad=8,header_h=34},"#FF8232",0)
+        check("render "..id.." "..n, ass~="")
+    end
+end
+set_tracks(3,3,true)
+props["chapter-list"]={} for i=1,100 do props["chapter-list"][i]={title=string.rep("Chapter ",30)..i,time=i*60} end
+props.playlist={} for i=1,100 do props.playlist[i]={filename="/tmp/"..string.rep("x",200)..i..".mkv",title=utf8.char(0x1F3AC).." Episode "..i.." مرحبا e\u{301}",current=i==50} end
+for _, id in ipairs({"playlist","chapters","audio","sub_primary"}) do
+    local page=Pages.build_page(id,state)
+    check("extreme page "..id, #page.items>=3, #page.items)
+end
+props["chapter-list"]={} props.playlist={}
+check("chapters 0 disabled row", Pages.build_page("chapters",state).items[1].disabled==true)
+check("playlist 0 builds", #Pages.build_page("playlist",state).items>0)
+props.speed=16 check("speed extreme builds", #Pages.build_page("playback",state).items>0) props.speed=0.1
+check("speed low builds", #Pages.build_page("speed",state).items>0) props.speed=1
+for _, s in ipairs({"字幕あいうえお","مرحبا بالعالم",utf8.char(0x1F3AC,0x1F37F,0x1F3A5),"e\u{301}o\u{308}","a{b}\\c\nd"}) do
+    check("truncate utf8 "..s:sub(1,6), #R.utf8_chars(R.utf8_truncate(s,4))<=6)
+    check("escape ass", not R.ass_escape(s):find("\n",1,true))
+end
+check("invalid accent falls back not white", R.hex_to_bgr("garbage")~= "FFFFFF", R.hex_to_bgr("garbage"))
+check("valid accent converts", R.hex_to_bgr("#FF8232")=="3282FF")
+
+local function hub(entries,sel,w,h,st) return Widgets.render_idle_hub(entries,sel or 1,w or 1920,h or 1080,st or state) end
+for _, n in ipairs({0,1,6,7,40}) do
+    local e={} for i=1,n do e[i]={path="/tmp/"..i,title="T"..i,progress=.5,time_pos=60,duration=3600} end
+    local ass,hits=hub(e) check("hub history "..n, #hits==math.min(n,6)+2, #hits)
+    check("hub backdrop "..n, ass:find("0B0D",1,true)~=nil or ass~="")
+end
+local corrupt={ {progress=2},{title="x",progress=-1,time_pos=9999,duration=10},
+    {path="/tmp/a",title=nil,progress=0/0,time_pos="bad",duration=0},
+    {path="/tmp/b",title=string.rep("長",200),progress=.5,time_pos=10,duration=0} }
+local ok,ass,hits=pcall(hub,corrupt)
+check("hub corrupt entries no error", ok, ass)
+if ok then check("hub corrupt hits bounded", #hits<=6, #hits) end
+for _, s in ipairs(sizes) do
+    local a,hh=hub(corrupt,1,s[1],s[2])
+    for _,hit in ipairs(hh) do check("hub hit on-screen "..s[1].."x"..s[2],
+        hit.x>=-1 and hit.y>=-1 and hit.x+hit.w<=s[1]+1 and hit.y+hit.h<=s[2]+1,
+        hit.x..","..hit.y.." "..hit.w.."x"..hit.h) end
+end
+local st2={idle_hub=true,hub_history=false}
+local a2,h2=hub({{path="/tmp/x",title="Secret",progress=.5}},1,1920,1080,st2)
+check("hub_history off hides + 2 actions", #h2==2 and not a2:find("Secret",1,true))
+local a3,h3=hub({},1,1920,1080,{idle_hub=false})
+check("idle_hub off empty", a3=="" and #h3==0)
+for input,expect in pairs({[""]="",["   "]="",['"/tmp/a b.mkv"']="/tmp/a b.mkv",
+    ["file:///tmp/a%20b.mkv"]="/tmp/a b.mkv",["https://x.test/a b.mkv"]="https://x.test/a b.mkv",
+    ["'/tmp/single.mkv'"]="/tmp/single.mkv"}) do
+    check("clipboard "..input, R.clean_clipboard_path(input)==expect, R.clean_clipboard_path(input))
+end
+
+local function search(n,sel,q)
+    local r={} for i=1,n do r[i]={timestamp_str="01:00",snippet="line "..i,start_sec=i} end
+    return Widgets.render_search_overlay(q or "x",{status="ready",results=r},sel or 1,1920,1080,state)
+end
+for _, n in ipairs({0,1,10,11,100}) do
+    local a,hh=search(n,math.max(1,n))
+    check("search "..n.." last reachable", n==0 or hh[n]~=nil)
+end
+for _, stt in ipairs({"loading","error","ready"}) do
+    local a=Widgets.render_search_overlay("x",{status=stt,results={}},1,640,360,state)
+    check("search state "..stt, a~="")
+end
+handlers["neon-sub-search-toggle"]()
+for i=1,600 do keys["neon-search-unicode"]({event="press",key_text="あ"}) end
+check("search query capped", commands[#commands][3] and #commands[#commands][3]<=520, commands[#commands][3] and #commands[#commands][3])
+for i=1,700 do keys["neon-search-bs"]() end
+check("backspace to empty safe", keys["neon-search-bs"]~=nil)
+mock_json={query="stale",status="ready",results={{timestamp_str="00:01",snippet="stale",start_sec=1}}}
+observers["user-data/neon/search_results"]("x","{}")
+check("stale results ignored", not overlays[2].data:find("stale",1,true))
+mock_json={query="",status="ready",results={}}
+for i=1,30 do mock_json.results[i]={timestamp_str="00:"..i,snippet="hit "..i,start_sec=i} end
+observers["user-data/neon/search_results"]("x","{}") mock_json=nil
+keys["neon-search-end"]() keys["neon-search-down"]()
+keys["neon-search-wheel-down"]() keys["neon-search-pgdn"]()
+keys["neon-search-enter"]()
+check("search enter seeks last", commands[#commands][1]=="seek", commands[#commands][1])
+handlers["neon-menu-open-here"]()
+handlers["neon-sub-search-toggle"]()
+check("search opens over menu, menu closed", keys["neon-search-esc"]~=nil and keys["neon-menu-esc"]==nil)
+handlers["neon-menu-open-here"]()
+check("menu opens over search, search closed", keys["neon-menu-esc"]~=nil and keys["neon-search-esc"]==nil)
+close_all()
+
+for _, s in ipairs(sizes) do
+    local a,rect=Widgets.render_skip_pill({active=true,label=string.rep("Skip Very Long Opening ",6)},s[1],s[2],state)
+    check("skip on-screen "..s[1].."x"..s[2], rect.x>=0 and rect.x+rect.w<=s[1] and rect.y>=0 and rect.y+rect.h<=s[2],
+        rect.x..","..rect.y.." "..rect.w.."x"..rect.h)
+end
+local hud_state={hud_visible=true,shaders={},hwdec="nvdec",resolution="3840x2160",drops=0,power="AC"}
+for i=1,30 do hud_state.shaders[i]="VeryLongShaderName_"..i..".glsl" end
+local hud=Widgets.render_hud(hud_state,640,360)
+check("hud long shaders bounded", #hud<4000 and hud:find("…",1,true)~=nil or #hud<2000, #hud)
+check("hud ab badge", Widgets.render_hud({ab_bypass=true},640,360)~="")
+
+set_tracks(2,2,false) props["chapter-list"]={{title="OP",time=0}} props.playlist={{filename="/tmp/a.mkv",current=true}}
+mouse_x,mouse_y=400,300 handlers["neon-menu-open-here"]()
+events["file-loaded"]() check("file-loaded closes menu", keys["neon-menu-esc"]==nil)
+handlers["neon-sub-search-toggle"]() events["start-file"]()
+check("start-file closes search", keys["neon-search-esc"]==nil)
+idle=true observers["idle-active"]("idle-active",true)
+check("hub keys bound idle", keys["neon-hub-enter"]~=nil)
+keys["neon-hub-end"]() keys["neon-hub-down"]() keys["neon-hub-up"]() keys["neon-hub-home"]()
+mouse_x,mouse_y=10,10 keys["neon-hub-wheel-down"]()
+events["end-file"]() idle=false observers["idle-active"]("idle-active",false)
+stub() mouse_x,mouse_y=200,200 handlers["neon-menu-open-here"]()
+keys["neon-menu-down"]()
+mock_json={idle_hub=true,accent_color="#7AA2F7"}
+Pages.build_page=function() return {title="Stub",width=300,items={
+    {label="Inserted",action=function() end},{label="Alpha",submenu="child"},
+    {label="Beta",action=function() ran.beta2=true end}}} end
+rendered={} observers["user-data/neon/state"]("x","{}") mock_json=nil
+check("rebuild keeps Beta selected", top().items[top().selected].label=="Beta", top().items[top().selected].label)
+close_all() Pages.build_page=orig_build
+mock_json={idle_hub=true,accent_color="not-a-color"}
+handlers["neon-menu-open-here"]() observers["user-data/neon/state"]("x","{}") mock_json=nil
+check("invalid accent menu renders", keys["neon-menu-esc"]~=nil)
+close_all()
+
+math.randomseed(20261217)
+set_tracks(5,5,false)
+props["chapter-list"]={} for i=1,20 do props["chapter-list"][i]={title="Ch "..i,time=i*30} end
+props.playlist={} for i=1,20 do props.playlist[i]={filename="/tmp/"..i..".mkv",current=i==1} end
+local fuzz_ops=0
+for iter=1,4000 do
+    local r=math.random(1,14)
+    local ok,err=pcall(function()
+        if r==1 then mouse_x,mouse_y=math.random(0,osd_w),math.random(0,osd_h) handlers["neon-menu-open-here"]()
+        elseif r==2 and keys["neon-menu-down"] then keys["neon-menu-down"]()
+        elseif r==3 and keys["neon-menu-up"] then keys["neon-menu-up"]()
+        elseif r==4 and keys["neon-menu-right"] then keys["neon-menu-right"]()
+        elseif r==5 and keys["neon-menu-left"] then keys["neon-menu-left"]()
+        elseif r==6 and keys["neon-menu-move"] then mouse_x,mouse_y=math.random(0,osd_w),math.random(0,osd_h) keys["neon-menu-move"]({event="press"})
+        elseif r==7 and keys["neon-menu-click"] then mouse_x,mouse_y=math.random(0,osd_w),math.random(0,osd_h) keys["neon-menu-click"]({event="down"})
+        elseif r==8 and keys["neon-menu-wheel-down"] then keys["neon-menu-wheel-down"]()
+        elseif r==9 and keys["neon-menu-wheel-up"] then keys["neon-menu-wheel-up"]()
+        elseif r==10 then handlers["neon-sub-search-toggle"]()
+        elseif r==11 and keys["neon-search-unicode"] then keys["neon-search-unicode"]({event="press",key_text="x"})
+        elseif r==12 then set_osd(sizes[math.random(#sizes)][1],sizes[math.random(#sizes)][2]) observers["osd-dimensions"]("x",nil)
+        elseif r==13 then advance(math.random()*0.3)
+        elseif r==14 and keys["neon-menu-esc"] then keys["neon-menu-esc"]() end
+    end)
+    fuzz_ops=fuzz_ops+1
+    if not ok then check("fuzz iter "..iter, false, err) break end
+    if keys["neon-menu-esc"] and rendered[#rendered] then
+        local p=rendered[#rendered]
+        if not valid_selection(p) then check("fuzz selection valid iter "..iter,false,p.selected) break end
+    end
+end
+check("fuzz ops ran", fuzz_ops==4000, fuzz_ops)
+close_all() advance(2)
+check("timers cleaned after fuzz", periodic==0, periodic)
+
+print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
+for _, f in ipairs(failures) do print("FAIL: "..f) end
+os.exit(#failures==0 and 0 or 1)

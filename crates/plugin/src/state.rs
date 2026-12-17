@@ -20,6 +20,7 @@ pub struct LiveTelemetry {
     pub sub_mode: String,
     pub dual_available: bool,
     pub idle_hub: bool,
+    pub hub_history: bool,
     pub accent_color: String,
     pub hud_visible: bool,
     pub ab_bypass: bool,

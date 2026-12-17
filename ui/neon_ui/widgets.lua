@@ -11,8 +11,8 @@ local function resolve_accent(state)
 end
 
 function M.render_hud(state, osd_w, osd_h)
-    local _ = osd_w
-    local _2 = osd_h
+    local scale = R.scale_for(osd_h)
+    local font = R.scaled(13, scale)
     if not state then
         return ""
     end
@@ -20,11 +20,11 @@ function M.render_hud(state, osd_w, osd_h)
     local accent = resolve_accent(state)
     if state.ab_bypass then
         local badge = "ORIGINAL (SHADERS BYPASSED)"
-        local bw = R.estimate_width(badge, 13) + 22
-        lines[#lines + 1] = R.draw_round_rect(18, 18, bw, 28, 4, R.TOKENS.panel, "22", accent, 1)
-        lines[#lines + 1] = R.draw_text(29, 24, badge, {
+        local bw = R.estimate_width(badge, font) + R.scaled(22, scale)
+        lines[#lines + 1] = R.draw_round_rect(R.scaled(18, scale), R.scaled(18, scale), bw, R.scaled(30, scale), 4, R.TOKENS.panel, "22", accent, 1)
+        lines[#lines + 1] = R.draw_text(R.scaled(29, scale), R.scaled(25, scale), badge, {
             font = R.FONT_MONO,
-            size = 13,
+            size = font,
             color = accent,
             bold = true,
         })
@@ -43,11 +43,15 @@ function M.render_hud(state, osd_w, osd_h)
             state.drops or 0,
             state.power or "AC"
         )
-        local w = R.estimate_width(text, 12) + 20
-        lines[#lines + 1] = R.draw_round_rect(18, 18, w, 26, 4, R.TOKENS.panel, "22", R.TOKENS.border, 1)
-        lines[#lines + 1] = R.draw_text(28, 24, text, {
+        local max_text_w = math.max(80, osd_w - 56)
+        while R.estimate_width(text, font) > max_text_w and #text > 8 do
+            text = R.utf8_truncate(text, #R.utf8_chars(text) - 8)
+        end
+        local w = R.estimate_width(text, font) + R.scaled(20, scale)
+        lines[#lines + 1] = R.draw_round_rect(R.scaled(18, scale), R.scaled(18, scale), w, R.scaled(28, scale), 4, R.TOKENS.panel, "22", R.TOKENS.border, 1)
+        lines[#lines + 1] = R.draw_text(R.scaled(28, scale), R.scaled(25, scale), text, {
             font = R.FONT_MONO,
-            size = 12,
+            size = font,
             color = R.TOKENS.text,
         })
     end
@@ -58,81 +62,161 @@ function M.render_skip_pill(skip, osd_w, osd_h, telemetry)
     if not skip or not skip.active then
         return "", nil
     end
-    local accent = resolve_accent(telemetry)
-    local label = string.format("%s  [Tab]", skip.label or "Skip")
-    local w = R.estimate_width(label, 14) + 28
-    local h = 34
-    local x = math.max(18, osd_w - w - 24)
-    local y = math.max(18, osd_h - h - 78)
+    local scale = R.scale_for(osd_h)
+    local label = tostring(skip.label or "Skip")
+    local max_label_w = math.max(60, osd_w - R.scaled(150, scale))
+    while R.estimate_width(label, R.scaled(15, scale)) > max_label_w and #label > 4 do
+        label = R.utf8_truncate(label, #R.utf8_chars(label) - 4)
+    end
+    local chip_w = R.scaled(46, scale)
+    local w = R.estimate_width(label, R.scaled(15, scale)) + chip_w + R.scaled(44, scale)
+    local h = R.scaled(48, scale)
+    local x = math.max(12, osd_w - w - R.scaled(40, scale))
+    local y = math.max(12, osd_h - h - R.scaled(104, scale))
 
     local lines = {
-        R.draw_round_rect(x + 2, y + 3, w, h, 6, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
-        R.draw_round_rect(x, y, w, h, 6, R.TOKENS.panel, "18", accent, 1),
-        R.draw_text(x + 14, y + 9, label, {
+        R.draw_round_rect(x, y + 4, w, h, 8, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
+        R.draw_round_rect(x, y, w, h, 8, R.TOKENS.panel, "10", R.TOKENS.border, 1),
+        R.draw_text(x + R.scaled(18, scale), y + math.floor((h - R.scaled(15, scale)) / 2), label, {
             font = R.FONT_UI,
-            size = 14,
+            size = R.scaled(15, scale),
             color = R.TOKENS.text,
             bold = true,
+        }),
+        R.draw_round_rect(x + w - chip_w - R.scaled(14, scale), y + R.scaled(11, scale),
+            chip_w, h - R.scaled(22, scale), 5, R.TOKENS.panel, "00", R.TOKENS.border, 1),
+        R.draw_text(x + w - chip_w / 2 - R.scaled(14, scale), y + math.floor((h - R.scaled(11, scale)) / 2), "Tab", {
+            font = R.FONT_MONO,
+            size = R.scaled(11, scale),
+            color = R.TOKENS.muted,
+            align = 8,
         }),
     }
     return table.concat(lines, "\n"), { x = x, y = y, w = w, h = h }
 end
 
+local function format_remaining(entry)
+    if type(entry) ~= "table" or type(entry.duration) ~= "number"
+        or type(entry.time_pos) ~= "number"
+        or entry.duration ~= entry.duration or entry.time_pos ~= entry.time_pos then
+        return nil
+    end
+    local left = entry.duration - entry.time_pos
+    if left <= 0 then
+        return nil
+    end
+    if left < 90 then
+        return "under 1m left"
+    end
+    local mins = math.floor(left / 60 + 0.5)
+    if mins >= 60 then
+        return string.format("%dh %02dm left", math.floor(mins / 60), mins % 60)
+    end
+    return string.format("%dm left", mins)
+end
+
+local function open_file_action()
+    -- Lua has no file dialog; the console loadfile prompt is the equivalent.
+    mp.commandv("script-binding", "console/enable")
+    mp.commandv("script-message-to", "console", "type", "loadfile \"\"")
+end
+
+local function clipboard_action()
+    local clip = R.clean_clipboard_path(mp.get_property("clipboard/text"))
+    if clip ~= "" then
+        mp.commandv("loadfile", clip, "replace")
+    else
+        mp.osd_message("Clipboard is empty", 1.5)
+    end
+end
+
+-- Opaque backdrop: mpv shows its logo behind idle overlays.
 function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     if telemetry and telemetry.idle_hub == false then
         return "", {}
     end
-    local accent = resolve_accent(telemetry)
-    local w = math.min(540, math.max(360, math.floor(osd_w * 0.55)))
-    local row_h = 42
-    local count = entries and #entries or 0
-    local h = 58 + (count * row_h) + 46
+    local scale = R.scale_for(osd_h)
+    local show_history = not (telemetry and telemetry.hub_history == false)
+    local all = (show_history and entries) or {}
+
+    local pad = R.scaled(30, scale)
+    local row_h = R.scaled(64, scale)
+    local title_h = R.scaled(56, scale)
+    local actions_h = R.scaled(62, scale)
+    local max_rows = math.max(0, math.floor((osd_h - R.scaled(96, scale) - title_h - actions_h) / row_h))
+    local count = math.min(#all, math.max(1, math.min(6, max_rows)))
+    if #all == 0 then count = 0 end
+
+    local w = math.min(R.scaled(700, scale), math.max(160, osd_w - R.scaled(32, scale)))
+    local body_h = (count > 0) and (count * row_h) or R.scaled(48, scale)
+    local h = title_h + body_h + actions_h + R.scaled(20, scale)
     local x = math.floor((osd_w - w) / 2)
-    local y = math.floor((osd_h - h) / 2)
+    local y = math.max(R.scaled(24, scale), math.floor((osd_h - h) / 2))
 
     local lines = {
-        R.draw_round_rect(x + 2, y + 4, w, h, 6, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
-        R.draw_round_rect(x, y, w, h, 6, R.TOKENS.panel, "22", R.TOKENS.border, 1),
-        R.draw_text(x + 16, y + 14, count > 0 and "CONTINUE WATCHING" or "NO RECENT FILES", {
+        R.draw_round_rect(0, 0, osd_w, osd_h, 0, R.TOKENS.backdrop, "00", R.TOKENS.backdrop, 0),
+        R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
+        R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "00", R.TOKENS.border, 1),
+        R.draw_text(x + pad, y + R.scaled(24, scale), count > 0 and "Continue watching" or "Open a file", {
             font = R.FONT_UI,
-            size = 13,
-            color = R.TOKENS.muted,
+            size = R.scaled(21, scale),
+            color = R.TOKENS.text,
             bold = true,
         }),
     }
 
     local hit_rows = {}
+    if count == 0 then
+        lines[#lines + 1] = R.draw_text(x + pad, y + title_h + R.scaled(6, scale),
+            "Drop a file anywhere, or use one of these.", {
+                font = R.FONT_UI,
+                size = R.scaled(15, scale),
+                color = R.TOKENS.muted,
+            })
+    end
+
     for i = 1, count do
-        local e = entries[i]
-        local rx = x + 12
-        local ry = y + 44 + ((i - 1) * row_h)
-        local rw = w - 24
-        local rh = row_h - 6
+        local e = all[i]
+        local ry = y + title_h + ((i - 1) * row_h)
         local sel = (i == selected_idx)
-        local fill = sel and R.TOKENS.selection or R.TOKENS.surface
-        lines[#lines + 1] = R.draw_round_rect(rx, ry, rw, rh, 4, fill, "10", fill, 0)
         if sel then
-            lines[#lines + 1] = R.draw_round_rect(rx, ry + 3, 3, rh - 6, 1, accent, "00", accent, 0)
+            lines[#lines + 1] = R.draw_round_rect(x + R.scaled(14, scale), ry - R.scaled(4, scale),
+                w - R.scaled(28, scale), row_h - R.scaled(4, scale), 7, R.TOKENS.surface, "00", R.TOKENS.surface, 0)
         end
-        lines[#lines + 1] = R.draw_text(rx + 12, ry + 6, R.utf8_truncate(e.title or e.path, 52), {
-            font = R.FONT_UI,
-            size = 14,
-            color = R.TOKENS.text,
-            bold = sel,
-        })
-        local bar_w = rw - 24
-        local pct = math.max(0, math.min(1, e.progress or 0))
-        lines[#lines + 1] = R.draw_round_rect(rx + 12, ry + rh - 6, bar_w, 3, 1, R.TOKENS.border, "00", R.TOKENS.border, 0)
+        local remaining = format_remaining(e)
+        local reserve = remaining and (R.estimate_width(remaining, R.scaled(12, scale)) + R.scaled(24, scale)) or 0
+        local max_chars = math.max(10, math.floor((w - pad * 2 - reserve) / (R.scaled(16, scale) * 0.55)))
+        lines[#lines + 1] = R.draw_text(x + pad, ry + R.scaled(6, scale),
+            R.utf8_truncate(tostring((type(e) == "table" and (e.title or e.path)) or ""), max_chars), {
+                font = R.FONT_UI,
+                size = R.scaled(16, scale),
+                color = R.TOKENS.text,
+                bold = sel,
+            })
+        if remaining then
+            lines[#lines + 1] = R.draw_text(x + w - pad, ry + R.scaled(9, scale), remaining, {
+                font = R.FONT_MONO,
+                size = R.scaled(12, scale),
+                color = R.TOKENS.muted,
+                align = 9,
+            })
+        end
+        local bar_w = w - pad * 2
+        local raw_pct = (type(e) == "table" and type(e.progress) == "number") and e.progress or 0
+        if raw_pct ~= raw_pct then raw_pct = 0 end
+        local pct = math.max(0, math.min(1, raw_pct))
+        local bar_y = ry + R.scaled(42, scale)
+        lines[#lines + 1] = R.draw_round_rect(x + pad, bar_y, bar_w, 3, 1, R.TOKENS.border, "00", R.TOKENS.border, 0)
         if pct > 0.01 then
-            lines[#lines + 1] = R.draw_round_rect(rx + 12, ry + rh - 6, math.floor(bar_w * pct), 3, 1, accent, "00", accent, 0)
+            lines[#lines + 1] = R.draw_round_rect(x + pad, bar_y, math.floor(bar_w * pct), 3, 1,
+                R.TOKENS.text, "00", R.TOKENS.text, 0)
         end
-        hit_rows[i] = {
-            x = rx,
-            y = ry,
-            w = rw,
-            h = rh,
+        hit_rows[#hit_rows + 1] = {
+            x = x + R.scaled(14, scale), y = ry - R.scaled(4, scale),
+            w = w - R.scaled(28, scale), h = row_h - R.scaled(4, scale),
             action = function()
-                if e.time_pos and e.time_pos > 5 then
+                if type(e) ~= "table" or not e.path then return end
+                if type(e.time_pos) == "number" and e.time_pos > 5 then
                     mp.command_native({
                         name = "loadfile",
                         url = e.path,
@@ -146,48 +230,58 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         }
     end
 
-    local btn_y = y + 48 + (count * row_h)
-    local btn_rect = { x = x + 12, y = btn_y, w = w - 24, h = 32 }
-    local btn_sel = (selected_idx == count + 1)
-    lines[#lines + 1] = R.draw_round_rect(
-        btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, 4,
-        btn_sel and R.TOKENS.selection or R.TOKENS.surface,
-        "10", R.TOKENS.border, 1
-    )
-    lines[#lines + 1] = R.draw_text(btn_rect.x + (btn_rect.w / 2), btn_rect.y + 8, "Play from Clipboard", {
-        font = R.FONT_UI,
-        size = 14,
-        color = R.TOKENS.text,
-        align = 8,
-        bold = btn_sel,
-    })
-    hit_rows[count + 1] = {
-        x = btn_rect.x,
-        y = btn_rect.y,
-        w = btn_rect.w,
-        h = btn_rect.h,
-        action = function()
-            local clip = R.clean_clipboard_path(mp.get_property("clipboard/text"))
-            if clip ~= "" then
-                mp.commandv("loadfile", clip, "replace")
-            else
-                mp.osd_message("Clipboard is empty", 1.5)
-            end
-        end,
+    local actions_y = y + title_h + body_h + R.scaled(14, scale)
+    lines[#lines + 1] = R.draw_round_rect(x + pad, actions_y, w - pad * 2, 1, 0,
+        R.TOKENS.border, "40", R.TOKENS.border, 0)
+    local text_y = actions_y + R.scaled(18, scale)
+    local actions = {
+        { label = "Open file", action = open_file_action },
+        { label = "Play from clipboard", action = clipboard_action },
     }
+    local ax = x + pad
+    for i, act in ipairs(actions) do
+        local sel = (selected_idx == count + i)
+        local aw = R.estimate_width(act.label, R.scaled(15, scale)) + R.scaled(20, scale)
+        if sel then
+            lines[#lines + 1] = R.draw_round_rect(ax - R.scaled(10, scale), text_y - R.scaled(6, scale),
+                aw, R.scaled(34, scale), 6, R.TOKENS.surface, "00", R.TOKENS.surface, 0)
+        end
+        lines[#lines + 1] = R.draw_text(ax, text_y, act.label, {
+            font = R.FONT_UI,
+            size = R.scaled(15, scale),
+            color = sel and R.TOKENS.text or R.TOKENS.muted,
+            bold = sel,
+        })
+        hit_rows[#hit_rows + 1] = {
+            x = ax - R.scaled(10, scale), y = text_y - R.scaled(6, scale),
+            w = aw, h = R.scaled(34, scale), action = act.action,
+        }
+        ax = ax + aw + R.scaled(18, scale)
+    end
+    if count > 0 then
+        lines[#lines + 1] = R.draw_text(x + w - pad, text_y + R.scaled(2, scale), "Drop a file anywhere", {
+            font = R.FONT_UI,
+            size = R.scaled(14, scale),
+            color = R.TOKENS.muted,
+            align = 9,
+        })
+    end
 
     return table.concat(lines, "\n"), hit_rows
 end
 
 function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry)
-    local accent = resolve_accent(telemetry)
-    local w = math.min(580, math.max(380, math.floor(osd_w * 0.6)))
+    local scale = R.scale_for(osd_h)
+    local w = math.min(R.scaled(740, scale), math.max(160, osd_w - R.scaled(32, scale)))
     local results = (search_state and search_state.results) or {}
-    local rows = math.min(10, #results)
-    local row_h = 32
-    local h = 76 + (math.max(1, rows) * row_h)
+    local row_h = R.scaled(46, scale)
+    local max_rows = math.max(1, math.min(10, math.floor((osd_h * 0.62) / row_h)))
+    local rows = math.min(max_rows, #results)
+    local input_h = R.scaled(56, scale)
+    local h = input_h + R.scaled(28, scale) + (math.max(1, rows) * row_h) + R.scaled(14, scale)
     local x = math.floor((osd_w - w) / 2)
-    local y = math.max(40, math.floor(osd_h * 0.16))
+    local y = math.max(R.scaled(32, scale), math.floor(osd_h * 0.16))
+    if y + h > osd_h - 16 then y = math.max(16, osd_h - h - 16) end
 
     local display_q = query or ""
     local q_chars = R.utf8_chars(display_q)
@@ -196,56 +290,63 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     end
 
     local lines = {
-        R.draw_round_rect(x + 2, y + 4, w, h, 6, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
-        R.draw_round_rect(x, y, w, h, 6, R.TOKENS.panel, "18", R.TOKENS.border, 1),
-        R.draw_round_rect(x + 12, y + 12, w - 24, 34, 4, R.TOKENS.surface, "00", accent, 1),
-        R.draw_text(x + 22, y + 20, "Search: " .. display_q .. "_", {
+        R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
+        R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "10", R.TOKENS.border, 1),
+        R.draw_round_rect(x + R.scaled(16, scale), y + R.scaled(14, scale), w - R.scaled(32, scale),
+            R.scaled(44, scale), 8, R.TOKENS.surface, "00", R.TOKENS.border, 1),
+        R.draw_text(x + R.scaled(32, scale), y + R.scaled(25, scale), "Search: " .. display_q .. "_", {
             font = R.FONT_UI,
-            size = 15,
+            size = R.scaled(16, scale),
             color = R.TOKENS.text,
         }),
     }
+    if #results > 0 then
+        local count_txt = (#results == 1) and "1 line" or (tostring(#results) .. " lines")
+        lines[#lines + 1] = R.draw_text(x + w - R.scaled(32, scale), y + R.scaled(28, scale), count_txt, {
+            font = R.FONT_MONO,
+            size = R.scaled(12, scale),
+            color = R.TOKENS.muted,
+            align = 9,
+        })
+    end
 
     local hit_rows = {}
     if #results == 0 then
         local status = (search_state and search_state.status) or "Type to search dialogue"
         if status == "ready" then status = "No matching lines" end
-        lines[#lines + 1] = R.draw_text(x + 20, y + 60, status, {
+        lines[#lines + 1] = R.draw_text(x + R.scaled(32, scale), y + input_h + R.scaled(24, scale), status, {
             font = R.FONT_UI,
-            size = 14,
+            size = R.scaled(15, scale),
             color = R.TOKENS.muted,
         })
     else
-        for i = 1, rows do
+        local sel = math.max(1, math.min(selected_idx or 1, #results))
+        local start_idx = math.max(1, math.min(sel - math.floor(rows / 2), #results - rows + 1))
+        for i = start_idx, start_idx + rows - 1 do
             local r = results[i]
-            local rx = x + 12
-            local ry = y + 56 + ((i - 1) * row_h)
-            local rw = w - 24
-            local rh = row_h - 4
-            local sel = (i == selected_idx)
-            lines[#lines + 1] = R.draw_round_rect(
-                rx, ry, rw, rh, 4,
-                sel and R.TOKENS.selection or R.TOKENS.surface,
-                "10", R.TOKENS.surface, 0
-            )
-            if sel then
-                lines[#lines + 1] = R.draw_round_rect(rx, ry + 3, 3, rh - 6, 1, accent, "00", accent, 0)
+            local ry = y + input_h + R.scaled(20, scale) + ((i - start_idx) * row_h)
+            local is_sel = (i == sel)
+            if is_sel then
+                lines[#lines + 1] = R.draw_round_rect(x + R.scaled(10, scale), ry - R.scaled(3, scale),
+                    w - R.scaled(20, scale), row_h - R.scaled(4, scale), 7,
+                    R.TOKENS.selection, "00", R.TOKENS.selection, 0)
             end
-            lines[#lines + 1] = R.draw_text(rx + 12, ry + 6, r.timestamp_str or "00:00", {
-                font = R.FONT_MONO,
-                size = 13,
-                color = accent,
-            })
-            lines[#lines + 1] = R.draw_text(rx + 78, ry + 6, R.utf8_truncate(r.snippet or "", 54), {
-                font = R.FONT_UI,
-                size = 14,
-                color = R.TOKENS.text,
-            })
+            lines[#lines + 1] = R.draw_text(x + R.scaled(28, scale), ry + R.scaled(8, scale),
+                r.timestamp_str or "00:00", {
+                    font = R.FONT_MONO,
+                    size = R.scaled(13, scale),
+                    color = R.TOKENS.muted,
+                })
+            local max_chars = math.max(12, math.floor((w - R.scaled(150, scale)) / (R.scaled(15, scale) * 0.55)))
+            lines[#lines + 1] = R.draw_text(x + R.scaled(118, scale), ry + R.scaled(7, scale),
+                R.utf8_truncate(r.snippet or "", max_chars), {
+                    font = R.FONT_UI,
+                    size = R.scaled(15, scale),
+                    color = R.TOKENS.text,
+                })
             hit_rows[i] = {
-                x = rx,
-                y = ry,
-                w = rw,
-                h = rh,
+                x = x + R.scaled(10, scale), y = ry - R.scaled(3, scale),
+                w = w - R.scaled(20, scale), h = row_h - R.scaled(4, scale),
                 start_sec = r.start_sec or 0,
             }
         end

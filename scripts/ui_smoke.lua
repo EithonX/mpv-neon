@@ -10,6 +10,8 @@ package.loaded["mp.assdraw"] = {
         function obj:pos() end
         function obj:draw_start() end
         function obj:round_rect_cw() end
+        function obj:move_to() end
+        function obj:line_to() end
         function obj:draw_stop() end
         function obj:append(s) self.text = self.text .. s end
         return obj
@@ -146,8 +148,37 @@ end
 assert(Widgets.render_hud(sample_state, 1280, 720) ~= "")
 local skip_ass, skip_rect = Widgets.render_skip_pill({ active = true, label = "Skip OP" }, 1280, 720, sample_state)
 assert(skip_ass ~= "" and skip_rect.w > 0)
-local hub_ass, hub_hits = Widgets.render_idle_hub({ { path = "/tmp/a.mkv", title = "A", progress = 0.5 } }, 1, 1280, 720, sample_state)
-assert(hub_ass ~= "" and #hub_hits == 2)
+local hub_ass, hub_hits = Widgets.render_idle_hub(
+    { { path = "/tmp/a.mkv", title = "A", progress = 0.5, time_pos = 600, duration = 3600 } },
+    1, 1280, 720, sample_state)
+assert(hub_ass ~= "" and #hub_hits == 3, "hub hits: entry + open + clipboard")
+assert(hub_ass:find("50m left", 1, true), "hub missing remaining time")
+assert(hub_ass:find("Continue watching", 1, true))
+
+local no_hist_state = {}
+for k, v in pairs(sample_state) do no_hist_state[k] = v end
+no_hist_state.hub_history = false
+local nh_ass, nh_hits = Widgets.render_idle_hub(
+    { { path = "/tmp/a.mkv", title = "SecretTitle", progress = 0.5 } }, 1, 1280, 720, no_hist_state)
+assert(#nh_hits == 2 and not nh_ass:find("SecretTitle", 1, true), "hub_history=false leaked history")
+assert(nh_ass:find("Open a file", 1, true))
+
+local empty_ass, empty_hits = Widgets.render_idle_hub({}, 1, 640, 360, sample_state)
+assert(empty_ass ~= "" and #empty_hits == 2)
+local many = {}
+for i = 1, 40 do many[i] = { path = "/tmp/" .. i .. ".mkv", title = "Entry " .. i, progress = 0.1 } end
+local many_ass, many_hits = Widgets.render_idle_hub(many, 1, 1280, 720, sample_state)
+assert(#many_hits <= 8, "hub history not capped")
+assert(not many_ass:find("Entry 40", 1, true))
+
+assert(R.scale_for(360) == 0.75 and R.scale_for(720) == 0.75 and R.scale_for(1080) == 1 and R.scale_for(2160) == 1.6)
+
+local results = {}
+for i = 1, 25 do results[i] = { timestamp_str = "0" .. i .. ":00", snippet = "line " .. i, start_sec = i } end
+local deep_ass, deep_hits = Widgets.render_search_overlay("line", { status = "ready", results = results }, 20, 1920, 1080, sample_state)
+assert(deep_ass:find("25 lines", 1, true), "search missing result count")
+assert(deep_hits[20] and deep_hits[20].start_sec == 20, "search result 20 unreachable")
+assert(not deep_hits[1], "search window did not scroll")
 local search_ass, _ = Widgets.render_search_overlay("hello", {
     status = "ready",
     results = { { timestamp_str = "00:12", snippet = "hello world", start_sec = 12 } },
@@ -233,12 +264,11 @@ Pages.build_page = function()
 end
 mouse_x, mouse_y = 20, 25
 handlers["neon-menu-open-here"]()
--- Panel starts at x=20, y=25, pad=8, header_h=30, row_h=30.
-mouse_x, mouse_y = 40, 75
+mouse_x, mouse_y = 40, 85
 keys["neon-menu-click"]()
 assert(keys["neon-menu-click"] ~= nil, "clicking separator closed menu")
 assert(not disabled_ran, "separator click ran disabled action")
-mouse_x, mouse_y = 40, 105
+mouse_x, mouse_y = 40, 125
 keys["neon-menu-click"]()
 assert(keys["neon-menu-click"] ~= nil, "clicking disabled row closed menu")
 assert(not disabled_ran, "clicking disabled row ran its action")
@@ -288,3 +318,64 @@ assert(rendered_panel.y + rendered_panel.h <= osd_height, "menu exceeds viewport
 keys["neon-menu-esc"]()
 osd_width, osd_height = 1280, 720
 R.render_panel = old_render_panel
+
+local orig_build_3 = Pages.build_page
+Pages.build_page = function(id)
+    if id == "child" then
+        return { title = "Child", width = 240, items = { { label = "Leaf", action = function() last = { "leaf" } end } } }
+    end
+    return {
+        title = "Parent",
+        width = 240,
+        items = {
+            { label = "Open child", submenu = "child" },
+            { kind = "slider", label = "Volume", value = "50%", slider_value = (props["volume"] or 50) / 100,
+              on_slider = function(frac) props["volume"] = math.floor(frac * 100 + 0.5) end },
+        },
+    }
+end
+props["volume"] = 50
+mouse_x, mouse_y = 100, 100
+handlers["neon-menu-open-here"]()
+mouse_x, mouse_y = 140, 160
+keys["neon-menu-click"]({ event = "down" })
+assert(keys["neon-menu-click"] ~= nil, "submenu click closed menu")
+keys["neon-menu-left"]()
+keys["neon-menu-down"]()
+keys["neon-menu-right"]()
+assert(props["volume"] == 55, "slider right key did not raise volume: " .. tostring(props["volume"]))
+keys["neon-menu-left"]()
+assert(props["volume"] == 50, "slider left key did not lower volume")
+keys["neon-menu-esc"]()
+Pages.build_page = orig_build_3
+local orig_build_4 = Pages.build_page
+local many_items = {}
+for i = 1, 30 do many_items[i] = { label = "Item " .. i, action = function() last = { "item" .. i } end } end
+many_items[15] = { label = "Zebra", action = function() last = { "zebra" } end }
+Pages.build_page = function() return { title = "Many", width = 260, items = many_items } end
+local old_render_2 = R.render_panel
+local seen_panel
+R.render_panel = function(panel, ...) seen_panel = panel return old_render_2(panel, ...) end
+mouse_x, mouse_y = 140, 160
+handlers["neon-menu-open-here"]()
+keys["neon-menu-end"]()
+assert(seen_panel.selected == 30, "End did not jump to last row")
+keys["neon-menu-home"]()
+assert(seen_panel.selected == 1, "Home did not jump to first row")
+keys["neon-menu-pgdn"]()
+assert(seen_panel.selected > 5, "PageDown did not page")
+keys["neon-menu-typeahead"]({ event = "press", key_text = "z" })
+assert(seen_panel.selected == 15, "type-ahead did not find Zebra")
+keys["neon-menu-move"]({ event = "press" })
+assert(seen_panel.selected == 15, "resting mouse stole keyboard selection")
+mouse_x, mouse_y = 200, 220
+keys["neon-menu-move"]({ event = "press" })
+assert(seen_panel.selected ~= 15, "moved mouse did not take selection")
+keys["neon-menu-home"]()
+mouse_x, mouse_y = 200, 300
+keys["neon-menu-wheel-down"]()
+assert(seen_panel.scroll > 1, "wheel did not scroll list")
+keys["neon-menu-esc"]()
+R.render_panel = old_render_2
+Pages.build_page = orig_build_4
+print("ui_smoke ok")

@@ -9,16 +9,16 @@ Panels use dark charcoal surfaces paired with a warm amber focus accent (`#FF823
 | Token | Hex (RGB) | Usage |
 | :--- | :--- | :--- |
 | Panel (`panel`) | `#121214` | Primary menu panels, search modal, idle hub, ModernZ OSC background |
-| Surface (`surface`) | `#1A1A1E` | Default row background, input fields, action buttons |
-| Hover (`hover`) | `#24242A` | Hovered menu row highlight |
-| Selection (`selection`) | `#2B211A` | Active row fill paired with the 3 px amber focus rail |
+| Surface (`surface`) | `#1A1A1E` | Input fields, selected hub row |
+| Hover (`hover`) | `#1F1F24` | Hovered menu row highlight |
+| Selection (`selection`) | `#24242A` | Selected menu row fill, neutral grey |
 | Border (`border`) | `#2C2C34` | 1 px panel hairline stroke, separators, progress track background |
 | Text (`text`) | `#F3F3F5` | Menu titles, active items, dialogue matches, HUD telemetry |
 | Muted (`muted`) | `#A3A3AD` | Section headers, secondary values, disabled items, time hints |
-| Accent (`accent`) | `#FF8232` | 3 px focus rail, active `ON`/`NOW` pills, seekbar fill, skip pill border |
+| Accent (`accent`) | `#FF8232` | ModernZ seekbar fill and hover only |
 | Shadow (`shadow`) | `#08080A` | Single elevation shadow beneath panels and pills |
 
-The configured `ui.accent_color` replaces the default accent. The selection surface stays fixed. Search accepts text keys, limits queries to 512 UTF-8 bytes and removes one code point per Backspace. File transitions close both overlays.
+The configured `ui.accent_color` replaces the default accent. The selection surface stays fixed. The idle hub backdrop is opaque (`#0B0B0D`). Search accepts text keys, limits queries to 512 UTF-8 bytes and removes one code point per Backspace. File transitions close both overlays.
 
 ## Contrast Targets
 
@@ -30,7 +30,7 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 
 - **UI labels and dialogue search:** Inter (`v4.1`).
 - **Telemetry HUD, timecodes, pills, and BPP metrics:** JetBrains Mono (`v2.304`) with tabular numerals.
-- **Scale:** Menu items at 15 px, section headers and values at 13 px, telemetry HUD at 12 px, status pills at 11 px.
+- **Scale:** 1080p design sizes (menu rows 44 px, items 17 px, values 13 px, HUD 13 px), scaled by `clamp(osd_h / 1080, 0.75, 1.6)`.
 
 ## Interface Rules
 
