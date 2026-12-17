@@ -17,6 +17,8 @@ use crate::ui;
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
 const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/mpv-neon/releases";
+const NEON_RELEASES_API: &str =
+    "https://api.github.com/repos/EithonX/mpv-neon/releases?per_page=20";
 
 pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
     let bin_name = if cfg!(target_os = "windows") && !name.ends_with(".exe") {
@@ -666,6 +668,50 @@ pub fn current_release_target() -> (&'static str, &'static str) {
     }
 }
 
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn select_latest_beta_tag(releases_json: &str) -> Option<String> {
+    let list: serde_json::Value = serde_json::from_str(releases_json).ok()?;
+    let items = list.as_array()?;
+    let mut fallback: Option<String> = None;
+    for rel in items {
+        let draft = rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+        let prerelease = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if draft || !prerelease {
+            continue;
+        }
+        let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_safe_release_tag(tag) {
+            continue;
+        }
+        if tag.contains("-beta.") {
+            return Some(tag.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(tag.to_string());
+        }
+    }
+    fallback
+}
+
+fn resolve_latest_beta_tag() -> Result<String, String> {
+    let raw = download_bytes(NEON_RELEASES_API)?;
+    let text = String::from_utf8_lossy(&raw);
+    select_latest_beta_tag(&text)
+        .ok_or_else(|| "No published beta prerelease found on GitHub".to_string())
+}
+
 /// Downloads, SHA-256 verifies, and extracts the latest Neon release bundle into `dest_dir`.
 pub fn fetch_and_stage_neon_release(
     channel: UpdateChannel,
@@ -678,7 +724,11 @@ pub fn fetch_and_stage_neon_release(
     let archive_name = format!("neon-{target}.{ext}");
     let base_url = match channel {
         UpdateChannel::Stable => format!("{NEON_RELEASES_BASE}/latest/download"),
-        UpdateChannel::Beta => format!("{NEON_RELEASES_BASE}/download/beta"),
+        UpdateChannel::Beta => {
+            ui::status_live("Release", "resolving latest beta...");
+            let tag = resolve_latest_beta_tag()?;
+            format!("{NEON_RELEASES_BASE}/download/{tag}")
+        }
     };
 
     ui::status_live("Release", "checking checksums...");
@@ -927,5 +977,22 @@ mod tests {
         let body = "path=dir/a\n";
         let payload = format!("{} {body}", body.len() + 3);
         assert_eq!(parse_pax_path(payload.as_bytes()).as_deref(), Some("dir/a"));
+    }
+
+    #[test]
+    fn selects_latest_non_draft_beta_prerelease_tag() {
+        let json = r#"[
+            {"tag_name": "v0.1.0-beta.3", "draft": true, "prerelease": true},
+            {"tag_name": "v0.1.0", "draft": false, "prerelease": false},
+            {"tag_name": "v0.1.0-beta.2", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.0-beta.1", "draft": false, "prerelease": true}
+        ]"#;
+        assert_eq!(
+            select_latest_beta_tag(json).as_deref(),
+            Some("v0.1.0-beta.2")
+        );
+
+        let unsafe_tag = r#"[{"tag_name": "../evil", "draft": false, "prerelease": true}]"#;
+        assert_eq!(select_latest_beta_tag(unsafe_tag), None);
     }
 }

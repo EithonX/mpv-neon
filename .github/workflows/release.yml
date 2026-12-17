@@ -73,17 +73,34 @@ jobs:
             exit 0
           fi
 
-          if [[ "$EVENT_NAME" == "schedule" ]]; then
-            PREV_BETA="$(git ls-remote origin refs/tags/beta | awk '{print $1}')"
+          PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
+          [[ "$PKG_VER" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Invalid Cargo.toml version: $PKG_VER" >&2; exit 1; }
+
+          MAX_BETA=0
+          LATEST_BETA_TAG=""
+          while IFS= read -r existing; do
+            if [[ "$existing" =~ ^v${PKG_VER}-beta\.([0-9]+)$ ]]; then
+              num="${BASH_REMATCH[1]}"
+              if (( num > MAX_BETA )); then
+                MAX_BETA="$num"
+                LATEST_BETA_TAG="$existing"
+              fi
+            fi
+          done < <(git tag -l "v${PKG_VER}-beta.*")
+
+          if [[ "$EVENT_NAME" == "schedule" && -n "$LATEST_BETA_TAG" ]]; then
+            PREV_BETA="$(git rev-parse "${LATEST_BETA_TAG}^{commit}")"
             if [[ -n "$PREV_BETA" && "$PREV_BETA" == "$(git rev-parse HEAD)" ]]; then
-              echo "No new commits on main since last beta ($SHORT_SHA)."
+              echo "No new commits on main since last beta ($LATEST_BETA_TAG, $SHORT_SHA)."
               echo "should_run=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           fi
 
-          echo "tag=beta" >> "$GITHUB_OUTPUT"
-          echo "title=Beta ($SHORT_SHA)" >> "$GITHUB_OUTPUT"
+          NEXT_BETA=$((MAX_BETA + 1))
+          TAG="v${PKG_VER}-beta.${NEXT_BETA}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=true" >> "$GITHUB_OUTPUT"
           echo "should_run=true" >> "$GITHUB_OUTPUT"
 
@@ -250,19 +267,15 @@ jobs:
         run: |
           SHA="$(git rev-parse HEAD)"
 
-          if [[ "$TAG" != "beta" ]]; then
-            PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
-            if [[ "$TAG" != "v${PKG_VER}" && "$TAG" != v${PKG_VER}-* ]]; then
-              echo "Tag $TAG does not match Cargo.toml version v${PKG_VER}" >&2
-              exit 1
-            fi
+          PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
+          if [[ "$TAG" != "v${PKG_VER}" && "$TAG" != v${PKG_VER}-* ]]; then
+            echo "Tag $TAG does not match Cargo.toml version v${PKG_VER}" >&2
+            exit 1
           fi
 
-          if [[ "$TAG" != "beta" ]]; then
-            git fetch --tags origin
-            if git show-ref --verify --quiet "refs/tags/$TAG"; then
-              [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]] || { echo "Release tag points to a different commit" >&2; exit 1; }
-            fi
+          git fetch --tags origin
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]] || { echo "Release tag points to a different commit" >&2; exit 1; }
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -273,19 +286,14 @@ jobs:
               fi
             done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             if [[ "$PRE" == "true" ]]; then
-              gh release edit "$TAG" --title "$TITLE" --notes "Commit \`$SHORT_SHA\`." --prerelease --latest=false
+              gh release edit "$TAG" --title "$TITLE" --prerelease --latest=false
             else
               gh release edit "$TAG" --title "$TITLE" --prerelease=false --latest
             fi
           else
             if [[ "$PRE" == "true" ]]; then
-              gh release create "$TAG" dist/* --target "$SHA" --title "$TITLE" --notes "Commit \`$SHORT_SHA\`." --prerelease --latest=false
+              gh release create "$TAG" dist/* --target "$SHA" --title "$TITLE" --generate-notes --prerelease --latest=false
             else
               gh release create "$TAG" dist/* --target "$SHA" --title "$TITLE" --generate-notes --latest
             fi
-          fi
-
-          if [[ "$TAG" == "beta" ]]; then
-            git tag -f beta HEAD
-            git push -f origin refs/tags/beta
           fi

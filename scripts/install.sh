@@ -100,11 +100,42 @@ case "$OS:$ARCH" in
 esac
 
 ARCHIVE="neon-${TARGET}.tar.gz"
-if [[ "$CHANNEL" == "beta" ]]; then
-    BASE_URL="https://github.com/${REPO}/releases/download/beta"
-else
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
-fi
+resolve_beta_tag() {
+    local api_json
+    api_json="$(curl -fsSL --retry 3 --connect-timeout 15 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases?per_page=20")"
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$api_json" | python3 -c '
+import json, re, sys
+items = json.load(sys.stdin)
+fallback = ""
+for rel in items:
+    if rel.get("draft") or not rel.get("prerelease"):
+        continue
+    tag = rel.get("tag_name") or ""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", tag):
+        continue
+    if "-beta." in tag:
+        print(tag)
+        sys.exit(0)
+    if not fallback:
+        fallback = tag
+if fallback:
+    print(fallback)
+    sys.exit(0)
+sys.exit(1)
+'
+    else
+        printf '%s' "$api_json" | tr '{' '\n' | awk '
+            /"draft"[[:space:]]*:[[:space:]]*false/ && /"prerelease"[[:space:]]*:[[:space:]]*true/ {
+                if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"([A-Za-z0-9._-]+)"/, m)) {
+                    print m[1]
+                    exit 0
+                }
+            }
+        '
+    fi
+}
+
 
 BIN_DIR="${HOME}/.local/bin"
 header "Neon (${CHANNEL})" "${TARGET} · ${INSTALL_DIR}"
@@ -116,6 +147,17 @@ if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.
     else
         NEON_NO_HEADER=1 exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
     fi
+fi
+
+if [[ "$CHANNEL" == "beta" ]]; then
+    BETA_TAG="$(resolve_beta_tag)"
+    if [[ -z "$BETA_TAG" ]]; then
+        echo "No published beta prerelease found for ${REPO}" >&2
+        exit 1
+    fi
+    BASE_URL="https://github.com/${REPO}/releases/download/${BETA_TAG}"
+else
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
 fi
 
 TMP_DIR="$(mktemp -d)"

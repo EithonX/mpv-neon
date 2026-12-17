@@ -103,11 +103,18 @@ $Repo = "EithonX/mpv-neon"
 # Windows ARM64 uses x86_64 emulation until native aarch64-pc-windows-msvc releases are published.
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "neon-$Target.zip"
-$BaseUrl = if ($Channel -eq "beta") {
-    "https://github.com/$Repo/releases/download/beta"
-} else {
-    "https://github.com/$Repo/releases/latest/download"
+function Resolve-BetaTag {
+    param([string]$RepoName)
+    $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "neon-installer" }
+    $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases?per_page=20" -Headers $Headers
+    $Pre = @($Releases | Where-Object { (-not $_.draft) -and $_.prerelease -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
+    $Beta = $Pre | Where-Object { $_.tag_name -like '*-beta.*' } | Select-Object -First 1
+    if ($Beta) { return $Beta.tag_name }
+    $First = $Pre | Select-Object -First 1
+    if ($First) { return $First.tag_name }
+    throw "No published beta prerelease found for $RepoName."
 }
+
 
 Write-Host ""
 Write-Header "Neon ($Channel)" "$Target · $Dir"
@@ -124,6 +131,13 @@ if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $D
     }
     if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
     return
+}
+
+$BaseUrl = if ($Channel -eq "beta") {
+    $BetaTag = Resolve-BetaTag -RepoName $Repo
+    "https://github.com/$Repo/releases/download/$BetaTag"
+} else {
+    "https://github.com/$Repo/releases/latest/download"
 }
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
