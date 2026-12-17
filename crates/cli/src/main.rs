@@ -307,7 +307,7 @@ fn plugin_magic_ok(path: &Path) -> bool {
     if file.read_exact(&mut magic).is_err() {
         return false;
     }
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = file.metadata().map_or(0, |m| m.len());
     len > 4096
         && (magic == [0x7f, b'E', b'L', b'F']
             || magic[..2] == *b"MZ"
@@ -331,7 +331,7 @@ fn bundle_candidate_ok(base: &Path, plugin_filename: &str) -> Option<PathBuf> {
         .find(|dir| dir.is_dir())?;
     for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
         let file = ui.join(name);
-        if !file.is_file() || std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) == 0 {
+        if !file.is_file() || std::fs::metadata(&file).map_or(0, |m| m.len()) == 0 {
             return None;
         }
     }

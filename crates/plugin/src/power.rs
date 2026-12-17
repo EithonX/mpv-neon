@@ -131,10 +131,8 @@ fn classify_linux_power(entries: &[PowerSupplyEntry]) -> PowerSource {
                     return PowerSource::Ac;
                 }
             }
-            "Battery" => {
-                if battery_status.is_none() {
-                    battery_status = entry.status.as_deref().map(str::trim);
-                }
+            "Battery" if battery_status.is_none() => {
+                battery_status = entry.status.as_deref().map(str::trim);
             }
             _ => {}
         }
