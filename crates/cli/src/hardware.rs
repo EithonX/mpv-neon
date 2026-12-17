@@ -254,6 +254,7 @@ fn probe_output(program: &str, args: &[&str], timeout: Duration) -> Option<Strin
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_meminfo_mib(text: &str) -> Option<u64> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:")

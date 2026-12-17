@@ -459,6 +459,7 @@ fn nonempty_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn tool_available(root_dir: &Path, name: &str) -> bool {
     if nonempty_file(&root_dir.join(name)) {
         return true;

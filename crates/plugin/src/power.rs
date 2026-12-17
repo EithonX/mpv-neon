@@ -259,8 +259,7 @@ fn macos_total_ram_mib() -> u64 {
     };
     text.trim()
         .parse::<u64>()
-        .map(|b| (b / (1024 * 1024)).max(1024))
-        .unwrap_or(8192)
+        .map_or(8192, |b| (b / (1024 * 1024)).max(1024))
 }
 
 #[cfg(test)]
