@@ -59,7 +59,9 @@ jobs:
       - name: Rust docs
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --workspace --no-deps
+        run: |
+          cargo doc --locked -p neon-core -p neon-cli --no-deps
+          cargo doc --locked -p neon-plugin --no-deps
       - run: cargo build --locked --workspace
 
   e2e:
