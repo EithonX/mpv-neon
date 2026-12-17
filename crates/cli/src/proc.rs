@@ -56,24 +56,21 @@ pub fn run_output_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Ou
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
     fn run_output_timeout_kills_hung_processes() {
-        #[cfg(unix)]
-        {
-            let mut cmd = Command::new("sleep");
-            cmd.arg("5");
-            let started = Instant::now();
-            let err = run_output_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-            assert!(started.elapsed() < Duration::from_secs(2));
-            let mut cmd = Command::new("printf");
-            cmd.arg("ok");
-            let out = run_output_timeout(&mut cmd, Duration::from_secs(5)).unwrap();
-            assert_eq!(out.stdout, b"ok");
-        }
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let started = Instant::now();
+        let err = run_output_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut cmd = Command::new("printf");
+        cmd.arg("ok");
+        let out = run_output_timeout(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout, b"ok");
     }
 }

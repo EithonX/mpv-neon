@@ -294,7 +294,7 @@ fn probe_ram_mib() -> Option<u64> {
             dw_memory_load: 0,
             ull_total_phys: 0,
             ull_avail_phys: 0,
-            ull_avail_page_file: 0,
+            ull_total_page_file: 0,
             ull_avail_page_file: 0,
             ull_total_virtual: 0,
             ull_avail_virtual: 0,

@@ -411,14 +411,20 @@ fn classify_path_neon(found: Option<PathBuf>, expected: &[PathBuf]) -> PathVerdi
 
 fn expected_neon_paths(root_dir: &Path) -> Vec<PathBuf> {
     let bin_name = if cfg!(windows) { "neon.exe" } else { "neon" };
-    let mut expected = vec![root_dir.join(bin_name)];
-    #[cfg(not(target_os = "windows"))]
-    if crate::platform::is_registered_install(root_dir)
-        && let Some(home) = crate::platform::env_absolute_path("HOME")
+    #[cfg(target_os = "windows")]
     {
-        expected.push(home.join(".local").join("bin").join("neon"));
+        vec![root_dir.join(bin_name)]
     }
-    expected
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut expected = vec![root_dir.join(bin_name)];
+        if crate::platform::is_registered_install(root_dir)
+            && let Some(home) = crate::platform::env_absolute_path("HOME")
+        {
+            expected.push(home.join(".local").join("bin").join("neon"));
+        }
+        expected
+    }
 }
 
 fn check_neon_on_path(root_dir: &Path) -> CheckItem {
