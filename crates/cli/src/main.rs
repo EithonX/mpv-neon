@@ -929,9 +929,10 @@ fn cmd_doctor(paths: &InstallPaths, markdown: bool, json: bool) -> ExitCode {
 }
 
 fn blocked_by_file(path: &Path) -> bool {
-    path.ancestors()
-        .skip(1)
-        .any(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|meta| !meta.is_dir()))
+    path.ancestors().skip(1).any(|ancestor| {
+        std::fs::symlink_metadata(ancestor).is_ok()
+            && !std::fs::metadata(ancestor).is_ok_and(|meta| meta.is_dir())
+    })
 }
 
 fn remove_path(path: &Path, failures: &mut Vec<String>) {
@@ -1475,6 +1476,22 @@ mod tests {
         );
         assert!(!plan.managed.contains(&paths.config_dir.join("neon.toml")));
         assert!(!plan.managed.contains(&paths.config_dir.join("user.conf")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_path_treats_symlinked_ancestor_as_directory() {
+        let base = std::env::temp_dir().join(format!("neon-remove-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let mut failures = Vec::new();
+        remove_path(&base.join("link/missing"), &mut failures);
+        assert!(failures.is_empty(), "{failures:?}");
+        std::fs::write(base.join("file"), "x").unwrap();
+        remove_path(&base.join("file/missing"), &mut failures);
+        assert_eq!(failures.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
