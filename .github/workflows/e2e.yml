@@ -1,0 +1,28 @@
+name: E2E
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: Headless mpv E2E (mpv 0.42+)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust, mpv, and ffmpeg
+        run: |
+          pacman -Syu --noconfirm --needed base-devel cmake nasm perl rust mpv ffmpeg python
+          MPV_VER="$(mpv --version | head -n1 | sed -n 's/^mpv v\{0,1\}\([0-9][0-9.]*\).*/\1/p')"
+          python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split('.') if x.isdigit()); sys.exit(0 if v >= (0, 42) else 1)" "$MPV_VER" || { echo "mpv >= 0.42 required, found: $(mpv --version | head -n1)" >&2; exit 1; }
+      - name: Build workspace and run headless mpv E2E
+        run: |
+          cargo build --locked --workspace
+          python3 scripts/e2e_smoke.py

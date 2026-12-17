@@ -135,29 +135,32 @@ jobs:
         with:
           key: linux-ci
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
-      - name: Install Lua 5.2, mpv, and ffmpeg
+      - name: Install Lua 5.2
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends lua5.2 mpv ffmpeg
-          MPV_VER="$(mpv --version | head -n1 | sed -n 's/^mpv v\{0,1\}\([0-9][0-9.]*\).*/\1/p')"
-          python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split('.') if x.isdigit()); sys.exit(0 if v >= (0, 42) else 1)" "$MPV_VER" || { echo "mpv >= 0.42 required, found: $(mpv --version | head -n1)" >&2; exit 1; }
+          sudo apt-get install -y -qq --no-install-recommends lua5.2
       - name: Run full verification gate
         run: |
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
           lua5.2 scripts/ui_smoke.lua
+          lua5.2 scripts/ui_edge.lua
           python3 scripts/sync_upstream.py --check
           python3 scripts/hygiene_check.py
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
           cargo build --locked --workspace
-          python3 scripts/e2e_smoke.py
+
+  e2e:
+    needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true'
+    uses: ./.github/workflows/e2e.yml
 
   package-linux:
     name: Package Linux (x86_64)
-    needs: [prepare, gate]
+    needs: [prepare, gate, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -189,7 +192,7 @@ jobs:
 
   package-windows:
     name: Package Windows (x86_64)
-    needs: [prepare, gate]
+    needs: [prepare, gate, e2e]
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -226,7 +229,7 @@ jobs:
 
   package-macos:
     name: Package macOS (arm64 + x86_64)
-    needs: [prepare, gate]
+    needs: [prepare, gate, e2e]
     runs-on: macos-latest
     timeout-minutes: 30
     env:

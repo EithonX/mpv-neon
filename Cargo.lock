@@ -524,8 +524,6 @@ dependencies = [
  "serde_json",
  "sevenz-rust2",
  "sha2",
- "thiserror",
- "toml",
  "ureq",
  "zip",
 ]

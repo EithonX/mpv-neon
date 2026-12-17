@@ -1,0 +1,33 @@
+{
+  "tier": "high",
+  "shader_mode": "auto",
+  "content_kind": "anime",
+  "shaders": ["Anime4K_Upscale.glsl"],
+  "deband": true,
+  "effective_bpp": 0.12,
+  "drops": 3,
+  "power": "AC",
+  "acoustics": "reference",
+  "smooth_pans": false,
+  "sub_mode": "dual",
+  "dual_available": true,
+  "idle_hub": true,
+  "hub_history": true,
+  "accent_color": "#FF8232",
+  "hud_visible": true,
+  "ab_bypass": false,
+  "hwdec": "nvdec",
+  "resolution": "1920x1080",
+  "cache": {
+    "active": true,
+    "forward_mib": 320,
+    "back_mib": 106,
+    "cache_secs": 90,
+    "bitrate_mbps": 25.5
+  },
+  "config_error": null,
+  "property_failures": 0,
+  "last_property_failure": null,
+  "worker_drops": 0,
+  "overridden_properties": []
+}

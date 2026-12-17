@@ -11,13 +11,13 @@ pub struct InstallPaths {
     pub resolve_error: Option<String>,
 }
 
-pub(crate) fn absolute_env_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub fn absolute_env_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     value
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
 }
 
-pub(crate) fn env_absolute_path(key: &str) -> Option<PathBuf> {
+pub fn env_absolute_path(key: &str) -> Option<PathBuf> {
     absolute_env_path(std::env::var_os(key))
 }
 
@@ -379,7 +379,7 @@ fn create_windows_shortcut(mpv_path: &str, root_path: &str) -> Result<(), String
         return Err("APPDATA is not set or not absolute; Start Menu shortcut not created".into());
     };
     if let Some(parent) = lnk.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let ps = concat!(
         "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NEON_LNK);",
@@ -510,7 +510,7 @@ fn record_registration(failures: &mut Vec<String>, result: Result<(), String>) {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
-fn registration_result(failures: Vec<String>) -> Result<(), String> {
+fn registration_result(failures: &[String]) -> Result<(), String> {
     if failures.is_empty() {
         Ok(())
     } else {
@@ -691,7 +691,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         );
 
         record_registration(&mut failures, create_windows_shortcut(&path, &root_str));
-        registration_result(failures)
+        registration_result(&failures)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -762,7 +762,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                 app_dir.display()
             )),
         }
-        registration_result(failures)
+        registration_result(&failures)
     }
 }
 
@@ -970,13 +970,13 @@ fn linux_desktop_path() -> Option<PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn macos_app_bundle_from(home: Option<PathBuf>) -> Option<PathBuf> {
-    home.map(|home| home.join("Applications").join("Neon.app"))
+fn macos_app_bundle_from(home: &Path) -> PathBuf {
+    home.join("Applications").join("Neon.app")
 }
 
 #[cfg(target_os = "macos")]
 fn macos_app_bundle_path() -> Option<PathBuf> {
-    macos_app_bundle_from(env_absolute_path("HOME"))
+    env_absolute_path("HOME").map(|home| macos_app_bundle_from(&home))
 }
 
 #[cfg(target_os = "windows")]
@@ -1238,10 +1238,13 @@ mod tests {
             &mut failures,
             Err("APPDATA is not set; shortcut not created".to_string()),
         );
-        let error = registration_result(failures).unwrap_err();
+        let error = registration_result(&failures).unwrap_err();
         assert!(error.contains("registration incomplete (1 step(s) failed)"));
         assert!(error.contains("APPDATA"));
-        assert!(registration_result(Vec::new()).is_ok());
-        assert_eq!(macos_app_bundle_from(None), None);
+        assert!(registration_result(&[]).is_ok());
+        assert_eq!(
+            macos_app_bundle_from(Path::new("home-test")),
+            PathBuf::from("home-test/Applications/Neon.app")
+        );
     }
 }

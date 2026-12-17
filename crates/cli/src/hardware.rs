@@ -120,7 +120,7 @@ fn model_number(gpu: &str, marker: &str) -> Option<u32> {
     let digits: String = rest
         .trim_start()
         .chars()
-        .take_while(|ch| ch.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     digits.parse().ok()
 }
@@ -299,6 +299,7 @@ fn probe_ram_mib() -> Option<u64> {
             ull_avail_virtual: 0,
             ull_avail_extended_virtual: 0,
         };
+        // SAFETY: mem is a fully initialized repr(C) MEMORYSTATUSEX with dw_length set, as Win32 requires.
         if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ull_total_phys > 0 {
             return Some(mem.ull_total_phys / (1024 * 1024));
         }

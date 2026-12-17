@@ -281,7 +281,7 @@ for _, n in ipairs({0,1,20}) do
 end
 set_tracks(3,3,true)
 props["chapter-list"]={} for i=1,100 do props["chapter-list"][i]={title=string.rep("Chapter ",30)..i,time=i*60} end
-props.playlist={} for i=1,100 do props.playlist[i]={filename="/tmp/"..string.rep("x",200)..i..".mkv",title=utf8.char(0x1F3AC).." Episode "..i.." مرحبا e\u{301}",current=i==50} end
+props.playlist={} for i=1,100 do props.playlist[i]={filename="/tmp/"..string.rep("x",200)..i..".mkv",title=string.char(0xF0,0x9F,0x8E,0xAC).." Episode "..i.." مرحبا e\204\129",current=i==50} end
 for _, id in ipairs({"playlist","chapters","audio","sub_primary"}) do
     local page=Pages.build_page(id,state)
     check("extreme page "..id, #page.items>=3, #page.items)
@@ -291,7 +291,7 @@ check("chapters 0 disabled row", Pages.build_page("chapters",state).items[1].dis
 check("playlist 0 builds", #Pages.build_page("playlist",state).items>0)
 props.speed=16 check("speed extreme builds", #Pages.build_page("playback",state).items>0) props.speed=0.1
 check("speed low builds", #Pages.build_page("speed",state).items>0) props.speed=1
-for _, s in ipairs({"字幕あいうえお","مرحبا بالعالم",utf8.char(0x1F3AC,0x1F37F,0x1F3A5),"e\u{301}o\u{308}","a{b}\\c\nd"}) do
+for _, s in ipairs({"字幕あいうえお","مرحبا بالعالم",string.char(0xF0,0x9F,0x8E,0xAC,0xF0,0x9F,0x8D,0xBF,0xF0,0x9F,0x8E,0xA5),"e\204\129o\204\136","a{b}\\c\nd"}) do
     check("truncate utf8 "..s:sub(1,6), #R.utf8_chars(R.utf8_truncate(s,4))<=6)
     check("escape ass", not R.ass_escape(s):find("\n",1,true))
 end
@@ -394,6 +394,18 @@ close_all() Pages.build_page=orig_build
 mock_json={idle_hub=true,accent_color="not-a-color"}
 handlers["neon-menu-open-here"]() observers["user-data/neon/state"]("x","{}") mock_json=nil
 check("invalid accent menu renders", keys["neon-menu-esc"]~=nil)
+close_all()
+
+local fixture_file=io.open("scripts/telemetry_fixture.json","r")
+check("telemetry fixture readable", fixture_file~=nil)
+local fixture_text=fixture_file and fixture_file:read("*a") or ""
+if fixture_file then fixture_file:close() end
+for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","smooth_pans","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","property_failures","last_property_failure","worker_drops","overridden_properties"}) do
+    check("telemetry fixture has "..k, fixture_text:find('"'..k..'"%s*:')~=nil)
+end
+mock_json={tier="high",shader_mode="auto",content_kind="anime",shaders={"Anime4K_Upscale.glsl"},deband=true,effective_bpp=0.12,drops=3,power="AC",acoustics="reference",smooth_pans=false,sub_mode="dual",dual_available=true,idle_hub=true,hub_history=true,accent_color="#FF8232",hud_visible=true,ab_bypass=false,hwdec="nvdec",resolution="1920x1080",cache={active=true,forward_mib=320,back_mib=106,cache_secs=90,bitrate_mbps=25.5},property_failures=0,worker_drops=0,overridden_properties={}}
+handlers["neon-menu-open-here"]() observers["user-data/neon/state"]("x","{}") mock_json=nil
+check("telemetry fixture state renders menu", keys["neon-menu-esc"]~=nil)
 close_all()
 
 math.randomseed(20261217)

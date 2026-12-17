@@ -1,5 +1,5 @@
 use neon_core::cache::CacheDecision;
-use neon_core::history::HistoryEntry;
+use neon_core::governor::PowerSource;
 use neon_core::subs::search::SearchMatch;
 use serde::Serialize;
 
@@ -48,26 +48,107 @@ pub struct SearchTelemetry {
     pub results: Vec<SearchMatch>,
 }
 
-pub fn publish_state(mpv: &MpvHandle, state: &LiveTelemetry) {
-    if let Ok(json) = serde_json::to_string(state) {
-        let _ = mpv.set_property_string("user-data/neon/state", &json);
+pub fn resolution_label(video_w: i64, video_h: i64, osd_w: i64, osd_h: i64) -> String {
+    if video_w > 0 && video_h > 0 {
+        format!("{video_h}p->{osd_h}p")
+    } else {
+        format!("{osd_w}x{osd_h}")
     }
 }
 
-pub fn publish_skip(mpv: &MpvHandle, skip: &SkipTelemetry) {
-    if let Ok(json) = serde_json::to_string(skip) {
-        let _ = mpv.set_property_string("user-data/neon/skip", &json);
+pub fn power_label(source: PowerSource) -> &'static str {
+    match source {
+        PowerSource::Ac => "AC",
+        PowerSource::Battery => "BAT",
+        PowerSource::Unknown => "UNK",
     }
 }
 
-pub fn publish_history(mpv: &MpvHandle, entries: &[HistoryEntry]) {
-    if let Ok(json) = serde_json::to_string(entries) {
-        let _ = mpv.set_property_string("user-data/neon/history", &json);
+pub fn shader_names(shaders: &[String]) -> Vec<String> {
+    shaders
+        .iter()
+        .filter_map(|s| s.rsplit('/').next().map(str::to_string))
+        .collect()
+}
+
+pub fn publish<T: Serialize>(mpv: &MpvHandle, key: &str, value: &T) {
+    if let Ok(json) = serde_json::to_string(value) {
+        let _ = mpv.set_property_string(key, &json);
     }
 }
 
-pub fn publish_search(mpv: &MpvHandle, results: &SearchTelemetry) {
-    if let Ok(json) = serde_json::to_string(results) {
-        let _ = mpv.set_property_string("user-data/neon/search_results", &json);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn keys(value: &serde_json::Value) -> BTreeSet<String> {
+        value.as_object().expect("object").keys().cloned().collect()
+    }
+
+    #[test]
+    fn telemetry_labels_cover_fallbacks() {
+        assert_eq!(resolution_label(1920, 1080, 1280, 720), "1080p->720p");
+        assert_eq!(resolution_label(0, 0, 1280, 720), "1280x720");
+        assert_eq!(power_label(PowerSource::Ac), "AC");
+        assert_eq!(power_label(PowerSource::Battery), "BAT");
+        assert_eq!(power_label(PowerSource::Unknown), "UNK");
+        assert_eq!(
+            shader_names(&["~~/shaders/a.glsl".to_string(), "b.glsl".to_string()]),
+            vec!["a.glsl", "b.glsl"]
+        );
+        assert!(shader_names(&[]).is_empty());
+    }
+
+    #[test]
+    fn live_telemetry_matches_shared_fixture() {
+        let sample = LiveTelemetry {
+            tier: "high".into(),
+            shader_mode: "auto".into(),
+            content_kind: "anime".into(),
+            shaders: vec!["Anime4K_Upscale.glsl".into()],
+            deband: true,
+            effective_bpp: Some(0.12),
+            drops: 3,
+            power: "AC".into(),
+            acoustics: "reference".into(),
+            smooth_pans: false,
+            sub_mode: "dual".into(),
+            dual_available: true,
+            idle_hub: true,
+            hub_history: true,
+            accent_color: "#FF8232".into(),
+            hud_visible: true,
+            ab_bypass: false,
+            hwdec: "nvdec".into(),
+            resolution: "1920x1080".into(),
+            cache: CacheDecision {
+                active: true,
+                forward_mib: 320,
+                back_mib: 106,
+                cache_secs: 90,
+                bitrate_mbps: 25.5,
+            },
+            config_error: None,
+            property_failures: 0,
+            last_property_failure: None,
+            worker_drops: 0,
+            overridden_properties: Vec::new(),
+        };
+        let serialized = serde_json::to_value(&sample).expect("serialize telemetry");
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../scripts/telemetry_fixture.json"))
+                .expect("parse fixture");
+        assert_eq!(keys(&serialized), keys(&fixture));
+        assert_eq!(keys(&serialized["cache"]), keys(&fixture["cache"]));
+        for (key, fixture_value) in fixture.as_object().expect("fixture object") {
+            let serialized_value = &serialized[key];
+            assert!(
+                fixture_value.is_null()
+                    || std::mem::discriminant(fixture_value)
+                        == std::mem::discriminant(serialized_value),
+                "type drift on {key}"
+            );
+        }
     }
 }

@@ -20,12 +20,19 @@ const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/mpv-neon/releases";
 const NEON_RELEASES_API: &str =
     "https://api.github.com/repos/EithonX/mpv-neon/releases?per_page=100";
 
-pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
-    let bin_name = if cfg!(target_os = "windows") && !name.ends_with(".exe") {
+fn tool_bin_name(name: &str, windows: bool) -> String {
+    let has_exe = name
+        .get(name.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"));
+    if windows && !has_exe {
         format!("{name}.exe")
     } else {
         name.to_string()
-    };
+    }
+}
+
+pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
+    let bin_name = tool_bin_name(name, cfg!(target_os = "windows"));
     let local = root_dir.join(&bin_name);
     if local.is_file() {
         return local;
@@ -123,10 +130,10 @@ pub fn extract_zip_safe(
     let mut tracker = ArchiveEntryTracker::default();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
-        let entry_name = entry
-            .name()
-            .map(|n| n.into_owned())
-            .unwrap_or_else(|_| "<invalid utf-8>".to_string());
+        let entry_name = entry.name().map_or_else(
+            |_| "<invalid utf-8>".to_string(),
+            std::borrow::Cow::into_owned,
+        );
         let Some(enclosed) = entry.enclosed_name() else {
             return Err(format!("Unsafe zip path rejected: {entry_name}"));
         };
@@ -184,7 +191,8 @@ pub fn extract_7z_safe(
     let mut total_written: u64 = 0;
     let mut tracker = ArchiveEntryTracker::default();
 
-    let archive = File::open(archive_path).map_err(|e| e.to_string())?;
+    let archive =
+        File::open(archive_path).map_err(|e| format!("open {}: {e}", archive_path.display()))?;
     let limits = sevenz_rust2::ExtractLimits::new()
         .max_total_size(max_bytes)
         .max_entries(16_384)
@@ -354,9 +362,11 @@ pub fn download_bytes_labeled(
 
     let mut reader = resp.body_mut().as_reader();
     let mut buf = Vec::with_capacity(total.unwrap_or(0).min(16 * 1024 * 1024) as usize);
-    let mut chunk = [0u8; 32 * 1024];
+    let mut chunk = vec![0u8; 32 * 1024].into_boxed_slice();
     let started = Instant::now();
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
     loop {
         let n = reader.read(&mut chunk).map_err(|e| {
             ui::clear_live();
@@ -401,12 +411,14 @@ pub struct Versions {
     force: bool,
 }
 
-pub(crate) fn digest(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+pub fn digest(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut hash = Sha256::new();
-    let mut buf = [0; 65536];
+    let mut buf = vec![0; 65536].into_boxed_slice();
     loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
         if n == 0 {
             return Ok(hex::encode(hash.finalize()));
         }
@@ -425,13 +437,19 @@ impl Versions {
     }
 
     pub fn record_install(&mut self) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
         self.record("neon", env!("CARGO_PKG_VERSION").into(), &exe)
     }
 
     pub fn save(&self, stage: &Path) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(stage.join("installed-versions.json"), json).map_err(|e| e.to_string())
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("serialize installed versions: {e}"))?;
+        std::fs::write(stage.join("installed-versions.json"), json).map_err(|e| {
+            format!(
+                "write {}: {e}",
+                stage.join("installed-versions.json").display()
+            )
+        })
     }
 
     pub fn source(&self, key: &str) -> Option<&str> {
@@ -493,10 +511,12 @@ pub fn provision_manifest_assets(
             let dest = stage.join(&rel);
             let installed = paths.config_dir.join(&rel);
             let source = format!("{}:{:?}", asset.sha256, asset.archive_member);
-            std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dest.parent().unwrap())
+                .map_err(|e| format!("mkdir for {}: {e}", dest.display()))?;
             if versions.current(&asset.dest, &source, &installed) {
                 ui::status_live("Assets", &format!("verifying {}...", asset.dest));
-                std::fs::copy(installed, &dest).map_err(|e| e.to_string())?;
+                std::fs::copy(&installed, &dest)
+                    .map_err(|e| format!("copy {}: {e}", installed.display()))?;
             } else {
                 if payload.is_none() {
                     let url_name = url.rsplit('/').next().unwrap_or(&asset.id);
@@ -510,7 +530,8 @@ pub fn provision_manifest_assets(
                 if let Some(member) = &asset.archive_member {
                     extract_zip_member_safe(bytes, member, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
                 } else {
-                    std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+                    std::fs::write(&dest, bytes)
+                        .map_err(|e| format!("write {}: {e}", dest.display()))?;
                 }
             }
             versions.record(&asset.dest, source, &dest)?;
@@ -587,7 +608,7 @@ fn provision_windows_binaries(
         .as_ref()
         .ok_or("Missing runtime sources")?;
     let runtime = stage.join("runtime");
-    std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&runtime).map_err(|e| format!("mkdir {}: {e}", runtime.display()))?;
     let names = ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"];
     let mut downloaded_count = 0usize;
     let mut total_bytes = 0u64;
@@ -626,7 +647,8 @@ fn provision_windows_binaries(
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         let dest = runtime.join(name);
         match name {
-            "yt-dlp.exe" => std::fs::write(&dest, bytes).map_err(|e| e.to_string())?,
+            "yt-dlp.exe" => std::fs::write(&dest, bytes)
+                .map_err(|e| format!("write {}: {e}", dest.display()))?,
             "deno.exe" => {
                 ui::status_live("Runtime", &format!("extracting {name}..."));
                 extract_zip_member_safe(&bytes, name, &dest, DEFAULT_MAX_EXTRACT_BYTES)?;
@@ -635,13 +657,15 @@ fn provision_windows_binaries(
                 ui::status_live("Runtime", &format!("extracting {name}..."));
                 let tmp = stage.join(format!("{name}.7z"));
                 let dir = stage.join(format!("{name}.unpacked"));
-                std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+                std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
                 extract_7z_safe(&tmp, &dir, DEFAULT_MAX_EXTRACT_BYTES)?;
                 let src =
                     find_file_recursive(&dir, name).ok_or_else(|| format!("Missing {name}"))?;
-                std::fs::rename(src, &dest).map_err(|e| e.to_string())?;
-                std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
-                std::fs::remove_file(tmp).map_err(|e| e.to_string())?;
+                std::fs::rename(&src, &dest)
+                    .map_err(|e| format!("rename {}: {e}", src.display()))?;
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("remove {}: {e}", dir.display()))?;
+                std::fs::remove_file(&tmp).map_err(|e| format!("remove {}: {e}", tmp.display()))?;
             }
         }
         versions.record(name, source, &dest)?;
@@ -712,10 +736,13 @@ fn scan_beta_tags(releases_json: &str) -> (Option<String>, Option<String>, usize
     };
     let mut fallback: Option<String> = None;
     for rel in items {
-        let draft = rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+        let draft = rel
+            .get("draft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let prerelease = rel
             .get("prerelease")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         if draft || !prerelease {
             continue;
@@ -800,7 +827,7 @@ pub fn fetch_and_stage_neon_release(
     let mut downloaded_count = 0usize;
     let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| &h == expected_hash) {
         ui::status_live("Release", &format!("using cached {archive_name}..."));
-        std::fs::read(&cache).map_err(|e| e.to_string())?
+        std::fs::read(&cache).map_err(|e| format!("read {}: {e}", cache.display()))?
     } else {
         let data = download_bytes_labeled(
             &format!("{base_url}/{archive_name}"),
@@ -810,11 +837,11 @@ pub fn fetch_and_stage_neon_release(
         downloaded_count = 1;
         verify_sha256(&data, expected_hash)?;
         if cache.is_file() {
-            std::fs::remove_file(&cache).map_err(|e| e.to_string())?;
+            std::fs::remove_file(&cache).map_err(|e| format!("remove {}: {e}", cache.display()))?;
         }
         File::create_new(&cache)
             .and_then(|mut f| f.write_all(&data))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("write {}: {e}", cache.display()))?;
         data
     };
     let total_bytes = archive_bytes.len() as u64;
@@ -940,6 +967,15 @@ pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn tool_bin_name_appends_exe_once_case_insensitively() {
+        assert_eq!(tool_bin_name("mpv", true), "mpv.exe");
+        assert_eq!(tool_bin_name("mpv.exe", true), "mpv.exe");
+        assert_eq!(tool_bin_name("MPV.EXE", true), "MPV.EXE");
+        assert_eq!(tool_bin_name("mpv", false), "mpv");
+        assert_eq!(tool_bin_name("x", true), "x.exe");
+    }
 
     #[test]
     fn tar_only_materializes_regular_relative_files() {
@@ -1134,5 +1170,48 @@ mod tests {
         let page_two = r#"[{"tag_name": "v0.1.0-beta.9", "draft": false, "prerelease": true}]"#;
         assert_eq!(scan_beta_tags(page_one).1.as_deref(), Some("v0.2.0-rc.1"));
         assert_eq!(scan_beta_tags(page_two).0.as_deref(), Some("v0.1.0-beta.9"));
+    }
+
+    #[test]
+    fn mutated_tar_headers_never_escape_dest_or_panic() {
+        use flate2::{Compression, write::GzEncoder};
+        let parent = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let dest = parent.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut state = 0x85eb_ca6b_27d4_eb2fu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for round in 0..192 {
+            let mut archive = [0u8; 1536];
+            let name = format!("f{round}.txt");
+            archive[..name.len()].copy_from_slice(name.as_bytes());
+            archive[124..135].copy_from_slice(b"00000000001");
+            archive[156] = b'0';
+            archive[512] = b'x';
+            for _ in 0..1 + next() % 6 {
+                let at = next() % 512;
+                archive[at] = (next() % 256) as u8;
+            }
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&archive).unwrap();
+            let _ = unpack_tar(&encoder.finish().unwrap(), &dest);
+            for entry in std::fs::read_dir(&parent).unwrap() {
+                assert_eq!(entry.unwrap().file_name(), "dest");
+            }
+        }
+        let pax_seed = b"30 path=some/dir/file.txt\n";
+        for _ in 0..512 {
+            let mut mutated = pax_seed.to_vec();
+            for _ in 0..1 + next() % 6 {
+                let at = next() % mutated.len();
+                mutated[at] = (next() % 256) as u8;
+            }
+            let _ = parse_pax_path(&mutated);
+        }
+        std::fs::remove_dir_all(parent).unwrap();
     }
 }

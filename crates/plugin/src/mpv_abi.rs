@@ -1,4 +1,4 @@
-#![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,16 +14,13 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 pub const MPV_FORMAT_NODE: c_int = 6;
 pub const MPV_FORMAT_NODE_ARRAY: c_int = 7;
 pub const MPV_FORMAT_NODE_MAP: c_int = 8;
-pub const MPV_FORMAT_BYTE_ARRAY: c_int = 9;
 
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
-pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_CLIENT_MESSAGE: c_int = 16;
 pub const MPV_EVENT_VIDEO_RECONFIG: c_int = 17;
-pub const MPV_EVENT_AUDIO_RECONFIG: c_int = 18;
 pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -90,7 +87,6 @@ type FnClientApiVersion = unsafe extern "C" fn() -> c_ulong;
 type FnWaitEvent = unsafe extern "C" fn(*mut c_void, c_double) -> *mut MpvEvent;
 type FnWakeup = unsafe extern "C" fn(*mut c_void);
 type FnCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
-type FnCommandString = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type FnCommandNode = unsafe extern "C" fn(*mut c_void, *mut MpvNode, *mut MpvNode) -> c_int;
 type FnSetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
 type FnGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
@@ -183,7 +179,6 @@ pub struct MpvApi {
     wait_event: FnWaitEvent,
     wakeup: FnWakeup,
     command: FnCommand,
-    command_string: FnCommandString,
     command_node: FnCommandNode,
     set_property_string: FnSetPropertyString,
     get_property_string: FnGetPropertyString,
@@ -199,6 +194,7 @@ impl MpvApi {
     /// # Safety
     /// Must only be called inside an active mpv host process after cplugin symbol injection.
     pub unsafe fn resolve() -> Option<Self> {
+        // SAFETY: caller guarantees an active mpv host; each non-null symbol has its declared libmpv signature.
         unsafe {
             #[cfg(target_os = "windows")]
             macro_rules! load_fn {
@@ -216,7 +212,7 @@ impl MpvApi {
                 ($pfn:ident, $name:literal, $ty:ty) => {{
                     let ptr = dlsym(
                         rtld_default(),
-                        concat!($name, "\0").as_ptr() as *const c_char,
+                        concat!($name, "\0").as_ptr().cast::<c_char>(),
                     );
                     if ptr.is_null() {
                         return None;
@@ -234,11 +230,6 @@ impl MpvApi {
                 wait_event: load_fn!(pfn_mpv_wait_event, "mpv_wait_event", FnWaitEvent),
                 wakeup: load_fn!(pfn_mpv_wakeup, "mpv_wakeup", FnWakeup),
                 command: load_fn!(pfn_mpv_command, "mpv_command", FnCommand),
-                command_string: load_fn!(
-                    pfn_mpv_command_string,
-                    "mpv_command_string",
-                    FnCommandString
-                ),
                 command_node: load_fn!(pfn_mpv_command_node, "mpv_command_node", FnCommandNode),
                 set_property_string: load_fn!(
                     pfn_mpv_set_property_string,
@@ -378,7 +369,7 @@ pub struct MpvHandle {
     tracked: RefCell<TrackedProperties>,
 }
 
-// mpv_handle is thread-safe for wakeup calls; main handle stays on the cplugin event thread.
+// SAFETY: libmpv documents mpv_wakeup as thread-safe; only the handle and that fn pointer are shared.
 unsafe impl Send for MpvWakeup {}
 
 #[derive(Clone, Copy)]
@@ -390,6 +381,7 @@ pub struct MpvWakeup {
 impl MpvWakeup {
     pub fn wakeup(&self) {
         if !self.raw.is_null() {
+            // SAFETY: raw is the non-null live handle from from_raw; mpv_wakeup may be called from any thread.
             unsafe { (self.wakeup_fn)(self.raw) };
         }
     }
@@ -404,6 +396,7 @@ impl MpvHandle {
         if raw.is_null() {
             return None;
         }
+        // SAFETY: caller guarantees raw is a valid handle inside the active mpv host.
         let api = unsafe { MpvApi::resolve()? };
         Some(Self {
             raw,
@@ -414,6 +407,7 @@ impl MpvHandle {
     }
 
     pub fn client_api_version(&self) -> c_ulong {
+        // SAFETY: resolved libmpv fn taking no arguments, callable while the host is active.
         unsafe { (self.api.client_api_version)() }
     }
 
@@ -425,11 +419,14 @@ impl MpvHandle {
     }
 
     pub fn wait_event(&self, timeout_secs: f64) -> Result<OwnedMpvEvent, ()> {
+        // SAFETY: raw is valid for the plugin lifetime; the event is borrowed until the next wait and copied out here.
         let ev_ptr = unsafe { (self.api.wait_event)(self.raw, timeout_secs) };
         unsafe { decode_event(ev_ptr.as_ref()) }
     }
 }
 
+/// # Safety
+/// `ev` must come from `mpv_wait_event`, so its data payload matches `event_id`.
 unsafe fn decode_event(ev: Option<&MpvEvent>) -> Result<OwnedMpvEvent, ()> {
     let ev = ev.ok_or(())?;
     Ok(match ev.event_id {
@@ -440,6 +437,7 @@ unsafe fn decode_event(ev: Option<&MpvEvent>) -> Result<OwnedMpvEvent, ()> {
         MPV_EVENT_VIDEO_RECONFIG => OwnedMpvEvent::VideoReconfig,
         MPV_EVENT_SEEK => OwnedMpvEvent::Seek,
         MPV_EVENT_PLAYBACK_RESTART => OwnedMpvEvent::PlaybackRestart,
+        // SAFETY: caller guarantees the data payload matches event_id per libmpv.
         MPV_EVENT_PROPERTY_CHANGE => {
             OwnedMpvEvent::PropertyChange(unsafe { read_property_name(ev).unwrap_or_default() })
         }
@@ -455,14 +453,8 @@ impl MpvHandle {
         let Ok(c_name) = CString::new(name) else {
             return -4;
         };
+        // SAFETY: raw is valid; c_name lives for the call.
         unsafe { (self.api.observe_property)(self.raw, userdata, c_name.as_ptr(), format) }
-    }
-
-    pub fn command_string(&self, cmd: &str) -> c_int {
-        let Ok(c_cmd) = CString::new(cmd) else {
-            return -4;
-        };
-        unsafe { (self.api.command_string)(self.raw, c_cmd.as_ptr()) }
     }
 
     pub fn command(&self, args: &[&str]) -> c_int {
@@ -475,6 +467,7 @@ impl MpvHandle {
         }
         let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(core::ptr::null());
+        // SAFETY: raw is valid; ptrs is null-terminated and borrows c_args, which live for the call.
         unsafe { (self.api.command)(self.raw, ptrs.as_ptr()) }
     }
 
@@ -487,18 +480,20 @@ impl MpvHandle {
             .iter()
             .map(|cs| MpvNode {
                 u: MpvNodeUnion {
-                    string: cs.as_ptr() as *mut c_char,
+                    string: cs.as_ptr().cast_mut(),
                 },
                 format: MPV_FORMAT_STRING,
             })
             .collect();
         let mut list = MpvNodeList {
-            num: nodes.len() as c_int,
+            num: c_int::try_from(nodes.len()).unwrap_or(c_int::MAX),
             values: nodes.as_mut_ptr(),
             keys: core::ptr::null_mut(),
         };
         let mut arg_node = MpvNode {
-            u: MpvNodeUnion { list: &mut list },
+            u: MpvNodeUnion {
+                list: &raw mut list,
+            },
             format: MPV_FORMAT_NODE_ARRAY,
         };
         let mut result_node = MpvNode {
@@ -506,12 +501,14 @@ impl MpvHandle {
             format: MPV_FORMAT_NONE,
         };
 
-        let rc = unsafe { (self.api.command_node)(self.raw, &mut arg_node, &mut result_node) };
+        // SAFETY: arg nodes borrow c_args/list for the call; result_node is mpv-owned, copied out, then freed once.
+        let rc =
+            unsafe { (self.api.command_node)(self.raw, &raw mut arg_node, &raw mut result_node) };
         if rc != 0 {
             return None;
         }
         let val = unsafe { node_to_json(&result_node) };
-        unsafe { (self.api.free_node_contents)(&mut result_node) };
+        unsafe { (self.api.free_node_contents)(&raw mut result_node) };
         Some(val)
     }
 
@@ -532,6 +529,7 @@ impl MpvHandle {
             self.record_property_failure(name, -4);
             return -4;
         };
+        // SAFETY: raw is valid; both CStrings live for the call.
         let rc =
             unsafe { (self.api.set_property_string)(self.raw, c_name.as_ptr(), c_val.as_ptr()) };
         self.record_property_failure(name, rc);
@@ -568,6 +566,7 @@ impl MpvHandle {
 
     pub fn get_property_string(&self, name: &str) -> Option<String> {
         let c_name = CString::new(name).ok()?;
+        // SAFETY: raw is valid and c_name lives for the call; the returned string is mpv-owned, copied, then freed once.
         let ptr = unsafe { (self.api.get_property_string)(self.raw, c_name.as_ptr()) };
         if ptr.is_null() {
             return None;
@@ -575,33 +574,39 @@ impl MpvHandle {
         let s = unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned();
-        unsafe { (self.api.free)(ptr as *mut c_void) };
+        unsafe { (self.api.free)(ptr.cast::<c_void>()) };
         Some(s)
     }
 
     pub fn get_property_i64(&self, name: &str) -> Option<i64> {
         let c_name = CString::new(name).ok()?;
         let mut val: i64 = 0;
+        // SAFETY: raw is valid, c_name lives for the call, and the out-param type matches the format tag.
         let rc = unsafe {
             (self.api.get_property)(
                 self.raw,
                 c_name.as_ptr(),
                 MPV_FORMAT_INT64,
-                (&mut val as *mut i64).cast(),
+                (&raw mut val).cast::<c_void>(),
             )
         };
         if rc == 0 { Some(val) } else { None }
     }
 
+    pub fn frame_drops(&self) -> u64 {
+        neon_core::nonneg_i64_to_u64(self.get_property_i64("frame-drop-count").unwrap_or(0))
+    }
+
     pub fn get_property_f64(&self, name: &str) -> Option<f64> {
         let c_name = CString::new(name).ok()?;
         let mut val: f64 = 0.0;
+        // SAFETY: raw is valid, c_name lives for the call, and the out-param type matches the format tag.
         let rc = unsafe {
             (self.api.get_property)(
                 self.raw,
                 c_name.as_ptr(),
                 MPV_FORMAT_DOUBLE,
-                (&mut val as *mut f64).cast(),
+                (&raw mut val).cast::<c_void>(),
             )
         };
         if rc == 0 { Some(val) } else { None }
@@ -610,12 +615,13 @@ impl MpvHandle {
     pub fn get_property_flag(&self, name: &str) -> Option<bool> {
         let c_name = CString::new(name).ok()?;
         let mut val: c_int = 0;
+        // SAFETY: raw is valid, c_name lives for the call, and the out-param type matches the format tag.
         let rc = unsafe {
             (self.api.get_property)(
                 self.raw,
                 c_name.as_ptr(),
                 MPV_FORMAT_FLAG,
-                (&mut val as *mut c_int).cast(),
+                (&raw mut val).cast::<c_void>(),
             )
         };
         if rc == 0 { Some(val != 0) } else { None }
@@ -627,19 +633,20 @@ impl MpvHandle {
             u: MpvNodeUnion { int64: 0 },
             format: MPV_FORMAT_NONE,
         };
+        // SAFETY: raw is valid and c_name lives for the call; on success mpv fills node, copied out then freed once.
         let rc = unsafe {
             (self.api.get_property)(
                 self.raw,
                 c_name.as_ptr(),
                 MPV_FORMAT_NODE,
-                (&mut node as *mut MpvNode).cast(),
+                (&raw mut node).cast::<c_void>(),
             )
         };
         if rc != 0 {
             return None;
         }
         let val = unsafe { node_to_json(&node) };
-        unsafe { (self.api.free_node_contents)(&mut node) };
+        unsafe { (self.api.free_node_contents)(&raw mut node) };
         Some(val)
     }
 
@@ -656,14 +663,20 @@ impl MpvHandle {
 
 const MAX_NODE_DEPTH: usize = 32;
 
+/// # Safety
+/// `node` and everything it points to must be a valid mpv_node tree for the call.
 unsafe fn node_to_json(node: &MpvNode) -> serde_json::Value {
+    // SAFETY: caller guarantees the node tree is valid.
     unsafe { node_to_json_at(node, 0) }
 }
 
+/// # Safety
+/// Same contract as `node_to_json`; `depth` only bounds recursion.
 unsafe fn node_to_json_at(node: &MpvNode, depth: usize) -> serde_json::Value {
     if depth > MAX_NODE_DEPTH {
         return serde_json::Value::Null;
     }
+    // SAFETY: format selects the active union field; string/list pointers are valid per the caller contract.
     unsafe {
         match node.format {
             MPV_FORMAT_STRING | MPV_FORMAT_OSD_STRING => {
@@ -677,14 +690,16 @@ unsafe fn node_to_json_at(node: &MpvNode, depth: usize) -> serde_json::Value {
             MPV_FORMAT_FLAG => serde_json::Value::Bool(node.u.flag != 0),
             MPV_FORMAT_INT64 => serde_json::Value::Number(node.u.int64.into()),
             MPV_FORMAT_DOUBLE => serde_json::Number::from_f64(node.u.double)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
             MPV_FORMAT_NODE_ARRAY => {
                 let list = node.u.list;
                 if list.is_null() || (*list).num <= 0 || (*list).values.is_null() {
                     return serde_json::Value::Array(Vec::new());
                 }
-                let slice = core::slice::from_raw_parts((*list).values, (*list).num as usize);
+                let slice = core::slice::from_raw_parts(
+                    (*list).values,
+                    usize::try_from((*list).num).unwrap_or(0),
+                );
                 serde_json::Value::Array(
                     slice
                         .iter()
@@ -701,7 +716,7 @@ unsafe fn node_to_json_at(node: &MpvNode, depth: usize) -> serde_json::Value {
                 {
                     return serde_json::Value::Object(serde_json::Map::new());
                 }
-                let n = (*list).num as usize;
+                let n = usize::try_from((*list).num).unwrap_or(0);
                 let vals = core::slice::from_raw_parts((*list).values, n);
                 let keys = core::slice::from_raw_parts((*list).keys, n);
                 let mut map = serde_json::Map::with_capacity(n);
@@ -718,16 +733,20 @@ unsafe fn node_to_json_at(node: &MpvNode, depth: usize) -> serde_json::Value {
     }
 }
 
+/// # Safety
+/// `ev` must be a client-message event from `mpv_wait_event`.
 pub unsafe fn read_client_message(ev: &MpvEvent) -> Vec<String> {
     if ev.data.is_null() {
         return Vec::new();
     }
+    // SAFETY: data points to an mpv_event_client_message whose args are num_args valid C strings.
     unsafe {
-        let msg = &*(ev.data as *const MpvEventClientMessage);
+        let msg = &*ev.data.cast::<MpvEventClientMessage>();
         if msg.num_args <= 0 || msg.args.is_null() {
             return Vec::new();
         }
-        let slice = core::slice::from_raw_parts(msg.args, msg.num_args as usize);
+        let slice =
+            core::slice::from_raw_parts(msg.args, usize::try_from(msg.num_args).unwrap_or(0));
         slice
             .iter()
             .filter_map(|&p| {
@@ -741,12 +760,15 @@ pub unsafe fn read_client_message(ev: &MpvEvent) -> Vec<String> {
     }
 }
 
+/// # Safety
+/// `ev` must be a property-change event from `mpv_wait_event`.
 pub unsafe fn read_property_name(ev: &MpvEvent) -> Option<String> {
     if ev.data.is_null() {
         return None;
     }
+    // SAFETY: data points to an mpv_event_property whose name is null or a valid C string.
     unsafe {
-        let prop = &*(ev.data as *const MpvEventProperty);
+        let prop = &*ev.data.cast::<MpvEventProperty>();
         if prop.name.is_null() {
             return None;
         }
@@ -856,14 +878,17 @@ mod tests {
                 _ => 0,
             }
         }
+        // SAFETY: nested builds a valid leaked node tree for the call.
         let shallow = unsafe { node_to_json(&nested(3)) };
         assert_eq!(json_depth(&shallow), 3);
+        // SAFETY: nested builds a valid leaked node tree for the call.
         let deep = unsafe { node_to_json(&nested(500)) };
         assert!(json_depth(&deep) <= MAX_NODE_DEPTH + 1);
     }
 
     #[test]
     fn null_wait_event_is_an_error_not_a_timeout() {
+        // SAFETY: None carries no payload to read.
         assert!(unsafe { decode_event(None) }.is_err());
         let timeout = MpvEvent {
             event_id: MPV_EVENT_NONE,
@@ -871,6 +896,7 @@ mod tests {
             reply_userdata: 0,
             data: core::ptr::null_mut(),
         };
+        // SAFETY: stack event with a payload-free event_id and null data.
         assert_eq!(
             unsafe { decode_event(Some(&timeout)) },
             Ok(OwnedMpvEvent::Timeout)
@@ -879,6 +905,7 @@ mod tests {
             event_id: MPV_EVENT_SHUTDOWN,
             ..timeout
         };
+        // SAFETY: stack event with a payload-free event_id and null data.
         assert_eq!(
             unsafe { decode_event(Some(&shutdown)) },
             Ok(OwnedMpvEvent::Shutdown)
@@ -887,6 +914,7 @@ mod tests {
 
     #[test]
     fn null_handle_returns_none_safely() {
+        // SAFETY: null is rejected before any symbol resolution or dereference.
         let handle = unsafe { MpvHandle::from_raw(core::ptr::null_mut()) };
         assert!(handle.is_none());
     }

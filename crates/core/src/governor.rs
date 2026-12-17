@@ -73,11 +73,6 @@ impl Governor {
         self.power_source
     }
 
-    pub fn set_base_tier(&mut self, tier: HardwareTier) {
-        self.base_tier = tier;
-        self.drop_ceiling = None;
-    }
-
     pub fn on_file_loaded(&mut self, now_secs: f64, current_drops: u64) {
         self.file_loaded_at = now_secs;
         self.last_seek_at = -10.0;

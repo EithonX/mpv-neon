@@ -1,33 +1,3 @@
-/// Parses an HTTP `Content-Disposition` header, preferring RFC 5987 `filename*=` over `filename=`.
-pub fn parse_content_disposition(header: &str) -> Option<String> {
-    let mut ext_value: Option<String> = None;
-    let mut plain_value: Option<String> = None;
-
-    for raw_part in disposition_parts(header) {
-        let part = raw_part.trim();
-        let Some((key, val)) = part.split_once('=') else {
-            continue;
-        };
-        let key_low = key.trim().to_ascii_lowercase();
-        let val = val.trim();
-        if key_low == "filename*" {
-            if let Some(decoded) = decode_rfc5987(val) {
-                ext_value = Some(decoded);
-            }
-        } else if key_low == "filename" {
-            let unquoted = strip_quotes(val);
-            if !unquoted.is_empty() {
-                plain_value = Some(unquoted);
-            }
-        }
-    }
-
-    ext_value
-        .or(plain_value)
-        .map(|s| sanitize_filename(&s))
-        .filter(|s| !s.is_empty())
-}
-
 pub fn title_from_url(url: &str) -> Option<String> {
     let clean = url.split(['?', '#']).next().unwrap_or(url);
     let (_, authority_and_path) = clean.split_once("://")?;
@@ -57,79 +27,7 @@ pub fn clean_local_basename(path: &str) -> Option<String> {
     }
 }
 
-fn disposition_parts(header: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (i, c) in header.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if quoted && c == '\\' {
-            escaped = true;
-        } else if c == '"' {
-            quoted = !quoted;
-        } else if c == ';' && !quoted {
-            parts.push(&header[start..i]);
-            start = i + 1;
-        }
-    }
-    if !quoted {
-        parts.push(&header[start..]);
-    }
-    parts
-}
-
-fn strip_quotes(s: &str) -> String {
-    let trimmed = s.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::new();
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn decode_rfc5987(val: &str) -> Option<String> {
-    let stripped = strip_quotes(val);
-    let mut parts = stripped.splitn(3, '\'');
-    let charset = parts.next()?;
-    let _lang = parts.next()?;
-    let encoded = parts.next()?;
-    let mut decoded = Vec::with_capacity(encoded.len());
-    let bytes = encoded.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = hex_val(*bytes.get(i + 1)?)?;
-            let lo = hex_val(*bytes.get(i + 2)?)?;
-            decoded.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    if charset.eq_ignore_ascii_case("utf-8") {
-        String::from_utf8(decoded).ok()
-    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
-        Some(decoded.into_iter().map(char::from).collect())
-    } else {
-        None
-    }
-}
-
-pub fn percent_decode_utf8(input: &str) -> String {
+pub(crate) fn percent_decode_utf8(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -171,27 +69,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_rfc5987_utf8_over_plain_filename() {
-        let header = "attachment; filename=\"fallback.mkv\"; filename*=UTF-8''%E3%82%A2%E3%83%8B%E3%83%A1%2001.mkv";
-        assert_eq!(
-            parse_content_disposition(header).as_deref(),
-            Some("アニメ 01.mkv")
-        );
-    }
-
-    #[test]
-    fn parses_quoted_and_unquoted_content_disposition() {
-        assert_eq!(
-            parse_content_disposition("inline; filename=\"Movie (2025).mkv\"").as_deref(),
-            Some("Movie (2025).mkv")
-        );
-        assert_eq!(
-            parse_content_disposition("attachment; filename=Episode_02.mp4").as_deref(),
-            Some("Episode_02.mp4")
-        );
-    }
-
-    #[test]
     fn title_from_url_requires_file_extension() {
         assert_eq!(
             title_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
@@ -207,18 +84,27 @@ mod tests {
     }
 
     #[test]
-    fn quoted_semicolon_and_literal_percent_are_preserved() {
-        assert_eq!(
-            parse_content_disposition("attachment; filename=\"A; B%20.mkv\"").as_deref(),
-            Some("A; B%20.mkv")
-        );
-    }
-    #[test]
-    fn unsupported_extended_charset_falls_back() {
-        assert_eq!(
-            parse_content_disposition("attachment; filename=movie.mkv; filename*=UNKNOWN''%FF.mkv")
-                .as_deref(),
-            Some("movie.mkv")
-        );
+    fn mutated_percent_decoding_never_panics() {
+        let alphabet: Vec<char> = "%0123456789abcdefABCDEFxyz.-_/\x00é".chars().collect();
+        let mut state = 0xc2b2_ae3d_27d4_eb4fu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..2000 {
+            let len = next() % 40;
+            let input: String = (0..len)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            let decoded = percent_decode_utf8(&input);
+            assert!(decoded.len() <= input.len() + 2);
+            let _ = title_from_url(&format!("https://cdn.example.com/{input}.mkv"));
+        }
+        assert_eq!(percent_decode_utf8("%41%42"), "AB");
+        assert_eq!(percent_decode_utf8("%4"), "%4");
+        assert_eq!(percent_decode_utf8("%zz"), "%zz");
+        assert_eq!(percent_decode_utf8("100%"), "100%");
     }
 }

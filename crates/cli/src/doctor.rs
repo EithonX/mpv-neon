@@ -342,17 +342,12 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
                 detail,
             }
         }
-        Ok(_) => CheckItem {
-            component: "mpv".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!("not executable ({})", mpv_bin.display()),
-        },
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CheckItem {
             component: "mpv".to_string(),
             status: CheckStatus::Fail,
             detail: format!("timed out after 10s ({})", mpv_bin.display()),
         },
-        Err(_) => CheckItem {
+        Ok(_) | Err(_) => CheckItem {
             component: "mpv".to_string(),
             status: CheckStatus::Fail,
             detail: format!("not executable ({})", mpv_bin.display()),

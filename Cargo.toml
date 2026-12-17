@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-only"
 repository = "https://github.com/EithonX/mpv-neon"
+publish = false
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -21,6 +22,15 @@ thiserror = "2"
 toml = "1.2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
+
+[workspace.lints.clippy]
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+cast_lossless = "warn"
+map_unwrap_or = "warn"
+needless_pass_by_value = "warn"
+large_stack_arrays = "warn"
+unchecked_time_subtraction = "warn"
 
 [profile.release]
 lto = "thin"

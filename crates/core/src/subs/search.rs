@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::nonneg_u64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
     pub start_secs: f64,
@@ -14,8 +16,8 @@ pub struct SearchMatch {
     pub snippet: String,
 }
 
-pub fn format_timestamp(secs: f64) -> String {
-    let total = secs.max(0.0).floor() as u64;
+pub(crate) fn format_timestamp(secs: f64) -> String {
+    let total = nonneg_u64(secs.floor());
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
@@ -26,7 +28,7 @@ pub fn format_timestamp(secs: f64) -> String {
     }
 }
 
-pub fn strip_ass_and_html_tags(input: &str) -> String {
+pub(crate) fn strip_ass_and_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_brace = false;
@@ -85,7 +87,7 @@ pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
     }
 }
 
-pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
+pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
     let mut in_events = false;
     let mut start_idx: Option<usize> = None;
@@ -149,7 +151,7 @@ pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
     cues
 }
 
-pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
+pub(crate) fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
     let normalized = content.replace("\r\n", "\n");
     for block in normalized.split("\n\n") {
@@ -327,6 +329,40 @@ Open the blue key box now.
         ];
         for s in invalid {
             assert!(parse_subtitles(s).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn mutated_subtitle_corpus_never_panics_and_cues_stay_ordered() {
+        let seeds = [
+            "[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,{\\pos(1,2)}Hello, world\nDialogue: 0,0:01:00.00,0:01:02.00,Default,Second line\n",
+            "1\n00:00:01,000 --> 00:00:03,500\nHello <i>world</i>\n\n2\n00:01:00,000 --> 00:01:02,000\nSecond\n",
+            "WEBVTT\n\n00:01.000 --> 00:03.500\nHello\n\n01:00.000 --> 01:02.000\nSecond\n",
+        ];
+        let alphabet: Vec<char> = "0123456789:,.->[]{}DialogueFormatStartEndText \n\t\x00é字"
+            .chars()
+            .collect();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for seed in seeds {
+            for _ in 0..600 {
+                let mut chars: Vec<char> = seed.chars().collect();
+                for _ in 0..1 + next() % 8 {
+                    let at = next() % chars.len();
+                    chars[at] = alphabet[next() % alphabet.len()];
+                }
+                let mutated: String = chars.into_iter().collect();
+                for cue in parse_subtitles(&mutated) {
+                    assert!(cue.start_secs.is_finite() && cue.end_secs.is_finite());
+                    assert!(cue.start_secs >= 0.0 && cue.end_secs > cue.start_secs);
+                    assert!(!cue.text.is_empty());
+                }
+            }
         }
     }
 }

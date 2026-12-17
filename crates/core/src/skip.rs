@@ -21,8 +21,7 @@ pub fn detect_chapter_skips(chapters: &[Chapter], duration_secs: f64) -> Vec<Ski
         };
         let end_secs = chapters
             .get(idx + 1)
-            .map(|next| next.start_secs)
-            .unwrap_or(duration_secs);
+            .map_or(duration_secs, |next| next.start_secs);
         let span = end_secs - chap.start_secs;
         if chap.start_secs >= 0.0
             && end_secs <= duration_secs
@@ -88,6 +87,9 @@ pub struct MalCandidate {
     pub titles: Vec<String>,
 }
 
+/// Parses anime release filenames into `(show_title, episode_number)`.
+/// Handles fansub formats (`[Group] Show Name - 05 (1080p).mkv`, `Show Name - 12v2 [1080p].mkv`)
+/// and scene formats (`Show.Name.S01E12.1080p.mkv`).
 pub fn parse_anime_episode(filename: &str) -> Option<AnimeEpisode> {
     let (title, episode) = parse_anime_title_and_episode_inner(filename)?;
     let (title, season, episode) = match episode {
@@ -116,7 +118,7 @@ pub fn parse_jikan_candidates(json_str: &str) -> Vec<MalCandidate> {
     };
     data.iter()
         .filter_map(|item| {
-            let mal_id = item.get("mal_id").and_then(|v| v.as_u64())?;
+            let mal_id = item.get("mal_id").and_then(serde_json::Value::as_u64)?;
             let mut titles = Vec::new();
             for key in ["title", "title_english", "title_japanese"] {
                 if let Some(t) = item.get(key).and_then(|v| v.as_str()) {
@@ -197,7 +199,7 @@ fn title_similarity(a: &str, b: &str) -> f64 {
 }
 
 fn ordinal_number(token: &str) -> Option<u32> {
-    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = token.chars().take_while(char::is_ascii_digit).collect();
     let suffix = &token[digits.len()..];
     if digits.is_empty() || !matches!(suffix, "st" | "nd" | "rd" | "th") {
         return None;
@@ -216,7 +218,7 @@ fn roman_number(token: &str) -> Option<u32> {
     }
 }
 
-pub fn extract_season_marker(title: &str) -> (String, Option<u32>) {
+pub(crate) fn extract_season_marker(title: &str) -> (String, Option<u32>) {
     let tokens: Vec<&str> = title.split_whitespace().collect();
     let clean = |keep: usize| {
         tokens[..keep]
@@ -254,16 +256,9 @@ pub fn extract_season_marker(title: &str) -> (String, Option<u32>) {
     (title.trim().to_string(), None)
 }
 
-/// Parses anime release filenames into `(show_title, episode_number)`.
-/// Handles fansub formats (`[Group] Show Name - 05 (1080p).mkv`, `Show Name - 12v2 [1080p].mkv`)
-/// and scene formats (`Show.Name.S01E12.1080p.mkv`).
 enum EpisodeParse {
     Episode(u32),
     SeasonEpisode(u32, u32),
-}
-
-pub fn parse_anime_title_and_episode(filename: &str) -> Option<(String, u32)> {
-    parse_anime_episode(filename).map(|parsed| (parsed.title, parsed.episode))
 }
 
 fn parse_anime_title_and_episode_inner(filename: &str) -> Option<(String, EpisodeParse)> {
@@ -376,7 +371,7 @@ fn parse_episode_number(tok: &str) -> Option<u32> {
     if trimmed.is_empty() {
         return None;
     }
-    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
@@ -597,21 +592,62 @@ mod tests {
     #[test]
     fn parses_anime_title_and_episode_formats() {
         assert_eq!(
-            parse_anime_title_and_episode("[SubsPlease] Show Name - 05 (1080p).mkv"),
+            parse_anime_episode("[SubsPlease] Show Name - 05 (1080p).mkv")
+                .map(|p| (p.title, p.episode)),
             Some(("Show Name".to_string(), 5))
         );
         assert_eq!(
-            parse_anime_title_and_episode("Show.Name.S01E12.1080p.mkv"),
+            parse_anime_episode("Show.Name.S01E12.1080p.mkv").map(|p| (p.title, p.episode)),
             Some(("Show Name".to_string(), 12))
         );
         assert_eq!(
-            parse_anime_title_and_episode("Show Name - 12v2 [1080p].mkv"),
+            parse_anime_episode("Show Name - 12v2 [1080p].mkv").map(|p| (p.title, p.episode)),
             Some(("Show Name".to_string(), 12))
         );
         assert_eq!(
-            parse_anime_title_and_episode("/media/anime/[Judas] Frieren - 28 [1080p].mkv"),
+            parse_anime_episode("/media/anime/[Judas] Frieren - 28 [1080p].mkv")
+                .map(|p| (p.title, p.episode)),
             Some(("Frieren".to_string(), 28))
         );
-        assert_eq!(parse_anime_title_and_episode("random_movie.mkv"), None);
+        assert_eq!(
+            parse_anime_episode("random_movie.mkv").map(|p| (p.title, p.episode)),
+            None
+        );
+    }
+
+    #[test]
+    fn mutated_anime_filenames_never_panic() {
+        let seeds = [
+            "[SubsPlease] Frieren - 05 (1080p) [ABCD1234].mkv",
+            "Show.Name.S02E12.2160p.WEB-DL.mkv",
+            "Another Show - 12v2 [720p].mp4",
+        ];
+        let alphabet: Vec<char> = "abcXYZ0123456789 -._[]()SEv\x00é字/\\".chars().collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for seed in seeds {
+            for _ in 0..600 {
+                let mut chars: Vec<char> = seed.chars().collect();
+                for _ in 0..1 + next() % 8 {
+                    let at = next() % chars.len();
+                    chars[at] = alphabet[next() % alphabet.len()];
+                }
+                let mutated: String = chars.into_iter().collect();
+                if let Some(parsed) = parse_anime_episode(&mutated) {
+                    assert!(!parsed.title.is_empty());
+                }
+            }
+        }
+        for ep in [1u32, 9, 10, 99, 100, 1234] {
+            let name = format!("[Group] Round Trip Show - {ep:02} (1080p).mkv");
+            let parsed = parse_anime_episode(&name).expect("generated name parses");
+            assert_eq!(parsed.title, "Round Trip Show");
+            assert_eq!(parsed.episode, ep);
+        }
     }
 }

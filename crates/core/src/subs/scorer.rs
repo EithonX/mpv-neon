@@ -97,7 +97,7 @@ pub struct SubSelection {
     pub secondary_sid: Option<i64>,
 }
 
-pub fn normalize_text(input: &str) -> String {
+pub(crate) fn normalize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push(' ');
     let mut prev_space = true;
@@ -150,7 +150,7 @@ fn normalize_lang(lang: &str) -> String {
     lang.trim().to_ascii_lowercase()
 }
 
-pub fn canonical_lang(lang: &str) -> String {
+pub(crate) fn canonical_lang(lang: &str) -> String {
     let low = normalize_lang(lang);
     let base = low.split(['-', '_']).next().unwrap_or(&low);
     match base {
@@ -184,18 +184,22 @@ fn normalized_preferred_langs(preferred_langs: &[String]) -> Vec<String> {
     out
 }
 
+fn lang_position_bonus(idx: usize) -> i32 {
+    (120 - (idx.min(4) as i32 * 20)).max(40)
+}
+
 fn preferred_lang_bonus(track: &SubTrack, f: &SubFeatures, preferred: &[String]) -> i32 {
     let track_lang = canonical_lang(&track.lang);
     if !track_lang.is_empty() {
         if let Some(idx) = preferred.iter().position(|p| p == &track_lang) {
-            return (120 - (idx as i32 * 20)).max(40);
+            return lang_position_bonus(idx);
         }
         return 0;
     }
     if f.english
         && let Some(idx) = preferred.iter().position(|p| p == "en")
     {
-        return (120 - (idx as i32 * 20)).max(40);
+        return lang_position_bonus(idx);
     }
     0
 }
@@ -238,7 +242,7 @@ pub fn classify_audio(track: Option<&AudioTrack>) -> AudioClass {
     AudioClass::Unknown
 }
 
-pub fn extract_sub_features(track: &SubTrack) -> SubFeatures {
+pub(crate) fn extract_sub_features(track: &SubTrack) -> SubFeatures {
     let lang = normalize_lang(&track.lang);
     let padded_title = normalize_text(&track.title);
     let codec = track.codec.to_ascii_lowercase();
@@ -380,7 +384,11 @@ fn session_boost(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i
     (lang_score + feature_score.min(60)).min(90)
 }
 
-pub fn score_regular_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i32 {
+pub(crate) fn score_regular_primary(
+    track: &SubTrack,
+    f: &SubFeatures,
+    ctx: &SelectionContext,
+) -> i32 {
     let mut score = 0;
     if ctx.current_sid == Some(track.id) {
         score += 20;
@@ -416,7 +424,11 @@ pub fn score_regular_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionC
     score + session_boost(track, f, ctx)
 }
 
-pub fn score_dubbed_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i32 {
+pub(crate) fn score_dubbed_primary(
+    track: &SubTrack,
+    f: &SubFeatures,
+    ctx: &SelectionContext,
+) -> i32 {
     let mut score = 0;
     if ctx.current_sid == Some(track.id) {
         score += 20;
@@ -457,7 +469,11 @@ pub fn score_dubbed_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionCo
     score + session_boost(track, f, ctx)
 }
 
-pub fn score_signs_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i32 {
+pub(crate) fn score_signs_primary(
+    track: &SubTrack,
+    f: &SubFeatures,
+    ctx: &SelectionContext,
+) -> i32 {
     let mut score = 0;
     if ctx.current_sid == Some(track.id) {
         score += 25;
@@ -492,7 +508,11 @@ pub fn score_signs_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionCon
     score
 }
 
-pub fn score_dialogue_secondary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i32 {
+pub(crate) fn score_dialogue_secondary(
+    track: &SubTrack,
+    f: &SubFeatures,
+    ctx: &SelectionContext,
+) -> i32 {
     let mut score = 0;
     if ctx.current_secondary_sid == Some(track.id) {
         score += 20;
@@ -719,6 +739,13 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn lang_position_bonus_floors_at_forty() {
+        assert_eq!(lang_position_bonus(0), 120);
+        assert_eq!(lang_position_bonus(4), 40);
+        assert_eq!(lang_position_bonus(usize::MAX), 40);
     }
 
     #[test]

@@ -603,11 +603,11 @@ mod tests {
         assert!(args_lite.contains(&"--gpu-api=d3d11".to_string()));
         assert!(args_lite.contains(&"--hwdec=auto-safe".to_string()));
         assert!(args_lite.contains(&"--d3d11-sync-interval=0".to_string()));
-        let args_gl: Vec<String> = build_mpv_benchmark_args(sample, "opengl", "", cache, script)
-            .into_iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-        assert!(args_gl.contains(&"--opengl-swapinterval=0".to_string()));
+        assert!(
+            build_mpv_benchmark_args(sample, "opengl", "", cache, script)
+                .iter()
+                .any(|s| s.to_string_lossy() == "--opengl-swapinterval=0")
+        );
     }
 
     #[test]

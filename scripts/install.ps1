@@ -12,8 +12,8 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 
 function Write-Header {
     param([string]$Title, [string]$Detail)
-    Write-Host "┌  $Title" -ForegroundColor DarkYellow
-    Write-Host "│  $Detail" -ForegroundColor DarkGray
+    Write-Host "$([char]0x250C)  $Title" -ForegroundColor DarkYellow
+    Write-Host "$([char]0x2502)  $Detail" -ForegroundColor DarkGray
 }
 
 function Write-StatusLive {
@@ -21,7 +21,7 @@ function Write-StatusLive {
     if (-not [Console]::IsOutputRedirected) {
         $Padded = $Phase.PadRight(13)
         Write-Host ("`r" + [char]27 + "[2K") -NoNewline
-        Write-Host "◇  " -ForegroundColor DarkYellow -NoNewline
+        Write-Host "$([char]0x25C7)  " -ForegroundColor DarkYellow -NoNewline
         Write-Host "$Padded $Detail" -NoNewline
     }
 }
@@ -36,7 +36,7 @@ function Write-PhaseDone {
     param([string]$Phase, [string]$Summary)
     Clear-StatusLive
     $Padded = $Phase.PadRight(13)
-    Write-Host "●  " -ForegroundColor Green -NoNewline
+    Write-Host "$([char]0x25CF)  " -ForegroundColor Green -NoNewline
     Write-Host "$Padded $Summary"
 }
 
@@ -143,7 +143,7 @@ if ([string]::IsNullOrWhiteSpace($Dir) -or -not [System.IO.Path]::IsPathRooted($
 }
 
 Write-Host ""
-Write-Header "Neon ($Channel)" "$Target · $Dir"
+Write-Header "Neon ($Channel)" "$Target $([char]0x00B7) $Dir"
 
 $InstallMutex = New-Object System.Threading.Mutex($false, "Local\NeonInstall")
 $MutexHeld = $false

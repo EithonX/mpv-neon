@@ -37,7 +37,8 @@ fn ioctl_terminal_width() -> Option<usize> {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let result = unsafe { ioctl(fd, TIOCGWINSZ, &mut size as *mut Winsize) };
+        // SAFETY: TIOCGWINSZ takes a pointer to the initialized repr(C) Winsize passed here.
+        let result = unsafe { ioctl(fd, TIOCGWINSZ, &raw mut size) };
         if result == 0 && size.ws_col >= 20 {
             return Some((size.ws_col as usize).min(500));
         }
@@ -69,6 +70,7 @@ fn console_terminal_width() -> Option<usize> {
             info: *mut ConsoleScreenBufferInfo,
         ) -> i32;
     }
+    // SAFETY: GetStdHandle takes only the constant STD_OUTPUT_HANDLE selector.
     let handle = unsafe { GetStdHandle(-11) };
     if handle.is_null() || handle as isize == -1 {
         return None;
@@ -80,6 +82,7 @@ fn console_terminal_width() -> Option<usize> {
         window: [0; 4],
         maximum_window_size: Coord { x: 0, y: 0 },
     };
+    // SAFETY: handle was checked valid above; info is a fully initialized repr(C) out-param.
     if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
         return None;
     }

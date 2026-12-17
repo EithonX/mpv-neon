@@ -78,7 +78,10 @@ pub fn load_ownership(config_dir: &Path) -> Result<Option<OwnershipReceipt>, Str
 }
 
 pub fn known_managed_files(config_dir: &Path) -> Vec<String> {
-    let mut known: BTreeSet<String> = TOP_LEVEL_FILES.iter().map(|s| s.to_string()).collect();
+    let mut known: BTreeSet<String> = TOP_LEVEL_FILES
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
     for name in KNOWN_SCRIPT_OPTS {
         known.insert(format!("script-opts/{name}"));
     }
@@ -170,13 +173,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn lock(root: &Path) -> Result<fs::File, String> {
-    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(root.join(".neon-manager"))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("open {}: {e}", root.join(".neon-manager").display()))?;
     file.try_lock()
         .map_err(|e| format!("Another Neon command may be running: {e}"))?;
     Ok(file)
@@ -292,7 +295,7 @@ fn stamp() -> u128 {
 
 pub fn staging(root: &Path) -> Result<PathBuf, String> {
     let path = root.join(format!(".neon-stage-{}", stamp()));
-    fs::create_dir(&path).map_err(|e| e.to_string())?;
+    fs::create_dir(&path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -370,7 +373,7 @@ fn collect_relative_files(
         return Err(format!("Refusing symbolic link: {}", dir.display()));
     }
     for entry in fs::read_dir(&dir).map_err(|e| format!("readdir {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = entry.map_err(|e| format!("readdir {}: {e}", dir.display()))?;
         let path = entry.path();
         if path.is_symlink() {
             return Err(format!("Refusing symbolic link: {}", path.display()));
@@ -407,7 +410,10 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     fs::create_dir(&snap_dir).map_err(|e| format!("create snapshot dir: {e}"))?;
     for tool in TOOLS {
         let src = root_dir.join(tool);
-        if src.try_exists().map_err(|e| e.to_string())? {
+        if src
+            .try_exists()
+            .map_err(|e| format!("stat {}: {e}", src.display()))?
+        {
             copy_file_synced(&src, &snap_dir.join("runtime").join(tool))?;
         }
     }
@@ -415,7 +421,7 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     let manager_src = if installed_manager.is_file() {
         installed_manager
     } else {
-        std::env::current_exe().map_err(|e| e.to_string())?
+        std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?
     };
     copy_file_synced(&manager_src, &snap_dir.join("manager"))?;
 
@@ -456,7 +462,7 @@ pub fn apply_staged_config(stage: &Path, root: &Path, config: &Path) -> Result<(
 }
 
 fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(), String> {
-    fs::create_dir_all(config).map_err(|e| e.to_string())?;
+    fs::create_dir_all(config).map_err(|e| format!("mkdir {}: {e}", config.display()))?;
     let prev_receipt = load_ownership(config)?;
     let mut new_config_files: BTreeSet<String> = BTreeSet::new();
     let mut plan: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
@@ -539,7 +545,8 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         config_files: new_config_files.into_iter().collect(),
         runtime_files: new_runtime_files.into_iter().collect(),
     };
-    let receipt_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
+    let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+        .map_err(|e| format!("serialize ownership receipt: {e}"))?;
     let staged_receipt = stage.join(OWNERSHIP_FILE);
     write_atomic(&staged_receipt, &receipt_bytes)?;
     plan.push((Some(staged_receipt), ownership_path(config)));
@@ -595,7 +602,7 @@ pub fn prune_empty_dirs(dir: &Path, stop_at: &Path) {
 }
 
 fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Result<(), String> {
-    fs::create_dir_all(root_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root_dir).map_err(|e| format!("mkdir {}: {e}", root_dir.display()))?;
     let id = format!("{}-{}", stamp(), std::process::id());
     let mut entries = Vec::with_capacity(plan.len());
     let mut scratch = Vec::with_capacity(plan.len());
@@ -606,18 +613,20 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
             let parent = dst.parent().ok_or("Missing destination parent")?;
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             let work = parent.join(format!(".neon-swap-{id}-{index}"));
-            fs::create_dir(&work).map_err(|e| e.to_string())?;
+            fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
             scratch.push(work.clone());
             let new_path = work.join("new");
             let backup_path = work.join("old");
-            let had_existing = dst.try_exists().map_err(|e| e.to_string())?;
+            let had_existing = dst
+                .try_exists()
+                .map_err(|e| format!("stat {}: {e}", dst.display()))?;
             let installed_new = if let Some(src) = src_opt {
                 copy_recursive(src, &new_path)?;
                 #[cfg(unix)]
                 if src.file_name().is_some_and(|n| n == "manager") {
                     use std::os::unix::fs::PermissionsExt;
                     fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755))
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| format!("chmod {}: {e}", new_path.display()))?;
                 }
                 true
             } else {
@@ -643,12 +652,13 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
 
     let journal_path = root_dir.join(JOURNAL_FILE);
     let mut journal = TransactionJournal {
-        id: id.clone(),
+        id,
         phase: "applying".to_string(),
         entries: entries.clone(),
         scratch_dirs: scratch.clone(),
     };
-    let journal_bytes = serde_json::to_vec_pretty(&journal).map_err(|e| e.to_string())?;
+    let journal_bytes = serde_json::to_vec_pretty(&journal)
+        .map_err(|e| format!("serialize transaction journal: {e}"))?;
     write_atomic(&journal_path, &journal_bytes)?;
 
     let mut undo: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -719,14 +729,16 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
 
 fn inventory_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
     fn visit(base: &Path, dir: &Path, entries: &mut Vec<(String, String)>) -> Result<(), String> {
-        for item in fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let path = item.map_err(|e| e.to_string())?.path();
+        for item in fs::read_dir(dir).map_err(|e| format!("readdir {}: {e}", dir.display()))? {
+            let path = item
+                .map_err(|e| format!("readdir {}: {e}", dir.display()))?
+                .path();
             if path.is_symlink() {
                 return Err("Snapshot contains a link".into());
             }
             let rel = path
                 .strip_prefix(base)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("inventory path {}: {e}", path.display()))?
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -747,11 +759,13 @@ fn inventory_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
 }
 
 fn inventory(dir: &Path) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(&inventory_entries(dir)?).map_err(|e| e.to_string())
+    serde_json::to_vec(&inventory_entries(dir)?)
+        .map_err(|e| format!("serialize inventory of {}: {e}", dir.display()))
 }
 
 fn verify_snapshot(dir: &Path) -> Result<(), String> {
-    let raw = fs::read(dir.join("complete")).map_err(|e| e.to_string())?;
+    let raw = fs::read(dir.join("complete"))
+        .map_err(|e| format!("read {}: {e}", dir.join("complete").display()))?;
     let stored: Vec<(String, String)> = serde_json::from_slice(&raw)
         .map_err(|_| "Snapshot is incomplete or changed".to_string())?;
     let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
@@ -834,7 +848,9 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
     };
     let mut dirs = Vec::new();
     for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
+        let path = entry
+            .map_err(|e| format!("readdir {}: {e}", snaps_dir.display()))?
+            .path();
         if complete(&path) {
             dirs.push(path);
         } else if path
@@ -883,8 +899,8 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     }
     if src.is_dir() {
         fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
-        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))? {
+            let entry = entry.map_err(|e| format!("readdir {}: {e}", src.display()))?;
             let name = entry.file_name();
             copy_recursive(&entry.path(), &dst.join(name))?;
         }
@@ -1150,7 +1166,7 @@ mod tests {
             entries: vec![
                 JournalEntry {
                     dst: existing_dst.clone(),
-                    backup: backup.clone(),
+                    backup,
                     had_existing: true,
                     installed_new: true,
                 },

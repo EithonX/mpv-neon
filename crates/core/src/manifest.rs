@@ -179,7 +179,7 @@ impl Manifest {
         Ok(manifest)
     }
 
-    pub fn validate(&self) -> Result<(), ManifestError> {
+    pub(crate) fn validate(&self) -> Result<(), ManifestError> {
         if self.schema_version != 1 {
             return Err(ManifestError::UnsupportedSchema(self.schema_version));
         }
@@ -270,7 +270,7 @@ fn valid_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains('\\')
         && !path.contains(':')
-        && !path.chars().any(|c| c.is_control())
+        && !path.chars().any(char::is_control)
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -387,7 +387,7 @@ mod tests {
         assert!(bins.windows_pins("mpv.exe", true).is_empty());
     }
 
-    fn manifest_with(asset: serde_json::Value) -> String {
+    fn manifest_with(asset: &serde_json::Value) -> String {
         serde_json::json!({"schema_version": 1, "assets": [asset]}).to_string()
     }
 
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_manifests() {
-        assert!(Manifest::from_json_str(&manifest_with(valid_asset())).is_ok());
+        assert!(Manifest::from_json_str(&manifest_with(&valid_asset())).is_ok());
 
         let schema = serde_json::json!({"schema_version": 2, "assets": []}).to_string();
         assert!(matches!(
@@ -435,7 +435,7 @@ mod tests {
             let mut asset = valid_asset();
             asset[field] = value;
             assert!(
-                Manifest::from_json_str(&manifest_with(asset)).is_err(),
+                Manifest::from_json_str(&manifest_with(&asset)).is_err(),
                 "field {field} must be rejected"
             );
         }
@@ -462,5 +462,32 @@ mod tests {
         let dup_dest =
             serde_json::json!({"schema_version": 1, "assets": [valid_asset(), second]}).to_string();
         assert!(Manifest::from_json_str(&dup_dest).is_err());
+    }
+
+    #[test]
+    fn generated_manifests_round_trip_json() {
+        let mut state = 0x27d4_eb2f_1656_67c5u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..64 {
+            let count = 1 + next() % 8;
+            let assets: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut asset = valid_asset();
+                    asset["id"] = serde_json::json!(format!("asset_{i}_{}", next() % 1000));
+                    asset["dest"] = serde_json::json!(format!("shaders/s{i}.glsl"));
+                    asset
+                })
+                .collect();
+            let text = serde_json::json!({"schema_version": 1, "assets": assets}).to_string();
+            let parsed = Manifest::from_json_str(&text).expect("parse generated");
+            let reserialized = serde_json::to_string(&parsed).expect("serialize parsed");
+            let reparsed = Manifest::from_json_str(&reserialized).expect("reparse");
+            assert_eq!(parsed, reparsed);
+        }
     }
 }

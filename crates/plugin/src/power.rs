@@ -61,6 +61,7 @@ fn win_power_source() -> PowerSource {
         battery_life_time: 0,
         battery_full_life_time: 0,
     };
+    // SAFETY: status is a fully initialized repr(C) SYSTEM_POWER_STATUS out-param.
     let ok = unsafe { GetSystemPowerStatus(&mut status) };
     if ok == 0 {
         return PowerSource::Unknown;
@@ -101,6 +102,7 @@ fn win_total_ram_mib() -> u64 {
         ull_avail_virtual: 0,
         ull_avail_extended_virtual: 0,
     };
+    // SAFETY: mem is a fully initialized repr(C) MEMORYSTATUSEX with dw_length set, as Win32 requires.
     let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
     if ok != 0 && mem.ull_total_phys > 0 {
         mem.ull_total_phys / (1024 * 1024)
@@ -142,9 +144,8 @@ fn classify_linux_power(entries: &[PowerSupplyEntry]) -> PowerSource {
     }
     match battery_status {
         Some("Discharging") => PowerSource::Battery,
-        Some("Charging" | "Full" | "Not charging") => PowerSource::Ac,
+        Some("Charging" | "Full" | "Not charging") | None => PowerSource::Ac,
         Some(_) => PowerSource::Unknown,
-        None => PowerSource::Ac,
     }
 }
 

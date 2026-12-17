@@ -60,7 +60,7 @@ pub struct QualityPlan {
     pub downscaling: bool,
 }
 
-pub fn classify_content(signals: &MediaSignals) -> ContentKind {
+pub(crate) fn classify_content(signals: &MediaSignals) -> ContentKind {
     let mut anime_score: i32 = 0;
 
     if signals.audio_langs.iter().any(|l| {
@@ -121,7 +121,7 @@ pub fn classify_content(signals: &MediaSignals) -> ContentKind {
     }
 }
 
-pub fn codec_efficiency_factor(codec: &str) -> f64 {
+pub(crate) fn codec_efficiency_factor(codec: &str) -> f64 {
     let c = codec.to_ascii_lowercase();
     if c.contains("av1") || c.contains("av01") {
         1.75
@@ -138,12 +138,12 @@ pub fn codec_efficiency_factor(codec: &str) -> f64 {
     }
 }
 
-pub fn is_ten_bit(pixel_format: &str) -> bool {
+pub(crate) fn is_ten_bit(pixel_format: &str) -> bool {
     let p = pixel_format.to_ascii_lowercase();
     p.contains("p010") || p.contains("p10") || p.contains("10le") || p.contains("10be")
 }
 
-pub fn is_chroma_subsampled(pixel_format: &str) -> bool {
+pub(crate) fn is_chroma_subsampled(pixel_format: &str) -> bool {
     let p = pixel_format.to_ascii_lowercase();
     if p.is_empty() {
         return true;
@@ -151,7 +151,7 @@ pub fn is_chroma_subsampled(pixel_format: &str) -> bool {
     !(p.contains("444") || p.contains("rgb") || p.contains("bgr") || p.contains("gray"))
 }
 
-pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
+pub(crate) fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     if metrics.video_w == 0 || metrics.video_h == 0 || metrics.fps <= 0.0 {
         return None;
     }
@@ -168,7 +168,7 @@ pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     if !bitrate_bps.is_finite() || !metrics.fps.is_finite() || bitrate_bps <= 0.0 {
         return None;
     }
-    let pixels_per_sec = metrics.video_w as f64 * metrics.video_h as f64 * metrics.fps;
+    let pixels_per_sec = f64::from(metrics.video_w) * f64::from(metrics.video_h) * metrics.fps;
     let raw_bpp = bitrate_bps / pixels_per_sec;
     let codec_factor = codec_efficiency_factor(&metrics.codec);
     let bit_depth_factor = if is_ten_bit(&metrics.pixel_format) {
@@ -180,7 +180,7 @@ pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     (effective.is_finite() && effective > 0.0).then_some(effective)
 }
 
-pub fn decide_deband(
+pub(crate) fn decide_deband(
     mode: DebandMode,
     manual_override: Option<bool>,
     kind: ContentKind,
@@ -227,15 +227,15 @@ where
         && metrics.video_h > 0
         && metrics.display_w > 0
         && metrics.display_h > 0
-        && metrics.display_w as f64 > metrics.video_w as f64 * 1.05
-        && metrics.display_h as f64 > metrics.video_h as f64 * 1.05;
+        && f64::from(metrics.display_w) > f64::from(metrics.video_w) * 1.05
+        && f64::from(metrics.display_h) > f64::from(metrics.video_h) * 1.05;
 
     let downscaling = metrics.video_w > 0
         && metrics.video_h > 0
         && metrics.display_w > 0
         && metrics.display_h > 0
-        && ((metrics.video_w as f64 > metrics.display_w as f64 * 1.05)
-            || (metrics.video_h as f64 > metrics.display_h as f64 * 1.05));
+        && ((f64::from(metrics.video_w) > f64::from(metrics.display_w) * 1.05)
+            || (f64::from(metrics.video_h) > f64::from(metrics.display_h) * 1.05));
 
     let mut shaders = Vec::new();
     let mut linear_downscaling = true;

@@ -45,7 +45,7 @@ impl HardwareTier {
         }
     }
 
-    pub fn step_down(self) -> Option<Self> {
+    pub(crate) fn step_down(self) -> Option<Self> {
         match self {
             Self::High => Some(Self::Balanced),
             Self::Balanced => Some(Self::Lite),
@@ -194,7 +194,7 @@ impl NeonConfig {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchema(self.schema_version));
         }
@@ -398,7 +398,7 @@ impl Default for UpdatesConfig {
 
 fn is_valid_hex_color(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 #[cfg(test)]
@@ -478,5 +478,31 @@ mod tests {
 
         let bad_nested = "schema_version = 1\n[video]\nshader_modee = 'anime'\n";
         assert!(NeonConfig::from_toml_str(bad_nested).is_err());
+    }
+
+    #[test]
+    fn generated_configs_round_trip_toml() {
+        let mut state = 0x1656_6679_19e3_779du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..128 {
+            let mut cfg = NeonConfig::default();
+            cfg.ui.accent_color = format!("#{:06X}", next() % 0x100_0000);
+            cfg.audio.default_volume = (next() % 201) as u32;
+            cfg.subtitles.font_size = 12 + (next() % 109) as u32;
+            cfg.hardware.tier = match next() % 4 {
+                0 => TierSetting::Auto,
+                1 => TierSetting::Lite,
+                2 => TierSetting::Balanced,
+                _ => TierSetting::High,
+            };
+            let serialized = cfg.to_toml_string().expect("serialize generated");
+            let parsed = NeonConfig::from_toml_str(&serialized).expect("parse generated");
+            assert_eq!(cfg, parsed);
+        }
     }
 }

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::nonneg_u64;
+
 const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,18 @@ pub struct CacheDecision {
     pub bitrate_mbps: f64,
 }
 
+impl CacheDecision {
+    pub fn inactive() -> Self {
+        Self {
+            active: false,
+            forward_mib: 0,
+            back_mib: 0,
+            cache_secs: 0,
+            bitrate_mbps: 0.0,
+        }
+    }
+}
+
 pub fn ram_ceilings(effective_ram_mib: u64) -> RamCeilings {
     if effective_ram_mib <= 8 * 1024 {
         RamCeilings {
@@ -49,7 +63,7 @@ pub fn ram_ceilings(effective_ram_mib: u64) -> RamCeilings {
     }
 }
 
-pub fn target_seconds_for_mbps(mbps: f64) -> f64 {
+pub(crate) fn target_seconds_for_mbps(mbps: f64) -> f64 {
     if mbps <= 2.0 {
         180.0
     } else if mbps <= 10.0 {
@@ -65,18 +79,14 @@ pub fn target_seconds_for_mbps(mbps: f64) -> f64 {
 
 fn ram_window_secs(forward_mib: u64, bytes_per_sec: f64, target_secs: f64) -> u64 {
     let window = (forward_mib as f64 * MIB as f64 / bytes_per_sec).floor();
-    (target_secs.round() as u64).min(window as u64).max(1)
+    nonneg_u64(target_secs.round())
+        .min(nonneg_u64(window))
+        .max(1)
 }
 
 pub fn compute_cache(input: &CacheInput) -> CacheDecision {
     if !input.enabled || input.is_image || (input.network_only && !input.is_network) {
-        return CacheDecision {
-            active: false,
-            forward_mib: 0,
-            back_mib: 0,
-            cache_secs: 0,
-            bitrate_mbps: 0.0,
-        };
+        return CacheDecision::inactive();
     }
 
     if input.is_audio_only {
@@ -119,7 +129,7 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
 
     // Keep cache strictly RAM-bounded because mpv's cache-on-disk file is append-only
     // and not size-capped by demuxer-max-bytes.
-    let ideal_forward_mib = ((bytes_per_sec * target_secs) / MIB as f64).ceil() as u64;
+    let ideal_forward_mib = nonneg_u64(((bytes_per_sec * target_secs) / MIB as f64).ceil());
     let forward_mib = ideal_forward_mib.clamp(32, ceilings.max_forward_mib);
     let back_mib = (forward_mib / 3).clamp(16, ceilings.max_back_mib);
 
@@ -157,7 +167,8 @@ pub fn readjust_upward(
     };
     let ceilings = ram_ceilings(effective_ram);
     let target_secs = target_seconds_for_mbps(observed_mbps);
-    let ideal_forward_mib = ((observed_bytes_per_sec * target_secs) / MIB as f64).ceil() as u64;
+    let ideal_forward_mib =
+        nonneg_u64(((observed_bytes_per_sec * target_secs) / MIB as f64).ceil());
 
     let max_cap = ceilings.max_forward_mib;
     if current.forward_mib > max_cap || current.back_mib > ceilings.max_back_mib {
@@ -209,7 +220,7 @@ mod tests {
 
         let d16 = compute_cache(&CacheInput {
             system_ram_mib: 16 * 1024,
-            ..base.clone()
+            ..base
         });
         assert!(d16.forward_mib <= 320);
         assert!(d16.back_mib <= 160);
