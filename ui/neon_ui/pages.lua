@@ -503,8 +503,7 @@ local function build_tools(state)
     local hud = (state and state.hud_visible) or false
     local cache_val = "idle"
     if state and state.cache and state.cache.active then
-        local mode = state.cache.use_disk and "Disk" or "RAM"
-        cache_val = string.format("%s %d MiB (%.1f Mbps)", mode, state.cache.forward_mib or 0, state.cache.bitrate_mbps or 0)
+        cache_val = string.format("RAM %d MiB (%.1f Mbps)", state.cache.forward_mib or 0, state.cache.bitrate_mbps or 0)
     end
     return {
         title = "Tools",

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::acoustics;
 
-use super::{NeonConfig, SecondarySubPosition, TargetOs, presets};
+use super::{ConfigError, NeonConfig, SecondarySubPosition, TargetOs, presets};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledFiles {
@@ -15,7 +15,8 @@ pub fn compile_all(
     cfg: &NeonConfig,
     os: TargetOs,
     user_input_overrides: Option<&str>,
-) -> CompiledFiles {
+) -> Result<CompiledFiles, ConfigError> {
+    cfg.validate()?;
     let mpv_conf = compile_mpv_conf(cfg, os);
     let input_conf = presets::compile_input_conf(cfg.input.preset, user_input_overrides);
     let mut script_opts = BTreeMap::new();
@@ -26,11 +27,11 @@ pub fn compile_all(
         compile_pause_indicator_conf(),
     );
     script_opts.insert("console.conf".to_string(), compile_console_conf());
-    CompiledFiles {
+    Ok(CompiledFiles {
         mpv_conf,
         input_conf,
         script_opts,
-    }
+    })
 }
 
 pub fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
@@ -136,7 +137,6 @@ pub fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     out.push_str("sub-auto=fuzzy\n");
     out.push_str("sub-pos=100\n");
     out.push_str("secondary-sid=no\n");
-    // No sub-ass-override is set, so positioned ASS signs keep their placement.
     let secondary_pos = match cfg.subtitles.secondary_position {
         SecondarySubPosition::Bottom => 85,
         SecondarySubPosition::Top => 0,
@@ -164,7 +164,7 @@ include=~~/user.conf
 [dolby-vision]
 profile-cond=p[\"video-params/colormatrix\"] == \"dolbyvision\"
 profile-restore=copy-equal
-hdr-compute-peak=no
+hdr-compute-peak=auto
 ",
     );
 
@@ -262,6 +262,12 @@ mod tests {
             assert!(conf.contains("secondary-sub-pos=85\n"));
             assert!(conf.contains("target-colorspace-hint=auto"));
             assert!(conf.contains("hdr-compute-peak=auto"));
+            assert!(!conf.contains("hdr-compute-peak=no"));
+            let dolby = conf
+                .split("[dolby-vision]")
+                .nth(1)
+                .expect("dolby-vision profile");
+            assert!(dolby.contains("hdr-compute-peak=auto"));
             assert!(conf.contains("load-context-menu=no"));
             assert!(conf.contains("include=~~/user.conf"));
             assert!(!conf.contains("dhdr10-plus"));
@@ -286,7 +292,7 @@ mod tests {
     #[test]
     fn modernz_and_thumbfast_use_valid_options() {
         let cfg = NeonConfig::default();
-        let bundle = compile_all(&cfg, TargetOs::Windows, None);
+        let bundle = compile_all(&cfg, TargetOs::Windows, None).unwrap();
         let mz = &bundle.script_opts["modernz.conf"];
         assert!(mz.contains(
             "sub_track_mbtn_left_command=script-message neon-menu-open-standalone subtitles"
@@ -308,7 +314,7 @@ mod tests {
     #[test]
     fn compiles_default_and_potplayer_presets_with_user_overrides() {
         let mut cfg = NeonConfig::default();
-        let default_bundle = compile_all(&cfg, TargetOs::Windows, Some("k cycle pause\n"));
+        let default_bundle = compile_all(&cfg, TargetOs::Windows, Some("k cycle pause\n")).unwrap();
         assert!(
             default_bundle
                 .input_conf
@@ -327,7 +333,7 @@ mod tests {
         assert!(!default_bundle.input_conf.contains("neon-potplayer-rclick"));
 
         cfg.input.preset = InputPreset::Potplayer;
-        let pot_bundle = compile_all(&cfg, TargetOs::Windows, None);
+        let pot_bundle = compile_all(&cfg, TargetOs::Windows, None).unwrap();
         assert!(pot_bundle.input_conf.contains("neon-potplayer-rclick"));
         assert!(pot_bundle.input_conf.contains("neon-potplayer-rclick-dbl"));
         assert!(
@@ -335,6 +341,16 @@ mod tests {
                 .input_conf
                 .contains("a script-message neon-menu-open-standalone audio")
         );
+    }
+
+    #[test]
+    fn compile_all_rejects_invalid_config() {
+        let mut cfg = NeonConfig::default();
+        cfg.ui.accent_color = "orange".to_string();
+        assert!(compile_all(&cfg, TargetOs::Linux, None).is_err());
+        cfg.ui.accent_color = "#FF8000".to_string();
+        cfg.audio.default_volume = 500;
+        assert!(compile_all(&cfg, TargetOs::Linux, None).is_err());
     }
 
     #[test]

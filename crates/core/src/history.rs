@@ -25,10 +25,17 @@ pub fn serialize_history_line(path: &str, title: &str, time_pos: f64, duration: 
     serde_json::json!({
         "path": path,
         "title": title,
-        "time_pos": time_pos.max(0.0),
-        "duration": duration.max(0.0),
+        "time_pos": if time_pos.is_finite() { time_pos.max(0.0) } else { 0.0 },
+        "duration": if duration.is_finite() { duration.max(0.0) } else { 0.0 },
     })
     .to_string()
+}
+
+fn history_line_path(line: &str) -> Option<String> {
+    serde_json::from_str::<RawHistoryLine>(line)
+        .ok()
+        .and_then(|raw| raw.path)
+        .filter(|p| !p.trim().is_empty())
 }
 
 pub fn append_capped_history(existing: &str, new_line: &str, max_lines: usize) -> String {
@@ -44,6 +51,13 @@ pub fn append_capped_history(existing: &str, new_line: &str, max_lines: usize) -
     if !trimmed.is_empty() {
         lines.push(trimmed);
     }
+    lines.reverse();
+    let mut seen = HashSet::new();
+    lines.retain(|line| match history_line_path(line) {
+        Some(path) => seen.insert(path),
+        None => true,
+    });
+    lines.reverse();
     let start = lines.len().saturating_sub(max_lines);
     let mut out = lines[start..].join("\n");
     if !out.is_empty() {
@@ -125,6 +139,39 @@ not valid json
         assert_eq!(entries[0].path, "/movies/a.mkv");
         assert!((entries[0].progress - 0.75).abs() < 0.001);
         assert_eq!(entries[1].title, "b.mkv");
+    }
+
+    #[test]
+    fn append_dedupes_by_path_keeping_latest() {
+        let mut content = String::new();
+        content = append_capped_history(
+            &content,
+            &serialize_history_line("/movies/a.mkv", "A", 10.0, 100.0),
+            200,
+        );
+        content = append_capped_history(
+            &content,
+            &serialize_history_line("/movies/b.mkv", "B", 20.0, 100.0),
+            200,
+        );
+        content = append_capped_history(
+            &content,
+            &serialize_history_line("/movies/a.mkv", "A", 90.0, 100.0),
+            200,
+        );
+        assert_eq!(content.lines().count(), 2);
+        let parsed = parse_watch_history(&content, 10);
+        assert_eq!(parsed[0].path, "/movies/a.mkv");
+        assert_eq!(parsed[0].time_pos, 90.0);
+        assert_eq!(parsed[1].path, "/movies/b.mkv");
+    }
+
+    #[test]
+    fn serialize_history_line_rejects_nonfinite_times() {
+        let line = serialize_history_line("/movies/a.mkv", "A", f64::NAN, f64::INFINITY);
+        let parsed = parse_watch_history(&line, 1);
+        assert_eq!(parsed[0].time_pos, 0.0);
+        assert_eq!(parsed[0].duration, 0.0);
     }
 
     #[test]

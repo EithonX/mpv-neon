@@ -5,17 +5,64 @@
       "primary_repo": "zhongfly/mpv-winbuild",
       "fallback_repo": "shinchiro/mpv-winbuild-cmake",
       "v3_pattern": "mpv-x86_64-v3-",
-      "baseline_pattern": "mpv-x86_64-"
+      "baseline_pattern": "mpv-x86_64-",
+      "v3": {
+        "version": "2026-12-17-af46702b05",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/mpv-x86_64-v3-20261217-git-af46702b05.7z",
+        "sha256": "e827c4e51727ca4aedab12bdb88c6c06eff3b5e30b19d177917c4cba2a929090"
+      },
+      "baseline": {
+        "version": "2026-12-17-af46702b05",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/mpv-x86_64-20261217-git-af46702b05.7z",
+        "sha256": "42b1c2373b9eced6dd22fb89d9a8b6073a63d621f19fc63cc964fe9ee4277d89"
+      },
+      "fallback_v3": {
+        "version": "20261210",
+        "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-v3-20261210-git-afd386480c.7z",
+        "sha256": "4d6d4285def350cd7bb1a9172e6350eebfbe5753ff424252e0a21126da6507f8"
+      },
+      "fallback_baseline": {
+        "version": "20261210",
+        "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-20261210-git-afd386480c.7z",
+        "sha256": "f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a"
+      }
     },
     "ffmpeg_windows": {
       "primary_repo": "zhongfly/mpv-winbuild",
       "fallback_repo": "shinchiro/mpv-winbuild-cmake",
       "v3_pattern": "ffmpeg-x86_64-v3-",
-      "baseline_pattern": "ffmpeg-x86_64-"
+      "baseline_pattern": "ffmpeg-x86_64-",
+      "v3": {
+        "version": "2026-12-17-af46702b05",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/ffmpeg-x86_64-v3-git-56e11dfd4.7z",
+        "sha256": "1ea0025597d6e19a453ddafd14feadb6b6be7006ca482a8da325a37b32c8c0fa"
+      },
+      "baseline": {
+        "version": "2026-12-17-af46702b05",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/ffmpeg-x86_64-git-56e11dfd4.7z",
+        "sha256": "354e6d3c6198ab2b0f7a4caa8254a393e0026b208a05875673463e1859adc2c0"
+      },
+      "fallback_v3": {
+        "version": "20261210",
+        "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/ffmpeg-x86_64-v3-git-a08586ab6.7z",
+        "sha256": "c891e6a2ddd60c0f0f5fd19e96031fddb9ffcff958307f3ca9d8cf38a9bfa4d7"
+      },
+      "fallback_baseline": {
+        "version": "20261210",
+        "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/ffmpeg-x86_64-git-a08586ab6.7z",
+        "sha256": "88538a10a86184e29afbeae821af0939fef3bcbd4e704c018876a3c2d24a8cee"
+      }
     },
-    "ytdlp_windows_url": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-    "deno_latest_url": "https://dl.deno.land/release-latest.txt",
-    "deno_zip_template": "https://dl.deno.land/release/{version}/deno-x86_64-pc-windows-msvc.zip"
+    "ytdlp_windows": {
+      "version": "2026.12.12",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+      "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
+    },
+    "deno_windows": {
+      "version": "v2.9.9",
+      "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip",
+      "sha256": "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade"
+    }
   },
   "assets": [
     {
@@ -25,7 +72,10 @@
       "version": "v1.6.2",
       "url": "https://github.com/Artoriuz/ArtCNN/releases/download/v1.6.2/ArtCNN_C4F16.glsl",
       "dest": "shaders/ArtCNN_C4F16.glsl",
-      "tiers": ["balanced", "high"],
+      "tiers": [
+        "balanced",
+        "high"
+      ],
       "sha256": "03d0b3d31cb82c898a94a46663021a3e8f02c5a21d69c5cfdf0208de4bfd453e"
     },
     {
@@ -35,7 +85,10 @@
       "version": "v1.6.2",
       "url": "https://github.com/Artoriuz/ArtCNN/releases/download/v1.6.2/ArtCNN_C4F16_DN.glsl",
       "dest": "shaders/ArtCNN_C4F16_DN.glsl",
-      "tiers": ["balanced", "high"],
+      "tiers": [
+        "balanced",
+        "high"
+      ],
       "sha256": "047f33cd43ca3751b00c7c81206e076ac921c1fbc06d49f23010a0b428271acf"
     },
     {
@@ -45,7 +98,9 @@
       "version": "v1.6.2",
       "url": "https://github.com/Artoriuz/ArtCNN/releases/download/v1.6.2/ArtCNN_C4F32.glsl",
       "dest": "shaders/ArtCNN_C4F32.glsl",
-      "tiers": ["high"],
+      "tiers": [
+        "high"
+      ],
       "sha256": "f773bce6cf5fe7e5e5d599a695edd40df5cd7a20c3d08c4d164d07591d5bead3"
     },
     {
@@ -55,7 +110,10 @@
       "version": "066dff9",
       "url": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff9/CfL_Prediction_Lite.glsl",
       "dest": "shaders/CfL_Prediction_Lite.glsl",
-      "tiers": ["balanced", "high"],
+      "tiers": [
+        "balanced",
+        "high"
+      ],
       "sha256": "159c1dad4daab10eddaae822a5d0fb0b94a38e85a2825fb7df9d7feb509ad4f7",
       "pinned": true
     },
@@ -66,7 +124,9 @@
       "version": "066dff9",
       "url": "https://raw.githubusercontent.com/Artoriuz/glsl-chroma-from-luma-prediction/066dff9/CfL_Prediction.glsl",
       "dest": "shaders/CfL_Prediction.glsl",
-      "tiers": ["high"],
+      "tiers": [
+        "high"
+      ],
       "sha256": "f9d12d38d4bab4d9db266b5982c81fadca907396212e22fd8b2c1ca2f317b716",
       "pinned": true
     },
@@ -77,7 +137,9 @@
       "version": "575d13567bbe3caa778310bd3b2a4c516c445039",
       "url": "https://gist.githubusercontent.com/igv/36508af3ffc84410fe39761d6969be10/raw/575d13567bbe3caa778310bd3b2a4c516c445039/SSimDownscaler.glsl",
       "dest": "shaders/SSimDownscaler.glsl",
-      "tiers": ["high"],
+      "tiers": [
+        "high"
+      ],
       "sha256": "004ab6c2ffcdc68f60e98e5ee08f5a2229f4a654dc32a046e3716e3b16e7475c",
       "pinned": true
     },
@@ -88,7 +150,9 @@
       "version": "1.1",
       "url": "https://github.com/igv/FSRCNN-TensorFlow/releases/download/1.1/FSRCNNX_x2_8-0-4-1.glsl",
       "dest": "shaders/FSRCNNX_x2_8-0-4-1.glsl",
-      "tiers": ["high"],
+      "tiers": [
+        "high"
+      ],
       "sha256": "e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae"
     },
     {
@@ -98,7 +162,11 @@
       "version": "v0.3.3",
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/modernz.lua",
       "dest": "scripts/modernz.lua",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "c36aef0152d3fdb0c769cefe7074648b457ed50ea4ddcc402b778bec23ca32c8"
     },
     {
@@ -108,7 +176,11 @@
       "version": "v0.3.3",
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/modernz-icons.ttf",
       "dest": "fonts/modernz-icons.ttf",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "5033b84d569502538968c6f23b0859bda790eed85c10e419b0759537ec60a016"
     },
     {
@@ -118,7 +190,11 @@
       "version": "v0.3.3",
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/extras/pause-indicator-lite/pause_indicator_lite.lua",
       "dest": "scripts/pause_indicator_lite.lua",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "3b02f62c67eaa278067e519684ccf1ce02b6a5738bf8de4e5308d7a7b71167a2"
     },
     {
@@ -128,7 +204,11 @@
       "version": "330d25ff55c749046051370a2afe5cd045e8f9fe",
       "url": "https://raw.githubusercontent.com/po5/thumbfast/330d25ff55c749046051370a2afe5cd045e8f9fe/thumbfast.lua",
       "dest": "scripts/thumbfast.lua",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "ff7ce48f324044af84d3e351bdba3b26507260d0057368e532175db142b99d99",
       "pinned": true
     },
@@ -140,7 +220,11 @@
       "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
       "archive_member": "extras/ttf/Inter-Regular.ttf",
       "dest": "fonts/Inter-Regular.ttf",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     },
     {
@@ -151,7 +235,11 @@
       "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
       "archive_member": "extras/ttf/Inter-Medium.ttf",
       "dest": "fonts/Inter-Medium.ttf",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     },
     {
@@ -162,7 +250,11 @@
       "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
       "archive_member": "extras/ttf/Inter-SemiBold.ttf",
       "dest": "fonts/Inter-SemiBold.ttf",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e"
     },
     {
@@ -173,7 +265,11 @@
       "url": "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip",
       "archive_member": "fonts/ttf/JetBrainsMono-Regular.ttf",
       "dest": "fonts/JetBrainsMono-Regular.ttf",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
     },
     {
@@ -184,7 +280,11 @@
       "url": "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip",
       "archive_member": "fonts/ttf/JetBrainsMono-Medium.ttf",
       "dest": "fonts/JetBrainsMono-Medium.ttf",
-      "tiers": ["lite", "balanced", "high"],
+      "tiers": [
+        "lite",
+        "balanced",
+        "high"
+      ],
       "sha256": "6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf"
     }
   ]

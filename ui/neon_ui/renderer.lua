@@ -15,7 +15,6 @@ M.TOKENS = {
     shadow = "#08080A",
 }
 
--- Design sizes target a 1080p OSD.
 function M.scale_for(osd_h)
     local scale = (osd_h or 1080) / 1080
     if scale < 0.75 then return 0.75 end
@@ -212,7 +211,6 @@ function M.point_in_rect(px, py, rect)
     return px >= rect.x and px <= (rect.x + rect.w) and py >= rect.y and py <= (rect.y + rect.h)
 end
 
--- Drawn, not a glyph: fallback fonts render the checkmark inconsistently.
 function M.draw_check(x, y, size, color_hex)
     local a = assdraw.ass_new()
     a:new_event()

@@ -3,7 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
   workflow_dispatch:
 
 concurrency:
@@ -17,12 +25,16 @@ jobs:
   linux:
     name: Linux checks, Lua, hygiene, and E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: linux-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -30,6 +42,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends lua5.2 mpv ffmpeg
+          MPV_VER="$(mpv --version | head -n1 | sed -n 's/^mpv v\{0,1\}\([0-9][0-9.]*\).*/\1/p')"
+          python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split('.') if x.isdigit()); sys.exit(0 if v >= (0, 42) else 1)" "$MPV_VER" || { echo "mpv >= 0.42 required, found: $(mpv --version | head -n1)" >&2; exit 1; }
       - name: Lua syntax, UI smoke, manifest, and hygiene
         run: |
           for f in ui/neon_ui/*.lua; do
@@ -51,10 +65,15 @@ jobs:
   msrv:
     name: MSRV (Rust 1.93.0)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.93.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@492818064124c6a36bcda892f08399032715a965 # 1.93.0
+        with:
+          toolchain: 1.93.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: msrv-1.93
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -64,14 +83,18 @@ jobs:
     name: Windows (x86_64)
     needs: [linux]
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: windows-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -86,13 +109,17 @@ jobs:
     name: macOS (arm64 + x86_64)
     needs: [linux]
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: macos-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -100,3 +127,43 @@ jobs:
       - run: cargo test --locked --workspace --target aarch64-apple-darwin
       - name: Cross-check Intel macOS (x86_64)
         run: cargo check --locked --workspace --target x86_64-apple-darwin
+
+  installers-shell:
+    name: Installer shell checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
+        with:
+          scandir: ./scripts
+          severity: warning
+      - name: Installer syntax and argument dry runs
+        run: |
+          bash -n scripts/install.sh
+          if HOME="$RUNNER_TEMP" bash scripts/install.sh --channel; then exit 1; fi
+          if HOME="$RUNNER_TEMP" bash scripts/install.sh --bogus; then exit 1; fi
+          if HOME="$RUNNER_TEMP" bash scripts/install.sh --dir relative/path; then exit 1; fi
+
+  installers-pwsh:
+    name: Installer PowerShell checks
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: PSScriptAnalyzer and parse check
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -RequiredVersion 1.21.0 -Force -Scope CurrentUser
+          }
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+          $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Error, Warning -ExcludeRule PSAvoidUsingWriteHost
+          if ($findings) { $findings | Format-Table -AutoSize | Out-String | Write-Host; exit 1 }

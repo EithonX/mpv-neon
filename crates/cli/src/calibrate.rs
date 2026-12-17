@@ -10,7 +10,10 @@ use crate::platform::InstallPaths;
 use crate::provision::resolve_tool;
 use crate::ui;
 
-const BENCH_FRAMES_LIMIT: u64 = 65;
+const BENCH_FRAMES_LIMIT: u64 = 150;
+const MIN_BENCH_SAMPLES: u64 = 20;
+const BENCH_WIDTH: u64 = 1920;
+const BENCH_HEIGHT: u64 = 1080;
 const HIGH_MAX_MS: f64 = 18.0;
 const BALANCED_MAX_MS: f64 = 26.0;
 const HIGH_PROBE_MAX_MS: f64 = 14.0;
@@ -45,48 +48,51 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
     let mut high_sample: Option<BenchmarkSample> = None;
     let mut lite_sample: Option<BenchmarkSample> = None;
 
+    let mut window_mismatch: Option<(u64, u64)> = None;
     if ffmpeg_ok && sample_path.is_file() {
-        let gpu_api = match TargetOs::current() {
-            TargetOs::Windows => "d3d11",
-            TargetOs::Linux | TargetOs::MacOs => "vulkan",
-        };
         let sep = if cfg!(target_os = "windows") {
             ";"
         } else {
             ":"
         };
-
-        balanced_sample = run_tier_benchmark(
+        let mut preferred_api: Option<&str> = None;
+        let balanced = run_tier_benchmark(
             paths,
             &sample_path,
-            gpu_api,
             sep,
             &temp_dir,
             &shader_cache_dir,
             HardwareTier::Balanced,
+            &mut preferred_api,
         );
+        balanced_sample = balanced.sample;
+        window_mismatch = window_mismatch.or(balanced.window_mismatch);
 
         if should_benchmark_high(balanced_sample.as_ref(), heuristic) {
-            high_sample = run_tier_benchmark(
+            let high = run_tier_benchmark(
                 paths,
                 &sample_path,
-                gpu_api,
                 sep,
                 &temp_dir,
                 &shader_cache_dir,
                 HardwareTier::High,
+                &mut preferred_api,
             );
+            high_sample = high.sample;
+            window_mismatch = window_mismatch.or(high.window_mismatch);
         }
 
-        lite_sample = run_tier_benchmark(
+        let lite = run_tier_benchmark(
             paths,
             &sample_path,
-            gpu_api,
             sep,
             &temp_dir,
             &shader_cache_dir,
             HardwareTier::Lite,
+            &mut preferred_api,
         );
+        lite_sample = lite.sample;
+        window_mismatch = window_mismatch.or(lite.window_mismatch);
     }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -104,6 +110,7 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
         balanced_sample.as_ref(),
         lite_sample.as_ref(),
         &hw.gpu_name,
+        window_mismatch,
     );
     CalibrationResult {
         chosen_tier,
@@ -118,9 +125,15 @@ fn format_summary_detail(
     balanced: Option<&BenchmarkSample>,
     lite: Option<&BenchmarkSample>,
     gpu_name: &str,
+    window_mismatch: Option<(u64, u64)>,
 ) -> String {
+    let window_note = window_mismatch
+        .map(|(w, h)| format!("benchmark window {w}x{h}, need {BENCH_WIDTH}x{BENCH_HEIGHT}"));
     if !used_live_benchmark {
-        return format!("heuristic for {gpu_name}");
+        return match window_note {
+            Some(note) => format!("heuristic for {gpu_name} ({note})"),
+            None => format!("heuristic for {gpu_name}"),
+        };
     }
     let mut parts = Vec::new();
     for (label, sample) in [("high", high), ("balanced", balanced), ("lite", lite)] {
@@ -128,33 +141,82 @@ fn format_summary_detail(
             parts.push(format!("{label} {:.1}ms", s.ms_per_frame));
         }
     }
+    if let Some(note) = window_note {
+        parts.push(note);
+    }
     parts.join(", ")
+}
+
+fn gpu_api_candidates(os: TargetOs) -> &'static [&'static str] {
+    match os {
+        TargetOs::Windows => &["d3d11", "vulkan", "opengl"],
+        TargetOs::Linux | TargetOs::MacOs => &["vulkan", "opengl"],
+    }
+}
+
+#[derive(Debug, Default)]
+struct TierOutcome {
+    sample: Option<BenchmarkSample>,
+    window_mismatch: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchReject {
+    Invalid,
+    Window(u64, u64),
 }
 
 fn run_tier_benchmark(
     paths: &InstallPaths,
     sample_path: &Path,
-    gpu_api: &str,
     sep: &str,
     temp_dir: &Path,
     shader_cache_dir: &Path,
     tier: HardwareTier,
-) -> Option<BenchmarkSample> {
-    // Skip any shader-backed tier whose required GLSL files are not present on disk.
-    let shaders = tier_benchmark_shaders(&paths.config_dir, tier)?;
+    preferred_api: &mut Option<&str>,
+) -> TierOutcome {
+    let Some(shaders) = tier_benchmark_shaders(&paths.config_dir, tier) else {
+        return TierOutcome::default();
+    };
     let shader_arg = shaders.join(sep);
     let result_path = temp_dir.join(format!("cal-{}.txt", tier.as_str()));
     let script_path = temp_dir.join(format!("bench-{}.lua", tier.as_str()));
     ui::status_live("Calibration", &format!("benchmarking {}...", tier.as_str()));
-    benchmark_mpv(
-        &paths.mpv_bin,
-        sample_path,
-        gpu_api,
-        &shader_arg,
-        shader_cache_dir,
-        &script_path,
-        &result_path,
-    )
+    let candidates = gpu_api_candidates(TargetOs::current());
+    let mut ordered: Vec<&str> = Vec::with_capacity(candidates.len());
+    if let Some(preferred) = *preferred_api
+        && candidates.contains(&preferred)
+    {
+        ordered.push(preferred);
+    }
+    for api in candidates {
+        if !ordered.contains(api) {
+            ordered.push(api);
+        }
+    }
+    let mut outcome = TierOutcome::default();
+    for gpu_api in ordered {
+        match benchmark_mpv(
+            &paths.mpv_bin,
+            sample_path,
+            gpu_api,
+            &shader_arg,
+            shader_cache_dir,
+            &script_path,
+            &result_path,
+        ) {
+            Ok(sample) => {
+                *preferred_api = Some(gpu_api);
+                outcome.sample = Some(sample);
+                return outcome;
+            }
+            Err(BenchReject::Window(w, h)) => {
+                outcome.window_mismatch = outcome.window_mismatch.or(Some((w, h)));
+            }
+            Err(BenchReject::Invalid) => {}
+        }
+    }
+    outcome
 }
 
 fn bounded_status(cmd: &mut Command) -> bool {
@@ -187,7 +249,7 @@ fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1280x720:rate=24:duration=3.0",
+                "testsrc2=size=1280x720:rate=24:duration=6.0",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
@@ -226,42 +288,66 @@ fn build_bench_lua(result_path: &Path) -> String {
         r#"local out_path = [=[{path_str}]=]
 local samples = {{}}
 local wrote = false
+local baseline_drops = nil
+local last_frame = -1
+local win_w = 0
+local win_h = 0
+local window_stable = 1
 
 local function write_result()
     if wrote then
         return
     end
     wrote = true
+    local med_ms = 0
     if #samples > 0 then
         table.sort(samples)
         local n = #samples
-        local med_ms = samples[math.ceil(n / 2)]
+        med_ms = samples[math.ceil(n / 2)]
         if n % 2 == 0 then
             med_ms = (samples[n / 2] + samples[n / 2 + 1]) / 2.0
         end
-        local drops = mp.get_property_number("frame-drop-count", 0)
-        local f = io.open(out_path, "w")
-        if f then
-            f:write(string.format("%.6f %d\n", med_ms, drops))
-            f:close()
-        end
+    end
+    local drops = mp.get_property_number("frame-drop-count", 0)
+    if baseline_drops then
+        drops = math.max(0, drops - baseline_drops)
+    end
+    if win_w == 0 then
+        win_w = mp.get_property_number("osd-width", 0)
+        win_h = mp.get_property_number("osd-height", 0)
+    end
+    local vo = mp.get_property("current-vo", "")
+    local api = mp.get_property("gpu-api", "")
+    local f = io.open(out_path, "w")
+    if f then
+        f:write(string.format("%.6f %d %d %d %d %s %s %d\n", med_ms, drops, #samples, win_w, win_h, vo, api, window_stable))
+        f:close()
     end
     mp.commandv("quit")
 end
 
-mp.add_periodic_timer(0.04, function()
-    if wrote then
+mp.observe_property("estimated-frame-number", "number", function(_, frame)
+    if wrote or not frame then
         return
     end
-    local frame = mp.get_property_number("estimated-frame-number", 0)
-    if frame >= 24 and frame <= 48 then
+    if frame >= 60 and baseline_drops == nil then
+        baseline_drops = mp.get_property_number("frame-drop-count", 0)
+        win_w = mp.get_property_number("osd-width", 0)
+        win_h = mp.get_property_number("osd-height", 0)
+    end
+    if frame >= 60 and frame <= 132 and frame ~= last_frame then
+        last_frame = frame
+        if mp.get_property_number("osd-width", 0) ~= win_w
+            or mp.get_property_number("osd-height", 0) ~= win_h then
+            window_stable = 0
+        end
         local vp = mp.get_property_native("vo-passes")
         if vp and vp.fresh and #vp.fresh > 0 then
             local total_ns = 0
-            for _, p in ipairs(vp.fresh) do
-                local t = p.last
+            for _, pass in ipairs(vp.fresh) do
+                local t = pass.last
                 if not t or t <= 0 then
-                    t = p.avg or 0
+                    t = pass.avg or 0
                 end
                 total_ns = total_ns + t
             end
@@ -269,7 +355,7 @@ mp.add_periodic_timer(0.04, function()
                 samples[#samples + 1] = total_ns / 1e6
             end
         end
-    elseif frame > 48 and #samples > 0 then
+    elseif frame > 132 then
         write_result()
     end
 end)
@@ -296,9 +382,13 @@ fn build_mpv_benchmark_args(
         OsString::from("--vo=gpu-next"),
         OsString::from(format!("--gpu-api={gpu_api}")),
         OsString::from("--hwdec=auto-safe"),
-        OsString::from("--no-border"),
+        OsString::from("--border=no"),
+        OsString::from("--force-window=yes"),
         OsString::from("--hidpi-window-scale=no"),
+        OsString::from("--window-scale=1.0"),
         OsString::from("--geometry=1920x1080"),
+        OsString::from("--untimed=yes"),
+        OsString::from("--video-sync=desync"),
         OsString::from("--title=Neon GPU Calibration"),
         OsString::from("--gpu-shader-cache=yes"),
         cache_arg,
@@ -308,6 +398,12 @@ fn build_mpv_benchmark_args(
         OsString::from("--msg-level=all=error"),
         script_arg,
     ];
+    match gpu_api {
+        "vulkan" => args.push(OsString::from("--vulkan-swap-mode=immediate")),
+        "opengl" => args.push(OsString::from("--opengl-swapinterval=0")),
+        "d3d11" => args.push(OsString::from("--d3d11-sync-interval=0")),
+        _ => {}
+    }
     if !shaders.is_empty() {
         args.push(OsString::from(format!("--glsl-shaders={shaders}")));
     }
@@ -315,15 +411,29 @@ fn build_mpv_benchmark_args(
     args
 }
 
-fn parse_benchmark_result(raw: &str) -> Option<BenchmarkSample> {
-    let line = raw.lines().next()?.trim();
-    let mut parts = line.split_whitespace();
-    let ms_per_frame = parts.next()?.parse::<f64>().ok()?;
-    let drops = parts.next()?.parse::<u64>().ok()?;
-    if !ms_per_frame.is_finite() || ms_per_frame <= 0.0 {
-        return None;
+fn parse_benchmark_result(raw: &str, gpu_api: &str) -> Result<BenchmarkSample, BenchReject> {
+    let line = raw.lines().next().ok_or(BenchReject::Invalid)?.trim();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() != 8 {
+        return Err(BenchReject::Invalid);
     }
-    Some(BenchmarkSample {
+    let ms_per_frame = parts[0].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
+    let drops = parts[1].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let samples = parts[2].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let width = parts[3].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let height = parts[4].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    if width != BENCH_WIDTH || height != BENCH_HEIGHT || parts[7] != "1" {
+        return Err(BenchReject::Window(width, height));
+    }
+    if samples < MIN_BENCH_SAMPLES
+        || !ms_per_frame.is_finite()
+        || ms_per_frame <= 0.0
+        || parts[5] != "gpu-next"
+        || parts[6] != gpu_api
+    {
+        return Err(BenchReject::Invalid);
+    }
+    Ok(BenchmarkSample {
         ms_per_frame,
         drops,
     })
@@ -370,17 +480,17 @@ fn benchmark_mpv(
     shader_cache_dir: &Path,
     script_path: &Path,
     result_path: &Path,
-) -> Option<BenchmarkSample> {
+) -> Result<BenchmarkSample, BenchReject> {
     let _ = std::fs::remove_file(result_path);
-    std::fs::write(script_path, build_bench_lua(result_path)).ok()?;
+    std::fs::write(script_path, build_bench_lua(result_path)).map_err(|_| BenchReject::Invalid)?;
     let args = build_mpv_benchmark_args(sample, gpu_api, shaders, shader_cache_dir, script_path);
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
     if !bounded_status(&mut cmd) {
-        return None;
+        return Err(BenchReject::Invalid);
     }
-    let raw = std::fs::read_to_string(result_path).ok()?;
-    parse_benchmark_result(&raw)
+    let raw = std::fs::read_to_string(result_path).map_err(|_| BenchReject::Invalid)?;
+    parse_benchmark_result(&raw, gpu_api)
 }
 
 #[cfg(test)]
@@ -414,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_mpv_benchmark_args_with_hwdec_and_no_uncapped_flags() {
+    fn builds_uncapped_mpv_benchmark_args_per_gpu_api() {
         let sample = Path::new("/tmp/pattern_720p.mkv");
         let cache = Path::new("/tmp/shader-cache");
         let script = Path::new("/tmp/bench.lua");
@@ -435,14 +545,19 @@ mod tests {
             "--vo=gpu-next",
             "--gpu-api=vulkan",
             "--hwdec=auto-safe",
-            "--no-border",
+            "--border=no",
+            "--force-window=yes",
+            "--window-scale=1.0",
+            "--untimed=yes",
+            "--video-sync=desync",
+            "--vulkan-swap-mode=immediate",
             "--hidpi-window-scale=no",
             "--geometry=1920x1080",
             "--title=Neon GPU Calibration",
             "--gpu-shader-cache=yes",
             "--audio=no",
             "--idle=no",
-            "--frames=65",
+            "--frames=150",
         ] {
             assert!(
                 args_with_shaders.contains(&expected.to_string()),
@@ -451,17 +566,26 @@ mod tests {
         }
         for forbidden in [
             "--hwdec=no",
-            "--untimed=yes",
             "--video-sync=display-desync",
             "--d3d11-sync-interval=0",
-            "--vulkan-swap-mode=immediate",
             "--opengl-swapinterval=0",
         ] {
             assert!(
                 !args_with_shaders.contains(&forbidden.to_string()),
-                "unexpected uncapped/no-hwdec flag {forbidden}"
+                "unexpected flag {forbidden} for vulkan"
             );
         }
+        assert_eq!(
+            gpu_api_candidates(TargetOs::Windows),
+            ["d3d11", "vulkan", "opengl"]
+        );
+        assert_eq!(gpu_api_candidates(TargetOs::Linux), ["vulkan", "opengl"]);
+        assert_eq!(gpu_api_candidates(TargetOs::MacOs), ["vulkan", "opengl"]);
+        let lua = build_bench_lua(Path::new("/tmp/cal.txt"));
+        assert!(lua.contains("baseline_drops"));
+        assert!(lua.contains("frame >= 60"));
+        assert!(lua.contains("current-vo"));
+        assert!(lua.contains("osd-width"));
         assert!(args_with_shaders.contains(&format!("--gpu-shader-cache-dir={}", cache.display())));
         assert!(args_with_shaders.contains(&format!("--script={}", script.display())));
         let expected_shaders = "--glsl-shaders=CfL_Prediction.glsl:ArtCNN_C4F32.glsl".to_string();
@@ -478,19 +602,46 @@ mod tests {
         assert!(!args_lite.iter().any(|a| a.starts_with("--glsl-shaders=")));
         assert!(args_lite.contains(&"--gpu-api=d3d11".to_string()));
         assert!(args_lite.contains(&"--hwdec=auto-safe".to_string()));
+        assert!(args_lite.contains(&"--d3d11-sync-interval=0".to_string()));
+        let args_gl: Vec<String> = build_mpv_benchmark_args(sample, "opengl", "", cache, script)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_gl.contains(&"--opengl-swapinterval=0".to_string()));
     }
 
     #[test]
     fn parses_median_results_and_enforces_24fps_tier_thresholds() {
-        let sample = parse_benchmark_result("16.500000 1\n").unwrap();
+        let sample =
+            parse_benchmark_result("16.500000 1 40 1920 1080 gpu-next vulkan 1\n", "vulkan")
+                .unwrap();
         assert!((sample.ms_per_frame - 16.5).abs() < 1e-6);
         assert_eq!(sample.drops, 1);
 
-        assert!(parse_benchmark_result("").is_none());
-        assert!(parse_benchmark_result("0.0 0\n").is_none());
-        assert!(parse_benchmark_result("-5.0 0\n").is_none());
-        assert!(parse_benchmark_result("NaN 0\n").is_none());
-        assert!(parse_benchmark_result("12.0\n").is_none());
+        for raw in [
+            "",
+            "0.0 0 40 1920 1080 gpu-next vulkan 1\n",
+            "-5.0 0 40 1920 1080 gpu-next vulkan 1\n",
+            "NaN 0 40 1920 1080 gpu-next vulkan 1\n",
+            "12.0\n",
+            "12.0 0 19 1920 1080 gpu-next vulkan 1\n",
+            "12.0 0 40 1920 1080 gpu vulkan 1\n",
+            "12.0 0 40 1920 1080 gpu-next opengl 1\n",
+        ] {
+            assert_eq!(
+                parse_benchmark_result(raw, "vulkan"),
+                Err(BenchReject::Invalid),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            parse_benchmark_result("12.0 0 40 1280 720 gpu-next vulkan 1\n", "vulkan"),
+            Err(BenchReject::Window(1280, 720))
+        );
+        assert_eq!(
+            parse_benchmark_result("12.0 0 40 1920 1080 gpu-next vulkan 0\n", "vulkan"),
+            Err(BenchReject::Window(1920, 1080))
+        );
 
         let fast = BenchmarkSample {
             ms_per_frame: 12.0,
@@ -555,12 +706,24 @@ mod tests {
                     drops: 0,
                 }),
                 "Intel Iris Xe",
+                None,
             ),
             "balanced 49.6ms, lite 3.6ms"
         );
         assert_eq!(
-            format_summary_detail(false, None, None, None, "Intel(R) Iris(R) Xe Graphics"),
+            format_summary_detail(
+                false,
+                None,
+                None,
+                None,
+                "Intel(R) Iris(R) Xe Graphics",
+                None
+            ),
             "heuristic for Intel(R) Iris(R) Xe Graphics"
+        );
+        assert_eq!(
+            format_summary_detail(false, None, None, None, "GPU", Some((1280, 720))),
+            "heuristic for GPU (benchmark window 1280x720, need 1920x1080)"
         );
     }
 

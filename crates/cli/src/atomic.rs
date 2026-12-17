@@ -12,6 +12,12 @@ const TOOLS: &[&str] = if cfg!(windows) {
 };
 
 const SHARED_SUBDIRS: &[&str] = &["script-opts", "scripts", "shaders", "fonts"];
+const KNOWN_SCRIPT_OPTS: &[&str] = &[
+    "modernz.conf",
+    "thumbfast.conf",
+    "pause_indicator_lite.conf",
+    "console.conf",
+];
 const TOP_LEVEL_FILES: &[&str] = &["mpv.conf", "input.conf", "installed-versions.json"];
 const OWNERSHIP_FILE: &str = ".neon-ownership.json";
 const JOURNAL_FILE: &str = ".neon-tx.json";
@@ -40,13 +46,58 @@ struct TransactionJournal {
     scratch_dirs: Vec<PathBuf>,
 }
 
+pub fn manager_filename() -> &'static str {
+    if cfg!(windows) { "neon.exe" } else { "neon" }
+}
+
 pub fn ownership_path(config_dir: &Path) -> PathBuf {
     config_dir.join(OWNERSHIP_FILE)
 }
 
-pub fn load_ownership(config_dir: &Path) -> Option<OwnershipReceipt> {
-    let raw = fs::read_to_string(ownership_path(config_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
+pub fn load_ownership(config_dir: &Path) -> Result<Option<OwnershipReceipt>, String> {
+    let path = ownership_path(config_dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let receipt: OwnershipReceipt = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "ownership receipt {} is corrupt ({e}); refusing to guess which files Neon owns",
+            path.display()
+        )
+    })?;
+    if receipt.schema_version != 1 {
+        return Err(format!(
+            "ownership receipt {} has unsupported schema {}; refusing to guess which files Neon owns",
+            path.display(),
+            receipt.schema_version
+        ));
+    }
+    Ok(Some(receipt))
+}
+
+pub fn known_managed_files(config_dir: &Path) -> Vec<String> {
+    let mut known: BTreeSet<String> = TOP_LEVEL_FILES.iter().map(|s| s.to_string()).collect();
+    for name in KNOWN_SCRIPT_OPTS {
+        known.insert(format!("script-opts/{name}"));
+    }
+    for name in ["neon.dll", "libneon.so", "libneon.dylib"] {
+        known.insert(format!("scripts/{name}"));
+    }
+    if let Ok(manifest) =
+        neon_core::manifest::Manifest::from_json_str(crate::provision::EMBEDDED_MANIFEST)
+    {
+        known.extend(manifest.assets.iter().map(|a| a.dest.clone()));
+    }
+    let mut ui_files = Vec::new();
+    if collect_relative_files(config_dir, Path::new("scripts/neon_ui"), &mut ui_files).is_ok() {
+        known.extend(ui_files);
+    }
+    known
+        .into_iter()
+        .filter(|rel| config_dir.join(rel).is_file())
+        .collect()
 }
 
 pub fn has_install_marker(root_dir: &Path, config_dir: &Path) -> bool {
@@ -56,9 +107,6 @@ pub fn has_install_marker(root_dir: &Path, config_dir: &Path) -> bool {
     if config_dir.join("installed-versions.json").is_file()
         && (config_dir.join("mpv.conf").is_file() || config_dir.join("neon.toml").is_file())
     {
-        return true;
-    }
-    if config_dir.join("neon.toml").is_file() {
         return true;
     }
     let _ = root_dir;
@@ -210,6 +258,9 @@ pub fn verify_unlocked_for_uninstall(root: &Path, config: &Path) -> Result<(), S
         use std::os::windows::fs::OpenOptionsExt;
         let mut targets: Vec<PathBuf> = TOOLS.iter().map(|t| root.join(t)).collect();
         targets.push(config.join("scripts").join("neon.dll"));
+        for name in ["neon-state.json", "neon-history.jsonl", "neon.toml"] {
+            targets.push(config.join(name));
+        }
         for path in targets {
             if path.is_file() {
                 fs::OpenOptions::new()
@@ -245,7 +296,7 @@ pub fn staging(root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub fn cleanup_removable_swaps(root: &Path, config: &Path) {
+pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String> {
     let mut parents = vec![root.to_path_buf(), config.to_path_buf()];
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -253,20 +304,56 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) {
     {
         parents.push(parent.to_path_buf());
     }
+    let mut failures = Vec::new();
     for dir in parents {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                failures.push(format!("read {}: {e}", dir.display()));
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let is_swap = p
+            let orphan = p
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with(".neon-swap-"));
-            if is_swap && !p.is_symlink() && p.join(".removable").is_file() {
-                let _ = fs::remove_dir_all(p);
+                .is_some_and(|s| s.starts_with(".neon-swap-") || s.starts_with(".neon-stage-"));
+            if orphan
+                && !p.is_symlink()
+                && let Err(e) = fs::remove_dir_all(&p)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                failures.push(format!("remove {}: {e}", p.display()));
             }
         }
+    }
+    let snaps_dir = root.join("snapshots");
+    if let Ok(entries) = fs::read_dir(&snaps_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let incomplete = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("snap-"))
+                && !complete(&p);
+            if incomplete
+                && !p.is_symlink()
+                && let Err(e) = fs::remove_dir_all(&p)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                failures.push(format!("remove {}: {e}", p.display()));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not remove orphaned staging/snapshot data: {}",
+            failures.join(", ")
+        ))
     }
 }
 
@@ -324,10 +411,15 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
             copy_file_synced(&src, &snap_dir.join("runtime").join(tool))?;
         }
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    copy_file_synced(&exe, &snap_dir.join("manager"))?;
+    let installed_manager = root_dir.join(manager_filename());
+    let manager_src = if installed_manager.is_file() {
+        installed_manager
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string())?
+    };
+    copy_file_synced(&manager_src, &snap_dir.join("manager"))?;
 
-    if let Some(receipt) = load_ownership(config_dir) {
+    if let Some(receipt) = load_ownership(config_dir)? {
         for rel in &receipt.config_files {
             if !is_safe_relative_path(rel) {
                 continue;
@@ -342,18 +434,14 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
             copy_file_synced(&receipt_src, &snap_dir.join(OWNERSHIP_FILE))?;
         }
     } else {
-        for item in TOP_LEVEL_FILES {
-            let src = config_dir.join(item);
-            if src.try_exists().map_err(|e| e.to_string())? {
-                copy_recursive(&src, &snap_dir.join(item))?;
-            }
+        for rel in known_managed_files(config_dir) {
+            copy_file_synced(&config_dir.join(&rel), &snap_dir.join(&rel))?;
         }
-        for sub in SHARED_SUBDIRS {
-            let src = config_dir.join(sub);
-            if src.try_exists().map_err(|e| e.to_string())? {
-                copy_recursive(&src, &snap_dir.join(sub))?;
-            }
-        }
+    }
+
+    let neon_toml = config_dir.join("neon.toml");
+    if neon_toml.is_file() {
+        copy_file_synced(&neon_toml, &snap_dir.join("neon.toml"))?;
     }
 
     let inventory_bytes = inventory(&snap_dir)?;
@@ -363,13 +451,13 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
 
 pub fn apply_staged_config(stage: &Path, root: &Path, config: &Path) -> Result<(), String> {
     commit(stage, root, config, false)?;
-    let _ = prune_old_snapshots(&root.join("snapshots"), MAX_SNAPSHOTS);
-    Ok(())
+    prune_old_snapshots(&root.join("snapshots"), MAX_SNAPSHOTS, &[])
+        .map_err(|e| format!("applied, but pruning snapshots failed: {e}"))
 }
 
 fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(), String> {
     fs::create_dir_all(config).map_err(|e| e.to_string())?;
-    let prev_receipt = load_ownership(config);
+    let prev_receipt = load_ownership(config)?;
     let mut new_config_files: BTreeSet<String> = BTreeSet::new();
     let mut plan: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
 
@@ -414,6 +502,21 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         }
     }
 
+    if stage.join("script-opts").is_dir() {
+        for name in KNOWN_SCRIPT_OPTS {
+            let rel = format!("script-opts/{name}");
+            if !new_config_files.contains(&rel) && config.join(&rel).is_file() {
+                plan.push((None, config.join(&rel)));
+            }
+        }
+    }
+
+    if prev_receipt.is_none() && config.join("installed-versions.json").is_file() {
+        for rel in known_managed_files(config) {
+            new_config_files.insert(rel);
+        }
+    }
+
     let mut new_runtime_files: BTreeSet<String> = BTreeSet::new();
     for name in TOOLS {
         let src = stage.join("runtime").join(name);
@@ -427,7 +530,7 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         }
     }
 
-    if !restore && stage.join("neon.toml").is_file() {
+    if stage.join("neon.toml").is_file() {
         plan.push((Some(stage.join("neon.toml")), config.join("neon.toml")));
     }
 
@@ -446,10 +549,7 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         return Err("Snapshot lacks the matching CLI".into());
     }
     if manager.is_file() {
-        plan.push((
-            Some(manager),
-            std::env::current_exe().map_err(|e| e.to_string())?,
-        ));
+        plan.push((Some(manager), root.join(manager_filename())));
     }
 
     #[cfg(windows)]
@@ -617,28 +717,58 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
     result
 }
 
-fn inventory(dir: &Path) -> Result<Vec<u8>, String> {
-    fn visit(dir: &Path, entries: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
+fn inventory_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    fn visit(base: &Path, dir: &Path, entries: &mut Vec<(String, String)>) -> Result<(), String> {
         for item in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let path = item.map_err(|e| e.to_string())?.path();
             if path.is_symlink() {
                 return Err("Snapshot contains a link".into());
             }
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| e.to_string())?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
             if path.is_dir() {
-                entries.push((path.clone(), String::new()));
-                visit(&path, entries)?;
-            } else {
-                entries.push((path.clone(), crate::provision::digest(&path)?));
+                entries.push((rel, String::new()));
+                visit(base, &path, entries)?;
+            } else if rel != "complete" {
+                entries.push((rel, crate::provision::digest(&path)?));
             }
         }
         Ok(())
     }
     let mut entries = Vec::new();
-    visit(dir, &mut entries)?;
-    let marker = dir.join("complete");
-    entries.retain(|(path, _)| path != &marker);
+    visit(dir, dir, &mut entries)?;
     entries.sort();
-    serde_json::to_vec(&entries).map_err(|e| e.to_string())
+    Ok(entries)
+}
+
+fn inventory(dir: &Path) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&inventory_entries(dir)?).map_err(|e| e.to_string())
+}
+
+fn verify_snapshot(dir: &Path) -> Result<(), String> {
+    let raw = fs::read(dir.join("complete")).map_err(|e| e.to_string())?;
+    let stored: Vec<(String, String)> = serde_json::from_slice(&raw)
+        .map_err(|_| "Snapshot is incomplete or changed".to_string())?;
+    let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+    let mut normalized: Vec<(String, String)> = stored
+        .into_iter()
+        .map(|(path, hash)| {
+            let path = path.replace('\\', "/");
+            let rel = path.strip_prefix(&prefix).unwrap_or(&path).to_string();
+            (rel, hash)
+        })
+        .filter(|(path, _)| path != "complete")
+        .collect();
+    normalized.sort();
+    if normalized != inventory_entries(dir)? {
+        return Err("Snapshot is incomplete or changed".into());
+    }
+    Ok(())
 }
 
 fn complete(path: &Path) -> bool {
@@ -680,27 +810,52 @@ pub fn rollback(
             .ok_or_else(|| "No snapshots available to roll back".to_string())?,
     };
 
-    let expected = fs::read(chosen.join("complete")).map_err(|e| e.to_string())?;
-    if inventory(&chosen)? != expected {
-        return Err("Snapshot is incomplete or changed".into());
+    verify_snapshot(&chosen)?;
+    let mut protected = vec![chosen.clone()];
+    if load_ownership(config_dir).is_ok() && has_install_marker(root_dir, config_dir) {
+        let pre = create_snapshot(root_dir, config_dir)?;
+        protected.push(pre);
     }
     commit(&chosen, root_dir, config_dir, true)?;
+    prune_old_snapshots(&root_dir.join("snapshots"), MAX_SNAPSHOTS, &protected).map_err(|e| {
+        format!(
+            "restored {}, but pruning snapshots failed: {e}",
+            chosen.display()
+        )
+    })?;
     Ok(chosen)
 }
 
-fn prune_old_snapshots(snaps_dir: &Path, keep: usize) -> Result<(), String> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(snaps_dir)
-        .map_err(|e| format!("read snapshots: {e}"))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| complete(p))
-        .collect();
+fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> Result<(), String> {
+    let entries = match fs::read_dir(snaps_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read snapshots {}: {e}", snaps_dir.display())),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if complete(&path) {
+            dirs.push(path);
+        } else if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("snap-"))
+            && !path.is_symlink()
+            && !protected.contains(&path)
+        {
+            fs::remove_dir_all(&path)
+                .map_err(|e| format!("remove incomplete snapshot {}: {e}", path.display()))?;
+        }
+    }
     dirs.sort();
     while dirs.len() > keep {
-        if let Some(oldest) = dirs.first().cloned() {
-            let _ = fs::remove_dir_all(oldest);
-            dirs.remove(0);
-        }
+        let Some(oldest) = dirs.iter().find(|p| !protected.contains(p)).cloned() else {
+            break;
+        };
+        fs::remove_dir_all(&oldest)
+            .map_err(|e| format!("remove snapshot {}: {e}", oldest.display()))?;
+        dirs.retain(|p| p != &oldest);
     }
     Ok(())
 }
@@ -794,7 +949,9 @@ mod tests {
             "-- keep me"
         );
         assert!(cfg.join("scripts/neon_managed.lua").is_file());
-        let receipt = load_ownership(&cfg).expect("ownership receipt created");
+        let receipt = load_ownership(&cfg)
+            .expect("receipt loads")
+            .expect("ownership receipt created");
         assert!(
             receipt
                 .config_files
@@ -827,6 +984,145 @@ mod tests {
             "my-custom-override"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_receipt_blocks_snapshot_and_commit() {
+        let base =
+            std::env::temp_dir().join(format!("neon-corrupt-receipt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        let stage = base.join("staging");
+        fs::create_dir_all(cfg.join("scripts")).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(cfg.join("mpv.conf"), "old").unwrap();
+        fs::write(cfg.join("scripts/user.lua"), "-- keep").unwrap();
+        fs::write(ownership_path(&cfg), "{not json").unwrap();
+        fs::write(stage.join("mpv.conf"), "new").unwrap();
+        assert!(create_snapshot(&base, &cfg).is_err());
+        assert!(apply_staged_config(&stage, &base, &cfg).is_err());
+        assert_eq!(fs::read_to_string(cfg.join("mpv.conf")).unwrap(), "old");
+        assert!(cfg.join("scripts/user.lua").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_snapshot_captures_only_known_managed_files() {
+        let base = std::env::temp_dir().join(format!("neon-legacy-snap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(cfg.join("scripts/neon_ui")).unwrap();
+        fs::create_dir_all(cfg.join("shaders")).unwrap();
+        fs::write(cfg.join("mpv.conf"), "old").unwrap();
+        fs::write(cfg.join("installed-versions.json"), "{}").unwrap();
+        fs::write(cfg.join("scripts/neon_ui/main.lua"), "-- ui").unwrap();
+        fs::write(cfg.join("scripts/user_custom.lua"), "-- keep").unwrap();
+        fs::write(cfg.join("shaders/user_custom.glsl"), "// keep").unwrap();
+        let snap = create_snapshot(&base, &cfg).unwrap();
+        assert!(snap.join("scripts/neon_ui/main.lua").is_file());
+        assert!(!snap.join("scripts/user_custom.lua").exists());
+        assert!(!snap.join("shaders/user_custom.glsl").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manager_swap_targets_install_root() {
+        let base = std::env::temp_dir().join(format!("neon-manager-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        let stage = base.join("staging");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("mpv.conf"), "conf").unwrap();
+        fs::write(stage.join("manager"), "new-manager").unwrap();
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(base.join(manager_filename())).unwrap(),
+            "new-manager"
+        );
+        let snap = create_snapshot(&base, &cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(snap.join("manager")).unwrap(),
+            "new-manager"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_restores_neon_toml_and_snapshots_current_state() {
+        let base = std::env::temp_dir().join(format!("neon-rollback-toml-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("mpv.conf"), "old-conf").unwrap();
+        fs::write(cfg.join("installed-versions.json"), "{}").unwrap();
+        fs::write(
+            cfg.join("neon.toml"),
+            "channel = \"beta\"\ntier = \"high\"\n",
+        )
+        .unwrap();
+        fs::write(base.join(manager_filename()), "old-manager").unwrap();
+        let snap = create_snapshot(&base, &cfg).unwrap();
+        let complete = fs::read_to_string(snap.join("complete")).unwrap();
+        assert!(
+            !complete.contains(&base.to_string_lossy().to_string()),
+            "inventory must be relative: {complete}"
+        );
+        fs::write(cfg.join("mpv.conf"), "new-conf").unwrap();
+        fs::write(
+            cfg.join("neon.toml"),
+            "channel = \"stable\"\ntier = \"lite\"\n",
+        )
+        .unwrap();
+        fs::write(base.join(manager_filename()), "new-manager").unwrap();
+        let restored = rollback(&base, &cfg, None).unwrap();
+        assert_eq!(restored, snap);
+        assert_eq!(
+            fs::read_to_string(cfg.join("mpv.conf")).unwrap(),
+            "old-conf"
+        );
+        assert!(
+            fs::read_to_string(cfg.join("neon.toml"))
+                .unwrap()
+                .contains("beta")
+        );
+        assert_eq!(
+            fs::read_to_string(base.join(manager_filename())).unwrap(),
+            "old-manager"
+        );
+        let snaps = list_snapshots(&base);
+        assert_eq!(snaps.len(), 2, "pre-rollback snapshot kept");
+        let pre = snaps.iter().find(|p| *p != &snap).unwrap();
+        assert!(
+            fs::read_to_string(pre.join("neon.toml"))
+                .unwrap()
+                .contains("stable")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orphan_cleanup_and_prune_errors_surface() {
+        let base = std::env::temp_dir().join(format!("neon-orphans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(base.join(".neon-stage-1")).unwrap();
+        fs::create_dir_all(cfg.join(".neon-swap-2")).unwrap();
+        fs::create_dir_all(base.join("snapshots/snap-incomplete")).unwrap();
+        fs::create_dir_all(base.join("snapshots/snap-complete")).unwrap();
+        fs::write(base.join("snapshots/snap-complete/complete"), "[]").unwrap();
+        fs::create_dir_all(base.join("user-dir")).unwrap();
+        cleanup_removable_swaps(&base, &cfg).unwrap();
+        assert!(!base.join(".neon-stage-1").exists());
+        assert!(!cfg.join(".neon-swap-2").exists());
+        assert!(!base.join("snapshots/snap-incomplete").exists());
+        assert!(base.join("snapshots/snap-complete").is_dir());
+        assert!(base.join("user-dir").is_dir());
+        let not_a_dir = base.join("file");
+        fs::write(&not_a_dir, "x").unwrap();
+        assert!(prune_old_snapshots(&not_a_dir, MAX_SNAPSHOTS, &[]).is_err());
+        assert!(prune_old_snapshots(&base.join("missing"), MAX_SNAPSHOTS, &[]).is_ok());
         let _ = fs::remove_dir_all(&base);
     }
 

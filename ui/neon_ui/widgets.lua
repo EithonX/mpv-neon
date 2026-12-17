@@ -116,7 +116,6 @@ local function format_remaining(entry)
 end
 
 local function open_file_action()
-    -- Lua has no file dialog; the console loadfile prompt is the equivalent.
     mp.commandv("script-binding", "console/enable")
     mp.commandv("script-message-to", "console", "type", "loadfile \"\"")
 end
@@ -130,7 +129,6 @@ local function clipboard_action()
     end
 end
 
--- Opaque backdrop: mpv shows its logo behind idle overlays.
 function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     if telemetry and telemetry.idle_hub == false then
         return "", {}

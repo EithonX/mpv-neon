@@ -6,8 +6,6 @@ const MIB: u64 = 1024 * 1024;
 pub struct RamCeilings {
     pub max_forward_mib: u64,
     pub max_back_mib: u64,
-    pub disk_threshold_mib: u64,
-    pub max_disk_mib: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -29,7 +27,6 @@ pub struct CacheDecision {
     pub forward_mib: u64,
     pub back_mib: u64,
     pub cache_secs: u64,
-    pub use_disk: bool,
     pub bitrate_mbps: f64,
 }
 
@@ -38,22 +35,16 @@ pub fn ram_ceilings(effective_ram_mib: u64) -> RamCeilings {
         RamCeilings {
             max_forward_mib: 160,
             max_back_mib: 80,
-            disk_threshold_mib: 128,
-            max_disk_mib: 768,
         }
     } else if effective_ram_mib <= 16 * 1024 {
         RamCeilings {
             max_forward_mib: 320,
             max_back_mib: 160,
-            disk_threshold_mib: 256,
-            max_disk_mib: 1024,
         }
     } else {
         RamCeilings {
             max_forward_mib: 512,
             max_back_mib: 256,
-            disk_threshold_mib: 384,
-            max_disk_mib: 1536,
         }
     }
 }
@@ -72,6 +63,11 @@ pub fn target_seconds_for_mbps(mbps: f64) -> f64 {
     }
 }
 
+fn ram_window_secs(forward_mib: u64, bytes_per_sec: f64, target_secs: f64) -> u64 {
+    let window = (forward_mib as f64 * MIB as f64 / bytes_per_sec).floor();
+    (target_secs.round() as u64).min(window as u64).max(1)
+}
+
 pub fn compute_cache(input: &CacheInput) -> CacheDecision {
     if !input.enabled || input.is_image || (input.network_only && !input.is_network) {
         return CacheDecision {
@@ -79,7 +75,6 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
             forward_mib: 0,
             back_mib: 0,
             cache_secs: 0,
-            use_disk: false,
             bitrate_mbps: 0.0,
         };
     }
@@ -90,7 +85,6 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
             forward_mib: 32,
             back_mib: 16,
             cache_secs: 180,
-            use_disk: false,
             bitrate_mbps: 0.0,
         };
     }
@@ -113,7 +107,6 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
             forward_mib: 128.min(ceilings.max_forward_mib),
             back_mib: 32.min(ceilings.max_back_mib),
             cache_secs: 60,
-            use_disk: false,
             bitrate_mbps: 0.0,
         };
     }
@@ -127,7 +120,6 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
     // Keep cache strictly RAM-bounded because mpv's cache-on-disk file is append-only
     // and not size-capped by demuxer-max-bytes.
     let ideal_forward_mib = ((bytes_per_sec * target_secs) / MIB as f64).ceil() as u64;
-    let use_disk = false;
     let forward_mib = ideal_forward_mib.clamp(32, ceilings.max_forward_mib);
     let back_mib = (forward_mib / 3).clamp(16, ceilings.max_back_mib);
 
@@ -135,8 +127,7 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
         active: true,
         forward_mib,
         back_mib,
-        cache_secs: target_secs.round() as u64,
-        use_disk,
+        cache_secs: ram_window_secs(forward_mib, bytes_per_sec, target_secs),
         bitrate_mbps: (mbps * 100.0).round() / 100.0,
     }
 }
@@ -168,7 +159,6 @@ pub fn readjust_upward(
     let target_secs = target_seconds_for_mbps(observed_mbps);
     let ideal_forward_mib = ((observed_bytes_per_sec * target_secs) / MIB as f64).ceil() as u64;
 
-    let use_disk = false;
     let max_cap = ceilings.max_forward_mib;
     if current.forward_mib > max_cap || current.back_mib > ceilings.max_back_mib {
         return None;
@@ -176,9 +166,10 @@ pub fn readjust_upward(
     let new_forward = ideal_forward_mib.clamp(current.forward_mib, max_cap);
     let new_back = (new_forward / 3).clamp(current.back_mib, ceilings.max_back_mib);
 
+    let new_cache_secs = ram_window_secs(new_forward, observed_bytes_per_sec, target_secs);
     if new_forward <= current.forward_mib
         && new_back <= current.back_mib
-        && use_disk == current.use_disk
+        && new_cache_secs == current.cache_secs
     {
         return None;
     }
@@ -187,8 +178,7 @@ pub fn readjust_upward(
         active: true,
         forward_mib: new_forward,
         back_mib: new_back,
-        cache_secs: target_secs.round() as u64,
-        use_disk,
+        cache_secs: new_cache_secs,
         bitrate_mbps: (observed_mbps * 100.0).round() / 100.0,
     })
 }
@@ -198,7 +188,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enforces_8gb_vs_16gb_vs_32gb_ceilings_and_disk_spillover() {
+    fn enforces_ram_ceilings_without_disk_spillover() {
         let base = CacheInput {
             enabled: true,
             network_only: true,
@@ -213,15 +203,14 @@ mod tests {
 
         let d8 = compute_cache(&base);
         assert!(d8.active);
-        assert!(!d8.use_disk);
         assert!(d8.forward_mib <= 160);
         assert!(d8.back_mib <= 80);
+        assert_eq!(d8.cache_secs, 28);
 
         let d16 = compute_cache(&CacheInput {
             system_ram_mib: 16 * 1024,
             ..base.clone()
         });
-        assert!(!d16.use_disk);
         assert!(d16.forward_mib <= 320);
         assert!(d16.back_mib <= 160);
 
@@ -229,9 +218,9 @@ mod tests {
             system_ram_mib: 32 * 1024,
             ..base
         });
-        assert!(!d32.use_disk);
         assert!(d32.forward_mib <= 512);
         assert!(d32.back_mib <= 256);
+        assert_eq!(d32.cache_secs, 90);
     }
 
     #[test]
@@ -241,7 +230,6 @@ mod tests {
             forward_mib: 80,
             back_mib: 26,
             cache_secs: 150,
-            use_disk: false,
             bitrate_mbps: 5.0,
         };
 
@@ -253,7 +241,7 @@ mod tests {
         let grown = readjust_upward(&initial, 3_125_000.0, 8192, 0).expect("must grow");
         assert!(grown.forward_mib > initial.forward_mib);
         assert!(grown.forward_mib <= 160);
-        assert!(!grown.use_disk);
+        assert_eq!(grown.cache_secs, 53);
     }
 
     #[test]

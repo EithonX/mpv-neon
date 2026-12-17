@@ -121,7 +121,7 @@ local sample_state = {
     ab_bypass = false,
     hwdec = "d3d11va",
     resolution = "720p->1080p",
-    cache = { active = true, use_disk = false, forward_mib = 128, bitrate_mbps = 4.5 },
+    cache = { active = true, forward_mib = 128, bitrate_mbps = 4.5 },
 }
 
 for _, page_id in ipairs({

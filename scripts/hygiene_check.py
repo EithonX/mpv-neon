@@ -21,6 +21,7 @@ TEXT_EXTS = {
     ".sh",
     ".ps1",
     ".py",
+    ".conf",
 }
 SOURCE_EXTS = {".rs", ".lua", ".py", ".sh", ".ps1"}
 
@@ -44,7 +45,9 @@ LEAK_PATTERNS = [
     re.compile(r"mpv\.rocks", re.IGNORECASE),
     re.compile(r"mpv-manager", re.IGNORECASE),
     re.compile(r"\bi[3579]-\d{4,5}[A-Z]{1,3}\b", re.IGNORECASE),
-    re.compile(r"DESKTOP-CFKUQDI", re.IGNORECASE),
+    re.compile(r"\bDESKTOP-[A-Z0-9]{6,}\b", re.IGNORECASE),
+    re.compile(r"/home/(?!user\b|example\b)[A-Za-z0-9._-]+/"),
+    re.compile(r"/Users/(?!user\b|example\b|shared\b)[A-Za-z0-9._-]+/"),
 ]
 
 ASCII_BANNER_RE = re.compile(r"(={6,}|#{6,}|\*{6,})")
@@ -83,7 +86,11 @@ def main() -> int:
 
         is_source = path.suffix.lower() in SOURCE_EXTS
         if rel.as_posix().startswith("ui/neon_ui/") and re.search(
-            r"\b(?:subprocess(?:_detached)?|os\s*\.\s*execute|io\s*\.\s*popen)\b", text
+            r"\b(?:subprocess(?:_detached)?|os\s*\.\s*execute|io\s*\.\s*popen)\b"
+            r"|\bcommandv?(?:_async)?\s*\(\s*[\"']run\b"
+            r"|\bcommand_native(?:_async)?\s*\([^)]*[\"'](?:run|subprocess)[\"']"
+            r"|\butils\s*\.\s*subprocess\b",
+            text,
         ):
             violations.append(f"{rel}: UI scripts cannot run external processes")
 

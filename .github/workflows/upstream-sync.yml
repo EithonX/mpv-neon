@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -13,16 +14,19 @@ jobs:
   sync:
     name: Check upstream shaders, scripts, and fonts
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Sync manifest.json and SHA-256 hashes
         id: sync
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/sync_upstream.py
+      - name: Verify manifest hashes against pinned urls
+        run: python3 scripts/sync_upstream.py --verify
       - name: Open pull request
         if: steps.sync.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         with:
           branch: chore/upstream-sync
           commit-message: "chore: sync upstream manifest assets"
@@ -31,3 +35,8 @@ jobs:
             Automated upstream check for pinned shaders, scripts, and fonts in `manifest.json`.
             Major version bumps are labeled `breaking-manual-review` and require manual review.
           labels: ${{ steps.sync.outputs.breaking == 'true' && 'dependencies,breaking-manual-review' || 'dependencies' }}
+      - name: Dispatch CI on the sync branch
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run ci.yml --ref chore/upstream-sync

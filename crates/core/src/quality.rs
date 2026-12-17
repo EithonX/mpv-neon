@@ -105,7 +105,6 @@ pub fn classify_content(signals: &MediaSignals) -> ContentKind {
         "dkb",
         "varyg",
         "toonshub",
-        "bdrip",
     ];
     if anime_hints.iter().any(|h| fname.contains(h)) {
         anime_score += 10;
@@ -338,6 +337,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bdrip_filename_alone_does_not_classify_as_anime() {
+        let signals = MediaSignals {
+            audio_langs: vec!["ja".to_string()],
+            filename: "Some.Film.2024.1080p.BDRip.x265.mkv".to_string(),
+            duration_secs: 5400.0,
+            ..Default::default()
+        };
+        assert_eq!(classify_content(&signals), ContentKind::Cinema);
+    }
+
+    #[test]
     fn letterbox_padding_is_not_video_upscaling() {
         let metrics = VideoMetrics {
             video_w: 1920,
@@ -356,6 +366,49 @@ mod tests {
             |_| true,
         );
         assert!(!plan.upscaling);
+    }
+
+    #[test]
+    fn pillarbox_native_height_is_not_upscaling() {
+        let metrics = VideoMetrics {
+            video_w: 1440,
+            video_h: 1080,
+            display_w: 1920,
+            display_h: 1080,
+            ..Default::default()
+        };
+        let plan = build_quality_plan(
+            HardwareTier::High,
+            ShaderMode::Anime,
+            DebandMode::Auto,
+            None,
+            &MediaSignals::default(),
+            &metrics,
+            |_| true,
+        );
+        assert!(!plan.upscaling);
+        assert!(!plan.downscaling);
+    }
+
+    #[test]
+    fn pillarbox_below_display_height_upscales() {
+        let metrics = VideoMetrics {
+            video_w: 960,
+            video_h: 720,
+            display_w: 1920,
+            display_h: 1080,
+            ..Default::default()
+        };
+        let plan = build_quality_plan(
+            HardwareTier::High,
+            ShaderMode::Anime,
+            DebandMode::Auto,
+            None,
+            &MediaSignals::default(),
+            &metrics,
+            |_| true,
+        );
+        assert!(plan.upscaling);
     }
 
     #[test]

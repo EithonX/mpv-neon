@@ -9,6 +9,35 @@ pub struct PersistedPrefs {
     pub saved_speed: Option<f64>,
 }
 
+impl PersistedPrefs {
+    fn sanitize(&mut self) {
+        self.volume = self
+            .volume
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 200.0));
+        self.saved_speed = self.saved_speed.filter(|v| valid_speed(*v));
+    }
+}
+
+fn valid_speed(speed: f64) -> bool {
+    speed.is_finite() && (0.1..=10.0).contains(&speed)
+}
+
+fn preserve_corrupt_state(path: &Path) -> Option<PathBuf> {
+    for suffix in 0..100 {
+        let backup = if suffix == 0 {
+            path.with_extension("json.corrupt")
+        } else {
+            path.with_extension(format!("json.corrupt.{suffix}"))
+        };
+        if backup.exists() {
+            continue;
+        }
+        return std::fs::rename(path, &backup).ok().map(|()| backup);
+    }
+    None
+}
+
 pub struct PrefsStore {
     path: Option<PathBuf>,
     state: PersistedPrefs,
@@ -22,12 +51,32 @@ impl PrefsStore {
             return Self::in_memory();
         }
         let path = config_dir.join("neon-state.json");
-        let state = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<PersistedPrefs>(&s).ok())
-            .unwrap_or_default();
+        let (mut state, writable) = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<PersistedPrefs>(&text) {
+                Ok(state) => (state, true),
+                Err(e) => {
+                    let backup = preserve_corrupt_state(&path);
+                    match &backup {
+                        Some(backup) => eprintln!(
+                            "neon: corrupt neon-state.json ({e}); preserved as {}",
+                            backup.display()
+                        ),
+                        None => eprintln!(
+                            "neon: corrupt neon-state.json ({e}); could not preserve a backup, preferences kept in memory"
+                        ),
+                    }
+                    (PersistedPrefs::default(), backup.is_some())
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (PersistedPrefs::default(), true),
+            Err(e) => {
+                eprintln!("neon: could not read neon-state.json ({e}); preferences kept in memory");
+                (PersistedPrefs::default(), false)
+            }
+        };
+        state.sanitize();
         Self {
-            path: Some(path),
+            path: writable.then_some(path),
             state,
             dirty: false,
             last_change: None,
@@ -48,6 +97,9 @@ impl PrefsStore {
     }
 
     pub fn set_volume(&mut self, vol: f64) {
+        if !vol.is_finite() {
+            return;
+        }
         let clamped = vol.clamp(0.0, 200.0);
         if self
             .state
@@ -62,13 +114,19 @@ impl PrefsStore {
     }
 
     pub fn toggle_speed(&mut self, current_speed: f64) -> f64 {
+        if !valid_speed(current_speed) {
+            return 1.0;
+        }
         if (current_speed - 1.0).abs() > 0.01 {
             self.state.saved_speed = Some(current_speed);
             self.dirty = true;
             self.last_change = Some(Instant::now());
             1.0
         } else {
-            self.state.saved_speed.unwrap_or(1.5)
+            self.state
+                .saved_speed
+                .filter(|v| valid_speed(*v))
+                .unwrap_or(1.5)
         }
     }
 
@@ -133,6 +191,64 @@ mod tests {
 
         let reloaded = PrefsStore::load(&dir);
         assert_eq!(reloaded.volume(), Some(82.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonfinite_volume_and_speed_are_rejected() {
+        let mut store = PrefsStore::in_memory();
+        store.set_volume(65.0);
+        store.set_volume(f64::NAN);
+        store.set_volume(f64::INFINITY);
+        store.set_volume(f64::NEG_INFINITY);
+        assert_eq!(store.volume(), Some(65.0));
+        assert_eq!(store.toggle_speed(f64::NAN), 1.0);
+        assert_eq!(store.toggle_speed(f64::INFINITY), 1.0);
+        assert_eq!(store.toggle_speed(-2.0), 1.0);
+        assert!(store.state.saved_speed.is_none());
+
+        let mut loaded = PersistedPrefs {
+            volume: Some(f64::NAN),
+            saved_speed: Some(f64::INFINITY),
+        };
+        loaded.sanitize();
+        assert_eq!(loaded.volume, None);
+        assert_eq!(loaded.saved_speed, None);
+
+        let mut clamped = PersistedPrefs {
+            volume: Some(999.0),
+            saved_speed: Some(50.0),
+        };
+        clamped.sanitize();
+        assert_eq!(clamped.volume, Some(200.0));
+        assert_eq!(clamped.saved_speed, None);
+    }
+
+    #[test]
+    fn corrupt_state_is_preserved_before_fresh_state_is_written() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("neon-state.json"), "{not json").unwrap();
+        std::fs::write(dir.join("neon-state.json.corrupt"), "older backup").unwrap();
+        let mut store = PrefsStore::load(&dir);
+        assert_eq!(store.volume(), None);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("neon-state.json.corrupt")).unwrap(),
+            "older backup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("neon-state.json.corrupt.1")).unwrap(),
+            "{not json"
+        );
+        assert!(!dir.join("neon-state.json").exists());
+        store.set_volume(55.0);
+        store.flush_now();
+        assert_eq!(PrefsStore::load(&dir).volume(), Some(55.0));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("neon-state.json.corrupt.1")).unwrap(),
+            "{not json"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

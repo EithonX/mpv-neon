@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use neon_core::config::NeonConfig;
 use neon_core::manifest::{AssetKind, Manifest};
@@ -48,11 +49,11 @@ impl DoctorReport {
     pub fn format_table(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "Hardware: {} ({}, avx2={}) | RAM: {} MiB | GPU: {}\n\n",
+            "Hardware: {} ({}, avx2={}) | RAM: {} | GPU: {}\n\n",
             self.hardware.os,
             self.hardware.arch,
             self.hardware.avx2,
-            self.hardware.ram_mib,
+            ram_label(self.hardware.ram_mib),
             self.hardware.gpu_name
         ));
         out.push_str(&format!(
@@ -74,23 +75,100 @@ impl DoctorReport {
         let mut out = String::new();
         out.push_str("### Neon Doctor Report\n\n");
         out.push_str(&format!(
-            "- OS/Arch: `{} / {}` (AVX2: `{}`)\n- RAM: `{} MiB`\n- GPU: `{}`\n\n",
-            self.hardware.os,
-            self.hardware.arch,
+            "- OS/Arch: `{} / {}` (AVX2: `{}`)\n- RAM: `{}`\n- GPU: `{}`\n\n",
+            escape_markdown_code(&self.hardware.os),
+            escape_markdown_code(&self.hardware.arch),
             self.hardware.avx2,
-            self.hardware.ram_mib,
-            self.hardware.gpu_name
+            ram_label(self.hardware.ram_mib),
+            escape_markdown_code(&self.hardware.gpu_name)
         ));
         out.push_str("| Component | Status | Detail |\n| :--- | :--- | :--- |\n");
         for c in &self.checks {
             out.push_str(&format!(
                 "| {} | {} | {} |\n",
-                c.component,
+                escape_markdown_cell(&c.component),
                 c.status.as_str(),
-                c.detail
+                escape_markdown_cell(&c.detail)
             ));
         }
         out
+    }
+}
+
+fn ram_label(ram_mib: Option<u64>) -> String {
+    match ram_mib {
+        Some(ram) => format!("{ram} MiB"),
+        None => "unknown".to_string(),
+    }
+}
+
+fn escape_markdown_cell(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('`', "\\`")
+        .replace(['\n', '\r'], " ")
+}
+
+fn escape_markdown_code(raw: &str) -> String {
+    raw.replace('`', "'").replace(['\n', '\r'], " ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileState {
+    Present,
+    Empty,
+    Missing,
+}
+
+fn file_state(path: &Path) -> FileState {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => FileState::Present,
+        Ok(meta) if meta.is_file() => FileState::Empty,
+        _ => FileState::Missing,
+    }
+}
+
+fn file_check(component: &str, path: &Path) -> CheckItem {
+    match file_state(path) {
+        FileState::Present => CheckItem {
+            component: component.to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("present ({})", path.display()),
+        },
+        FileState::Empty => CheckItem {
+            component: component.to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("empty file at {}", path.display()),
+        },
+        FileState::Missing => CheckItem {
+            component: component.to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("not found at {}", path.display()),
+        },
+    }
+}
+
+fn manifest_check(raw: &str) -> (Option<Manifest>, CheckItem) {
+    match Manifest::from_json_str(raw) {
+        Ok(manifest) => {
+            let detail = format!("{} assets", manifest.assets.len());
+            (
+                Some(manifest),
+                CheckItem {
+                    component: "manifest".to_string(),
+                    status: CheckStatus::Ok,
+                    detail,
+                },
+            )
+        }
+        Err(e) => (
+            None,
+            CheckItem {
+                component: "manifest".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("parse error: {e}"),
+            },
+        ),
     }
 }
 
@@ -101,39 +179,13 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     checks.push(check_neon_on_path(&paths.root_dir));
     checks.push(check_mpv(&paths.mpv_bin));
 
-    let plugin_path = paths.plugin_dest();
-    checks.push(if plugin_path.is_file() {
-        CheckItem {
-            component: "plugin".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!("present ({})", plugin_path.display()),
-        }
-    } else {
-        CheckItem {
-            component: "plugin".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!("not found at {}", plugin_path.display()),
-        }
-    });
-
+    checks.push(file_check("plugin", &paths.plugin_dest()));
     let ui_entry = paths
         .config_dir
         .join("scripts")
         .join("neon_ui")
         .join("main.lua");
-    checks.push(if ui_entry.is_file() {
-        CheckItem {
-            component: "ui".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!("present ({})", ui_entry.display()),
-        }
-    } else {
-        CheckItem {
-            component: "ui".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!("not found at {}", ui_entry.display()),
-        }
-    });
+    checks.push(file_check("ui", &ui_entry));
 
     checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
     checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
@@ -141,6 +193,14 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
 
     let toml_path = paths.neon_toml_path();
     let cfg = match std::fs::read_to_string(&toml_path) {
+        Ok(raw) if raw.trim().is_empty() => {
+            checks.push(CheckItem {
+                component: "neon.toml".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("empty file at {}", toml_path.display()),
+            });
+            None
+        }
         Ok(raw) => match NeonConfig::from_toml_str(&raw) {
             Ok(c) => {
                 checks.push(CheckItem {
@@ -174,13 +234,18 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         }
     };
 
-    if let (Some(c), Ok(manifest)) = (&cfg, Manifest::from_json_str(EMBEDDED_MANIFEST)) {
+    let (manifest, manifest_check) = manifest_check(EMBEDDED_MANIFEST);
+    checks.push(manifest_check);
+    if let (Some(c), Some(manifest)) = (&cfg, &manifest) {
         let req = manifest.assets_for_tier(c.effective_tier());
-        let missing_shaders: Vec<&str> = req
+        let missing_shaders: Vec<String> = req
             .iter()
             .filter(|a| a.kind == AssetKind::Shader)
-            .filter(|a| !paths.config_dir.join(&a.dest).is_file())
-            .map(|a| a.dest.as_str())
+            .filter_map(|a| match file_state(&paths.config_dir.join(&a.dest)) {
+                FileState::Present => None,
+                FileState::Empty => Some(format!("{} (empty)", a.dest)),
+                FileState::Missing => Some(a.dest.clone()),
+            })
             .collect();
         checks.push(if missing_shaders.is_empty() {
             CheckItem {
@@ -199,11 +264,14 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             }
         });
 
-        let missing_fonts: Vec<&str> = req
+        let missing_fonts: Vec<String> = req
             .iter()
             .filter(|a| a.kind == AssetKind::Font)
-            .filter(|a| !paths.config_dir.join(&a.dest).is_file())
-            .map(|a| a.dest.as_str())
+            .filter_map(|a| match file_state(&paths.config_dir.join(&a.dest)) {
+                FileState::Present => None,
+                FileState::Empty => Some(format!("{} (empty)", a.dest)),
+                FileState::Missing => Some(a.dest.clone()),
+            })
             .collect();
         checks.push(if missing_fonts.is_empty() {
             CheckItem {
@@ -231,15 +299,30 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         },
     });
 
-    if paths.config_dir.join("mpv.conf").is_file() {
-        checks.push(check_mpv_config_syntax(&paths.mpv_bin, &paths.config_dir));
+    let mpv_conf = paths.config_dir.join("mpv.conf");
+    match file_state(&mpv_conf) {
+        FileState::Present => {
+            checks.push(check_mpv_config_syntax(&paths.mpv_bin, &paths.config_dir));
+        }
+        FileState::Empty => checks.push(CheckItem {
+            component: "mpv.conf".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("empty file at {}", mpv_conf.display()),
+        }),
+        FileState::Missing => checks.push(CheckItem {
+            component: "mpv.conf".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("missing at {}", mpv_conf.display()),
+        }),
     }
 
     DoctorReport { hardware, checks }
 }
 
 fn check_mpv(mpv_bin: &Path) -> CheckItem {
-    match Command::new(mpv_bin).arg("--version").output() {
+    let mut cmd = Command::new(mpv_bin);
+    cmd.arg("--version");
+    match crate::proc::run_output_timeout(&mut cmd, Duration::from_secs(10)) {
         Ok(out) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -247,10 +330,11 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
                 .unwrap_or("mpv")
                 .trim()
                 .to_string();
-            let (status, detail) = if version_at_least_042(&first) {
-                (CheckStatus::Ok, first)
-            } else {
-                (CheckStatus::Warn, format!("{first} (recommended >= 0.42)"))
+            let status = mpv_version_verdict(&first);
+            let detail = match status {
+                CheckStatus::Ok => first,
+                CheckStatus::Fail => format!("{first} (mpv >= 0.42 required)"),
+                CheckStatus::Warn => format!("{first} (cannot verify mpv >= 0.42)"),
             };
             CheckItem {
                 component: "mpv".to_string(),
@@ -258,7 +342,17 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
                 detail,
             }
         }
-        _ => CheckItem {
+        Ok(_) => CheckItem {
+            component: "mpv".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("not executable ({})", mpv_bin.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CheckItem {
+            component: "mpv".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("timed out after 10s ({})", mpv_bin.display()),
+        },
+        Err(_) => CheckItem {
             component: "mpv".to_string(),
             status: CheckStatus::Fail,
             detail: format!("not executable ({})", mpv_bin.display()),
@@ -266,7 +360,7 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
     }
 }
 
-fn version_at_least_042(line: &str) -> bool {
+fn mpv_version_verdict(line: &str) -> CheckStatus {
     let token = line
         .split_whitespace()
         .nth(1)
@@ -278,38 +372,106 @@ fn version_at_least_042(line: &str) -> bool {
         parts.next().and_then(|s| s.parse::<u32>().ok()),
         parts.next().and_then(|s| s.parse::<u32>().ok()),
     ) {
-        return maj >= 1 || min >= 42;
+        if maj >= 1 || min >= 42 {
+            return CheckStatus::Ok;
+        }
+        return CheckStatus::Fail;
     }
-    token.contains("git")
+    CheckStatus::Warn
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PathVerdict {
+    ThisInstall(PathBuf),
+    Shadowed(PathBuf),
+    Missing,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => {
+            #[cfg(target_os = "windows")]
+            {
+                ca.to_string_lossy()
+                    .eq_ignore_ascii_case(&cb.to_string_lossy())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                ca == cb
+            }
+        }
+        _ => a == b,
+    }
+}
+
+fn classify_path_neon(found: Option<PathBuf>, expected: &[PathBuf]) -> PathVerdict {
+    match found {
+        None => PathVerdict::Missing,
+        Some(found) if expected.iter().any(|want| same_file(&found, want)) => {
+            PathVerdict::ThisInstall(found)
+        }
+        Some(found) => PathVerdict::Shadowed(found),
+    }
+}
+
+fn expected_neon_paths(root_dir: &Path) -> Vec<PathBuf> {
+    let bin_name = if cfg!(windows) { "neon.exe" } else { "neon" };
+    let mut expected = vec![root_dir.join(bin_name)];
+    #[cfg(not(target_os = "windows"))]
+    if crate::platform::is_registered_install(root_dir)
+        && let Some(home) = crate::platform::env_absolute_path("HOME")
+    {
+        expected.push(home.join(".local").join("bin").join("neon"));
+    }
+    expected
 }
 
 fn check_neon_on_path(root_dir: &Path) -> CheckItem {
     let bin_name = if cfg!(windows) { "neon.exe" } else { "neon" };
-    let found = std::env::var_os("PATH")
-        .is_some_and(|raw| std::env::split_paths(&raw).any(|dir| dir.join(bin_name).is_file()));
-    if found {
-        CheckItem {
+    let found = std::env::var_os("PATH").and_then(|raw| {
+        std::env::split_paths(&raw)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(bin_name))
+            .find(|candidate| candidate.is_file())
+    });
+    let expected = expected_neon_paths(root_dir);
+    match classify_path_neon(found, &expected) {
+        PathVerdict::ThisInstall(found) => CheckItem {
             component: "path".to_string(),
             status: CheckStatus::Ok,
-            detail: format!("{bin_name} is reachable on PATH"),
-        }
-    } else {
-        let hint = if cfg!(windows) {
-            root_dir.display().to_string()
-        } else {
-            "~/.local/bin".to_string()
-        };
-        CheckItem {
+            detail: format!("PATH resolves to {}", found.display()),
+        },
+        PathVerdict::Shadowed(found) => CheckItem {
             component: "path".to_string(),
             status: CheckStatus::Warn,
-            detail: format!("{bin_name} not found on PATH (add {hint})"),
+            detail: format!(
+                "PATH resolves to {}, not this install ({})",
+                found.display(),
+                expected[0].display()
+            ),
+        },
+        PathVerdict::Missing => {
+            let hint = if cfg!(windows) {
+                root_dir.display().to_string()
+            } else if crate::platform::is_registered_install(root_dir) {
+                "~/.local/bin".to_string()
+            } else {
+                root_dir.display().to_string()
+            };
+            CheckItem {
+                component: "path".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!("{bin_name} not found on PATH (add {hint})"),
+            }
         }
     }
 }
 
 fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
     let bin = resolve_tool(root_dir, name);
-    match Command::new(&bin).args(args).output() {
+    let mut cmd = Command::new(&bin);
+    cmd.args(args);
+    match crate::proc::run_output_timeout(&mut cmd, Duration::from_secs(10)) {
         Ok(out) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -323,6 +485,11 @@ fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
                 detail: first,
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CheckItem {
+            component: name.to_string(),
+            status: CheckStatus::Warn,
+            detail: "timed out after 10s".to_string(),
+        },
         _ => CheckItem {
             component: name.to_string(),
             status: CheckStatus::Warn,
@@ -332,17 +499,16 @@ fn check_tool(root_dir: &Path, name: &str, args: &[&str]) -> CheckItem {
 }
 
 fn check_mpv_config_syntax(mpv_bin: &Path, config_dir: &Path) -> CheckItem {
-    let out = Command::new(mpv_bin)
-        .args([
-            &format!("--config-dir={}", config_dir.display()),
-            "--load-scripts=no",
-            "--frames=0",
-            "--vo=null",
-            "--ao=null",
-            "--idle=no",
-        ])
-        .output();
-    match out {
+    let mut cmd = Command::new(mpv_bin);
+    cmd.args([
+        format!("--config-dir={}", config_dir.display()),
+        "--load-scripts=no".to_string(),
+        "--frames=0".to_string(),
+        "--vo=null".to_string(),
+        "--ao=null".to_string(),
+        "--idle=no".to_string(),
+    ]);
+    match crate::proc::run_output_timeout(&mut cmd, Duration::from_secs(15)) {
         Ok(res) if res.status.success() => CheckItem {
             component: "mpv-syntax".to_string(),
             status: CheckStatus::Ok,
@@ -360,6 +526,11 @@ fn check_mpv_config_syntax(mpv_bin: &Path, config_dir: &Path) -> CheckItem {
                     .unwrap_or("check options")
             ),
         },
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CheckItem {
+            component: "mpv-syntax".to_string(),
+            status: CheckStatus::Warn,
+            detail: "timed out after 15s".to_string(),
+        },
         Err(e) => CheckItem {
             component: "mpv-syntax".to_string(),
             status: CheckStatus::Warn,
@@ -374,10 +545,50 @@ mod tests {
 
     #[test]
     fn parses_mpv_versions_with_suffixes_and_major_bumps() {
-        assert!(version_at_least_042("mpv v0.42.0-dirty Copyright"));
-        assert!(version_at_least_042("mpv 1.0.0 Copyright"));
-        assert!(version_at_least_042("mpv git-2026-01-01 Copyright"));
-        assert!(!version_at_least_042("mpv 0.40.0 Copyright"));
+        assert_eq!(
+            mpv_version_verdict("mpv v0.42.0-dirty Copyright"),
+            CheckStatus::Ok
+        );
+        assert_eq!(mpv_version_verdict("mpv 1.0.0 Copyright"), CheckStatus::Ok);
+        assert_eq!(
+            mpv_version_verdict("mpv git-2026-01-01 Copyright"),
+            CheckStatus::Warn
+        );
+        assert_eq!(
+            mpv_version_verdict("mpv 0.40.0 Copyright"),
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            mpv_version_verdict("mpv 0.41.9 Copyright"),
+            CheckStatus::Fail
+        );
+    }
+
+    #[test]
+    fn markdown_escaping_and_path_identity_are_honest() {
+        assert_eq!(escape_markdown_cell("a|b`c\nd\\e"), "a\\|b\\`c d\\\\e");
+        assert_eq!(escape_markdown_code("GPU `x`\n"), "GPU 'x' ");
+        let dir = std::env::temp_dir().join(format!("neon-doctor-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("this")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("this/neon"), "x").unwrap();
+        std::fs::write(dir.join("other/neon"), "x").unwrap();
+        let expected = vec![dir.join("this/neon")];
+        assert!(matches!(
+            classify_path_neon(Some(dir.join("this/neon")), &expected),
+            PathVerdict::ThisInstall(_)
+        ));
+        assert!(matches!(
+            classify_path_neon(Some(dir.join("other/neon")), &expected),
+            PathVerdict::Shadowed(_)
+        ));
+        assert_eq!(classify_path_neon(None, &expected), PathVerdict::Missing);
+        let (manifest, check) = manifest_check("{broken");
+        assert!(manifest.is_none());
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.detail.contains("parse error"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -388,7 +599,7 @@ mod tests {
         let paths = InstallPaths::resolve(Some(&dir));
         let report = run_doctor(&paths);
         assert!(report.has_failures());
-        for comp in ["plugin", "ui", "neon.toml"] {
+        for comp in ["plugin", "ui", "neon.toml", "mpv.conf"] {
             let item = report
                 .checks
                 .iter()
@@ -396,6 +607,40 @@ mod tests {
                 .expect("component present");
             assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_fails_on_zero_byte_assets() {
+        let dir = std::env::temp_dir().join(format!("neon-doctor-zero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = InstallPaths::resolve(Some(&dir));
+        std::fs::create_dir_all(paths.config_dir.join("scripts/neon_ui")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("shaders")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("fonts")).unwrap();
+        std::fs::write(paths.plugin_dest(), "").unwrap();
+        std::fs::write(paths.config_dir.join("scripts/neon_ui/main.lua"), "").unwrap();
+        std::fs::write(paths.config_dir.join("mpv.conf"), "").unwrap();
+        std::fs::write(
+            paths.neon_toml_path(),
+            NeonConfig::default().to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let report = run_doctor(&paths);
+        for comp in ["plugin", "ui", "mpv.conf", "shaders", "fonts"] {
+            let item = report
+                .checks
+                .iter()
+                .find(|c| c.component == comp)
+                .expect("component present");
+            assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
+        }
+        let manifest = report
+            .checks
+            .iter()
+            .find(|c| c.component == "manifest")
+            .expect("manifest present");
+        assert_eq!(manifest.status, CheckStatus::Ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

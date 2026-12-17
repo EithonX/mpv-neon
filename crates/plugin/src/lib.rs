@@ -20,7 +20,7 @@ use neon_core::governor::{Governor, GovernorAction, PowerSource};
 use neon_core::history::{append_capped_history, parse_watch_history, serialize_history_line};
 use neon_core::quality::{self, ContentKind, MediaSignals, QualityPlan, VideoMetrics};
 use neon_core::skip::{
-    Chapter, SkipInterval, active_skip_at, detect_chapter_skips, parse_anime_title_and_episode,
+    Chapter, SkipInterval, active_skip_at, detect_chapter_skips, parse_anime_episode,
 };
 use neon_core::subs::scorer::{
     AudioTrack, SessionSubLearner, SubTrack, classify_audio, is_dual_available, select_subtitles,
@@ -30,6 +30,7 @@ use neon_core::title::clean_local_basename;
 
 use crate::mpv_abi::{
     MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvHandle, OwnedMpvEvent,
+    client_api_supported, client_api_version_parts,
 };
 use crate::prefs::PrefsStore;
 use crate::state::{
@@ -90,8 +91,10 @@ struct PluginRuntime {
     auto_skipped_keys: HashSet<String>,
     cached_cues: Option<Vec<SubtitleCue>>,
     pending_query: Option<String>,
+    pending_query_since: Option<Instant>,
     current_media: Option<TrackedMedia>,
     system_ram_mib: u64,
+    config_error: Option<String>,
 }
 
 impl PluginRuntime {
@@ -104,11 +107,13 @@ impl PluginRuntime {
                     .filter(|s| !s.is_empty())
             })
             .map(PathBuf::from);
-        let cfg = config_dir
-            .as_ref()
-            .and_then(|dir| std::fs::read_to_string(dir.join("neon.toml")).ok())
-            .and_then(|s| NeonConfig::from_toml_str(&s).ok())
-            .unwrap_or_default();
+        let (cfg, config_error) = match config_dir.as_deref() {
+            Some(dir) => load_config_dir(dir),
+            None => (NeonConfig::default(), None),
+        };
+        if let Some(err) = &config_error {
+            eprintln!("neon: {err}; using default settings");
+        }
 
         let prefs = config_dir
             .as_deref()
@@ -189,7 +194,6 @@ impl PluginRuntime {
                 forward_mib: 0,
                 back_mib: 0,
                 cache_secs: 0,
-                use_disk: false,
                 bitrate_mbps: 0.0,
             },
             skip_intervals: Vec::new(),
@@ -197,12 +201,17 @@ impl PluginRuntime {
             auto_skipped_keys: HashSet::new(),
             cached_cues: None,
             pending_query: None,
+            pending_query_since: None,
             current_media: None,
             system_ram_mib,
+            config_error,
         };
 
         rt.refresh_history(mpv);
         rt.publish_telemetry(mpv);
+        if let Some(err) = &rt.config_error {
+            mpv.show_text(&format!("Neon config error, using defaults: {err}"), 6000);
+        }
         rt
     }
 
@@ -225,6 +234,7 @@ impl PluginRuntime {
         );
         self.cached_cues = None;
         self.pending_query = None;
+        self.pending_query_since = None;
         self.skip_intervals.clear();
         self.last_skip_key = None;
         self.auto_skipped_keys.clear();
@@ -266,12 +276,23 @@ impl PluginRuntime {
             .get_property_flag("save-watch-history")
             .unwrap_or(self.save_watch_history);
         self.persist_current_history();
-        let _ = mpv.set_property_string("force-media-title", "");
+        mpv.restore_initial_properties(&[
+            "glsl-shaders",
+            "scale",
+            "cscale",
+            "dscale",
+            "linear-downscaling",
+            "deband",
+            "sub-visibility",
+            "secondary-sub-visibility",
+            "force-media-title",
+        ]);
         self.file_loaded_at = None;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.sub_generation = self.sub_generation.wrapping_add(1);
         self.cached_cues = None;
         self.pending_query = None;
+        self.pending_query_since = None;
         self.active_plan = None;
         self.pending_resize_at = None;
         self.dual_available = false;
@@ -360,7 +381,6 @@ impl PluginRuntime {
 
     fn apply_cache_decision(&mut self, mpv: &MpvHandle, mut decision: CacheDecision) {
         if decision.active {
-            decision.use_disk = false;
             let _ = mpv.set_property_string("cache-on-disk", "no");
             let ram = match self.cfg.cache.ram_override_mib {
                 0 => self.system_ram_mib,
@@ -470,6 +490,7 @@ impl PluginRuntime {
                     gen_id: self.gen_id,
                     mal_id: Some(mal_id),
                     anime_title: None,
+                    season: None,
                     episode: ep,
                     duration_secs: duration,
                 });
@@ -478,12 +499,13 @@ impl PluginRuntime {
                     .get_property_string("filename")
                     .or_else(|| mpv.get_property_string("media-title"))
                     .unwrap_or_default();
-                if let Some((title, ep)) = parse_anime_title_and_episode(&candidate) {
+                if let Some(parsed) = parse_anime_episode(&candidate) {
                     self.worker.send(WorkerTask::LookupAniSkip {
                         gen_id: self.gen_id,
                         mal_id: None,
-                        anime_title: Some(title),
-                        episode: ep,
+                        anime_title: Some(parsed.title),
+                        season: parsed.season,
+                        episode: parsed.episode,
                         duration_secs: duration,
                     });
                 }
@@ -667,16 +689,25 @@ impl PluginRuntime {
                 let path = mpv.get_property_string("path").unwrap_or_default();
                 match (a, b) {
                     (Some(start), Some(end)) if end > start && !path.is_empty() => {
-                        let out_dir = default_clips_dir();
-                        let mpv_dir = current_mpv_dir();
-                        mpv.show_text("Exporting lossless A-B clip...", 1500);
-                        self.worker.send(WorkerTask::ExportAbClip {
-                            media_path: path,
-                            start_secs: start,
-                            end_secs: end,
-                            out_dir,
-                            mpv_dir,
-                        });
+                        match default_clips_dir() {
+                            Some(out_dir) => {
+                                let mpv_dir = current_mpv_dir();
+                                mpv.show_text("Exporting lossless A-B clip...", 1500);
+                                if !self.worker.send(WorkerTask::ExportAbClip {
+                                    media_path: path,
+                                    start_secs: start,
+                                    end_secs: end,
+                                    out_dir,
+                                    mpv_dir,
+                                }) {
+                                    mpv.show_text("Clip export unavailable: worker busy", 2200);
+                                    self.publish_telemetry(mpv);
+                                }
+                            }
+                            None => {
+                                mpv.show_text("Cannot export clip: no home directory", 2200);
+                            }
+                        }
                     }
                     _ => {
                         mpv.show_text("Set A-B loop points first (Playback -> A-B Loop)", 1800);
@@ -708,8 +739,10 @@ impl PluginRuntime {
         if self.pending_query.replace(query.clone()).is_some() {
             return;
         }
+        self.pending_query_since = Some(Instant::now());
         let Some((external_path, stream_index, is_bitmap)) = active_sub_extract_info(mpv) else {
             self.pending_query = None;
+            self.pending_query_since = None;
             publish_search(
                 mpv,
                 &SearchTelemetry {
@@ -729,7 +762,7 @@ impl PluginRuntime {
                 results: Vec::new(),
             },
         );
-        self.worker.send(WorkerTask::ExtractSubtitles {
+        let queued = self.worker.send(WorkerTask::ExtractSubtitles {
             gen_id: self.sub_generation,
             media_path,
             external_path,
@@ -737,6 +770,19 @@ impl PluginRuntime {
             is_bitmap,
             mpv_dir: current_mpv_dir(),
         });
+        if !queued {
+            let query = self.pending_query.take().unwrap_or_default();
+            self.pending_query_since = None;
+            publish_search(
+                mpv,
+                &SearchTelemetry {
+                    query,
+                    status: "Subtitle search unavailable: worker busy, try again".to_string(),
+                    results: Vec::new(),
+                },
+            );
+            self.publish_telemetry(mpv);
+        }
     }
 
     fn drain_worker_results(&mut self, mpv: &MpvHandle) {
@@ -755,6 +801,7 @@ impl PluginRuntime {
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues } if gen_id == self.sub_generation => {
                     let q = self.pending_query.take().unwrap_or_default();
+                    self.pending_query_since = None;
                     match cues {
                         Ok(parsed) => {
                             let results = search_cues(&parsed, &q, 12);
@@ -798,6 +845,23 @@ impl PluginRuntime {
     }
 
     fn periodic_tick(&mut self, mpv: &MpvHandle) {
+        if self.pending_query.is_some()
+            && self
+                .pending_query_since
+                .is_some_and(|t| pending_search_expired(t, Instant::now()))
+        {
+            let query = self.pending_query.take().unwrap_or_default();
+            self.pending_query_since = None;
+            publish_search(
+                mpv,
+                &SearchTelemetry {
+                    query,
+                    status: "Subtitle search timed out, try again".to_string(),
+                    results: Vec::new(),
+                },
+            );
+            self.publish_telemetry(mpv);
+        }
         self.prefs.flush_if_due();
         self.check_active_skip(mpv);
 
@@ -985,6 +1049,9 @@ impl PluginRuntime {
         } else {
             0.0
         };
+        let Some(_history_lock) = HistoryLock::acquire(dir) else {
+            return;
+        };
         let history_path = dir.join("neon-history.jsonl");
         let existing = match std::fs::metadata(&history_path) {
             Ok(_) => {
@@ -1095,8 +1162,31 @@ impl PluginRuntime {
                 hwdec,
                 resolution,
                 cache: self.active_cache.clone(),
+                config_error: self.config_error.clone(),
+                property_failures: mpv.property_failures(),
+                last_property_failure: mpv.last_property_failure(),
+                worker_drops: self.worker.dropped(),
+                overridden_properties: mpv.overridden_properties(),
             },
         );
+    }
+}
+
+fn pending_search_expired(since: Instant, now: Instant) -> bool {
+    now.duration_since(since) >= Duration::from_secs(60)
+}
+
+fn load_config_dir(dir: &Path) -> (NeonConfig, Option<String>) {
+    match std::fs::read_to_string(dir.join("neon.toml")) {
+        Ok(text) => match NeonConfig::from_toml_str(&text) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (NeonConfig::default(), Some(e.to_string())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (NeonConfig::default(), None),
+        Err(e) => (
+            NeonConfig::default(),
+            Some(format!("failed to read neon.toml: {e}")),
+        ),
     }
 }
 
@@ -1293,18 +1383,87 @@ fn parse_chapters(mpv: &MpvHandle) -> Vec<Chapter> {
         .collect()
 }
 
-fn default_clips_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+struct HistoryLock {
+    path: PathBuf,
+}
+
+impl HistoryLock {
+    fn acquire(dir: &Path) -> Option<Self> {
+        Self::acquire_with(dir, 500)
+    }
+
+    fn acquire_with(dir: &Path, attempts: usize) -> Option<Self> {
+        let path = dir.join("neon-history.jsonl.lock");
+        for _ in 0..attempts.max(1) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Some(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() >= 10);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn default_clips_dir() -> Option<PathBuf> {
+    clips_dir_from(first_absolute_home([
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    ]))
+}
+
+fn first_absolute_home(candidates: [Option<std::ffi::OsString>; 2]) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .flatten()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join("Videos").join("neon-clips")
+        .find(|path| path.is_absolute())
+}
+
+fn clips_dir_from(home: Option<PathBuf>) -> Option<PathBuf> {
+    let home = home.filter(|h| h.is_absolute())?;
+    Some(home.join("Videos").join("neon-clips"))
 }
 
 fn run_plugin(handle: *mut c_void) -> i32 {
     let Some(mpv) = (unsafe { MpvHandle::from_raw(handle) }) else {
-        return 0;
+        eprintln!("neon: could not resolve libmpv symbols; plugin disabled");
+        return -1;
     };
+    let api_version = mpv.client_api_version();
+    if !client_api_supported(api_version) {
+        let (major, minor) = client_api_version_parts(api_version);
+        eprintln!(
+            "neon: mpv client API {major}.{minor} is unsupported; Neon requires mpv 0.42+ (client API 2.6+)"
+        );
+        mpv.show_text("Neon requires mpv 0.42 or newer; plugin disabled", 6000);
+        return -1;
+    }
 
     mpv.observe_property(1, "volume", MPV_FORMAT_DOUBLE);
     mpv.observe_property(2, "sid", MPV_FORMAT_INT64);
@@ -1315,7 +1474,16 @@ fn run_plugin(handle: *mut c_void) -> i32 {
 
     let mut rt = PluginRuntime::new(&mpv);
 
-    while let Some(ev) = mpv.wait_event(0.25) {
+    let mut wait_failed = false;
+    loop {
+        let ev = match mpv.wait_event(0.25) {
+            Ok(ev) => ev,
+            Err(()) => {
+                eprintln!("neon: mpv_wait_event returned null; plugin exiting with error");
+                wait_failed = true;
+                break;
+            }
+        };
         match ev {
             OwnedMpvEvent::Shutdown => break,
             OwnedMpvEvent::FileLoaded => rt.on_file_loaded(&mpv),
@@ -1343,6 +1511,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 "sid" => {
                     rt.sub_generation = rt.sub_generation.wrapping_add(1);
                     rt.pending_query = None;
+                    rt.pending_query_since = None;
                     rt.cached_cues = None;
                     if rt.subs_ready_for_file
                         && rt.file_loaded_at.is_some()
@@ -1375,7 +1544,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             OwnedMpvEvent::ClientMessage(args) => {
                 rt.handle_client_message(&mpv, &args);
             }
-            OwnedMpvEvent::VideoReconfig | OwnedMpvEvent::Other(_) => {}
+            OwnedMpvEvent::Timeout | OwnedMpvEvent::VideoReconfig | OwnedMpvEvent::Other(_) => {}
         }
 
         rt.drain_worker_results(&mpv);
@@ -1385,7 +1554,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     rt.persist_current_history();
     rt.prefs.flush_now();
     drop(rt.worker);
-    0
+    if wait_failed { -1 } else { 0 }
 }
 
 /// Entry point invoked by mpv's cplugin loader.
@@ -1398,8 +1567,8 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
     match std::panic::catch_unwind(|| run_plugin(handle)) {
         Ok(rc) => rc,
         Err(_) => {
-            eprintln!("neon: plugin panicked and exited safely");
-            0
+            eprintln!("neon: plugin panicked and exited with error");
+            -1
         }
     }
 }
@@ -1420,6 +1589,62 @@ mod tests {
         assert_eq!(subtitle_extract_info(&tracks, 3), Some((None, 8, false)));
         assert_eq!(subtitle_extract_info(&tracks, 4), None);
         assert_eq!(subtitle_extract_info(&tracks, 5), None);
+    }
+
+    #[test]
+    fn config_typo_surfaces_error_instead_of_silent_defaults() {
+        let dir = std::env::temp_dir().join(format!("neon-config-typo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cfg, err) = load_config_dir(&dir);
+        assert_eq!(cfg, NeonConfig::default());
+        assert!(err.is_none());
+        std::fs::write(dir.join("neon.toml"), "[video]\nsmooth_pan = true\n").unwrap();
+        let (cfg, err) = load_config_dir(&dir);
+        assert_eq!(cfg, NeonConfig::default());
+        assert!(err.is_some_and(|e| e.contains("smooth_pan")));
+        std::fs::write(dir.join("neon.toml"), "[video]\nsmooth_pans = true\n").unwrap();
+        let (cfg, err) = load_config_dir(&dir);
+        assert!(cfg.video.smooth_pans);
+        assert!(err.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_subtitle_search_expires_instead_of_wedging_on_loading() {
+        let t0 = Instant::now();
+        assert!(!pending_search_expired(t0, t0 + Duration::from_secs(59)));
+        assert!(pending_search_expired(t0, t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn history_lock_excludes_second_holder() {
+        let dir = std::env::temp_dir().join(format!("neon-history-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = HistoryLock::acquire_with(&dir, 1).expect("first lock");
+        assert!(HistoryLock::acquire_with(&dir, 1).is_none());
+        drop(first);
+        assert!(HistoryLock::acquire_with(&dir, 1).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clips_dir_never_falls_back_to_cwd() {
+        assert_eq!(clips_dir_from(None), None);
+        assert_eq!(clips_dir_from(Some(PathBuf::from("."))), None);
+        assert_eq!(clips_dir_from(Some(PathBuf::from(""))), None);
+        assert_eq!(clips_dir_from(Some(PathBuf::from("relative/home"))), None);
+        assert_eq!(
+            first_absolute_home([Some("".into()), Some("/home/user".into())]),
+            Some(PathBuf::from("/home/user"))
+        );
+        assert_eq!(first_absolute_home([Some("relative".into()), None]), None);
+        let home = std::env::temp_dir();
+        assert_eq!(
+            clips_dir_from(Some(home.clone())),
+            Some(home.join("Videos").join("neon-clips"))
+        );
     }
 
     #[test]

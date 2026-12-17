@@ -40,16 +40,20 @@ function Write-PhaseDone {
     Write-Host "$Padded $Summary"
 }
 
-function Download-File {
+function Get-ReleaseFile {
     param([string]$Uri, [string]$OutFile)
     $Curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($Curl) {
-        & $Curl.Source -fsSL --retry 3 --connect-timeout 15 -o $OutFile $Uri
+        if ([Console]::IsOutputRedirected) {
+            & $Curl.Source -fsSL --retry 3 --connect-timeout 15 -o $OutFile $Uri
+        } else {
+            & $Curl.Source -fL --progress-bar --retry 3 --connect-timeout 15 -o $OutFile $Uri
+        }
         if ($LASTEXITCODE -ne 0) { throw "Download failed for $Uri (curl exit $LASTEXITCODE)." }
         return
     }
     $PrevPref = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"
+    $ProgressPreference = if ([Console]::IsOutputRedirected) { "SilentlyContinue" } else { "Continue" }
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
     } finally {
@@ -57,39 +61,49 @@ function Download-File {
     }
 }
 
-function Ensure-UserPath {
+function Add-UserPathEntry {
     param([string]$TargetDir)
     $Normalized = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\')
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Entries = @()
-    if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
-        $Entries = @($UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    }
-    $Present = $false
-    foreach ($Entry in $Entries) {
-        if ($Entry.Trim().TrimEnd('\') -ieq $Normalized) {
-            $Present = $true
-            break
+    $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $EnvKey) { throw "Could not open the user environment registry key." }
+    try {
+        $RawPath = $EnvKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $Kind = if ($null -ne $RawPath) { $EnvKey.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $Entries = @()
+        if (-not [string]::IsNullOrWhiteSpace([string]$RawPath)) {
+            $Entries = @([string]$RawPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         }
-    }
-    if (-not $Present) {
-        $NewUserPath = if ($Entries.Count -gt 0) { ($Entries + $Normalized) -join ';' } else { $Normalized }
-        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        Write-PhaseDone "PATH" "added $Normalized to user PATH"
-        try {
-            if (-not ("Neon.NeonEnvBroadcast" -as [type])) {
-                $Sig = '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
-                $null = Add-Type -MemberDefinition $Sig -Name "NeonEnvBroadcast" -Namespace "Neon" -PassThru
+        $Present = $false
+        foreach ($Entry in $Entries) {
+            $Expanded = [Environment]::ExpandEnvironmentVariables($Entry.Trim().Trim('"')).TrimEnd('\')
+            if ($Expanded -ieq $Normalized) {
+                $Present = $true
+                break
             }
-            $Result = [UIntPtr]::Zero
-            $null = [Neon.NeonEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 1000, [ref]$Result)
-        } catch {
         }
+        if (-not $Present) {
+            $NewUserPath = if ($Entries.Count -gt 0) { ($Entries + $Normalized) -join ';' } else { $Normalized }
+            $EnvKey.SetValue("Path", $NewUserPath, $Kind)
+            Write-PhaseDone "PATH" "added $Normalized to user PATH"
+            try {
+                if (-not ("Neon.NeonEnvBroadcast" -as [type])) {
+                    $Sig = '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+                    $null = Add-Type -MemberDefinition $Sig -Name "NeonEnvBroadcast" -Namespace "Neon" -PassThru
+                }
+                $Result = [UIntPtr]::Zero
+                $null = [Neon.NeonEnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 1000, [ref]$Result)
+            } catch {
+                Write-Verbose "Environment broadcast failed: $_"
+            }
+        }
+    } finally {
+        $EnvKey.Dispose()
     }
     $SessionEntries = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $InSession = $false
     foreach ($Entry in $SessionEntries) {
-        if ($Entry.Trim().TrimEnd('\') -ieq $Normalized) {
+        $Expanded = [Environment]::ExpandEnvironmentVariables($Entry.Trim().Trim('"')).TrimEnd('\')
+        if ($Expanded -ieq $Normalized) {
             $InSession = $true
             break
         }
@@ -106,23 +120,46 @@ $Archive = "neon-$Target.zip"
 function Resolve-BetaTag {
     param([string]$RepoName)
     $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "neon-installer" }
-    $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases?per_page=20" -Headers $Headers
-    $Pre = @($Releases | Where-Object { (-not $_.draft) -and $_.prerelease -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
-    $Beta = $Pre | Where-Object { $_.tag_name -like '*-beta.*' } | Select-Object -First 1
-    if ($Beta) { return $Beta.tag_name }
-    $First = $Pre | Select-Object -First 1
-    if ($First) { return $First.tag_name }
+    $Fallback = $null
+    foreach ($Page in 1..3) {
+        $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases?per_page=100&page=$Page" -Headers $Headers
+        if (@($Releases).Count -eq 0) { break }
+        $Pre = @($Releases | Where-Object { (-not $_.draft) -and $_.prerelease -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
+        $Beta = $Pre | Where-Object { $_.tag_name -like '*-beta.*' } | Select-Object -First 1
+        if ($Beta) { return $Beta.tag_name }
+        $First = $Pre | Select-Object -First 1
+        if ($First -and -not $Fallback) { $Fallback = $First.tag_name }
+    }
+    if ($Fallback) { return $Fallback }
     throw "No published beta prerelease found for $RepoName."
 }
 
 
+if ($env:NEON_CHANNEL -and $env:NEON_CHANNEL -notin @("stable", "beta") -and -not $PSBoundParameters.ContainsKey("Channel")) {
+    throw "Invalid NEON_CHANNEL '$env:NEON_CHANNEL' (expected stable or beta)."
+}
+if ([string]::IsNullOrWhiteSpace($Dir) -or -not [System.IO.Path]::IsPathRooted($Dir)) {
+    throw "Install directory must be an absolute path (got '$Dir'); set NEON_DIR or pass -Dir."
+}
+
 Write-Host ""
 Write-Header "Neon ($Channel)" "$Target · $Dir"
+
+$InstallMutex = New-Object System.Threading.Mutex($false, "Local\NeonInstall")
+$MutexHeld = $false
+try {
+    $MutexHeld = $InstallMutex.WaitOne(0)
+} catch [System.Threading.AbandonedMutexException] {
+    $MutexHeld = $true
+}
+if (-not $MutexHeld) {
+    throw "Another neon install appears to be running; wait for it to finish and retry."
+}
 
 $ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
 $ExePath = Join-Path $Dir "neon.exe"
 if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
-    if (-not $NoPath) { Ensure-UserPath -TargetDir $Dir }
+    if (-not $NoPath) { Add-UserPathEntry -TargetDir $Dir }
     $env:NEON_NO_HEADER = "1"
     if ($ChannelExplicit) {
         & $ExePath --dir $Dir update --channel $Channel
@@ -130,6 +167,7 @@ if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $D
         & $ExePath --dir $Dir update
     }
     if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
+    $InstallMutex.ReleaseMutex()
     return
 }
 
@@ -148,8 +186,8 @@ try {
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
     Write-StatusLive "Release" "downloading $Archive..."
-    Download-File -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
-    Download-File -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    Get-ReleaseFile -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
+    Get-ReleaseFile -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
 
     $Pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Archive) + '$'
@@ -163,11 +201,19 @@ try {
         throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)."
     }
 
+    if ((Get-Item $ArchivePath).Length -eq 0) { Clear-StatusLive; throw "Downloaded $Archive is empty; refusing to install." }
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
+    foreach ($Required in @("neon.exe", "neon.dll", "ui\neon_ui\main.lua")) {
+        $RequiredPath = Join-Path $BundleDir $Required
+        if (-not (Test-Path -LiteralPath $RequiredPath) -or (Get-Item -LiteralPath $RequiredPath).Length -eq 0) {
+            Clear-StatusLive
+            throw "Incomplete release archive: missing or empty $Required; refusing to install."
+        }
+    }
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $ExePath -Force
     Write-PhaseDone "Release" "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
-    if (-not $NoPath) { Ensure-UserPath -TargetDir $Dir }
+    if (-not $NoPath) { Add-UserPathEntry -TargetDir $Dir }
 
     $env:NEON_NO_HEADER = "1"
     & $ExePath --dir $Dir install --channel $Channel --bundle-dir $BundleDir
@@ -175,3 +221,4 @@ try {
 } finally {
     Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
+$InstallMutex.ReleaseMutex()

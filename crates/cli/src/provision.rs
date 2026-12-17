@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +18,7 @@ pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
 const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/mpv-neon/releases";
 const NEON_RELEASES_API: &str =
-    "https://api.github.com/repos/EithonX/mpv-neon/releases?per_page=20";
+    "https://api.github.com/repos/EithonX/mpv-neon/releases?per_page=100";
 
 pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
     let bin_name = if cfg!(target_os = "windows") && !name.ends_with(".exe") {
@@ -72,6 +72,41 @@ pub fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+fn archive_entry_key(path: &Path) -> String {
+    let key = path.to_string_lossy().replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    {
+        key.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        key
+    }
+}
+
+#[derive(Default)]
+struct ArchiveEntryTracker {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+impl ArchiveEntryTracker {
+    fn record(&mut self, key: String, is_dir: bool) -> bool {
+        if is_dir {
+            if self.files.contains(&key) {
+                return true;
+            }
+            self.dirs.insert(key);
+            false
+        } else if self.dirs.contains(&key) || self.files.contains(&key) {
+            true
+        } else {
+            self.files.insert(key);
+            false
+        }
+    }
+}
+
 pub fn extract_zip_safe(
     archive_path: &Path,
     dest_dir: &Path,
@@ -79,9 +114,13 @@ pub fn extract_zip_safe(
 ) -> Result<u64, String> {
     let file = File::open(archive_path).map_err(|e| format!("open zip: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read zip: {e}"))?;
+    if archive.has_duplicate_names() {
+        return Err("Duplicate zip entry rejected".into());
+    }
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir dest: {e}"))?;
 
     let mut total_written: u64 = 0;
+    let mut tracker = ArchiveEntryTracker::default();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
         let entry_name = entry
@@ -93,6 +132,9 @@ pub fn extract_zip_safe(
         };
         if entry.is_symlink() {
             return Err(format!("Symlink rejected in zip: {entry_name}"));
+        }
+        if tracker.record(archive_entry_key(&enclosed), entry.is_dir()) {
+            return Err(format!("Duplicate zip entry rejected: {entry_name}"));
         }
         let out_path = dest_dir.join(enclosed);
         if entry.is_dir() {
@@ -116,6 +158,9 @@ pub fn extract_zip_member_safe(
 ) -> Result<u64, String> {
     let cursor = io::Cursor::new(archive_bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("read zip: {e}"))?;
+    if archive.has_duplicate_names() {
+        return Err(format!("Duplicate zip entry rejected: {member_path}"));
+    }
     let mut entry = archive
         .by_name(member_path)
         .map_err(|e| format!("zip member '{member_path}' missing: {e}"))?;
@@ -137,6 +182,7 @@ pub fn extract_7z_safe(
 ) -> Result<u64, String> {
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir dest: {e}"))?;
     let mut total_written: u64 = 0;
+    let mut tracker = ArchiveEntryTracker::default();
 
     let archive = File::open(archive_path).map_err(|e| e.to_string())?;
     let limits = sevenz_rust2::ExtractLimits::new()
@@ -150,10 +196,14 @@ pub fn extract_7z_safe(
         |entry, reader, _| {
             let rel = validate_relative_path(entry.name())
                 .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
-            // Reject Windows reparse points/symlinks in 7z metadata.
             if (entry.windows_attributes & 0x0400) != 0 {
                 return Err(sevenz_rust2::Error::Other(std::borrow::Cow::Owned(
                     format!("Symlink/reparse point rejected in 7z: {}", entry.name()),
+                )));
+            }
+            if tracker.record(archive_entry_key(&rel), entry.is_directory()) {
+                return Err(sevenz_rust2::Error::Other(std::borrow::Cow::Owned(
+                    format!("Duplicate 7z entry rejected: {}", entry.name()),
                 )));
             }
             let out_path = dest_dir.join(rel);
@@ -384,6 +434,10 @@ impl Versions {
         std::fs::write(stage.join("installed-versions.json"), json).map_err(|e| e.to_string())
     }
 
+    pub fn source(&self, key: &str) -> Option<&str> {
+        self.files.get(key).map(|(source, _)| source.as_str())
+    }
+
     fn current(&self, key: &str, source: &str, file: &Path) -> bool {
         !self.force
             && self.files.get(key).is_some_and(|(id, hash)| {
@@ -405,7 +459,27 @@ pub fn provision_manifest_assets(
     versions: &mut Versions,
 ) -> Result<ProvisionSummary, String> {
     let started = Instant::now();
-    let assets = manifest.assets_for_tier(tier);
+    let assets: Vec<&ManifestAsset> = manifest
+        .assets_for_tier(tier)
+        .into_iter()
+        .filter(|asset| {
+            let supported = validate_relative_path(&asset.dest).is_ok_and(|rel| {
+                ["scripts", "fonts", "shaders"]
+                    .iter()
+                    .any(|root| rel.starts_with(root))
+                    && rel.components().count() >= 2
+            }) && asset.url.starts_with("https://")
+                && asset.sha256.len() == 64
+                && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+            if !supported {
+                ui::phase_warn(
+                    "Assets",
+                    &format!("skipping unsupported manifest asset {}", asset.id),
+                );
+            }
+            supported
+        })
+        .collect();
     let mut downloaded_count = 0usize;
     let mut total_bytes = 0u64;
     let mut groups: BTreeMap<&str, Vec<&ManifestAsset>> = BTreeMap::new();
@@ -416,16 +490,6 @@ pub fn provision_manifest_assets(
         let mut payload = None;
         for asset in group {
             let rel = validate_relative_path(&asset.dest)?;
-            if !["scripts", "fonts", "shaders"]
-                .iter()
-                .any(|p| rel.starts_with(p))
-                || rel.components().count() != 2
-                || !url.starts_with("https://")
-                || asset.sha256.len() != 64
-                || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(format!("Invalid path, URL or SHA-256 for {}", asset.id));
-            }
             let dest = stage.join(&rel);
             let installed = paths.config_dir.join(&rel);
             let source = format!("{}:{:?}", asset.sha256, asset.archive_member);
@@ -524,44 +588,42 @@ fn provision_windows_binaries(
         .ok_or("Missing runtime sources")?;
     let runtime = stage.join("runtime");
     std::fs::create_dir(&runtime).map_err(|e| e.to_string())?;
-    let mut release_cache: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let names = ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"];
     let mut downloaded_count = 0usize;
     let mut total_bytes = 0u64;
     for name in names {
-        let (url, hash) = match name {
-            "yt-dlp.exe" => github_asset("yt-dlp/yt-dlp", name, false, &mut release_cache)?,
-            "deno.exe" => github_asset(
-                "denoland/deno",
-                "deno-x86_64-pc-windows-msvc.zip",
-                false,
-                &mut release_cache,
-            )?,
-            _ => {
-                let source = if name == "mpv.exe" {
-                    &bins.mpv_windows
-                } else {
-                    &bins.ffmpeg_windows
-                };
-                let prefix = if avx2 {
-                    &source.v3_pattern
-                } else {
-                    &source.baseline_pattern
-                };
-                github_asset(&source.primary_repo, prefix, !avx2, &mut release_cache).or_else(
-                    |_| github_asset(&source.fallback_repo, prefix, !avx2, &mut release_cache),
-                )?
-            }
-        };
-        let source = format!("{url}#{hash}");
-        if versions.current(name, &source, &paths.root_dir.join(name)) {
+        let pins = bins.windows_pins(name, avx2);
+        if pins.is_empty() {
+            return Err(format!(
+                "manifest.json does not pin {name}; refusing to download an unpinned runtime"
+            ));
+        }
+        if pins.iter().any(|pin| {
+            versions.current(
+                name,
+                &format!("{}#{}", pin.url, pin.sha256),
+                &paths.root_dir.join(name),
+            )
+        }) {
             ui::status_live("Runtime", &format!("{name} (up to date)"));
             continue;
         }
-        let bytes = download_bytes_labeled(&url, Some("Runtime"), Some(name))?;
+        let mut fetched: Option<(Vec<u8>, String)> = None;
+        let mut failures = Vec::new();
+        for pin in &pins {
+            match download_bytes_labeled(&pin.url, Some("Runtime"), Some(name))
+                .and_then(|bytes| verify_sha256(&bytes, &pin.sha256).map(|()| bytes))
+            {
+                Ok(bytes) => {
+                    fetched = Some((bytes, format!("{}#{}", pin.url, pin.sha256)));
+                    break;
+                }
+                Err(e) => failures.push(format!("{} {}: {e}", name, pin.version)),
+            }
+        }
+        let (bytes, source) = fetched.ok_or_else(|| failures.join("; "))?;
         downloaded_count += 1;
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        verify_sha256(&bytes, &hash)?;
         let dest = runtime.join(name);
         match name {
             "yt-dlp.exe" => std::fs::write(&dest, bytes).map_err(|e| e.to_string())?,
@@ -591,41 +653,6 @@ fn provision_windows_binaries(
         total_bytes,
         elapsed_secs: started.elapsed().as_secs_f64(),
     })
-}
-
-#[cfg(windows)]
-fn github_asset(
-    repo: &str,
-    pattern: &str,
-    baseline: bool,
-    cache: &mut BTreeMap<String, serde_json::Value>,
-) -> Result<(String, String), String> {
-    if !cache.contains_key(repo) {
-        ui::status_live("Runtime", &format!("checking {repo}..."));
-        let api = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let bytes = download_bytes(&api)?;
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        cache.insert(repo.to_string(), parsed);
-    }
-    let json = &cache[repo];
-    for asset in json["assets"].as_array().ok_or("Missing release assets")? {
-        let name = asset["name"].as_str().unwrap_or_default();
-        if (name == pattern
-            || (pattern.ends_with('-')
-                && name.starts_with(pattern)
-                && name.ends_with(".7z")
-                && !name.contains("-dev-")
-                && (!baseline || !name.contains("-v3-"))))
-            && let Some(url) = asset["browser_download_url"].as_str()
-            && let Some(hash) = asset["digest"]
-                .as_str()
-                .and_then(|d| d.strip_prefix("sha256:"))
-        {
-            return Ok((url.into(), hash.into()));
-        }
-    }
-    Err(format!("No SHA-256 verified {pattern} asset in {repo}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -676,9 +703,13 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn select_latest_beta_tag(releases_json: &str) -> Option<String> {
-    let list: serde_json::Value = serde_json::from_str(releases_json).ok()?;
-    let items = list.as_array()?;
+fn scan_beta_tags(releases_json: &str) -> (Option<String>, Option<String>, usize) {
+    let Ok(list) = serde_json::from_str::<serde_json::Value>(releases_json) else {
+        return (None, None, 0);
+    };
+    let Some(items) = list.as_array() else {
+        return (None, None, 0);
+    };
     let mut fallback: Option<String> = None;
     for rel in items {
         let draft = rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -696,30 +727,41 @@ fn select_latest_beta_tag(releases_json: &str) -> Option<String> {
             continue;
         }
         if tag.contains("-beta.") {
-            return Some(tag.to_string());
+            return (Some(tag.to_string()), fallback, items.len());
         }
         if fallback.is_none() {
             fallback = Some(tag.to_string());
         }
     }
-    fallback
+    (None, fallback, items.len())
 }
 
 fn resolve_latest_beta_tag() -> Result<String, String> {
-    let raw = download_bytes(NEON_RELEASES_API)?;
-    let text = String::from_utf8_lossy(&raw);
-    select_latest_beta_tag(&text)
-        .ok_or_else(|| "No published beta prerelease found on GitHub".to_string())
+    let mut fallback: Option<String> = None;
+    for page in 1..=10 {
+        let raw = download_bytes(&format!("{NEON_RELEASES_API}&page={page}"))?;
+        let text = String::from_utf8_lossy(&raw);
+        let (beta, page_fallback, count) = scan_beta_tags(&text);
+        if let Some(tag) = beta {
+            return Ok(tag);
+        }
+        if fallback.is_none() {
+            fallback = page_fallback;
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    fallback.ok_or_else(|| "No published beta prerelease found on GitHub".to_string())
 }
 
-/// Downloads, SHA-256 verifies, and extracts the latest Neon release bundle into `dest_dir`.
-pub fn fetch_and_stage_neon_release(
-    channel: UpdateChannel,
-    dest_dir: &Path,
-    root: &Path,
-    versions: &mut Versions,
-) -> Result<ProvisionSummary, String> {
-    let started = Instant::now();
+pub struct ReleaseRef {
+    base_url: String,
+    archive_name: String,
+    pub expected_hash: String,
+}
+
+pub fn resolve_release(channel: UpdateChannel) -> Result<ReleaseRef, String> {
     let (target, ext) = current_release_target();
     let archive_name = format!("neon-{target}.{ext}");
     let base_url = match channel {
@@ -730,26 +772,43 @@ pub fn fetch_and_stage_neon_release(
             format!("{NEON_RELEASES_BASE}/download/{tag}")
         }
     };
-
     ui::status_live("Release", "checking checksums...");
     let sums_bytes = download_bytes(&format!("{base_url}/SHA256SUMS.txt"))?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected_hash = parse_sha256sums(&sums_text, &archive_name)
         .ok_or_else(|| format!("SHA-256 entry for {archive_name} missing in SHA256SUMS.txt"))?;
+    Ok(ReleaseRef {
+        base_url,
+        archive_name,
+        expected_hash,
+    })
+}
+
+pub fn fetch_and_stage_neon_release(
+    release: &ReleaseRef,
+    dest_dir: &Path,
+    root: &Path,
+    versions: &mut Versions,
+) -> Result<ProvisionSummary, String> {
+    let started = Instant::now();
+    let archive_name = &release.archive_name;
+    let base_url = &release.base_url;
+    let expected_hash = &release.expected_hash;
+    let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
 
     let cache = root.join(".neon-release");
     let mut downloaded_count = 0usize;
-    let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| h == expected_hash) {
+    let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| &h == expected_hash) {
         ui::status_live("Release", &format!("using cached {archive_name}..."));
         std::fs::read(&cache).map_err(|e| e.to_string())?
     } else {
         let data = download_bytes_labeled(
             &format!("{base_url}/{archive_name}"),
             Some("Release"),
-            Some(&archive_name),
+            Some(archive_name),
         )?;
         downloaded_count = 1;
-        verify_sha256(&data, &expected_hash)?;
+        verify_sha256(&data, expected_hash)?;
         if cache.is_file() {
             std::fs::remove_file(&cache).map_err(|e| e.to_string())?;
         }
@@ -759,11 +818,11 @@ pub fn fetch_and_stage_neon_release(
         data
     };
     let total_bytes = archive_bytes.len() as u64;
-    verify_sha256(&archive_bytes, &expected_hash)?;
+    verify_sha256(&archive_bytes, expected_hash)?;
 
     ui::status_live("Release", &format!("extracting {archive_name}..."));
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir {}: {e}", dest_dir.display()))?;
-    let archive_path = dest_dir.join(&archive_name);
+    let archive_path = dest_dir.join(archive_name);
     std::fs::write(&archive_path, &archive_bytes)
         .map_err(|e| format!("write {}: {e}", archive_path.display()))?;
 
@@ -773,7 +832,7 @@ pub fn fetch_and_stage_neon_release(
         unpack_tar(&archive_bytes, dest_dir).map_err(|e| format!("Invalid tar.gz: {e}"))?;
     }
     let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
-    versions.record("neon", expected_hash, &dest_dir.join(bin))?;
+    versions.record("neon", expected_hash.clone(), &dest_dir.join(bin))?;
     let _ = std::fs::remove_file(&archive_path);
     ui::clear_live();
     Ok(ProvisionSummary {
@@ -956,6 +1015,44 @@ mod tests {
         let err2 = extract_zip_safe(&big_zip, &base.join("out2"), 512).unwrap_err();
         assert!(err2.contains("exceeded safety limit"));
 
+        let dup_zip = base.join("dup.zip");
+        {
+            let f = File::create(&dup_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("a.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"one").unwrap();
+            zw.start_file("b.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"two").unwrap();
+            zw.finish().unwrap();
+            let mut bytes = std::fs::read(&dup_zip).unwrap();
+            let mut positions = Vec::new();
+            for (pos, window) in bytes.windows(5).enumerate() {
+                if window == b"b.txt" {
+                    positions.push(pos);
+                }
+            }
+            for pos in positions {
+                bytes[pos] = b'a';
+            }
+            std::fs::write(&dup_zip, bytes).unwrap();
+        }
+        let mut tracker = ArchiveEntryTracker::default();
+        assert!(!tracker.record("dir".to_string(), true));
+        assert!(!tracker.record("dir".to_string(), true));
+        assert!(tracker.record("dir".to_string(), false));
+        assert!(!tracker.record("file".to_string(), false));
+        assert!(tracker.record("file".to_string(), false));
+        assert!(tracker.record("file".to_string(), true));
+        let dup_err = extract_zip_safe(&dup_zip, &base.join("out3"), 1024).unwrap_err();
+        assert!(dup_err.contains("Duplicate zip entry"), "{dup_err}");
+        let dup_bytes = std::fs::read(&dup_zip).unwrap();
+        let member_err =
+            extract_zip_member_safe(&dup_bytes, "a.txt", &base.join("member.txt"), 1024)
+                .unwrap_err();
+        assert!(member_err.contains("Duplicate zip entry"), "{member_err}");
+
         assert!(validate_relative_path("../foo").is_err());
         assert!(validate_relative_path("/etc/passwd").is_err());
         assert!(validate_relative_path("shaders/ArtCNN_C4F16.glsl").is_ok());
@@ -980,6 +1077,47 @@ mod tests {
     }
 
     #[test]
+    fn unknown_manifest_dest_is_skipped_not_fatal() {
+        let base = std::env::temp_dir().join(format!("neon-unknown-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base.join("root")));
+        std::fs::create_dir_all(paths.config_dir.join("shaders")).unwrap();
+        std::fs::write(paths.config_dir.join("shaders/a.glsl"), "shader").unwrap();
+        let stage = base.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let sha = "a".repeat(64);
+        let manifest = Manifest::from_json_str(&format!(
+            r#"{{
+                "schema_version": 1,
+                "assets": [
+                    {{"id": "future_lut", "kind": "shader", "repo": "x/y", "version": "v1",
+                      "url": "https://example.com/a.cube", "dest": "luts/a.cube",
+                      "tiers": ["high"], "sha256": "{sha}"}},
+                    {{"id": "known", "kind": "shader", "repo": "x/y", "version": "v1",
+                      "url": "https://example.com/a.glsl", "dest": "shaders/a.glsl",
+                      "tiers": ["high"], "sha256": "{sha}"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        let mut versions = Versions::default();
+        versions
+            .record(
+                "shaders/a.glsl",
+                format!("{sha}:None"),
+                &paths.config_dir.join("shaders/a.glsl"),
+            )
+            .unwrap();
+        let summary =
+            provision_manifest_assets(&manifest, HardwareTier::High, &stage, &paths, &mut versions)
+                .unwrap();
+        assert_eq!(summary.count, 1);
+        assert!(stage.join("shaders/a.glsl").is_file());
+        assert!(!stage.join("luts").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn selects_latest_non_draft_beta_prerelease_tag() {
         let json = r#"[
             {"tag_name": "v0.1.0-beta.3", "draft": true, "prerelease": true},
@@ -987,12 +1125,14 @@ mod tests {
             {"tag_name": "v0.1.0-beta.2", "draft": false, "prerelease": true},
             {"tag_name": "v0.1.0-beta.1", "draft": false, "prerelease": true}
         ]"#;
-        assert_eq!(
-            select_latest_beta_tag(json).as_deref(),
-            Some("v0.1.0-beta.2")
-        );
+        assert_eq!(scan_beta_tags(json).0.as_deref(), Some("v0.1.0-beta.2"));
 
         let unsafe_tag = r#"[{"tag_name": "../evil", "draft": false, "prerelease": true}]"#;
-        assert_eq!(select_latest_beta_tag(unsafe_tag), None);
+        assert_eq!(scan_beta_tags(unsafe_tag), (None, None, 1));
+
+        let page_one = r#"[{"tag_name": "v0.2.0-rc.1", "draft": false, "prerelease": true}]"#;
+        let page_two = r#"[{"tag_name": "v0.1.0-beta.9", "draft": false, "prerelease": true}]"#;
+        assert_eq!(scan_beta_tags(page_one).1.as_deref(), Some("v0.2.0-rc.1"));
+        assert_eq!(scan_beta_tags(page_two).0.as_deref(), Some("v0.1.0-beta.9"));
     }
 }

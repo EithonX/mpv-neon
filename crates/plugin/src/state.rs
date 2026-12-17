@@ -27,6 +27,11 @@ pub struct LiveTelemetry {
     pub hwdec: String,
     pub resolution: String,
     pub cache: CacheDecision,
+    pub config_error: Option<String>,
+    pub property_failures: u64,
+    pub last_property_failure: Option<String>,
+    pub worker_drops: u64,
+    pub overridden_properties: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

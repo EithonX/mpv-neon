@@ -30,7 +30,6 @@ local marquee_timer = nil
 local hover_timer = nil
 local hover_pending = nil
 local slider_drag = nil
--- A resting mouse must not steal selection from keyboard navigation.
 local mouse_anchor_x, mouse_anchor_y = nil, nil
 local typeahead_buffer = ""
 local typeahead_until = 0
@@ -564,7 +563,6 @@ local function handle_menu_mouse_move()
                 marquee_offset = 0
                 render_menus()
             end
-            -- 120 ms hover intent keeps diagonal travel from collapsing submenus.
             local wants_switch = (item.submenu and pi == #panels)
                 or (item.submenu and panels[pi + 1] and panels[pi + 1].id ~= item.submenu)
                 or (not item.submenu and pi < #panels)
@@ -676,7 +674,6 @@ local function open_menu(page_id, at_mouse)
         local item = p and p.items[p.selected]
         if item and item.kind == "slider" and item.on_slider then
             local cur = item.slider_value or 0
-            -- Keyboard steps past 100 only when volume already is, capped at 200.
             item.on_slider(cur <= 1 and math.min(1, cur + 0.05) or math.min(2, cur + 0.05))
             rebuild_panels()
             render_menus()

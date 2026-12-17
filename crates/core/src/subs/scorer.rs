@@ -359,25 +359,25 @@ fn session_boost(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i
     let mut lang_score = 0;
     let lang = canonical_lang(&track.lang);
     if !pref.lang.is_empty() && lang == pref.lang {
-        lang_score += 260;
+        lang_score += 30;
     }
     let mut feature_score = 0;
     if pref.features.dialogue && f.dialogue {
-        feature_score += 60;
+        feature_score += 20;
     }
     if pref.features.signs && f.signs {
-        feature_score += 60;
+        feature_score += 20;
     }
     if pref.features.hearing_impaired && f.hearing_impaired {
-        feature_score += 60;
+        feature_score += 20;
     }
     if pref.features.dubtitle && f.dubtitle {
-        feature_score += 60;
+        feature_score += 20;
     }
     if pref.features.english && f.english {
-        feature_score += 40;
+        feature_score += 10;
     }
-    (lang_score + feature_score.min(100)).min(360)
+    (lang_score + feature_score.min(60)).min(90)
 }
 
 pub fn score_regular_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i32 {
@@ -585,6 +585,16 @@ fn bitmap_codec(codec: &str) -> bool {
         .any(|v| codec.contains(v))
 }
 
+fn best_first(candidates: impl Iterator<Item = (i64, i32)>) -> Option<(i64, i32)> {
+    let mut best: Option<(i64, i32)> = None;
+    for candidate in candidates {
+        if best.is_none_or(|(_, score)| candidate.1 > score) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
 pub fn select_subtitles(
     mode: SubtitleMode,
     audio: Option<&AudioTrack>,
@@ -615,19 +625,21 @@ pub fn select_subtitles(
         subs.iter().map(|t| (t, extract_sub_features(t))).collect();
 
     if mode == SubtitleMode::Dual && featured.len() >= 2 {
-        let best_signs = featured
-            .iter()
-            .map(|(t, f)| (t.id, score_signs_primary(t, f, &ctx)))
-            .max_by_key(|(_, s)| *s);
+        let best_signs = best_first(
+            featured
+                .iter()
+                .map(|(t, f)| (t.id, score_signs_primary(t, f, &ctx))),
+        );
 
         if let Some((primary_id, signs_score)) = best_signs
             && signs_score >= 150
         {
-            let best_dialogue = featured
-                .iter()
-                .filter(|(t, _)| t.id != primary_id && !bitmap_codec(&t.codec))
-                .map(|(t, f)| (t.id, score_dialogue_secondary(t, f, &ctx)))
-                .max_by_key(|(_, s)| *s);
+            let best_dialogue = best_first(
+                featured
+                    .iter()
+                    .filter(|(t, _)| t.id != primary_id && !bitmap_codec(&t.codec))
+                    .map(|(t, f)| (t.id, score_dialogue_secondary(t, f, &ctx))),
+            );
 
             if let Some((sec_id, dlg_score)) = best_dialogue
                 && dlg_score >= 120
@@ -644,11 +656,12 @@ pub fn select_subtitles(
     if let Some(lang) = audio_language(audio, audio_class)
         && ctx.preferred_langs.first() == Some(&lang)
     {
-        let best_dub = featured
-            .iter()
-            .filter(|(t, f)| track_language_matches(t, f, &lang) && !f.commentary)
-            .map(|(t, f)| (t.id, score_dubbed_primary(t, f, &ctx)))
-            .max_by_key(|(_, s)| *s);
+        let best_dub = best_first(
+            featured
+                .iter()
+                .filter(|(t, f)| track_language_matches(t, f, &lang) && !f.commentary)
+                .map(|(t, f)| (t.id, score_dubbed_primary(t, f, &ctx))),
+        );
         if let Some((id, score)) = best_dub
             && score >= 150
         {
@@ -660,11 +673,14 @@ pub fn select_subtitles(
         }
     }
 
-    let best_regular = featured
-        .iter()
-        .map(|(t, f)| (t.id, score_regular_primary(t, f, &ctx)))
-        .max_by_key(|(_, s)| *s)
-        .map(|(id, _)| id);
+    let best_regular = best_first(
+        featured
+            .iter()
+            .filter(|(_, f)| (f.dialogue || !f.signs) && !f.commentary)
+            .map(|(t, f)| (t.id, score_regular_primary(t, f, &ctx))),
+    )
+    .filter(|(_, score)| *score >= 50)
+    .map(|(id, _)| id);
 
     SubSelection {
         mode: SubtitleMode::Primary,
@@ -794,12 +810,13 @@ mod tests {
                 title: "Full Dialogue".to_string(),
                 codec: "ass".to_string(),
                 default: true,
+                external: true,
                 ..Default::default()
             },
             SubTrack {
                 id: 2,
-                lang: "ja".to_string(),
-                title: "Japanese SDH".to_string(),
+                lang: "en".to_string(),
+                title: "English SDH".to_string(),
                 codec: "srt".to_string(),
                 hearing_impaired: true,
                 ..Default::default()
@@ -808,7 +825,6 @@ mod tests {
 
         let mut learner = SessionSubLearner::default();
         learner.record_auto_selection(Some(1));
-        // User switches manually to Japanese SDH track.
         learner.on_user_sid_change(AudioClass::Original, &tracks[1]);
         assert!(learner.last_auto_sid.is_none());
 
@@ -823,7 +839,6 @@ mod tests {
         );
         assert_eq!(next_sel.primary_sid, Some(2));
 
-        // Switching back to track 1 must also be learned because last_auto_sid was cleared.
         learner.on_user_sid_change(AudioClass::Original, &tracks[0]);
         let back_sel = select_subtitles(
             SubtitleMode::Primary,
@@ -993,7 +1008,7 @@ mod tests {
             None,
             None,
             &learner,
-            &["en".to_string()],
+            &["ja".to_string(), "en".to_string()],
         );
         assert_eq!(sel.primary_sid, Some(11));
     }
@@ -1131,5 +1146,120 @@ mod tests {
             &["en".to_string()],
         );
         assert_eq!(sel.primary_sid, Some(3));
+    }
+
+    #[test]
+    fn regular_selection_requires_a_minimum_score() {
+        let audio = AudioTrack {
+            lang: "ja".to_string(),
+            ..Default::default()
+        };
+        let commentary_only = [SubTrack {
+            id: 1,
+            lang: "en".to_string(),
+            title: "Director Commentary".to_string(),
+            codec: "srt".to_string(),
+            ..Default::default()
+        }];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &commentary_only,
+            None,
+            None,
+            &SessionSubLearner::default(),
+            &["en".to_string()],
+        );
+        assert_eq!(sel.primary_sid, None);
+
+        let signs_only = [SubTrack {
+            id: 2,
+            lang: "en".to_string(),
+            title: "Signs & Songs".to_string(),
+            codec: "ass".to_string(),
+            forced: true,
+            ..Default::default()
+        }];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &signs_only,
+            None,
+            None,
+            &SessionSubLearner::default(),
+            &["en".to_string()],
+        );
+        assert_eq!(sel.primary_sid, None);
+    }
+
+    #[test]
+    fn tied_scores_keep_the_first_track() {
+        let audio = AudioTrack {
+            lang: "ja".to_string(),
+            ..Default::default()
+        };
+        let tracks = [
+            SubTrack {
+                id: 5,
+                lang: "en".to_string(),
+                title: "Full Dialogue".to_string(),
+                codec: "ass".to_string(),
+                ..Default::default()
+            },
+            SubTrack {
+                id: 3,
+                lang: "en".to_string(),
+                title: "Full Dialogue".to_string(),
+                codec: "ass".to_string(),
+                ..Default::default()
+            },
+        ];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &tracks,
+            None,
+            None,
+            &SessionSubLearner::default(),
+            &["en".to_string()],
+        );
+        assert_eq!(sel.primary_sid, Some(5));
+    }
+
+    #[test]
+    fn session_boost_cannot_override_slang() {
+        let mut learner = SessionSubLearner::default();
+        let learned_track = SubTrack {
+            id: 1,
+            lang: "en".to_string(),
+            title: "Full Dialogue".to_string(),
+            codec: "ass".to_string(),
+            ..Default::default()
+        };
+        learner.on_user_sid_change(AudioClass::Original, &learned_track);
+        let audio = AudioTrack {
+            lang: "ja".to_string(),
+            ..Default::default()
+        };
+        let tracks = [
+            learned_track,
+            SubTrack {
+                id: 2,
+                lang: "es".to_string(),
+                title: "Full Dialogue".to_string(),
+                codec: "ass".to_string(),
+                ..Default::default()
+            },
+        ];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &tracks,
+            None,
+            None,
+            &learner,
+            &["es".to_string()],
+        );
+        assert_eq!(sel.primary_sid, Some(2));
     }
 }

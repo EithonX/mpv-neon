@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use neon_core::skip::{SkipInterval, parse_aniskip_response};
+use neon_core::skip::{
+    SkipInterval, parse_aniskip_response, parse_jikan_candidates, select_mal_candidate,
+};
 use neon_core::subs::search::{SubtitleCue, parse_subtitles};
 use neon_core::title::title_from_url;
 
@@ -23,6 +25,7 @@ pub enum WorkerTask {
         gen_id: u64,
         mal_id: Option<u64>,
         anime_title: Option<String>,
+        season: Option<u32>,
         episode: u32,
         duration_secs: f64,
     },
@@ -71,16 +74,24 @@ pub struct BackgroundWorker {
     rx: Receiver<WorkerResult>,
     handles: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl BackgroundWorker {
     pub fn spawn(waker: MpvWakeup) -> Self {
         let (results, rx) = mpsc::sync_channel(RESULT_QUEUE_CAP);
         let stop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
         let tx = std::array::from_fn(|_| {
             let (sender, tasks) = mpsc::sync_channel(TASK_QUEUE_CAP);
-            handles.push(spawn_lane(tasks, results.clone(), waker, stop.clone()));
+            handles.push(spawn_lane(
+                tasks,
+                results.clone(),
+                waker,
+                stop.clone(),
+                dropped.clone(),
+            ));
             sender
         });
         Self {
@@ -88,16 +99,27 @@ impl BackgroundWorker {
             rx,
             handles,
             stop,
+            dropped,
         }
     }
 
-    pub fn send(&self, task: WorkerTask) {
+    pub fn send(&self, task: WorkerTask) -> bool {
         let lane = match task {
             WorkerTask::ExtractSubtitles { .. } => 1,
             WorkerTask::ExportAbClip { .. } => 2,
             _ => 0,
         };
-        let _ = self.tx[lane].try_send(task);
+        match self.tx[lane].try_send(task) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     pub fn try_recv(&self) -> Option<WorkerResult> {
@@ -123,14 +145,42 @@ fn wakeup_if_running(stop: &AtomicBool, waker: &MpvWakeup) {
     }
 }
 
+fn send_result(
+    res_tx: &SyncSender<WorkerResult>,
+    mut result: WorkerResult,
+    stop: &AtomicBool,
+    dropped: &AtomicU64,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match res_tx.try_send(result) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(returned)) => {
+                result = returned;
+                if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+    }
+}
+
 fn spawn_lane(
     task_rx: Receiver<WorkerTask>,
     res_tx: SyncSender<WorkerResult>,
     waker: MpvWakeup,
     stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut mal_id_cache: HashMap<String, Option<u64>> = HashMap::new();
+        let mut mal_id_cache = MalCache::default();
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(2)))
             .timeout_global(Some(Duration::from_secs(3)))
@@ -145,7 +195,13 @@ fn spawn_lane(
                 WorkerTask::Shutdown => break,
                 WorkerTask::ResolveHttpTitle { gen_id, url } => {
                     if let Some(title) = resolve_http_title(&url) {
-                        let _ = res_tx.try_send(WorkerResult::HttpTitle { gen_id, title });
+                        send_result(
+                            &res_tx,
+                            WorkerResult::HttpTitle { gen_id, title },
+                            &stop,
+                            &dropped,
+                            Duration::from_secs(2),
+                        );
                         wakeup_if_running(&stop, &waker);
                     }
                 }
@@ -153,18 +209,25 @@ fn spawn_lane(
                     gen_id,
                     mal_id,
                     anime_title,
+                    season,
                     episode,
                     duration_secs,
                 } => {
                     let resolved_mal = mal_id.or_else(|| {
-                        anime_title
-                            .as_deref()
-                            .and_then(|t| resolve_mal_id_cached(&agent, t, &mut mal_id_cache))
+                        anime_title.as_deref().and_then(|t| {
+                            resolve_mal_id_cached(&agent, t, season, &mut mal_id_cache)
+                        })
                     });
                     if let Some(id) = resolved_mal {
                         let intervals = fetch_aniskip(&agent, id, episode, duration_secs);
                         if !intervals.is_empty() {
-                            let _ = res_tx.try_send(WorkerResult::AniSkip { gen_id, intervals });
+                            send_result(
+                                &res_tx,
+                                WorkerResult::AniSkip { gen_id, intervals },
+                                &stop,
+                                &dropped,
+                                Duration::from_secs(2),
+                            );
                             wakeup_if_running(&stop, &waker);
                         }
                     }
@@ -184,7 +247,13 @@ fn spawn_lane(
                     } else {
                         extract_embedded_subs(&media_path, stream_index, mpv_dir.as_deref(), &stop)
                     };
-                    let _ = res_tx.try_send(WorkerResult::SubtitlesReady { gen_id, cues });
+                    send_result(
+                        &res_tx,
+                        WorkerResult::SubtitlesReady { gen_id, cues },
+                        &stop,
+                        &dropped,
+                        Duration::from_secs(5),
+                    );
                     wakeup_if_running(&stop, &waker);
                 }
                 WorkerTask::ExportAbClip {
@@ -202,7 +271,13 @@ fn spawn_lane(
                         mpv_dir.as_deref(),
                         &stop,
                     );
-                    let _ = res_tx.try_send(WorkerResult::ClipExported { result });
+                    send_result(
+                        &res_tx,
+                        WorkerResult::ClipExported { result },
+                        &stop,
+                        &dropped,
+                        Duration::from_secs(5),
+                    );
                     wakeup_if_running(&stop, &waker);
                 }
             }
@@ -224,26 +299,61 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+const MAL_CACHE_CAP: usize = 128;
+const MAL_NEGATIVE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct MalCache {
+    entries: HashMap<String, (Option<u64>, Instant)>,
+    order: VecDeque<String>,
+}
+
+impl MalCache {
+    fn get(&mut self, key: &str, now: Instant) -> Option<Option<u64>> {
+        let (value, inserted) = *self.entries.get(key)?;
+        if value.is_none() && now.duration_since(inserted) >= MAL_NEGATIVE_TTL {
+            self.entries.remove(key);
+            self.order.retain(|k| k != key);
+            return None;
+        }
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: Option<u64>, now: Instant) {
+        if self.entries.insert(key.clone(), (value, now)).is_none() {
+            self.order.push_back(key);
+        }
+        while self.entries.len() > MAL_CACHE_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
 fn resolve_mal_id_cached(
     agent: &ureq::Agent,
     title: &str,
-    cache: &mut HashMap<String, Option<u64>>,
+    season: Option<u32>,
+    cache: &mut MalCache,
 ) -> Option<u64> {
-    let key = title.trim().to_ascii_lowercase();
-    if key.is_empty() {
+    let normalized = title.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
         return None;
     }
-    if let Some(cached) = cache.get(&key) {
-        return *cached;
+    let key = format!("{}:{normalized}", season.unwrap_or(1));
+    if let Some(cached) = cache.get(&key, Instant::now()) {
+        return cached;
     }
-    let resolved = fetch_jikan_mal_id(agent, title);
-    cache.insert(key, resolved);
+    let resolved = fetch_jikan_mal_id(agent, title, season);
+    cache.insert(key, resolved, Instant::now());
     resolved
 }
 
-fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str) -> Option<u64> {
+fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str, season: Option<u32>) -> Option<u64> {
     let encoded = percent_encode_query(title.trim());
-    let url = format!("https://api.jikan.moe/v4/anime?q={encoded}&limit=1");
+    let url = format!("https://api.jikan.moe/v4/anime?q={encoded}&limit=10");
 
     let mut resp = agent
         .get(&url)
@@ -251,13 +361,7 @@ fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str) -> Option<u64> {
         .call()
         .ok()?;
     let body = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY)?;
-    let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
-    parsed
-        .get("data")
-        .and_then(|d| d.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("mal_id"))
-        .and_then(|v| v.as_u64())
+    select_mal_candidate(title, season, &parse_jikan_candidates(&body))
 }
 
 fn read_bounded_body(reader: impl Read, max_bytes: u64) -> Option<String> {
@@ -283,9 +387,7 @@ fn fetch_aniskip(
     episode: u32,
     duration_secs: f64,
 ) -> Vec<SkipInterval> {
-    let url = format!(
-        "https://api.aniskip.com/v2/skip-times/{mal_id}/{episode}?types=op&types=ed&types=recap&episodeLength={duration_secs:.0}"
-    );
+    let url = aniskip_url(mal_id, episode, duration_secs);
 
     let Ok(mut resp) = agent.get(&url).call() else {
         return Vec::new();
@@ -294,10 +396,20 @@ fn fetch_aniskip(
         return Vec::new();
     };
     let mut intervals = parse_aniskip_response(&body);
-    intervals.retain(|i| {
-        duration_secs.is_finite() && duration_secs > 0.0 && i.end_secs <= duration_secs
-    });
+    if duration_secs.is_finite() && duration_secs > 0.0 {
+        intervals.retain(|i| i.end_secs <= duration_secs);
+    }
     intervals
+}
+
+fn aniskip_url(mal_id: u64, episode: u32, duration_secs: f64) -> String {
+    let mut url = format!(
+        "https://api.aniskip.com/v2/skip-times/{mal_id}/{episode}?types[]=op&types[]=ed&types[]=recap"
+    );
+    if duration_secs.is_finite() && duration_secs > 0.0 {
+        url.push_str(&format!("&episodeLength={duration_secs:.0}"));
+    }
+    url
 }
 
 const MAX_SUBS: u64 = 8 * 1024 * 1024;
@@ -499,4 +611,100 @@ fn export_ab_clip(
     .arg(&out_path);
     run_ffmpeg_status(&mut cmd, stop, 180)?;
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_worker() -> (BackgroundWorker, Vec<Receiver<WorkerTask>>) {
+        let (_results, rx) = mpsc::sync_channel(RESULT_QUEUE_CAP);
+        let mut receivers = Vec::new();
+        let tx = std::array::from_fn(|_| {
+            let (sender, tasks) = mpsc::sync_channel(TASK_QUEUE_CAP);
+            receivers.push(tasks);
+            sender
+        });
+        (
+            BackgroundWorker {
+                tx,
+                rx,
+                handles: Vec::new(),
+                stop: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+            receivers,
+        )
+    }
+
+    #[test]
+    fn full_task_queue_reports_drop_instead_of_swallowing_it() {
+        let (worker, _receivers) = test_worker();
+        for i in 0..TASK_QUEUE_CAP {
+            assert!(worker.send(WorkerTask::ResolveHttpTitle {
+                gen_id: i as u64,
+                url: "https://example.com/a".to_string(),
+            }));
+        }
+        assert!(!worker.send(WorkerTask::ResolveHttpTitle {
+            gen_id: 99,
+            url: "https://example.com/b".to_string(),
+        }));
+        assert_eq!(worker.dropped(), 1);
+    }
+
+    #[test]
+    fn mal_cache_is_bounded_and_negative_entries_expire() {
+        let mut cache = MalCache::default();
+        let t0 = Instant::now();
+        cache.insert("1:missing".to_string(), None, t0);
+        assert_eq!(
+            cache.get("1:missing", t0 + Duration::from_secs(599)),
+            Some(None)
+        );
+        assert_eq!(cache.get("1:missing", t0 + MAL_NEGATIVE_TTL), None);
+        cache.insert("1:found".to_string(), Some(42), t0);
+        assert_eq!(
+            cache.get("1:found", t0 + Duration::from_secs(86_400)),
+            Some(Some(42))
+        );
+        for i in 0..(MAL_CACHE_CAP + 10) {
+            cache.insert(format!("1:show {i}"), Some(i as u64), t0);
+        }
+        assert!(cache.entries.len() <= MAL_CACHE_CAP);
+    }
+
+    #[test]
+    fn aniskip_url_uses_v2_types_and_omits_unknown_length() {
+        assert_eq!(
+            aniskip_url(52991, 5, 1440.4),
+            "https://api.aniskip.com/v2/skip-times/52991/5?types[]=op&types[]=ed&types[]=recap&episodeLength=1440"
+        );
+        assert_eq!(
+            aniskip_url(52991, 5, 0.0),
+            "https://api.aniskip.com/v2/skip-times/52991/5?types[]=op&types[]=ed&types[]=recap"
+        );
+    }
+
+    #[test]
+    fn full_result_queue_counts_the_drop_after_timeout() {
+        let (res_tx, _res_rx) = mpsc::sync_channel(1);
+        res_tx
+            .try_send(WorkerResult::ClipExported {
+                result: Ok(PathBuf::from("a.mkv")),
+            })
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let dropped = AtomicU64::new(0);
+        assert!(!send_result(
+            &res_tx,
+            WorkerResult::ClipExported {
+                result: Ok(PathBuf::from("b.mkv")),
+            },
+            &stop,
+            &dropped,
+            Duration::from_millis(30),
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
 }

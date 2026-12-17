@@ -31,6 +31,7 @@ jobs:
   prepare:
     name: Prepare release metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_run: ${{ steps.meta.outputs.should_run }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -38,8 +39,9 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       - id: meta
         env:
@@ -51,10 +53,22 @@ jobs:
         run: |
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
+          [[ "$PKG_VER" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Invalid Cargo.toml version: $PKG_VER" >&2; exit 1; }
+          validate_tag() {
+            [[ "$1" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo "Invalid release tag: $1" >&2; exit 1; }
+            if [[ "$1" != "v${PKG_VER}" && "$1" != v${PKG_VER}-* ]]; then
+              echo "Tag $1 does not match Cargo.toml version v${PKG_VER}" >&2
+              exit 1
+            fi
+            if git show-ref --verify --quiet "refs/tags/$1"; then
+              [[ "$(git rev-parse "refs/tags/$1^{commit}")" == "$(git rev-parse HEAD)" ]] || { echo "Release tag $1 points to a different commit" >&2; exit 1; }
+            fi
+          }
 
           if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
             TAG="$REF_NAME"
-            [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || exit 1
+            validate_tag "$TAG"
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
             echo "title=$TAG" >> "$GITHUB_OUTPUT"
             echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
@@ -64,17 +78,16 @@ jobs:
 
           CHANNEL="$INPUT_CHANNEL"
           if [[ "$CHANNEL" == "stable" ]]; then
+            [[ "$EVENT_NAME" == "workflow_dispatch" && "$REF_TYPE" == "branch" && "$REF_NAME" == "main" ]] || { echo "Stable releases must be dispatched from main" >&2; exit 1; }
             TAG="$INPUT_TAG"
-            [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo "Valid vX.Y.Z tag required" >&2; exit 1; }
+            validate_tag "$TAG"
+            [[ "$TAG" != *-* ]] || { echo "Stable tag must not have a prerelease suffix: $TAG" >&2; exit 1; }
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
             echo "title=$TAG" >> "$GITHUB_OUTPUT"
             echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
-          [[ "$PKG_VER" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Invalid Cargo.toml version: $PKG_VER" >&2; exit 1; }
 
           MAX_BETA=0
           LATEST_BETA_TAG=""
@@ -109,12 +122,16 @@ jobs:
     needs: [prepare]
     if: needs.prepare.outputs.should_run == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: linux-ci
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
@@ -122,6 +139,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends lua5.2 mpv ffmpeg
+          MPV_VER="$(mpv --version | head -n1 | sed -n 's/^mpv v\{0,1\}\([0-9][0-9.]*\).*/\1/p')"
+          python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split('.') if x.isdigit()); sys.exit(0 if v >= (0, 42) else 1)" "$MPV_VER" || { echo "mpv >= 0.42 required, found: $(mpv --version | head -n1)" >&2; exit 1; }
       - name: Run full verification gate
         run: |
           for f in ui/neon_ui/*.lua; do
@@ -140,10 +159,15 @@ jobs:
     name: Package Linux (x86_64)
     needs: [prepare, gate]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: linux-release
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
@@ -157,7 +181,7 @@ jobs:
           cp manifest.json LICENSE dist/stage/
           chmod 755 dist/stage/neon
           tar --format=ustar -czf dist/neon-x86_64-unknown-linux-gnu.tar.gz -C dist/stage .
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-linux
           path: dist/neon-x86_64-unknown-linux-gnu.tar.gz
@@ -167,12 +191,17 @@ jobs:
     name: Package Windows (x86_64)
     needs: [prepare, gate]
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: windows-release
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
@@ -189,7 +218,7 @@ jobs:
           Copy-Item -Recurse ui/neon_ui dist/stage/ui/
           Copy-Item manifest.json, LICENSE dist/stage/
           Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-x86_64-pc-windows-msvc.zip -Force
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows
           path: dist/neon-x86_64-pc-windows-msvc.zip
@@ -199,14 +228,18 @@ jobs:
     name: Package macOS (arm64 + x86_64)
     needs: [prepare, gate]
     runs-on: macos-latest
+    timeout-minutes: 30
     env:
       COPYFILE_DISABLE: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: macos-release
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
@@ -224,7 +257,7 @@ jobs:
             chmod 755 dist/stage/neon
             tar --format=ustar -czf "dist/neon-${target}.tar.gz" -C dist/stage .
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-macos
           path: dist/neon-*-apple-darwin.tar.gz
@@ -236,11 +269,12 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare, package-linux, package-windows, package-macos]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
