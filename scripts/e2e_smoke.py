@@ -12,6 +12,15 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BAD_OUTPUT_MARKERS = (
+    "Lua error",
+    "stack traceback",
+    "plugin panicked",
+    "Could not load cplugin",
+    "Error parsing option",
+    "unknown key",
+    "Error parsing commandline option",
+)
 
 LUA_ASSERT_HELPER = """\
 local mp = require "mp"
@@ -211,7 +220,7 @@ def smoke() -> int:
             if mpv_res.returncode != 0:
                 print(f"mpv failed on {clip.name} (rc={mpv_res.returncode}):\n{combined}", file=sys.stderr)
                 return 1
-            for bad in ("Lua error", "stack traceback", "plugin panicked", "Error parsing option", "unknown key", "Error parsing commandline option"):
+            for bad in BAD_OUTPUT_MARKERS:
                 if bad in combined:
                     print(f"Runtime error '{bad}' detected on {clip.name}:\n{combined}", file=sys.stderr)
                     return 1
@@ -283,9 +292,14 @@ def smoke() -> int:
             "--idle=no",
             str(clips[0][0]),
         ])
+        nh_combined = nh_res.stdout + "\n" + nh_res.stderr
         if nh_res.returncode != 0:
-            print(f"mpv failed in save-watch-history=no check:\n{nh_res.stdout}\n{nh_res.stderr}", file=sys.stderr)
+            print(f"mpv failed in save-watch-history=no check:\n{nh_combined}", file=sys.stderr)
             return 1
+        for bad in BAD_OUTPUT_MARKERS:
+            if bad in nh_combined:
+                print(f"Runtime error '{bad}' detected in save-watch-history=no check:\n{nh_combined}", file=sys.stderr)
+                return 1
         if (no_hist_dir / "neon-history.jsonl").exists():
             print("error: neon-history.jsonl was created despite save-watch-history=no", file=sys.stderr)
             return 1

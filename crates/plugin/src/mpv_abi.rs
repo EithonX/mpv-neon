@@ -379,6 +379,14 @@ pub struct MpvWakeup {
 }
 
 impl MpvWakeup {
+    #[cfg(test)]
+    pub(crate) fn from_test(
+        raw: *mut c_void,
+        wakeup_fn: unsafe extern "C" fn(*mut c_void),
+    ) -> Self {
+        Self { raw, wakeup_fn }
+    }
+
     pub fn wakeup(&self) {
         if !self.raw.is_null() {
             // SAFETY: raw is the non-null live handle from from_raw; mpv_wakeup may be called from any thread.
@@ -513,7 +521,9 @@ impl MpvHandle {
     }
 
     pub fn set_property_string(&self, name: &str, value: &str) -> c_int {
-        if MANAGED_PROPERTIES.contains(&name) && !self.tracked.borrow().initial.contains_key(name) {
+        let needs_initial =
+            MANAGED_PROPERTIES.contains(&name) && !self.tracked.borrow().initial.contains_key(name);
+        if needs_initial {
             let initial = self.get_property_string(name);
             self.tracked.borrow_mut().note_initial(name, initial);
         }
@@ -542,7 +552,8 @@ impl MpvHandle {
 
     pub fn restore_initial_properties(&self, names: &[&str]) {
         for name in names {
-            if let Some(value) = self.tracked.borrow().restore_value(name)
+            let value = self.tracked.borrow().restore_value(name);
+            if let Some(value) = value
                 && self.set_property_string_raw(name, &value) == 0
             {
                 self.tracked.borrow_mut().note_set(name, &value);
@@ -551,7 +562,8 @@ impl MpvHandle {
     }
 
     fn record_property_failure(&self, name: &str, rc: c_int) {
-        if let Some(line) = self.health.borrow_mut().record(name, rc, Instant::now()) {
+        let line = self.health.borrow_mut().record(name, rc, Instant::now());
+        if let Some(line) = line {
             eprintln!("{line}");
         }
     }
@@ -917,5 +929,140 @@ mod tests {
         // SAFETY: null is rejected before any symbol resolution or dereference.
         let handle = unsafe { MpvHandle::from_raw(core::ptr::null_mut()) };
         assert!(handle.is_none());
+    }
+
+    struct MockHost {
+        props: HashMap<String, String>,
+        handle: *const MpvHandle,
+        fail_rc: c_int,
+    }
+
+    unsafe extern "C" fn mock_get_prop(raw: *mut c_void, name: *const c_char) -> *mut c_char {
+        // SAFETY: raw points to MockHost and name is a valid C string from MpvHandle.
+        let (host, key) = unsafe { (&*(raw.cast::<MockHost>()), CStr::from_ptr(name)) };
+        let Ok(key) = key.to_str() else {
+            return core::ptr::null_mut();
+        };
+        host.props
+            .get(key)
+            .and_then(|v| CString::new(v.as_str()).ok())
+            .map_or(core::ptr::null_mut(), CString::into_raw)
+    }
+
+    unsafe extern "C" fn mock_set_prop(
+        raw: *mut c_void,
+        name: *const c_char,
+        val: *const c_char,
+    ) -> c_int {
+        // SAFETY: raw points to MockHost; name and val are valid C strings from MpvHandle.
+        let (host, key, value) = unsafe {
+            (
+                &mut *(raw.cast::<MockHost>()),
+                CStr::from_ptr(name),
+                CStr::from_ptr(val),
+            )
+        };
+        if !host.handle.is_null() {
+            // SAFETY: test sets handle to the live MpvHandle for the duration of the call.
+            let handle = unsafe { &*host.handle };
+            let _ = handle.overridden_properties();
+            let _ = handle.property_failures();
+        }
+        if host.fail_rc != 0 {
+            return host.fail_rc;
+        }
+        if let (Ok(k), Ok(v)) = (key.to_str(), value.to_str()) {
+            host.props.insert(k.to_string(), v.to_string());
+        }
+        0
+    }
+
+    fn mock_api() -> MpvApi {
+        unsafe extern "C" fn version() -> c_ulong {
+            MIN_CLIENT_API_VERSION
+        }
+        unsafe extern "C" fn wait_event(_: *mut c_void, _: c_double) -> *mut MpvEvent {
+            core::ptr::null_mut()
+        }
+        unsafe extern "C" fn wakeup(_: *mut c_void) {}
+        unsafe extern "C" fn command(_: *mut c_void, _: *const *const c_char) -> c_int {
+            0
+        }
+        unsafe extern "C" fn command_node(
+            _: *mut c_void,
+            _: *mut MpvNode,
+            _: *mut MpvNode,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn get_property(
+            _: *mut c_void,
+            _: *const c_char,
+            _: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn observe_property(
+            _: *mut c_void,
+            _: u64,
+            _: *const c_char,
+            _: c_int,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn free_cstr(ptr: *mut c_void) {
+            if !ptr.is_null() {
+                // SAFETY: ptr came from CString::into_raw in mock_get_prop.
+                drop(unsafe { CString::from_raw(ptr.cast::<c_char>()) });
+            }
+        }
+        unsafe extern "C" fn free_node(_: *mut MpvNode) {}
+
+        MpvApi {
+            client_api_version: version,
+            wait_event,
+            wakeup,
+            command,
+            command_node,
+            set_property_string: mock_set_prop,
+            get_property_string: mock_get_prop,
+            get_property,
+            observe_property,
+            free: free_cstr,
+            free_node_contents: free_node,
+        }
+    }
+
+    #[test]
+    fn restore_initial_properties_does_not_reborrow_tracked() {
+        let mut host = Box::new(MockHost {
+            props: HashMap::from([
+                ("scale".to_string(), "lanczos".to_string()),
+                ("deband".to_string(), "no".to_string()),
+            ]),
+            handle: core::ptr::null(),
+            fail_rc: 0,
+        });
+        let handle = MpvHandle {
+            raw: (&raw mut *host).cast::<c_void>(),
+            api: mock_api(),
+            health: RefCell::new(PropertyHealth::default()),
+            tracked: RefCell::new(TrackedProperties::default()),
+        };
+        host.handle = &raw const handle;
+
+        assert_eq!(handle.set_property_string("scale", "ewa_lanczossharp"), 0);
+        assert_eq!(handle.set_property_string("deband", "yes"), 0);
+        assert_eq!(handle.overridden_properties(), vec!["deband", "scale"]);
+
+        handle.restore_initial_properties(&["scale", "deband", "glsl-shaders"]);
+        assert!(handle.overridden_properties().is_empty());
+        assert_eq!(host.props.get("scale").map(String::as_str), Some("lanczos"));
+        assert_eq!(host.props.get("deband").map(String::as_str), Some("no"));
+
+        host.fail_rc = -8;
+        assert_eq!(handle.set_property_string("scale", "bilinear"), -8);
+        assert_eq!(handle.property_failures(), 1);
     }
 }

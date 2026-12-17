@@ -44,7 +44,6 @@ pub enum WorkerTask {
         out_dir: PathBuf,
         mpv_dir: Option<PathBuf>,
     },
-    Shutdown,
 }
 
 pub enum WorkerResult {
@@ -70,7 +69,7 @@ const RESULT_QUEUE_CAP: usize = 32;
 const MAX_API_BODY: u64 = 256 * 1024;
 
 pub struct BackgroundWorker {
-    tx: [SyncSender<WorkerTask>; 3],
+    tx: Option<[SyncSender<WorkerTask>; 3]>,
     rx: Receiver<WorkerResult>,
     handles: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -95,7 +94,7 @@ impl BackgroundWorker {
             sender
         });
         Self {
-            tx,
+            tx: Some(tx),
             rx,
             handles,
             stop,
@@ -109,7 +108,11 @@ impl BackgroundWorker {
             WorkerTask::ExportAbClip { .. } => 2,
             _ => 0,
         };
-        match self.tx[lane].try_send(task) {
+        let Some(tx) = self.tx.as_ref() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        match tx[lane].try_send(task) {
             Ok(()) => true,
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -130,9 +133,7 @@ impl BackgroundWorker {
 impl Drop for BackgroundWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        for tx in &self.tx {
-            let _ = tx.try_send(WorkerTask::Shutdown);
-        }
+        self.tx.take();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -192,7 +193,6 @@ fn spawn_lane(
                 break;
             }
             match task {
-                WorkerTask::Shutdown => break,
                 WorkerTask::ResolveHttpTitle { gen_id, url } => {
                     if let Some(title) = resolve_http_title(&url) {
                         send_result(
@@ -627,7 +627,7 @@ mod tests {
         });
         (
             BackgroundWorker {
-                tx,
+                tx: Some(tx),
                 rx,
                 handles: Vec::new(),
                 stop: Arc::new(AtomicBool::new(false)),
@@ -706,5 +706,38 @@ mod tests {
             Duration::from_millis(30),
         ));
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn drop_joins_lanes_and_prevents_wakeup_after_unload() {
+        struct WakeupProbe {
+            unloaded: AtomicBool,
+            after_unload: AtomicU64,
+        }
+
+        unsafe extern "C" fn probe_wakeup(raw: *mut std::ffi::c_void) {
+            // SAFETY: raw points to WakeupProbe which outlives the BackgroundWorker.
+            let probe = unsafe { &*(raw.cast::<WakeupProbe>()) };
+            if probe.unloaded.load(Ordering::Acquire) {
+                probe.after_unload.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let probe = Box::new(WakeupProbe {
+            unloaded: AtomicBool::new(false),
+            after_unload: AtomicU64::new(0),
+        });
+        let waker = MpvWakeup::from_test((&raw const *probe).cast_mut().cast(), probe_wakeup);
+        let worker = BackgroundWorker::spawn(waker);
+        for i in 0..TASK_QUEUE_CAP {
+            let _ = worker.send(WorkerTask::ResolveHttpTitle {
+                gen_id: i as u64,
+                url: "https://example.com/clip.mkv".to_string(),
+            });
+        }
+        drop(worker);
+        probe.unloaded.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(probe.after_unload.load(Ordering::Relaxed), 0);
     }
 }
