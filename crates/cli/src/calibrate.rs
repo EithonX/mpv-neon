@@ -355,9 +355,10 @@ fn select_calibrated_tier(
     if balanced.is_some_and(|s| tier_accepted(HardwareTier::Balanced, s)) {
         return (HardwareTier::Balanced, true);
     }
-    if high.is_some() || balanced.is_some() || lite.is_some() {
+    if high.is_some() || balanced.is_some() {
         return (HardwareTier::Lite, true);
     }
+    let _ = lite;
     (heuristic, false)
 }
 
@@ -560,6 +561,31 @@ mod tests {
         assert_eq!(
             format_summary_detail(false, None, None, None, "Intel(R) Iris(R) Xe Graphics"),
             "heuristic for Intel(R) Iris(R) Xe Graphics"
+        );
+    }
+
+    #[test]
+    fn missing_shader_benchmarks_fall_back_to_heuristic_instead_of_lite() {
+        let lite_only = BenchmarkSample {
+            ms_per_frame: 4.0,
+            drops: 0,
+        };
+        assert_eq!(
+            select_calibrated_tier(None, None, Some(&lite_only), HardwareTier::High),
+            (HardwareTier::High, false)
+        );
+        let slow_balanced = BenchmarkSample {
+            ms_per_frame: 35.0,
+            drops: 5,
+        };
+        assert_eq!(
+            select_calibrated_tier(
+                None,
+                Some(&slow_balanced),
+                Some(&lite_only),
+                HardwareTier::High
+            ),
+            (HardwareTier::Lite, true)
         );
     }
 }

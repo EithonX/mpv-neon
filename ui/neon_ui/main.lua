@@ -126,12 +126,12 @@ local function layout_panel(page_id, anchor_x, anchor_y)
     local row_h = 30
     local pad = 8
     local header_h = page.title and 30 or 0
-    local max_rows = math.min(11, math.max(1, #page.items))
-    local w = page.width or 260
+    local max_rows = math.max(1, math.min(11, #page.items, math.floor((osd_h - 24 - pad * 2 - header_h) / row_h)))
+    local w = math.min(page.width or 260, math.max(1, osd_w - 24))
     local h = (pad * 2) + header_h + (max_rows * row_h)
     local x = math.max(12, math.min(anchor_x, osd_w - w - 12))
     local y = math.max(12, math.min(anchor_y, osd_h - h - 12))
-    local first_sel = 1
+    local first_sel = 0
     for i = 1, #page.items do
         if page.items[i].kind ~= "separator" and not page.items[i].disabled then
             first_sel = i
@@ -267,6 +267,7 @@ local function close_search()
 end
 
 local function ensure_scroll(panel)
+    if panel.selected == 0 then return end
     if panel.selected < panel.scroll then
         panel.scroll = panel.selected
     elseif panel.selected >= panel.scroll + panel.max_rows then
@@ -280,7 +281,7 @@ local function step_selection(delta)
         return
     end
     local n = #p.items
-    local idx = p.selected
+    local idx = p.selected == 0 and (delta > 0 and 0 or 1) or p.selected
     for _ = 1, n do
         idx = ((idx - 1 + delta) % n) + 1
         if p.items[idx].kind ~= "separator" and not p.items[idx].disabled then
@@ -320,7 +321,7 @@ local function rebuild_panels()
         local fresh = layout_panel(old.id, old.x, old.y)
         local sel = math.max(1, math.min(old.selected, #fresh.items))
         if not fresh.items[sel] or fresh.items[sel].kind == "separator" or fresh.items[sel].disabled then
-            sel = 1
+            sel = 0
             for j = 1, #fresh.items do
                 if fresh.items[j].kind ~= "separator" and not fresh.items[j].disabled then
                     sel = j
@@ -421,6 +422,7 @@ end
 
 local function open_menu(page_id, at_mouse)
     close_search()
+    close_menu()
     remove_hub_keys()
     local mx, my = mp.get_mouse_pos()
     local x = at_mouse and mx or 36

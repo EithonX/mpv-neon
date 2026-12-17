@@ -3,13 +3,17 @@ set -euo pipefail
 
 REPO="EithonX/mpv-neon"
 CHANNEL="${NEON_CHANNEL:-stable}"
+CHANNEL_EXPLICIT=0
+if [[ -n "${NEON_CHANNEL:-}" ]]; then
+    CHANNEL_EXPLICIT=1
+fi
 INSTALL_DIR="${NEON_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mpv}"
 NO_PATH=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --beta) CHANNEL="beta"; shift ;;
-        --channel) CHANNEL="$2"; shift 2 ;;
+        --beta) CHANNEL="beta"; CHANNEL_EXPLICIT=1; shift ;;
+        --channel) CHANNEL="$2"; CHANNEL_EXPLICIT=1; shift 2 ;;
         --dir) INSTALL_DIR="$2"; shift 2 ;;
         --no-path) NO_PATH=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -107,7 +111,11 @@ header "Neon (${CHANNEL})" "${TARGET} · ${INSTALL_DIR}"
 
 if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
     ensure_unix_path
-    NEON_NO_HEADER=1 exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+    if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then
+        NEON_NO_HEADER=1 exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+    else
+        NEON_NO_HEADER=1 exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
+    fi
 fi
 
 TMP_DIR="$(mktemp -d)"

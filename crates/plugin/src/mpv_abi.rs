@@ -25,6 +25,19 @@ pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedMpvEvent {
+    Shutdown,
+    FileLoaded,
+    EndFile,
+    VideoReconfig,
+    Seek,
+    PlaybackRestart,
+    PropertyChange(String),
+    ClientMessage(Vec<String>),
+    Other(c_int),
+}
+
 #[repr(C)]
 pub struct MpvEvent {
     pub event_id: c_int,
@@ -275,9 +288,24 @@ impl MpvHandle {
         }
     }
 
-    pub fn wait_event(&self, timeout_secs: f64) -> Option<&MpvEvent> {
-        let ev = unsafe { (self.api.wait_event)(self.raw, timeout_secs) };
-        unsafe { ev.as_ref() }
+    pub fn wait_event(&self, timeout_secs: f64) -> Option<OwnedMpvEvent> {
+        let ev_ptr = unsafe { (self.api.wait_event)(self.raw, timeout_secs) };
+        let ev = unsafe { ev_ptr.as_ref()? };
+        Some(match ev.event_id {
+            MPV_EVENT_SHUTDOWN => OwnedMpvEvent::Shutdown,
+            MPV_EVENT_FILE_LOADED => OwnedMpvEvent::FileLoaded,
+            MPV_EVENT_END_FILE => OwnedMpvEvent::EndFile,
+            MPV_EVENT_VIDEO_RECONFIG => OwnedMpvEvent::VideoReconfig,
+            MPV_EVENT_SEEK => OwnedMpvEvent::Seek,
+            MPV_EVENT_PLAYBACK_RESTART => OwnedMpvEvent::PlaybackRestart,
+            MPV_EVENT_PROPERTY_CHANGE => {
+                OwnedMpvEvent::PropertyChange(unsafe { read_property_name(ev).unwrap_or_default() })
+            }
+            MPV_EVENT_CLIENT_MESSAGE => {
+                OwnedMpvEvent::ClientMessage(unsafe { read_client_message(ev) })
+            }
+            other => OwnedMpvEvent::Other(other),
+        })
     }
 
     pub fn observe_property(&self, userdata: u64, name: &str, format: c_int) -> c_int {

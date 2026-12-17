@@ -111,7 +111,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     } else {
         CheckItem {
             component: "plugin".to_string(),
-            status: CheckStatus::Warn,
+            status: CheckStatus::Fail,
             detail: format!("not found at {}", plugin_path.display()),
         }
     });
@@ -130,7 +130,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     } else {
         CheckItem {
             component: "ui".to_string(),
-            status: CheckStatus::Warn,
+            status: CheckStatus::Fail,
             detail: format!("not found at {}", ui_entry.display()),
         }
     });
@@ -167,7 +167,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         Err(_) => {
             checks.push(CheckItem {
                 component: "neon.toml".to_string(),
-                status: CheckStatus::Warn,
+                status: CheckStatus::Fail,
                 detail: format!("missing at {}", toml_path.display()),
             });
             None
@@ -194,7 +194,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         } else {
             CheckItem {
                 component: "shaders".to_string(),
-                status: CheckStatus::Warn,
+                status: CheckStatus::Fail,
                 detail: format!("missing: {}", missing_shaders.join(", ")),
             }
         });
@@ -214,7 +214,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         } else {
             CheckItem {
                 component: "fonts".to_string(),
-                status: CheckStatus::Warn,
+                status: CheckStatus::Fail,
                 detail: format!("missing: {}", missing_fonts.join(", ")),
             }
         });
@@ -250,7 +250,7 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
             let status = if version_at_least_042(&first) {
                 CheckStatus::Ok
             } else {
-                CheckStatus::Warn
+                CheckStatus::Fail
             };
             CheckItem {
                 component: "mpv".to_string(),
@@ -350,7 +350,7 @@ fn check_mpv_config_syntax(mpv_bin: &Path, config_dir: &Path) -> CheckItem {
         },
         Ok(res) => CheckItem {
             component: "mpv-syntax".to_string(),
-            status: CheckStatus::Warn,
+            status: CheckStatus::Fail,
             detail: format!(
                 "mpv exited {}: {}",
                 res.status.code().unwrap_or(-1),
@@ -378,5 +378,24 @@ mod tests {
         assert!(version_at_least_042("mpv 1.0.0 Copyright"));
         assert!(version_at_least_042("mpv git-2026-01-01 Copyright"));
         assert!(!version_at_least_042("mpv 0.40.0 Copyright"));
+    }
+
+    #[test]
+    fn doctor_fails_on_broken_install_missing_core_files() {
+        let dir = std::env::temp_dir().join(format!("neon-doctor-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = InstallPaths::resolve(Some(&dir));
+        let report = run_doctor(&paths);
+        assert!(report.has_failures());
+        for comp in ["plugin", "ui", "neon.toml"] {
+            let item = report
+                .checks
+                .iter()
+                .find(|c| c.component == comp)
+                .expect("component present");
+            assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

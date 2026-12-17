@@ -40,6 +40,8 @@ local handlers, keys, events, props = {}, {}, {}, {
 local function noop() end
 local last = {}
 local timer
+local active_periodic_timers = 0
+local osd_width, osd_height = 1280, 720
 local observers = {}
 local overlays = {}
 local mouse_x, mouse_y = 20, 25
@@ -56,7 +58,7 @@ package.loaded["mp"] = {
     observe_property = function(n, _, f) observers[n] = f end,
     add_forced_key_binding = function(k, n, f) keys[n] = f end,
     remove_key_binding = function(n) keys[n] = nil end,
-    get_osd_size = function() return 1280, 720 end,
+    get_osd_size = function() return osd_width, osd_height end,
     get_property_bool = function() return false end,
     get_property_number = function(k, def) return props[k] or def or 0 end,
     get_property_native = function(k) return props[k] end,
@@ -69,7 +71,16 @@ package.loaded["mp"] = {
         timer = f
         return { kill = function() timer = nil end }
     end,
-    add_periodic_timer = function() return { kill = noop } end,
+    add_periodic_timer = function()
+        active_periodic_timers = active_periodic_timers + 1
+        local live = true
+        return { kill = function()
+            if live then
+                live = false
+                active_periodic_timers = active_periodic_timers - 1
+            end
+        end }
+    end,
     commandv = function(...) last = { ... } end,
     command_native = noop,
 }
@@ -222,12 +233,12 @@ Pages.build_page = function()
 end
 mouse_x, mouse_y = 20, 25
 handlers["neon-menu-open-here"]()
--- Panel starts at x=20, y=25, pad=6, header_h=24, row_h=26 -> row 1 y=[55..81), row 2 y=[81..107)
-mouse_x, mouse_y = 40, 60
+-- Panel starts at x=20, y=25, pad=8, header_h=30, row_h=30.
+mouse_x, mouse_y = 40, 75
 keys["neon-menu-click"]()
 assert(keys["neon-menu-click"] ~= nil, "clicking separator closed menu")
 assert(not disabled_ran, "separator click ran disabled action")
-mouse_x, mouse_y = 40, 90
+mouse_x, mouse_y = 40, 105
 keys["neon-menu-click"]()
 assert(keys["neon-menu-click"] ~= nil, "clicking disabled row closed menu")
 assert(not disabled_ran, "clicking disabled row ran its action")
@@ -249,3 +260,31 @@ keys["neon-search-esc"]()
 local long_q = string.rep("x", 120)
 local long_ass, _ = Widgets.render_search_overlay(long_q, { status = "ready", results = {} }, 1, 1280, 720, sample_state)
 assert(long_ass:find("Search: ..." .. string.rep("x", 43) .. "_", 1, true), "long search query was not truncated with ellipsis")
+
+-- Inspect actual panel layouts without replacing Pages.
+local old_render_panel = R.render_panel
+local rendered_panel
+R.render_panel = function(panel, ...)
+    rendered_panel = panel
+    return old_render_panel(panel, ...)
+end
+local old_chapters = props["chapter-list"]
+props["chapter-list"] = {}
+handlers["neon-menu-open-standalone"]("chapters")
+assert(rendered_panel.items[1].disabled)
+assert(rendered_panel.selected == 0, "empty chapter panel selected a disabled row")
+keys["neon-menu-down"]()
+assert(rendered_panel.selected == 0, "navigation selected a disabled row")
+keys["neon-menu-esc"]()
+props["chapter-list"] = old_chapters
+handlers["neon-menu-open-standalone"]("audio")
+handlers["neon-menu-open-standalone"]("subtitles")
+keys["neon-menu-esc"]()
+assert(active_periodic_timers == 0, "changing menu pages leaked a periodic timer")
+osd_width, osd_height = 320, 240
+handlers["neon-menu-open-standalone"]("audio")
+assert(rendered_panel.x + rendered_panel.w <= osd_width, "menu exceeds viewport width")
+assert(rendered_panel.y + rendered_panel.h <= osd_height, "menu exceeds viewport height")
+keys["neon-menu-esc"]()
+osd_width, osd_height = 1280, 720
+R.render_panel = old_render_panel

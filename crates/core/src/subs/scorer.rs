@@ -162,6 +162,7 @@ pub fn canonical_lang(lang: &str) -> String {
         "pt" | "por" => "pt",
         "ar" | "ara" => "ar",
         "hi" | "hin" => "hi",
+        "bn" | "ben" => "bn",
         "zh" | "chi" | "zho" => "zh",
         "ko" | "kor" => "ko",
         other => other,
@@ -204,7 +205,7 @@ pub fn classify_audio(track: Option<&AudioTrack>) -> AudioClass {
         return AudioClass::Unknown;
     };
     let padded_title = normalize_text(&t.title);
-    let lang = normalize_lang(&t.lang);
+    let lang = canonical_lang(&t.lang);
 
     let commentary_phrases = [
         "commentary",
@@ -219,9 +220,9 @@ pub fn classify_audio(track: Option<&AudioTrack>) -> AudioClass {
         return AudioClass::Commentary;
     }
 
-    if matches!(lang.as_str(), "en" | "eng")
-        || contains_phrase(&padded_title, "english")
-        || contains_phrase(&padded_title, "dub")
+    if lang == "en"
+        || (matches!(lang.as_str(), "" | "und" | "zxx")
+            && contains_phrase(&padded_title, "english"))
     {
         return AudioClass::English;
     }
@@ -352,27 +353,31 @@ fn session_boost(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i
     let Some(pref) = &ctx.learned else {
         return 0;
     };
-    let mut score = 0;
+    if (f.commentary && !pref.features.commentary) || (f.signs && !pref.features.signs) {
+        return 0;
+    }
+    let mut lang_score = 0;
     let lang = canonical_lang(&track.lang);
     if !pref.lang.is_empty() && lang == pref.lang {
-        score += 500;
+        lang_score += 260;
     }
+    let mut feature_score = 0;
     if pref.features.dialogue && f.dialogue {
-        score += 200;
+        feature_score += 60;
     }
     if pref.features.signs && f.signs {
-        score += 200;
+        feature_score += 60;
     }
     if pref.features.hearing_impaired && f.hearing_impaired {
-        score += 200;
+        feature_score += 60;
     }
     if pref.features.dubtitle && f.dubtitle {
-        score += 200;
+        feature_score += 60;
     }
     if pref.features.english && f.english {
-        score += 100;
+        feature_score += 40;
     }
-    score
+    (lang_score + feature_score.min(100)).min(360)
 }
 
 pub fn score_regular_primary(track: &SubTrack, f: &SubFeatures, ctx: &SelectionContext) -> i32 {
@@ -552,6 +557,34 @@ pub fn is_dual_available(
     sel.mode == SubtitleMode::Dual && sel.secondary_sid.is_some()
 }
 
+fn track_language_matches(track: &SubTrack, features: &SubFeatures, language: &str) -> bool {
+    let lang = canonical_lang(&track.lang);
+    lang == language
+        || (matches!(lang.as_str(), "" | "und") && language == "en" && features.english)
+}
+
+fn audio_language(audio: Option<&AudioTrack>, class: AudioClass) -> Option<String> {
+    let audio = audio?;
+    if class == AudioClass::Commentary {
+        return None;
+    }
+    let lang = canonical_lang(&audio.lang);
+    if !matches!(lang.as_str(), "" | "und" | "zxx") {
+        Some(lang)
+    } else if class == AudioClass::English {
+        Some("en".into())
+    } else {
+        None
+    }
+}
+
+fn bitmap_codec(codec: &str) -> bool {
+    let codec = codec.to_ascii_lowercase();
+    ["pgs", "dvd_subtitle", "vobsub", "dvb", "xsub"]
+        .iter()
+        .any(|v| codec.contains(v))
+}
+
 pub fn select_subtitles(
     mode: SubtitleMode,
     audio: Option<&AudioTrack>,
@@ -592,7 +625,7 @@ pub fn select_subtitles(
         {
             let best_dialogue = featured
                 .iter()
-                .filter(|(t, _)| t.id != primary_id)
+                .filter(|(t, _)| t.id != primary_id && !bitmap_codec(&t.codec))
                 .map(|(t, f)| (t.id, score_dialogue_secondary(t, f, &ctx)))
                 .max_by_key(|(_, s)| *s);
 
@@ -608,10 +641,12 @@ pub fn select_subtitles(
         }
     }
 
-    if audio_class == AudioClass::English && ctx.preferred_langs.first().is_some_and(|l| l == "en")
+    if let Some(lang) = audio_language(audio, audio_class)
+        && ctx.preferred_langs.first() == Some(&lang)
     {
         let best_dub = featured
             .iter()
+            .filter(|(t, f)| track_language_matches(t, f, &lang) && !f.commentary)
             .map(|(t, f)| (t.id, score_dubbed_primary(t, f, &ctx)))
             .max_by_key(|(_, s)| *s);
         if let Some((id, score)) = best_dub
@@ -961,5 +996,140 @@ mod tests {
             &["en".to_string()],
         );
         assert_eq!(sel.primary_sid, Some(11));
+    }
+
+    #[test]
+    fn matching_non_english_audio_prefers_same_language_signs() {
+        let audio = AudioTrack {
+            lang: "spa".into(),
+            title: "Spanish Dub".into(),
+            ..Default::default()
+        };
+        let subs = [
+            SubTrack {
+                id: 1,
+                lang: "es".into(),
+                title: "Signs & Songs".into(),
+                codec: "ass".into(),
+                ..Default::default()
+            },
+            SubTrack {
+                id: 2,
+                lang: "es".into(),
+                title: "Full Dialogue".into(),
+                codec: "srt".into(),
+                ..Default::default()
+            },
+        ];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &subs,
+            None,
+            None,
+            &SessionSubLearner::default(),
+            &["es".into()],
+        );
+        assert_eq!(sel.primary_sid, Some(1));
+    }
+    #[test]
+    fn unrelated_forced_track_cannot_win_dub_signs() {
+        let audio = AudioTrack {
+            lang: "eng".into(),
+            ..Default::default()
+        };
+        let subs = [
+            SubTrack {
+                id: 1,
+                lang: "ja".into(),
+                title: "Signs".into(),
+                codec: "ass".into(),
+                forced: true,
+                ..Default::default()
+            },
+            SubTrack {
+                id: 2,
+                lang: "en".into(),
+                title: "Signs".into(),
+                codec: "srt".into(),
+                ..Default::default()
+            },
+        ];
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &subs,
+            None,
+            None,
+            &SessionSubLearner::default(),
+            &["en".into()],
+        );
+        assert_eq!(sel.primary_sid, Some(2));
+    }
+    #[test]
+    fn english_region_tag_is_english() {
+        let audio = AudioTrack {
+            lang: "en-US".into(),
+            ..Default::default()
+        };
+        assert_eq!(classify_audio(Some(&audio)), AudioClass::English);
+    }
+    #[test]
+    fn secondary_bitmap_is_not_smart_dual_candidate() {
+        let mut tracks = sample_tracks();
+        tracks.truncate(2);
+        tracks[1].codec = "hdmv_pgs_subtitle".into();
+        assert!(!is_dual_available(
+            None,
+            &tracks,
+            None,
+            None,
+            &SessionSubLearner::default(),
+            &["en".into()]
+        ));
+    }
+
+    #[test]
+    fn session_boost_is_capped_and_cannot_promote_commentary() {
+        let mut learner = SessionSubLearner::default();
+        let learned_track = SubTrack {
+            id: 1,
+            lang: "en".to_string(),
+            title: "English Dialogue".to_string(),
+            codec: "ass".to_string(),
+            ..Default::default()
+        };
+        learner.on_user_sid_change(AudioClass::Original, &learned_track);
+
+        let commentary = SubTrack {
+            id: 2,
+            lang: "en".to_string(),
+            title: "Director Commentary".to_string(),
+            codec: "ass".to_string(),
+            ..Default::default()
+        };
+        let dialogue = SubTrack {
+            id: 3,
+            lang: "en".to_string(),
+            title: "Full Subtitles".to_string(),
+            codec: "ass".to_string(),
+            ..Default::default()
+        };
+        let audio = AudioTrack {
+            id: 1,
+            lang: "ja".to_string(),
+            title: "Japanese".to_string(),
+            selected: true,
+        };
+        let sel = select_subtitles(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &[commentary, dialogue],
+            None,
+            None,
+            &learner,
+            &["en".to_string()],
+        );
+        assert_eq!(sel.primary_sid, Some(3));
     }
 }

@@ -15,6 +15,30 @@ pub enum AssetKind {
     Shader,
     Script,
     Font,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManifestTier {
+    Purist,
+    Lite,
+    Balanced,
+    High,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<HardwareTier> for ManifestTier {
+    fn from(tier: HardwareTier) -> Self {
+        match tier {
+            HardwareTier::Purist => Self::Purist,
+            HardwareTier::Lite => Self::Lite,
+            HardwareTier::Balanced => Self::Balanced,
+            HardwareTier::High => Self::High,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +51,7 @@ pub struct ManifestAsset {
     #[serde(default)]
     pub archive_member: Option<String>,
     pub dest: String,
-    pub tiers: Vec<HardwareTier>,
+    pub tiers: Vec<ManifestTier>,
     #[serde(default)]
     pub sha256: String,
     #[serde(default)]
@@ -63,12 +87,12 @@ impl Manifest {
 
     pub fn assets_for_tier(&self, tier: HardwareTier) -> Vec<&ManifestAsset> {
         let lookup = match tier {
-            HardwareTier::Purist => HardwareTier::Lite,
-            other => other,
+            HardwareTier::Purist => ManifestTier::Lite,
+            other => ManifestTier::from(other),
         };
         self.assets
             .iter()
-            .filter(|a| a.tiers.contains(&lookup))
+            .filter(|a| a.kind != AssetKind::Unknown && a.tiers.contains(&lookup))
             .collect()
     }
 }
@@ -99,5 +123,36 @@ mod tests {
         );
         assert!(!artcnn.sha256.is_empty());
         assert!(high.iter().any(|a| a.id == "ssim_downscaler"));
+    }
+
+    #[test]
+    fn forward_compatible_with_unknown_asset_kind_and_tier() {
+        let raw = r#"{
+            "schema_version": 1,
+            "assets": [
+                {
+                    "id": "future_asset",
+                    "kind": "lut",
+                    "repo": "EithonX/mpv-neon",
+                    "version": "v2.0.0",
+                    "url": "https://example.com/a.cube",
+                    "dest": "luts/a.cube",
+                    "tiers": ["ultra", "high"]
+                },
+                {
+                    "id": "known_shader",
+                    "kind": "shader",
+                    "repo": "EithonX/mpv-neon",
+                    "version": "v1.0.0",
+                    "url": "https://example.com/s.glsl",
+                    "dest": "shaders/s.glsl",
+                    "tiers": ["ultra", "high"]
+                }
+            ]
+        }"#;
+        let manifest = Manifest::from_json_str(raw).expect("parses unknown enum variants");
+        let high = manifest.assets_for_tier(HardwareTier::High);
+        assert_eq!(high.len(), 1);
+        assert_eq!(high[0].id, "known_shader");
     }
 }

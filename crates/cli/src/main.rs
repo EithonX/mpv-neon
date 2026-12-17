@@ -145,6 +145,10 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Err(e) = paths.validate_target_dir() {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     let mut guard = match atomic::lock(&paths.root_dir) {
         Ok(file) => Some(file),
         Err(e) => {
@@ -152,6 +156,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(e) = atomic::recover_interrupted_transaction(&paths.root_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     atomic::cleanup_removable_swaps(&paths.root_dir, &paths.config_dir);
     let res = match cli.command {
         Commands::Install {
@@ -237,11 +245,9 @@ fn load_or_default_config(
 }
 
 fn save_config(paths: &InstallPaths, cfg: &NeonConfig) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.config_dir)
-        .map_err(|e| format!("create {}: {e}", paths.config_dir.display()))?;
     let serialized = cfg.to_toml_string().map_err(|e| e.to_string())?;
     let toml_path = paths.neon_toml_path();
-    std::fs::write(&toml_path, serialized)
+    atomic::write_atomic(&toml_path, serialized.as_bytes())
         .map_err(|e| format!("write {}: {e}", toml_path.display()))
 }
 
@@ -266,13 +272,16 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
 
     std::fs::create_dir_all(config_dir.join("script-opts"))
         .map_err(|e| format!("create script-opts: {e}"))?;
-    std::fs::write(config_dir.join("mpv.conf"), compiled.mpv_conf)
+    atomic::write_atomic(&config_dir.join("mpv.conf"), compiled.mpv_conf.as_bytes())
         .map_err(|e| format!("write mpv.conf: {e}"))?;
-    std::fs::write(config_dir.join("input.conf"), compiled.input_conf)
-        .map_err(|e| format!("write input.conf: {e}"))?;
+    atomic::write_atomic(
+        &config_dir.join("input.conf"),
+        compiled.input_conf.as_bytes(),
+    )
+    .map_err(|e| format!("write input.conf: {e}"))?;
 
     for (name, body) in compiled.script_opts {
-        std::fs::write(config_dir.join("script-opts").join(name), body)
+        atomic::write_atomic(&config_dir.join("script-opts").join(name), body.as_bytes())
             .map_err(|e| format!("write script-opts: {e}"))?;
     }
     Ok(())
@@ -849,12 +858,28 @@ fn schedule_windows_self_cleanup(root_dir: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn remove_dir_if_empty(dir: &Path) {
+    if dir.is_dir()
+        && !dir.is_symlink()
+        && std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 fn run_uninstall(
     paths: &InstallPaths,
     purge_user: bool,
     guard: Option<std::fs::File>,
     touch_host_integration: bool,
 ) -> Result<(), String> {
+    paths.validate_target_dir()?;
+    if !atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        return Err(format!(
+            "No Neon installation found at {}",
+            paths.root_dir.display()
+        ));
+    }
     ui::header("Neon Uninstall");
     atomic::verify_unlocked_for_uninstall(&paths.root_dir, &paths.config_dir)?;
 
@@ -871,18 +896,51 @@ fn run_uninstall(
     }
 
     let mut failures = Vec::new();
-    for rel in [
-        "mpv.conf",
-        "input.conf",
-        "script-opts",
-        "scripts",
-        "shaders",
-        "fonts",
-        "installed-versions.json",
-        "cache",
-    ] {
+    if let Some(receipt) = atomic::load_ownership(&paths.config_dir) {
+        for rel in &receipt.config_files {
+            let p = Path::new(rel);
+            if !p.is_absolute()
+                && p.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                remove_path(&paths.config_dir.join(p), &mut failures);
+            }
+        }
+        for rel in &receipt.runtime_files {
+            let p = Path::new(rel);
+            if !p.is_absolute()
+                && p.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                remove_path(&paths.root_dir.join(p), &mut failures);
+            }
+        }
+        remove_path(&atomic::ownership_path(&paths.config_dir), &mut failures);
+    } else {
+        for rel in [
+            "mpv.conf",
+            "input.conf",
+            "installed-versions.json",
+            "scripts/neon_ui",
+            "script-opts/modernz.conf",
+            "script-opts/thumbfast.conf",
+            "script-opts/pause_indicator_lite.conf",
+            "script-opts/console.conf",
+        ] {
+            remove_path(&paths.config_dir.join(rel), &mut failures);
+        }
+        remove_path(&paths.plugin_dest(), &mut failures);
+    }
+
+    for rel in ["cache/neon_cache", "cache/shaders"] {
         remove_path(&paths.config_dir.join(rel), &mut failures);
     }
+    for sub in ["script-opts", "scripts", "shaders", "fonts", "cache"] {
+        let dir = paths.config_dir.join(sub);
+        atomic::prune_empty_dirs(&dir, &dir);
+        remove_dir_if_empty(&dir);
+    }
+    remove_path(&paths.root_dir.join(".neon-tx.json"), &mut failures);
     remove_path(&paths.root_dir.join("snapshots"), &mut failures);
     remove_path(&paths.root_dir.join(".neon-release"), &mut failures);
     remove_prefixed_entries(
@@ -1033,6 +1091,9 @@ mod tests {
         std::fs::write(config.join("neon-state.json"), "{}").unwrap();
         std::fs::write(config.join("neon-history.jsonl"), "{}").unwrap();
         std::fs::write(config.join("watch-history"), "hist").unwrap();
+        std::fs::write(config.join("scripts/neon_ui/main.lua"), "-- ui").unwrap();
+        std::fs::write(config.join("scripts/user_custom.lua"), "-- keep").unwrap();
+        std::fs::write(config.join("shaders/user_custom.glsl"), "// keep").unwrap();
     }
 
     #[test]
@@ -1048,9 +1109,8 @@ mod tests {
         for removed in [
             paths.config_dir.join("mpv.conf"),
             paths.config_dir.join("input.conf"),
+            paths.config_dir.join("scripts/neon_ui"),
             paths.config_dir.join("script-opts"),
-            paths.config_dir.join("scripts"),
-            paths.config_dir.join("shaders"),
             paths.config_dir.join("fonts"),
             paths.config_dir.join("installed-versions.json"),
             paths.config_dir.join("cache"),
@@ -1069,6 +1129,8 @@ mod tests {
             paths.config_dir.join("neon-state.json"),
             paths.config_dir.join("neon-history.jsonl"),
             paths.config_dir.join("watch-history"),
+            paths.config_dir.join("scripts/user_custom.lua"),
+            paths.config_dir.join("shaders/user_custom.glsl"),
         ] {
             assert!(kept.is_file(), "expected kept: {}", kept.display());
         }
@@ -1093,7 +1155,7 @@ mod tests {
 
         for removed in [
             paths.config_dir.join("mpv.conf"),
-            paths.config_dir.join("scripts"),
+            paths.config_dir.join("scripts/neon_ui"),
             paths.config_dir.join("cache"),
             paths.root_dir.join("snapshots"),
             paths.root_dir.join(".neon-release"),
@@ -1110,13 +1172,23 @@ mod tests {
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
         }
-        if paths.config_dir != paths.root_dir {
-            assert!(
-                !paths.config_dir.exists(),
-                "expected empty config_dir removed"
-            );
-        }
+        assert!(paths.config_dir.join("scripts/user_custom.lua").is_file());
+        assert!(paths.config_dir.join("shaders/user_custom.glsl").is_file());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uninstall_refuses_directory_without_neon_marker() {
+        let base =
+            std::env::temp_dir().join(format!("neon-uninstall-nomarker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("scripts")).unwrap();
+        std::fs::write(base.join("scripts/other.lua"), "-- user").unwrap();
+        let paths = InstallPaths::resolve(Some(&base));
+        let err = run_uninstall(&paths, false, None, false).unwrap_err();
+        assert!(err.contains("No Neon installation"));
+        assert!(base.join("scripts/other.lua").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

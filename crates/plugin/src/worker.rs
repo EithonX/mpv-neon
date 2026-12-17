@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use neon_core::skip::{SkipInterval, parse_aniskip_response};
 use neon_core::subs::search::{SubtitleCue, parse_subtitles};
-use neon_core::title::{parse_content_disposition, title_from_url};
+use neon_core::title::title_from_url;
 
 use crate::mpv_abi::MpvWakeup;
 
@@ -30,7 +30,7 @@ pub enum WorkerTask {
         gen_id: u64,
         media_path: String,
         external_path: Option<String>,
-        sub_order_idx: usize,
+        stream_index: usize,
         is_bitmap: bool,
         mpv_dir: Option<PathBuf>,
     },
@@ -62,8 +62,12 @@ pub enum WorkerResult {
     },
 }
 
+const TASK_QUEUE_CAP: usize = 16;
+const RESULT_QUEUE_CAP: usize = 32;
+const MAX_API_BODY: u64 = 256 * 1024;
+
 pub struct BackgroundWorker {
-    tx: [Sender<WorkerTask>; 3],
+    tx: [SyncSender<WorkerTask>; 3],
     rx: Receiver<WorkerResult>,
     handles: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -71,11 +75,11 @@ pub struct BackgroundWorker {
 
 impl BackgroundWorker {
     pub fn spawn(waker: MpvWakeup) -> Self {
-        let (results, rx) = mpsc::channel();
+        let (results, rx) = mpsc::sync_channel(RESULT_QUEUE_CAP);
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         let tx = std::array::from_fn(|_| {
-            let (sender, tasks) = mpsc::channel();
+            let (sender, tasks) = mpsc::sync_channel(TASK_QUEUE_CAP);
             handles.push(spawn_lane(tasks, results.clone(), waker, stop.clone()));
             sender
         });
@@ -93,7 +97,7 @@ impl BackgroundWorker {
             WorkerTask::ExportAbClip { .. } => 2,
             _ => 0,
         };
-        let _ = self.tx[lane].send(task);
+        let _ = self.tx[lane].try_send(task);
     }
 
     pub fn try_recv(&self) -> Option<WorkerResult> {
@@ -105,7 +109,7 @@ impl Drop for BackgroundWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         for tx in &self.tx {
-            let _ = tx.send(WorkerTask::Shutdown);
+            let _ = tx.try_send(WorkerTask::Shutdown);
         }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
@@ -121,7 +125,7 @@ fn wakeup_if_running(stop: &AtomicBool, waker: &MpvWakeup) {
 
 fn spawn_lane(
     task_rx: Receiver<WorkerTask>,
-    res_tx: Sender<WorkerResult>,
+    res_tx: SyncSender<WorkerResult>,
     waker: MpvWakeup,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -140,8 +144,8 @@ fn spawn_lane(
             match task {
                 WorkerTask::Shutdown => break,
                 WorkerTask::ResolveHttpTitle { gen_id, url } => {
-                    if let Some(title) = fetch_http_title(&agent, &url) {
-                        let _ = res_tx.send(WorkerResult::HttpTitle { gen_id, title });
+                    if let Some(title) = resolve_http_title(&url) {
+                        let _ = res_tx.try_send(WorkerResult::HttpTitle { gen_id, title });
                         wakeup_if_running(&stop, &waker);
                     }
                 }
@@ -160,7 +164,7 @@ fn spawn_lane(
                     if let Some(id) = resolved_mal {
                         let intervals = fetch_aniskip(&agent, id, episode, duration_secs);
                         if !intervals.is_empty() {
-                            let _ = res_tx.send(WorkerResult::AniSkip { gen_id, intervals });
+                            let _ = res_tx.try_send(WorkerResult::AniSkip { gen_id, intervals });
                             wakeup_if_running(&stop, &waker);
                         }
                     }
@@ -169,7 +173,7 @@ fn spawn_lane(
                     gen_id,
                     media_path,
                     external_path,
-                    sub_order_idx,
+                    stream_index,
                     is_bitmap,
                     mpv_dir,
                 } => {
@@ -178,9 +182,9 @@ fn spawn_lane(
                     } else if let Some(ext) = external_path {
                         read_external(&ext)
                     } else {
-                        extract_embedded_subs(&media_path, sub_order_idx, mpv_dir.as_deref(), &stop)
+                        extract_embedded_subs(&media_path, stream_index, mpv_dir.as_deref(), &stop)
                     };
-                    let _ = res_tx.send(WorkerResult::SubtitlesReady { gen_id, cues });
+                    let _ = res_tx.try_send(WorkerResult::SubtitlesReady { gen_id, cues });
                     wakeup_if_running(&stop, &waker);
                 }
                 WorkerTask::ExportAbClip {
@@ -198,7 +202,7 @@ fn spawn_lane(
                         mpv_dir.as_deref(),
                         &stop,
                     );
-                    let _ = res_tx.send(WorkerResult::ClipExported { result });
+                    let _ = res_tx.try_send(WorkerResult::ClipExported { result });
                     wakeup_if_running(&stop, &waker);
                 }
             }
@@ -246,7 +250,7 @@ fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str) -> Option<u64> {
         .header("User-Agent", "neon-plugin/0.1")
         .call()
         .ok()?;
-    let body = resp.body_mut().read_to_string().ok()?;
+    let body = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY)?;
     let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
     parsed
         .get("data")
@@ -256,20 +260,20 @@ fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str) -> Option<u64> {
         .and_then(|v| v.as_u64())
 }
 
-fn fetch_http_title(agent: &ureq::Agent, raw_url: &str) -> Option<String> {
+fn read_bounded_body(reader: impl Read, max_bytes: u64) -> Option<String> {
+    let mut buf = Vec::new();
+    reader.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn resolve_http_title(raw_url: &str) -> Option<String> {
     let url = raw_url.strip_prefix("ytdl://").unwrap_or(raw_url);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
-
-    if let Ok(resp) = agent.get(url).header("Range", "bytes=0-0").call()
-        && let Some(cd) = resp.headers().get("content-disposition")
-        && let Ok(cd_str) = cd.to_str()
-        && let Some(name) = parse_content_disposition(cd_str)
-    {
-        return Some(name);
-    }
-
     title_from_url(url)
 }
 
@@ -286,10 +290,14 @@ fn fetch_aniskip(
     let Ok(mut resp) = agent.get(&url).call() else {
         return Vec::new();
     };
-    let Ok(body) = resp.body_mut().read_to_string() else {
+    let Some(body) = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY) else {
         return Vec::new();
     };
-    parse_aniskip_response(&body)
+    let mut intervals = parse_aniskip_response(&body);
+    intervals.retain(|i| {
+        duration_secs.is_finite() && duration_secs > 0.0 && i.end_secs <= duration_secs
+    });
+    intervals
 }
 
 const MAX_SUBS: u64 = 8 * 1024 * 1024;
@@ -355,7 +363,7 @@ fn run_ffmpeg(
 
 fn extract_embedded_subs(
     media_path: &str,
-    sub_order_idx: usize,
+    stream_index: usize,
     mpv_dir: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, String> {
@@ -363,7 +371,7 @@ fn extract_embedded_subs(
     if clean.starts_with("http://") || clean.starts_with("https://") {
         return Err("Embedded subtitle search requires a local file".into());
     }
-    let map_arg = format!("0:s:{sub_order_idx}");
+    let map_arg = format!("0:{stream_index}");
     let ffmpeg = resolve_ffmpeg(mpv_dir);
     run_ffmpeg(
         Command::new(ffmpeg).args([
@@ -386,7 +394,11 @@ fn run_ffmpeg_status(cmd: &mut Command, stop: &AtomicBool, timeout: u64) -> Resu
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => return Err(format!("ffmpeg exited with {status}")),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
             Ok(None) => {}
         }
         if stop.load(Ordering::Relaxed) || start.elapsed().as_secs() >= timeout {

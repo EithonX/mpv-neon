@@ -29,10 +29,7 @@ use neon_core::subs::search::{SubtitleCue, search_cues};
 use neon_core::title::clean_local_basename;
 
 use crate::mpv_abi::{
-    MPV_EVENT_CLIENT_MESSAGE, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
-    MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK, MPV_EVENT_SHUTDOWN,
-    MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvHandle,
-    read_client_message, read_property_name,
+    MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvHandle, OwnedMpvEvent,
 };
 use crate::prefs::PrefsStore;
 use crate::state::{
@@ -214,6 +211,7 @@ impl PluginRuntime {
     }
 
     fn on_file_loaded(&mut self, mpv: &MpvHandle) {
+        self.subs_ready_for_file = false;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.sub_generation = self.sub_generation.wrapping_add(1);
         self.manual_deband = None;
@@ -229,7 +227,6 @@ impl PluginRuntime {
         self.pending_query = None;
         self.skip_intervals.clear();
         self.last_skip_key = None;
-        self.auto_skipped_keys.clear();
         self.auto_skipped_keys.clear();
 
         let drops = mpv.get_property_i64("frame-drop-count").unwrap_or(0).max(0) as u64;
@@ -363,23 +360,15 @@ impl PluginRuntime {
 
     fn apply_cache_decision(&mut self, mpv: &MpvHandle, mut decision: CacheDecision) {
         if decision.active {
-            decision.use_disk = decision.use_disk
-                && self.config_dir.as_ref().is_some_and(|dir| {
-                    let path = dir.join("cache").join("neon_cache");
-                    let dir = path.to_string_lossy();
-                    std::fs::create_dir_all(&path).is_ok()
-                        && mpv.set_property_string("demuxer-cache-dir", &dir) >= 0
-                        && mpv.set_property_string("cache-on-disk", "yes") >= 0
-                });
-            if !decision.use_disk {
-                let _ = mpv.set_property_string("cache-on-disk", "no");
-                let ram = match self.cfg.cache.ram_override_mib {
-                    0 => self.system_ram_mib,
-                    n => n,
-                };
-                let cap = cache::ram_ceilings(ram).max_forward_mib;
-                decision.forward_mib = decision.forward_mib.min(cap);
-            }
+            decision.use_disk = false;
+            let _ = mpv.set_property_string("cache-on-disk", "no");
+            let ram = match self.cfg.cache.ram_override_mib {
+                0 => self.system_ram_mib,
+                n => n,
+            };
+            let ceilings = cache::ram_ceilings(ram);
+            decision.forward_mib = decision.forward_mib.min(ceilings.max_forward_mib);
+            decision.back_mib = decision.back_mib.min(ceilings.max_back_mib);
             let fwd_bytes = decision.forward_mib * 1024 * 1024;
             let back_bytes = decision.back_mib * 1024 * 1024;
             let _ = mpv.set_property_string("demuxer-max-bytes", &fwd_bytes.to_string());
@@ -719,7 +708,7 @@ impl PluginRuntime {
         if self.pending_query.replace(query.clone()).is_some() {
             return;
         }
-        let Some((external_path, sub_order_idx, is_bitmap)) = active_sub_extract_info(mpv) else {
+        let Some((external_path, stream_index, is_bitmap)) = active_sub_extract_info(mpv) else {
             self.pending_query = None;
             publish_search(
                 mpv,
@@ -744,7 +733,7 @@ impl PluginRuntime {
             gen_id: self.sub_generation,
             media_path,
             external_path,
-            sub_order_idx,
+            stream_index,
             is_bitmap,
             mpv_dir: current_mpv_dir(),
         });
@@ -880,25 +869,32 @@ impl PluginRuntime {
             }
         }
 
-        // Mid-playback upward-only cache re-adjustment after 30s.
+        // Media bitrate, not network read throughput, determines cache duration.
         if !self.cache_readjusted
             && self.active_cache.active
             && self
                 .file_loaded_at
                 .is_some_and(|t| t.elapsed().as_secs() >= 30)
         {
-            self.cache_readjusted = true;
-            if let Some(state) = mpv.get_property_json("demuxer-cache-state")
-                && let Some(rate) = state.get("raw-input-rate").and_then(|v| v.as_f64())
-                && let Some(updated) = cache::readjust_upward(
+            if let Some(rate) = media_bytes_per_sec(
+                mpv.get_property_f64("video-bitrate"),
+                mpv.get_property_f64("audio-bitrate"),
+            ) {
+                self.cache_readjusted = true;
+                if let Some(updated) = cache::readjust_upward(
                     &self.active_cache,
                     rate,
                     self.system_ram_mib,
                     self.cfg.cache.ram_override_mib,
-                )
+                ) {
+                    self.apply_cache_decision(mpv, updated);
+                    self.publish_telemetry(mpv);
+                }
+            } else if self
+                .file_loaded_at
+                .is_some_and(|t| t.elapsed().as_secs() >= 90)
             {
-                self.apply_cache_decision(mpv, updated);
-                self.publish_telemetry(mpv);
+                self.cache_readjusted = true;
             }
         }
     }
@@ -990,13 +986,27 @@ impl PluginRuntime {
             0.0
         };
         let history_path = dir.join("neon-history.jsonl");
-        let existing = read_tail_utf8(&history_path, 256 * 1024).unwrap_or_default();
+        let existing = match std::fs::metadata(&history_path) {
+            Ok(_) => {
+                let Some(text) = read_tail_utf8(&history_path, 256 * 1024) else {
+                    return;
+                };
+                text
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return,
+        };
         let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
         let updated = append_capped_history(&existing, &line, 200);
         let tmp_path = dir.join(format!("neon-history.jsonl.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp_path, updated).is_ok()
-            && std::fs::rename(&tmp_path, &history_path).is_err()
-        {
+        let write_ok = std::fs::File::create(&tmp_path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(updated.as_bytes())?;
+                f.sync_all()
+            })
+            .is_ok();
+        if !write_ok || std::fs::rename(&tmp_path, &history_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
         }
     }
@@ -1208,7 +1218,7 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
         skip_first_line = true;
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     if skip_first_line {
         let idx = text.find('\n')?;
@@ -1218,46 +1228,49 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     }
 }
 
+fn media_bytes_per_sec(video: Option<f64>, audio: Option<f64>) -> Option<f64> {
+    let rate: f64 = [video, audio]
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v / 8.0)
+        .sum();
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
 fn active_sub_extract_info(mpv: &MpvHandle) -> Option<(Option<String>, usize, bool)> {
+    let sid = mpv.get_property_i64("sid")?;
     let val = mpv.get_property_json("track-list")?;
-    let arr = val.as_array()?;
-    let mut embedded_idx = 0usize;
-    for item in arr {
-        if item.get("type").and_then(|v| v.as_str()) != Some("sub") {
-            continue;
-        }
-        let external = item
-            .get("external")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let selected = item
-            .get("selected")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if selected {
-            let codec = item
-                .get("codec")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_bitmap = codec.contains("pgs")
-                || codec.contains("dvd_subtitle")
-                || codec.contains("vobsub")
-                || codec.contains("dvb");
-            if external {
-                let ext_path = item
-                    .get("external-filename")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                return Some((ext_path, 0, is_bitmap));
-            }
-            return Some((None, embedded_idx, is_bitmap));
-        }
-        if !external {
-            embedded_idx += 1;
-        }
+    subtitle_extract_info(&val, sid)
+}
+
+fn subtitle_extract_info(
+    val: &serde_json::Value,
+    sid: i64,
+) -> Option<(Option<String>, usize, bool)> {
+    let item = val.as_array()?.iter().find(|item| {
+        item.get("type").and_then(|v| v.as_str()) == Some("sub")
+            && item.get("id").and_then(|v| v.as_i64()) == Some(sid)
+    })?;
+    let codec = item
+        .get("codec")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_bitmap = codec.contains("pgs")
+        || codec.contains("dvd_subtitle")
+        || codec.contains("vobsub")
+        || codec.contains("dvb");
+    if item
+        .get("external")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let path = item.get("external-filename")?.as_str()?;
+        return (!path.is_empty()).then(|| (Some(path.to_string()), 0, is_bitmap));
     }
-    None
+    let stream_index = usize::try_from(item.get("ff-index")?.as_u64()?).ok()?;
+    Some((None, stream_index, is_bitmap))
 }
 
 fn parse_chapters(mpv: &MpvHandle) -> Vec<Chapter> {
@@ -1302,67 +1315,66 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     let mut rt = PluginRuntime::new(&mpv);
 
     while let Some(ev) = mpv.wait_event(0.25) {
-        match ev.event_id {
-            MPV_EVENT_SHUTDOWN => break,
-            MPV_EVENT_FILE_LOADED => rt.on_file_loaded(&mpv),
-            MPV_EVENT_END_FILE => rt.on_end_file(&mpv),
-            MPV_EVENT_VIDEO_RECONFIG if rt.file_loaded_at.is_some() => {
+        match ev {
+            OwnedMpvEvent::Shutdown => break,
+            OwnedMpvEvent::FileLoaded => rt.on_file_loaded(&mpv),
+            OwnedMpvEvent::EndFile => rt.on_end_file(&mpv),
+            OwnedMpvEvent::VideoReconfig if rt.file_loaded_at.is_some() => {
                 rt.apply_quality_plan(&mpv);
                 rt.publish_telemetry(&mpv);
             }
-            MPV_EVENT_SEEK => {
+            OwnedMpvEvent::Seek => {
                 let drops = mpv.get_property_i64("frame-drop-count").unwrap_or(0).max(0) as u64;
                 rt.governor.on_seek(rt.elapsed_secs(), drops);
                 rt.update_tracked_media(&mpv);
             }
-            MPV_EVENT_PLAYBACK_RESTART => {
+            OwnedMpvEvent::PlaybackRestart => {
                 rt.update_tracked_media(&mpv);
             }
-            MPV_EVENT_PROPERTY_CHANGE => {
-                if let Some(name) = unsafe { read_property_name(ev) } {
-                    match name.as_str() {
-                        "volume" => {
-                            if !rt.volume_initialized {
-                                rt.volume_initialized = true;
-                            } else if let Some(v) = mpv.get_property_f64("volume") {
-                                rt.prefs.set_volume(v);
-                            }
-                        }
-                        "sid" => {
-                            rt.sub_generation = rt.sub_generation.wrapping_add(1);
-                            rt.pending_query = None;
-                            rt.cached_cues = None;
-                            if rt.subs_ready_for_file
-                                && let Some(sid) = mpv.get_property_i64("sid")
-                            {
-                                let (audio, _, subs) = parse_track_list(&mpv);
-                                if let Some(track) = subs.iter().find(|s| s.id == sid) {
-                                    let cls = classify_audio(audio.as_ref());
-                                    rt.sub_learner.on_user_sid_change(cls, track);
-                                }
-                            }
-                        }
-                        "aid" => {
-                            if rt.subs_ready_for_file && rt.cfg.subtitles.smart_subs {
-                                rt.apply_smart_subtitles(&mpv);
-                                rt.publish_telemetry(&mpv);
-                            }
-                        }
-                        "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
-                            rt.refresh_history(&mpv);
-                        }
-                        "osd-width" | "osd-height" => {
-                            rt.pending_resize_at = Some(Instant::now());
-                        }
-                        _ => {}
+            OwnedMpvEvent::PropertyChange(name) => match name.as_str() {
+                "volume" => {
+                    if !rt.volume_initialized {
+                        rt.volume_initialized = true;
+                    } else if let Some(v) = mpv.get_property_f64("volume") {
+                        rt.prefs.set_volume(v);
                     }
                 }
-            }
-            MPV_EVENT_CLIENT_MESSAGE => {
-                let args = unsafe { read_client_message(ev) };
+                "sid" => {
+                    rt.sub_generation = rt.sub_generation.wrapping_add(1);
+                    rt.pending_query = None;
+                    rt.cached_cues = None;
+                    if rt.subs_ready_for_file
+                        && rt.file_loaded_at.is_some()
+                        && let Some(sid) = mpv.get_property_i64("sid")
+                    {
+                        let (audio, _, subs) = parse_track_list(&mpv);
+                        if let Some(track) = subs.iter().find(|s| s.id == sid) {
+                            let cls = classify_audio(audio.as_ref());
+                            rt.sub_learner.on_user_sid_change(cls, track);
+                        }
+                    }
+                }
+                "aid" => {
+                    if rt.subs_ready_for_file
+                        && rt.file_loaded_at.is_some()
+                        && rt.cfg.subtitles.smart_subs
+                    {
+                        rt.apply_smart_subtitles(&mpv);
+                        rt.publish_telemetry(&mpv);
+                    }
+                }
+                "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
+                    rt.refresh_history(&mpv);
+                }
+                "osd-width" | "osd-height" => {
+                    rt.pending_resize_at = Some(Instant::now());
+                }
+                _ => {}
+            },
+            OwnedMpvEvent::ClientMessage(args) => {
                 rt.handle_client_message(&mpv, &args);
             }
-            _ => {}
+            OwnedMpvEvent::VideoReconfig | OwnedMpvEvent::Other(_) => {}
         }
 
         rt.drain_worker_results(&mpv);
@@ -1394,6 +1406,30 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_search_uses_primary_id_and_absolute_ffmpeg_index() {
+        let tracks = serde_json::json!([
+            {"type":"sub", "id":2, "selected":true, "ff-index":5, "codec":"ass"},
+            {"type":"audio", "id":3, "ff-index":1},
+            {"type":"sub", "id":3, "selected":true, "ff-index":8, "codec":"subrip"},
+            {"type":"sub", "id":4, "external":true},
+            {"type":"sub", "id":5, "codec":"ass"}
+        ]);
+        assert_eq!(subtitle_extract_info(&tracks, 3), Some((None, 8, false)));
+        assert_eq!(subtitle_extract_info(&tracks, 4), None);
+        assert_eq!(subtitle_extract_info(&tracks, 5), None);
+    }
+
+    #[test]
+    fn cache_rate_uses_media_bits_per_second_and_ignores_missing_values() {
+        assert_eq!(
+            media_bytes_per_sec(Some(8_000_000.0), Some(128_000.0)),
+            Some(1_016_000.0)
+        );
+        assert_eq!(media_bytes_per_sec(Some(f64::NAN), None), None);
+        assert_eq!(media_bytes_per_sec(None, Some(128_000.0)), Some(16_000.0));
+    }
 
     #[test]
     fn read_tail_utf8_skips_partial_first_line_when_truncated() {

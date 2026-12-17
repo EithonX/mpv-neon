@@ -143,7 +143,7 @@ impl TargetOs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NeonConfig {
     pub schema_version: u32,
     pub hardware: HardwareConfig,
@@ -223,7 +223,7 @@ impl NeonConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HardwareConfig {
     pub tier: TierSetting,
     pub calibrated_tier: HardwareTier,
@@ -243,7 +243,7 @@ impl Default for HardwareConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
     pub shader_mode: ShaderMode,
     pub deband_mode: DebandMode,
@@ -263,7 +263,7 @@ impl Default for VideoConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     pub acoustics: AcousticsMode,
     pub alang: Vec<String>,
@@ -281,7 +281,7 @@ impl Default for AudioConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SubtitlesConfig {
     pub slang: Vec<String>,
     pub smart_subs: bool,
@@ -303,7 +303,7 @@ impl Default for SubtitlesConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     pub enabled: bool,
     pub network_only: bool,
@@ -321,7 +321,7 @@ impl Default for CacheConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SkipConfig {
     pub enabled: bool,
     pub aniskip: bool,
@@ -339,7 +339,7 @@ impl Default for SkipConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub accent_color: String,
     pub idle_hub: bool,
@@ -357,7 +357,7 @@ impl Default for UiConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     pub preset: InputPreset,
 }
@@ -371,7 +371,7 @@ impl Default for InputConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UpdatesConfig {
     pub channel: UpdateChannel,
 }
@@ -457,5 +457,14 @@ mod tests {
             bad_slang.validate(),
             Err(ConfigError::InvalidLang(_))
         ));
+    }
+
+    #[test]
+    fn rejects_unknown_toml_keys() {
+        let bad_top = "schema_version = 1\nunknown_top_key = true\n";
+        assert!(NeonConfig::from_toml_str(bad_top).is_err());
+
+        let bad_nested = "schema_version = 1\n[video]\nshader_modee = 'anime'\n";
+        assert!(NeonConfig::from_toml_str(bad_nested).is_err());
     }
 }

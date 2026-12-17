@@ -24,7 +24,11 @@ pub fn detect_chapter_skips(chapters: &[Chapter], duration_secs: f64) -> Vec<Ski
             .map(|next| next.start_secs)
             .unwrap_or(duration_secs);
         let span = end_secs - chap.start_secs;
-        if chap.start_secs >= 0.0 && (15.0..=210.0).contains(&span) {
+        if chap.start_secs >= 0.0
+            && end_secs <= duration_secs
+            && duration_secs.is_finite()
+            && (15.0..=210.0).contains(&span)
+        {
             intervals.push(SkipInterval {
                 label: label.to_string(),
                 start_secs: chap.start_secs,
@@ -259,6 +263,22 @@ pub fn active_skip_at(intervals: &[SkipInterval], pos_secs: f64) -> Option<&Skip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_chapters_extending_beyond_media() {
+        let chapters = vec![
+            Chapter {
+                title: "Opening".into(),
+                start_secs: 5.0,
+            },
+            Chapter {
+                title: "Main".into(),
+                start_secs: 100.0,
+            },
+        ];
+        assert!(detect_chapter_skips(&chapters, 60.0).is_empty());
+        assert!(detect_chapter_skips(&chapters, f64::NAN).is_empty());
+    }
 
     #[test]
     fn detects_english_and_japanese_skip_chapters() {

@@ -136,7 +136,7 @@ pub fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     out.push_str("sub-auto=fuzzy\n");
     out.push_str("sub-pos=100\n");
     out.push_str("secondary-sid=no\n");
-    out.push_str("secondary-sub-pos=100\n");
+    out.push_str("secondary-sub-pos=0\n");
     out.push_str(&format!("sub-font='{}'\n", cfg.subtitles.font));
     out.push_str(&format!("sub-font-size={}\n", cfg.subtitles.font_size));
     out.push_str("sub-color='#FFFFFFFF'\n");
@@ -254,6 +254,7 @@ mod tests {
         for os in [TargetOs::Windows, TargetOs::Linux, TargetOs::MacOs] {
             let conf = compile_mpv_conf(&cfg, os);
             assert!(conf.contains("vo=gpu-next"));
+            assert!(conf.contains("secondary-sub-pos=0\n"));
             assert!(conf.contains("target-colorspace-hint=auto"));
             assert!(conf.contains("hdr-compute-peak=auto"));
             assert!(conf.contains("load-context-menu=no"));

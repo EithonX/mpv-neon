@@ -156,10 +156,13 @@ pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     if metrics.video_w == 0 || metrics.video_h == 0 || metrics.fps <= 0.0 {
         return None;
     }
-    let bitrate_bps = if metrics.file_size_bytes > 0 && metrics.duration_secs > 0.0 {
-        (metrics.file_size_bytes as f64 * 8.0) / metrics.duration_secs
-    } else if metrics.video_bitrate_bps > 0.0 {
+    let bitrate_bps = if metrics.video_bitrate_bps.is_finite() && metrics.video_bitrate_bps > 0.0 {
         metrics.video_bitrate_bps
+    } else if metrics.file_size_bytes > 0
+        && metrics.duration_secs.is_finite()
+        && metrics.duration_secs > 0.0
+    {
+        (metrics.file_size_bytes as f64 * 8.0) / metrics.duration_secs
     } else {
         return None;
     };
@@ -174,7 +177,8 @@ pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     } else {
         1.0
     };
-    Some(raw_bpp * codec_factor * bit_depth_factor)
+    let effective = raw_bpp * codec_factor * bit_depth_factor;
+    (effective.is_finite() && effective > 0.0).then_some(effective)
 }
 
 pub fn decide_deband(
@@ -514,5 +518,22 @@ mod tests {
             plan.shaders
                 .contains(&"~~/shaders/ArtCNN_C4F16_DN.glsl".to_string())
         );
+    }
+
+    #[test]
+    fn video_bitrate_takes_precedence_over_container_size() {
+        let mut m = VideoMetrics {
+            video_w: 1920,
+            video_h: 1080,
+            fps: 24.0,
+            video_bitrate_bps: 1_000_000.0,
+            duration_secs: 60.0,
+            file_size_bytes: 90_000_000,
+            ..Default::default()
+        };
+        let bpp = compute_effective_bpp(&m).unwrap();
+        m.file_size_bytes *= 10;
+        assert_eq!(compute_effective_bpp(&m), Some(bpp));
+        assert!(bpp < 0.055);
     }
 }

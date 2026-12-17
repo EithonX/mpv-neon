@@ -51,7 +51,7 @@ impl Governor {
             current_tier: base_tier,
             drop_governor_enabled,
             battery_guard_enabled,
-            power_source: PowerSource::Ac,
+            power_source: PowerSource::Unknown,
             file_loaded_at: 0.0,
             last_seek_at: -10.0,
             last_sample_drops: None,
@@ -265,5 +265,13 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn initial_unknown_is_not_reported_as_ac() {
+        assert_eq!(
+            Governor::new(HardwareTier::High, true, true).power_source(),
+            PowerSource::Unknown
+        );
     }
 }

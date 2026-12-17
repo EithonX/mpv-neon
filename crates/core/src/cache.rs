@@ -102,7 +102,12 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
     };
     let ceilings = ram_ceilings(effective_ram);
 
-    if input.duration_secs <= 0.0 || input.file_size_bytes == 0 {
+    let bytes_per_sec = input.file_size_bytes as f64 / input.duration_secs;
+    if !input.duration_secs.is_finite()
+        || input.duration_secs <= 0.0
+        || input.file_size_bytes == 0
+        || !bytes_per_sec.is_finite()
+    {
         return CacheDecision {
             active: true,
             forward_mib: 128.min(ceilings.max_forward_mib),
@@ -113,20 +118,17 @@ pub fn compute_cache(input: &CacheInput) -> CacheDecision {
         };
     }
 
-    let bytes_per_sec = input.file_size_bytes as f64 / input.duration_secs;
-    let mbps = (bytes_per_sec * 8.0) / 1_000_000.0;
+    let mbps = bytes_per_sec / 125_000.0;
     let mut target_secs = target_seconds_for_mbps(mbps);
     if input.duration_secs < 120.0 {
         target_secs = target_secs.min((input.duration_secs * 0.5).max(10.0));
     }
 
+    // Keep cache strictly RAM-bounded because mpv's cache-on-disk file is append-only
+    // and not size-capped by demuxer-max-bytes.
     let ideal_forward_mib = ((bytes_per_sec * target_secs) / MIB as f64).ceil() as u64;
-    let use_disk = ideal_forward_mib > ceilings.disk_threshold_mib;
-    let forward_mib = if use_disk {
-        ideal_forward_mib.clamp(32, ceilings.max_disk_mib)
-    } else {
-        ideal_forward_mib.clamp(32, ceilings.max_forward_mib)
-    };
+    let use_disk = false;
+    let forward_mib = ideal_forward_mib.clamp(32, ceilings.max_forward_mib);
     let back_mib = (forward_mib / 3).clamp(16, ceilings.max_back_mib);
 
     CacheDecision {
@@ -149,7 +151,10 @@ pub fn readjust_upward(
     if !current.active || !observed_bytes_per_sec.is_finite() || observed_bytes_per_sec <= 0.0 {
         return None;
     }
-    let observed_mbps = (observed_bytes_per_sec * 8.0) / 1_000_000.0;
+    let observed_mbps = observed_bytes_per_sec / 125_000.0;
+    if !observed_mbps.is_finite() {
+        return None;
+    }
     if current.bitrate_mbps > 0.0 && observed_mbps <= current.bitrate_mbps * 1.2 {
         return None;
     }
@@ -163,12 +168,8 @@ pub fn readjust_upward(
     let target_secs = target_seconds_for_mbps(observed_mbps);
     let ideal_forward_mib = ((observed_bytes_per_sec * target_secs) / MIB as f64).ceil() as u64;
 
-    let use_disk = current.use_disk || ideal_forward_mib > ceilings.disk_threshold_mib;
-    let max_cap = if use_disk {
-        ceilings.max_disk_mib
-    } else {
-        ceilings.max_forward_mib
-    };
+    let use_disk = false;
+    let max_cap = ceilings.max_forward_mib;
     if current.forward_mib > max_cap || current.back_mib > ceilings.max_back_mib {
         return None;
     }
@@ -212,22 +213,24 @@ mod tests {
 
         let d8 = compute_cache(&base);
         assert!(d8.active);
-        assert!(d8.use_disk);
-        assert!(d8.forward_mib <= 768);
+        assert!(!d8.use_disk);
+        assert!(d8.forward_mib <= 160);
         assert!(d8.back_mib <= 80);
 
         let d16 = compute_cache(&CacheInput {
             system_ram_mib: 16 * 1024,
             ..base.clone()
         });
-        assert!(d16.forward_mib <= 1024);
+        assert!(!d16.use_disk);
+        assert!(d16.forward_mib <= 320);
         assert!(d16.back_mib <= 160);
 
         let d32 = compute_cache(&CacheInput {
             system_ram_mib: 32 * 1024,
             ..base
         });
-        assert!(d32.forward_mib <= 1536);
+        assert!(!d32.use_disk);
+        assert!(d32.forward_mib <= 512);
         assert!(d32.back_mib <= 256);
     }
 
@@ -246,9 +249,28 @@ mod tests {
         assert!(readjust_upward(&initial, 500_000.0, 8192, 0).is_none());
         assert!(readjust_upward(&initial, 700_000.0, 8192, 0).is_none());
 
-        // 25 Mbps (~3.125 MB/s) should grow and spill to disk on 8 GB RAM.
+        // 25 Mbps (~3.125 MB/s) should grow up to the 8 GB RAM ceiling without disk spillover.
         let grown = readjust_upward(&initial, 3_125_000.0, 8192, 0).expect("must grow");
         assert!(grown.forward_mib > initial.forward_mib);
-        assert!(grown.use_disk);
+        assert!(grown.forward_mib <= 160);
+        assert!(!grown.use_disk);
+    }
+
+    #[test]
+    fn nonfinite_duration_defaults_to_unknown_rate() {
+        let input = CacheInput {
+            enabled: true,
+            network_only: true,
+            is_network: true,
+            is_image: false,
+            is_audio_only: false,
+            duration_secs: f64::NAN,
+            file_size_bytes: 100_000_000,
+            system_ram_mib: 8192,
+            ram_override_mib: 0,
+        };
+        let result = compute_cache(&input);
+        assert!(result.bitrate_mbps.is_finite());
+        assert_eq!(result.forward_mib, 128);
     }
 }

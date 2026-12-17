@@ -46,6 +46,115 @@ impl InstallPaths {
     pub fn neon_toml_path(&self) -> PathBuf {
         self.config_dir.join("neon.toml")
     }
+
+    pub fn validate_target_dir(&self) -> Result<(), String> {
+        validate_install_root(&self.root_dir)
+    }
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut cur = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        tail.push(name);
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut base = cur.canonicalize().unwrap_or(cur);
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let ca = canonicalize_or_normalize(a);
+    let cb = canonicalize_or_normalize(b);
+    #[cfg(target_os = "windows")]
+    {
+        ca.to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ca == cb
+    }
+}
+
+pub fn validate_install_root(root: &Path) -> Result<(), String> {
+    if root.as_os_str().is_empty() {
+        return Err("Refusing empty install directory".into());
+    }
+    let norm = canonicalize_or_normalize(root);
+    if norm.parent().is_none() {
+        return Err(format!(
+            "Refusing filesystem root as install directory: {}",
+            norm.display()
+        ));
+    }
+    let mut protected: Vec<PathBuf> = Vec::new();
+    for env_key in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            protected.push(PathBuf::from(val));
+        }
+    }
+    #[cfg(unix)]
+    {
+        for sys in [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/var",
+            "/opt",
+            "/root",
+            "/tmp",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/Users",
+            "/home",
+        ] {
+            protected.push(PathBuf::from(sys));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for sys in [
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Users",
+        ] {
+            protected.push(PathBuf::from(sys));
+        }
+    }
+    for bad in protected {
+        if same_path(&norm, &bad) {
+            return Err(format!(
+                "Refusing protected directory as install root: {}",
+                norm.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn default_install_root() -> PathBuf {
@@ -223,7 +332,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         )?;
 
         let uninstall_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon";
-        let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall --purge-user"#);
+        let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall"#);
         reg_add(
             uninstall_key,
             &["/v", "DisplayName", "/t", "REG_SZ", "/d", "Neon"],
@@ -276,29 +385,16 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = paths;
         let desktop_path = linux_desktop_path();
         if let Some(parent) = desktop_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let body = concat!(
-            "[Desktop Entry]\n",
-            "Name=Neon\n",
-            "GenericName=Media Player\n",
-            "Comment=Self-tuning mpv media player\n",
-            "Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes %U\n",
-            "Icon=mpv\n",
-            "Terminal=false\n",
-            "Type=Application\n",
-            "Categories=AudioVideo;Video;Player;\n",
-            "MimeType=video/x-matroska;video/mp4;video/webm;video/x-msvideo;video/quicktime;audio/mpeg;audio/flac;audio/ogg;audio/wav;\n"
-        );
+        let body = format_linux_desktop_entry(paths);
         std::fs::write(&desktop_path, body).map_err(|e| e.to_string())?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = paths;
         let app_dir = macos_app_bundle_path();
         let contents = app_dir.join("Contents");
         let macos_dir = contents.join("MacOS");
@@ -323,13 +419,22 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         );
         std::fs::write(contents.join("Info.plist"), plist).map_err(|e| e.to_string())?;
         let launcher = macos_dir.join("Neon");
-        let script = concat!(
-            "#!/bin/sh\n",
-            "MPV_BIN=\"$(command -v mpv 2>/dev/null || true)\"\n",
-            "if [ -z \"$MPV_BIN\" ] && [ -x /opt/homebrew/bin/mpv ]; then MPV_BIN=/opt/homebrew/bin/mpv; fi\n",
-            "if [ -z \"$MPV_BIN\" ] && [ -x /usr/local/bin/mpv ]; then MPV_BIN=/usr/local/bin/mpv; fi\n",
-            "if [ -z \"$MPV_BIN\" ]; then echo 'mpv not found' >&2; exit 1; fi\n",
-            "exec \"$MPV_BIN\" --player-operation-mode=pseudo-gui --idle=yes --force-window=yes \"$@\"\n"
+        let config_arg = if same_path(&paths.config_dir, &default_install_root()) {
+            String::new()
+        } else {
+            let escaped = paths.config_dir.to_string_lossy().replace('\'', "'\\''");
+            format!(" '--config-dir={escaped}'")
+        };
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "MPV_BIN=\"$(command -v mpv 2>/dev/null || true)\"\n",
+                "if [ -z \"$MPV_BIN\" ] && [ -x /opt/homebrew/bin/mpv ]; then MPV_BIN=/opt/homebrew/bin/mpv; fi\n",
+                "if [ -z \"$MPV_BIN\" ] && [ -x /usr/local/bin/mpv ]; then MPV_BIN=/usr/local/bin/mpv; fi\n",
+                "if [ -z \"$MPV_BIN\" ]; then echo 'mpv not found' >&2; exit 1; fi\n",
+                "exec \"$MPV_BIN\" --player-operation-mode=pseudo-gui --idle=yes --force-window=yes{config_arg} \"$@\"\n"
+            ),
+            config_arg = config_arg
         );
         std::fs::write(&launcher, script).map_err(|e| e.to_string())?;
         use std::os::unix::fs::PermissionsExt;
@@ -514,5 +619,83 @@ pub fn is_registered_install(root_dir: &Path) -> bool {
                 (root_dir.canonicalize(), default_root.canonicalize()),
                 (Ok(a), Ok(b)) if a == b
             )
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn escape_desktop_exec_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn format_linux_desktop_entry(paths: &InstallPaths) -> String {
+    let config_flag = if same_path(&paths.config_dir, &default_install_root()) {
+        String::new()
+    } else {
+        let arg = format!("--config-dir={}", paths.config_dir.display());
+        format!(" {}", escape_desktop_exec_arg(&arg))
+    };
+    format!(
+        concat!(
+            "[Desktop Entry]\n",
+            "Name=Neon\n",
+            "GenericName=Media Player\n",
+            "Comment=Self-tuning mpv media player\n",
+            "Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes{config_flag} %U\n",
+            "Icon=mpv\n",
+            "Terminal=false\n",
+            "Type=Application\n",
+            "Categories=AudioVideo;Video;Player;\n",
+            "MimeType=video/x-matroska;video/mp4;video/webm;video/x-msvideo;video/quicktime;audio/mpeg;audio/flac;audio/ogg;audio/wav;\n"
+        ),
+        config_flag = config_flag
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_protected_install_roots() {
+        assert!(validate_install_root(Path::new("")).is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_install_root(Path::new("/")).is_err());
+            assert!(validate_install_root(Path::new("/etc")).is_err());
+            assert!(validate_install_root(Path::new("/tmp")).is_err());
+            if let Some(home) = std::env::var_os("HOME") {
+                assert!(validate_install_root(Path::new(&home)).is_err());
+            }
+        }
+        let ok_dir = std::env::temp_dir().join("neon-safe-install-dir");
+        assert!(validate_install_root(&ok_dir).is_ok());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_desktop_entry_honors_custom_dir() {
+        let custom = std::env::temp_dir().join("neon custom%dir");
+        let paths = InstallPaths::resolve(Some(&custom));
+        let entry = format_linux_desktop_entry(&paths);
+        assert!(entry.contains("--config-dir="));
+        assert!(entry.contains("neon custom%%dir"));
+
+        let default_paths = InstallPaths::resolve(None);
+        let default_entry = format_linux_desktop_entry(&default_paths);
+        assert!(!default_entry.contains("--config-dir="));
     }
 }

@@ -133,7 +133,9 @@ pub fn parse_ass(content: &str) -> Vec<SubtitleCue> {
             let Some(start) = parse_ass_time(parts[si].trim()) else {
                 continue;
             };
-            let end = parse_ass_time(parts[ei].trim()).unwrap_or(start + 2.0);
+            let Some(end) = parse_ass_time(parts[ei].trim()).filter(|&end| end > start) else {
+                continue;
+            };
             let text = strip_ass_and_html_tags(parts[ti]);
             if !text.is_empty() {
                 cues.push(SubtitleCue {
@@ -170,7 +172,9 @@ pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
             continue;
         };
         let rhs_time = rhs.split_whitespace().next().unwrap_or("");
-        let end = parse_srt_vtt_time(rhs_time).unwrap_or(start + 2.0);
+        let Some(end) = parse_srt_vtt_time(rhs_time).filter(|&end| end > start) else {
+            continue;
+        };
         let joined: String = lines.collect::<Vec<_>>().join(" ");
         let text = strip_ass_and_html_tags(&joined);
         if !text.is_empty() {
@@ -189,7 +193,18 @@ fn parse_ass_time(s: &str) -> Option<f64> {
     let h: f64 = parts.next()?.parse().ok()?;
     let m: f64 = parts.next()?.parse().ok()?;
     let sec: f64 = parts.next()?.parse().ok()?;
-    Some(h * 3600.0 + m * 60.0 + sec)
+    if parts.next().is_some() {
+        return None;
+    }
+    checked_timestamp(h, m, sec)
+}
+
+fn checked_timestamp(h: f64, m: f64, sec: f64) -> Option<f64> {
+    if !h.is_finite() || h < 0.0 || !(0.0..60.0).contains(&m) || !(0.0..60.0).contains(&sec) {
+        return None;
+    }
+    let value = h * 3600.0 + m * 60.0 + sec;
+    value.is_finite().then_some(value)
 }
 
 fn parse_srt_vtt_time(s: &str) -> Option<f64> {
@@ -200,12 +215,12 @@ fn parse_srt_vtt_time(s: &str) -> Option<f64> {
             let h: f64 = parts[0].parse().ok()?;
             let m: f64 = parts[1].parse().ok()?;
             let sec: f64 = parts[2].parse().ok()?;
-            Some(h * 3600.0 + m * 60.0 + sec)
+            checked_timestamp(h, m, sec)
         }
         2 => {
             let m: f64 = parts[0].parse().ok()?;
             let sec: f64 = parts[1].parse().ok()?;
-            Some(m * 60.0 + sec)
+            checked_timestamp(0.0, m, sec)
         }
         _ => None,
     }
@@ -300,5 +315,18 @@ Open the blue key box now.
         let ranked = search_cues(&cues, "red key", 12);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].timestamp_str, "00:10");
+    }
+
+    #[test]
+    fn rejects_nonfinite_negative_and_reverse_timestamps() {
+        let invalid = [
+            "1\n00:00:NaN --> 00:00:04,000\nhello",
+            "1\n00:00:-1 --> 00:00:04,000\nhello",
+            "1\n00:00:05,000 --> 00:00:02,000\nhello",
+            "1\n00:00:01,000 --> nonsense\nhello",
+        ];
+        for s in invalid {
+            assert!(parse_subtitles(s).is_empty(), "{s}");
+        }
     }
 }

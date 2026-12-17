@@ -112,11 +112,16 @@ $BaseUrl = if ($Channel -eq "beta") {
 Write-Host ""
 Write-Header "Neon ($Channel)" "$Target · $Dir"
 
+$ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
 $ExePath = Join-Path $Dir "neon.exe"
 if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
     if (-not $NoPath) { Ensure-UserPath -TargetDir $Dir }
     $env:NEON_NO_HEADER = "1"
-    & $ExePath --dir $Dir update --channel $Channel
+    if ($ChannelExplicit) {
+        & $ExePath --dir $Dir update --channel $Channel
+    } else {
+        & $ExePath --dir $Dir update
+    }
     if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
     return
 }
