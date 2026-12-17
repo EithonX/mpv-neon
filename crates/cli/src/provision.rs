@@ -309,11 +309,15 @@ fn render_progress(
     } else {
         0.0
     };
-    let speed = format!("{}/s", format_size(rate as u64));
+    let speed = format!("{}/s", format_size(neon_core::nonneg_u64(rate)));
     let detail = if let Some(tot) = total
         && tot > 0
     {
-        let pct = ((downloaded.min(tot) as f64 / tot as f64) * 100.0).round() as usize;
+        let pct = usize::try_from(neon_core::nonneg_u64(
+            (downloaded.min(tot) as f64 / tot as f64) * 100.0,
+        ))
+        .unwrap_or(100)
+        .min(100);
         let filled = (pct * 16) / 100;
         let bar = format!("{}{}", "█".repeat(filled), "░".repeat(16 - filled));
         format!(
@@ -901,10 +905,11 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
                 if size > 64 * 1024 {
                     return Err(invalid());
                 }
-                let mut pax = vec![0u8; size as usize];
+                let pax_len = usize::try_from(size).map_err(|_| invalid())?;
+                let mut pax = vec![0u8; pax_len];
                 input.read_exact(&mut pax)?;
-                let pad = (512 - size % 512) % 512;
-                input.read_exact(&mut header[..pad as usize])?;
+                let pad = usize::try_from((512 - size % 512) % 512).map_err(|_| invalid())?;
+                input.read_exact(&mut header[..pad])?;
                 if kind == b'x' {
                     pax_path = parse_pax_path(&pax);
                 }

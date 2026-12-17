@@ -442,6 +442,65 @@ check("fuzz ops ran", fuzz_ops==4000, fuzz_ops)
 close_all() advance(2)
 check("timers cleaned after fuzz", periodic==0, periodic)
 
+
+set_osd(1920,1080)
+mouse_x,mouse_y=960,260
+handlers["neon-sub-search-toggle"]()
+mock_json={query="",status="ready",results={{start_sec=10,text="one"},{start_sec=20,text="two"},{start_sec=30,text="three"}}}
+observers["user-data/neon/search_results"]("x","{}")
+keys["neon-search-down"]()
+mouse_x,mouse_y=962,261
+keys["neon-search-move"]({event="press"})
+commands={}
+keys["neon-search-enter"]()
+check("search down suppresses mouse jitter", commands[1] and commands[1][2]=="20", commands[1] and commands[1][2])
+close_all()
+
+handlers["neon-sub-search-toggle"]()
+mock_json={query="",status="ready",results={{start_sec=10,text="one"},{start_sec=20,text="two"},{start_sec=30,text="three"}}}
+observers["user-data/neon/search_results"]("x","{}")
+keys["neon-search-end"]()
+mock_json={query="",status="ready",results={{start_sec=40,text="only"}}}
+observers["user-data/neon/search_results"]("x","{}")
+commands={}
+keys["neon-search-enter"]()
+check("search clamps selection when results shrink", commands[1] and commands[1][2]=="40", commands[1] and commands[1][2])
+mock_json=nil
+close_all()
+
+set_tracks(2,2,false)
+mouse_x,mouse_y=200,200
+act(function() handlers["neon-menu-open-here"]() end)
+local root_p = top()
+mouse_x,mouse_y=root_p.x+40, root_p.y+root_p.pad+root_p.header_h+10
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() keys["neon-menu-down"]() end)
+advance(0.20)
+check("keyboard step cancels pending hover submenu", #panels()==1, #panels())
+close_all()
+
+local long_parent = {}
+for i=1,20 do long_parent[i]={label="Row "..i, submenu=(i==1) and "child" or nil, action=function() end} end
+Pages.build_page=function(id)
+    if id=="child" then
+        return {title="Child",width=260,items={{label="C1",action=function() end},{label="C2",action=function() end},{label="C3",action=function() end}}}
+    end
+    return {title="Long",width=300,items=long_parent}
+end
+mouse_x,mouse_y=200,200
+act(function() handlers["neon-menu-open-here"]() keys["neon-menu-right"]() end)
+local ps = panels()
+local parent_p, child_p = ps[1], ps[2]
+act(function() keys["neon-menu-down"]() end)
+local child_sel_before = top().selected
+mouse_x,mouse_y=parent_p.x+20, parent_p.y+parent_p.pad+parent_p.header_h+10
+act(function() keys["neon-menu-wheel-down"]() end)
+local ps2 = panels()
+check("parent wheel keeps child selection intact", ps2[2] and ps2[2].selected==child_sel_before, ps2[2] and ps2[2].selected)
+check("parent wheel updates parent selection into view", ps2[1] and ps2[1].selected>=ps2[1].scroll, ps2[1] and (ps2[1].selected.."/"..ps2[1].scroll))
+close_all()
+Pages.build_page=orig_build
+
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

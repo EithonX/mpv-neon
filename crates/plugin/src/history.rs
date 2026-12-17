@@ -95,7 +95,8 @@ impl HistoryState {
                 parse_watch_history(&s, 50)
                     .into_iter()
                     .filter(|item| {
-                        crate::is_network_path(&item.path) || Path::new(&item.path).is_file()
+                        crate::cache_ctrl::is_network_path(&item.path)
+                            || Path::new(&item.path).is_file()
                     })
                     .take(5)
                     .collect::<Vec<_>>()

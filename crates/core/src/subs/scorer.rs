@@ -185,7 +185,7 @@ fn normalized_preferred_langs(preferred_langs: &[String]) -> Vec<String> {
 }
 
 fn lang_position_bonus(idx: usize) -> i32 {
-    (120 - (idx.min(4) as i32 * 20)).max(40)
+    (120 - (i32::try_from(idx.min(4)).unwrap_or(4) * 20)).max(40)
 }
 
 fn preferred_lang_bonus(track: &SubTrack, f: &SubFeatures, preferred: &[String]) -> i32 {

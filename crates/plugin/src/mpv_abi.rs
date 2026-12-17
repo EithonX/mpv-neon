@@ -789,7 +789,149 @@ pub unsafe fn read_property_name(ev: &MpvEvent) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) struct MockHost {
+        pub(crate) props: HashMap<String, String>,
+        pub(crate) handle: *const MpvHandle,
+        pub(crate) fail_rc: c_int,
+    }
+
+    pub(crate) struct MockMpv {
+        host: Box<MockHost>,
+        handle: MpvHandle,
+    }
+
+    impl MockMpv {
+        pub(crate) fn new(initial: &[(&str, &str)]) -> Self {
+            let mut host = Box::new(test_support::MockHost {
+                props: initial
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                handle: core::ptr::null(),
+                fail_rc: 0,
+            });
+            let handle = MpvHandle {
+                raw: (&raw mut *host).cast::<c_void>(),
+                api: test_support::mock_api(),
+                health: RefCell::new(PropertyHealth::default()),
+                tracked: RefCell::new(TrackedProperties::default()),
+            };
+            Self { host, handle }
+        }
+
+        pub(crate) fn handle(&self) -> &MpvHandle {
+            &self.handle
+        }
+
+        pub(crate) fn prop(&self, key: &str) -> Option<String> {
+            self.host.props.get(key).cloned()
+        }
+    }
+
+    unsafe extern "C" fn mock_get_prop(raw: *mut c_void, name: *const c_char) -> *mut c_char {
+        // SAFETY: raw points to MockHost and name is a valid C string from MpvHandle.
+        let (host, key) = unsafe { (&*(raw.cast::<MockHost>()), CStr::from_ptr(name)) };
+        let Ok(key) = key.to_str() else {
+            return core::ptr::null_mut();
+        };
+        host.props
+            .get(key)
+            .and_then(|v| CString::new(v.as_str()).ok())
+            .map_or(core::ptr::null_mut(), CString::into_raw)
+    }
+
+    unsafe extern "C" fn mock_set_prop(
+        raw: *mut c_void,
+        name: *const c_char,
+        val: *const c_char,
+    ) -> c_int {
+        // SAFETY: raw points to MockHost; name and val are valid C strings from MpvHandle.
+        let (host, key, value) = unsafe {
+            (
+                &mut *(raw.cast::<MockHost>()),
+                CStr::from_ptr(name),
+                CStr::from_ptr(val),
+            )
+        };
+        if !host.handle.is_null() {
+            // SAFETY: test sets handle to the live MpvHandle for the duration of the call.
+            let handle = unsafe { &*host.handle };
+            let _ = handle.overridden_properties();
+            let _ = handle.property_failures();
+        }
+        if host.fail_rc != 0 {
+            return host.fail_rc;
+        }
+        if let (Ok(k), Ok(v)) = (key.to_str(), value.to_str()) {
+            host.props.insert(k.to_string(), v.to_string());
+        }
+        0
+    }
+
+    pub(crate) fn mock_api() -> MpvApi {
+        unsafe extern "C" fn version() -> c_ulong {
+            MIN_CLIENT_API_VERSION
+        }
+        unsafe extern "C" fn wait_event(_: *mut c_void, _: c_double) -> *mut MpvEvent {
+            core::ptr::null_mut()
+        }
+        unsafe extern "C" fn wakeup(_: *mut c_void) {}
+        unsafe extern "C" fn command(_: *mut c_void, _: *const *const c_char) -> c_int {
+            0
+        }
+        unsafe extern "C" fn command_node(
+            _: *mut c_void,
+            _: *mut MpvNode,
+            _: *mut MpvNode,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn get_property(
+            _: *mut c_void,
+            _: *const c_char,
+            _: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn observe_property(
+            _: *mut c_void,
+            _: u64,
+            _: *const c_char,
+            _: c_int,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn free_cstr(ptr: *mut c_void) {
+            if !ptr.is_null() {
+                // SAFETY: ptr came from CString::into_raw in mock_get_prop.
+                drop(unsafe { CString::from_raw(ptr.cast::<c_char>()) });
+            }
+        }
+        unsafe extern "C" fn free_node(_: *mut MpvNode) {}
+
+        MpvApi {
+            client_api_version: version,
+            wait_event,
+            wakeup,
+            command,
+            command_node,
+            set_property_string: mock_set_prop,
+            get_property_string: mock_get_prop,
+            get_property,
+            observe_property,
+            free: free_cstr,
+            free_node_contents: free_node,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{MockHost, mock_api};
     use super::*;
 
     #[test]
@@ -929,109 +1071,6 @@ mod tests {
         // SAFETY: null is rejected before any symbol resolution or dereference.
         let handle = unsafe { MpvHandle::from_raw(core::ptr::null_mut()) };
         assert!(handle.is_none());
-    }
-
-    struct MockHost {
-        props: HashMap<String, String>,
-        handle: *const MpvHandle,
-        fail_rc: c_int,
-    }
-
-    unsafe extern "C" fn mock_get_prop(raw: *mut c_void, name: *const c_char) -> *mut c_char {
-        // SAFETY: raw points to MockHost and name is a valid C string from MpvHandle.
-        let (host, key) = unsafe { (&*(raw.cast::<MockHost>()), CStr::from_ptr(name)) };
-        let Ok(key) = key.to_str() else {
-            return core::ptr::null_mut();
-        };
-        host.props
-            .get(key)
-            .and_then(|v| CString::new(v.as_str()).ok())
-            .map_or(core::ptr::null_mut(), CString::into_raw)
-    }
-
-    unsafe extern "C" fn mock_set_prop(
-        raw: *mut c_void,
-        name: *const c_char,
-        val: *const c_char,
-    ) -> c_int {
-        // SAFETY: raw points to MockHost; name and val are valid C strings from MpvHandle.
-        let (host, key, value) = unsafe {
-            (
-                &mut *(raw.cast::<MockHost>()),
-                CStr::from_ptr(name),
-                CStr::from_ptr(val),
-            )
-        };
-        if !host.handle.is_null() {
-            // SAFETY: test sets handle to the live MpvHandle for the duration of the call.
-            let handle = unsafe { &*host.handle };
-            let _ = handle.overridden_properties();
-            let _ = handle.property_failures();
-        }
-        if host.fail_rc != 0 {
-            return host.fail_rc;
-        }
-        if let (Ok(k), Ok(v)) = (key.to_str(), value.to_str()) {
-            host.props.insert(k.to_string(), v.to_string());
-        }
-        0
-    }
-
-    fn mock_api() -> MpvApi {
-        unsafe extern "C" fn version() -> c_ulong {
-            MIN_CLIENT_API_VERSION
-        }
-        unsafe extern "C" fn wait_event(_: *mut c_void, _: c_double) -> *mut MpvEvent {
-            core::ptr::null_mut()
-        }
-        unsafe extern "C" fn wakeup(_: *mut c_void) {}
-        unsafe extern "C" fn command(_: *mut c_void, _: *const *const c_char) -> c_int {
-            0
-        }
-        unsafe extern "C" fn command_node(
-            _: *mut c_void,
-            _: *mut MpvNode,
-            _: *mut MpvNode,
-        ) -> c_int {
-            0
-        }
-        unsafe extern "C" fn get_property(
-            _: *mut c_void,
-            _: *const c_char,
-            _: c_int,
-            _: *mut c_void,
-        ) -> c_int {
-            -1
-        }
-        unsafe extern "C" fn observe_property(
-            _: *mut c_void,
-            _: u64,
-            _: *const c_char,
-            _: c_int,
-        ) -> c_int {
-            0
-        }
-        unsafe extern "C" fn free_cstr(ptr: *mut c_void) {
-            if !ptr.is_null() {
-                // SAFETY: ptr came from CString::into_raw in mock_get_prop.
-                drop(unsafe { CString::from_raw(ptr.cast::<c_char>()) });
-            }
-        }
-        unsafe extern "C" fn free_node(_: *mut MpvNode) {}
-
-        MpvApi {
-            client_api_version: version,
-            wait_event,
-            wakeup,
-            command,
-            command_node,
-            set_property_string: mock_set_prop,
-            get_property_string: mock_get_prop,
-            get_property,
-            observe_property,
-            free: free_cstr,
-            free_node_contents: free_node,
-        }
     }
 
     #[test]

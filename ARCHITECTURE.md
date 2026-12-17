@@ -25,7 +25,7 @@ Contains deterministic decision logic with zero FFI or OS dependencies so every 
 - `quality.rs`: Bits-per-pixel (BPP) compression analyzer with codec efficiency factors (AV1, HEVC, VP9, H.264), content classification (anime vs. live action, HDR vs. SDR), and tier-gated shader stack selection.
 - `governor.rs`: Closed-loop frame-drop and AC/battery hysteresis state machine that steps down shader load before visible stutter occurs and avoids rapid oscillation.
 - `subs/`: Dub-aware and Smart Dual subtitle track scoring with session learning, plus SRT/ASS/VTT parsing, tag stripping, and fast substring/token search.
-- `cache.rs`: Three-band RAM-aware network cache sizing and disk spillover math scaling from low-memory laptops up to 32+ GB workstations.
+- `cache.rs`: Three-band RAM-aware network cache sizing scaling from low-memory laptops up to 32+ GB workstations (strictly RAM-bounded, no disk spillover).
 - `skip.rs`: English/Japanese chapter pattern matcher and AniSkip API response parser.
 - `acoustics.rs`: Reference, Night Cinema (`acompressor`), and Headphone Crossfeed (`bs2b`) lavfi filter chain builders.
 - `title.rs`: HTTP `Content-Disposition` RFC 5987 and UTF-8 filename decoder.

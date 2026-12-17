@@ -1,0 +1,177 @@
+use std::path::{Path, PathBuf};
+
+use neon_core::config::{DebandMode, HardwareTier, ShaderMode};
+use neon_core::quality::{self, MediaSignals, QualityPlan, VideoMetrics};
+use neon_core::skip::Chapter;
+
+use crate::mpv_abi::MpvHandle;
+use crate::subs_ctrl::parse_track_list;
+
+pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
+    let (_, audio_langs, subs) = parse_track_list(mpv);
+    let sub_codecs = subs.into_iter().map(|s| s.codec).collect();
+    let chapter_titles = parse_chapters(mpv).into_iter().map(|c| c.title).collect();
+    let filename = mpv.get_property_string("filename").unwrap_or_default();
+    let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
+    let fps = mpv
+        .get_property_f64("container-fps")
+        .or_else(|| mpv.get_property_f64("estimated-vf-fps"))
+        .unwrap_or(0.0);
+
+    let signals = MediaSignals {
+        audio_langs,
+        sub_codecs,
+        chapter_titles,
+        filename,
+        duration_secs,
+        fps,
+    };
+
+    let metrics = VideoMetrics {
+        video_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/w").unwrap_or(0)),
+        video_h: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/h").unwrap_or(0)),
+        display_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("osd-width").unwrap_or(0)),
+        display_h: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("osd-height").unwrap_or(0)),
+        fps,
+        file_size_bytes: neon_core::nonneg_i64_to_u64(
+            mpv.get_property_i64("file-size").unwrap_or(0),
+        ),
+        duration_secs,
+        video_bitrate_bps: mpv.get_property_f64("video-bitrate").unwrap_or(0.0),
+        codec: mpv.get_property_string("video-codec").unwrap_or_default(),
+        pixel_format: mpv
+            .get_property_string("video-params/hw-pixelformat")
+            .or_else(|| mpv.get_property_string("video-params/pixelformat"))
+            .unwrap_or_default(),
+    };
+
+    (signals, metrics)
+}
+
+pub fn build_and_apply(
+    mpv: &MpvHandle,
+    config_dir: Option<&Path>,
+    tier: HardwareTier,
+    shader_mode: ShaderMode,
+    deband_mode: DebandMode,
+    manual_deband: Option<bool>,
+    ab_bypass: bool,
+) -> QualityPlan {
+    let (signals, metrics) = collect_media_info(mpv);
+    let plan = quality::build_quality_plan(
+        tier,
+        shader_mode,
+        deband_mode,
+        manual_deband,
+        &signals,
+        &metrics,
+        |shader| config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file()),
+    );
+    if !ab_bypass {
+        apply_plan_to_mpv(mpv, &plan);
+    }
+    plan
+}
+
+pub fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
+    let sep = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
+    let joined = plan.shaders.join(sep);
+    let _ = mpv.set_property_string("glsl-shaders", &joined);
+    let _ = mpv.set_property_string("scale", plan.scale);
+    let _ = mpv.set_property_string("cscale", plan.cscale);
+    let _ = mpv.set_property_string("dscale", plan.dscale);
+    let _ = mpv.set_property_string(
+        "linear-downscaling",
+        if plan.linear_downscaling { "yes" } else { "no" },
+    );
+    let _ = mpv.set_property_string("deband", if plan.deband { "yes" } else { "no" });
+}
+
+pub fn resolve_shader_path(config_dir: &Path, mpv_path: &str) -> PathBuf {
+    if let Some(rest) = mpv_path.strip_prefix("~~/") {
+        config_dir.join(rest)
+    } else {
+        PathBuf::from(mpv_path)
+    }
+}
+
+pub fn parse_chapters(mpv: &MpvHandle) -> Vec<Chapter> {
+    let Some(val) = mpv.get_property_json("chapter-list") else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|c| Chapter {
+            title: c
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            start_secs: c
+                .get("time")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpv_abi::test_support::MockMpv;
+    use neon_core::quality::ContentKind;
+
+    #[test]
+    fn resolve_shader_path_expands_mpv_config_prefix() {
+        let dir = Path::new("/tmp/neon-cfg");
+        assert_eq!(
+            resolve_shader_path(dir, "~~/shaders/a.glsl"),
+            PathBuf::from("/tmp/neon-cfg/shaders/a.glsl")
+        );
+        assert_eq!(
+            resolve_shader_path(dir, "/opt/shaders/b.glsl"),
+            PathBuf::from("/opt/shaders/b.glsl")
+        );
+    }
+
+    #[test]
+    fn apply_plan_writes_expected_mpv_properties() {
+        let mock = MockMpv::new(&[("scale", "lanczos"), ("deband", "no")]);
+        let plan = QualityPlan {
+            content_kind: ContentKind::Anime,
+            shaders: vec![
+                "~~/shaders/a.glsl".to_string(),
+                "~~/shaders/b.glsl".to_string(),
+            ],
+            scale: "ewa_lanczossharp",
+            cscale: "ewa_lanczos",
+            dscale: "mitchell",
+            linear_downscaling: false,
+            deband: true,
+            upscaling: true,
+            downscaling: false,
+            effective_bpp: Some(0.09),
+        };
+        apply_plan_to_mpv(mock.handle(), &plan);
+        let expected_sep = if cfg!(target_os = "windows") {
+            ";"
+        } else {
+            ":"
+        };
+        assert_eq!(
+            mock.prop("glsl-shaders").as_deref(),
+            Some(format!("~~/shaders/a.glsl{expected_sep}~~/shaders/b.glsl").as_str())
+        );
+        assert_eq!(mock.prop("scale").as_deref(), Some("ewa_lanczossharp"));
+        assert_eq!(mock.prop("cscale").as_deref(), Some("ewa_lanczos"));
+        assert_eq!(mock.prop("dscale").as_deref(), Some("mitchell"));
+        assert_eq!(mock.prop("linear-downscaling").as_deref(), Some("no"));
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+    }
+}

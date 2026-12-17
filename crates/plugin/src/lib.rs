@@ -1,10 +1,13 @@
+mod cache_ctrl;
 mod history;
 mod mpv_abi;
 mod power;
 mod prefs;
+mod quality_ctrl;
 mod search_state;
 mod skip_state;
 mod state;
+mod subs_ctrl;
 mod worker;
 
 #[cfg(target_os = "windows")]
@@ -15,14 +18,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use neon_core::acoustics;
-use neon_core::cache::{self, CacheDecision, CacheInput};
+use neon_core::cache::{self, CacheDecision};
 use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode};
 use neon_core::governor::{Governor, GovernorAction};
-use neon_core::quality::{self, ContentKind, MediaSignals, QualityPlan, VideoMetrics};
-use neon_core::skip::{Chapter, detect_chapter_skips, parse_anime_episode};
-use neon_core::subs::scorer::{
-    AudioTrack, SessionSubLearner, SubTrack, classify_audio, is_dual_available, select_subtitles,
-};
+use neon_core::quality::{ContentKind, QualityPlan};
+use neon_core::skip::{detect_chapter_skips, parse_anime_episode};
+use neon_core::subs::scorer::{SessionSubLearner, classify_audio};
 use neon_core::subs::search::search_cues;
 use neon_core::title::clean_local_basename;
 
@@ -39,14 +40,6 @@ use crate::state::{
     shader_names,
 };
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
-
-struct InitialCacheProps {
-    max_bytes: Option<String>,
-    max_back_bytes: Option<String>,
-    cache_secs: Option<String>,
-    disk: Option<String>,
-    directory: Option<String>,
-}
 
 struct PluginRuntime {
     config_dir: Option<PathBuf>,
@@ -77,7 +70,6 @@ struct PluginRuntime {
     hud_visible: bool,
     ab_bypass: bool,
 
-    initial_cache: InitialCacheProps,
     active_plan: Option<QualityPlan>,
     active_cache: CacheDecision,
     skip: SkipState,
@@ -113,14 +105,6 @@ impl PluginRuntime {
         {
             let _ = mpv.set_property_string("volume", &format!("{vol:.0}"));
         }
-
-        let initial_cache = InitialCacheProps {
-            max_bytes: mpv.get_property_string("demuxer-max-bytes"),
-            max_back_bytes: mpv.get_property_string("demuxer-max-back-bytes"),
-            cache_secs: mpv.get_property_string("cache-secs"),
-            disk: mpv.get_property_string("cache-on-disk"),
-            directory: mpv.get_property_string("demuxer-cache-dir"),
-        };
 
         let last_osd_dims = (
             mpv.get_property_i64("osd-width").unwrap_or(0),
@@ -174,7 +158,6 @@ impl PluginRuntime {
             search: SubSearchState::default(),
             manual_deband: None,
             ab_bypass: false,
-            initial_cache,
             active_plan: None,
             active_cache: CacheDecision::inactive(),
             skip: SkipState::default(),
@@ -213,7 +196,7 @@ impl PluginRuntime {
         self.governor.on_file_loaded(self.elapsed_secs(), drops);
 
         let path = mpv.get_property_string("path").unwrap_or_default();
-        let is_net = is_network_path(&path);
+        let is_net = cache_ctrl::is_network_path(&path);
         let has_forced_title = mpv
             .get_property_string("force-media-title")
             .is_some_and(|s| !s.trim().is_empty());
@@ -275,21 +258,7 @@ impl PluginRuntime {
             },
         );
         if self.active_cache.active {
-            if let Some(ref val) = self.initial_cache.max_bytes {
-                let _ = mpv.set_property_string("demuxer-max-bytes", val);
-            }
-            if let Some(ref val) = self.initial_cache.max_back_bytes {
-                let _ = mpv.set_property_string("demuxer-max-back-bytes", val);
-            }
-            if let Some(ref val) = self.initial_cache.cache_secs {
-                let _ = mpv.set_property_string("cache-secs", val);
-            }
-            if let Some(ref val) = self.initial_cache.disk {
-                let _ = mpv.set_property_string("cache-on-disk", val);
-            }
-            if let Some(ref val) = self.initial_cache.directory {
-                let _ = mpv.set_property_string("demuxer-cache-dir", val);
-            }
+            cache_ctrl::restore_cache_properties(mpv);
             self.active_cache.active = false;
         }
         self.refresh_history(mpv);
@@ -297,141 +266,39 @@ impl PluginRuntime {
     }
 
     fn apply_quality_plan(&mut self, mpv: &MpvHandle) {
-        let (signals, metrics) = Self::collect_media_info(mpv);
-        let config_dir = self.config_dir.clone();
-        let plan = quality::build_quality_plan(
+        self.active_plan = Some(quality_ctrl::build_and_apply(
+            mpv,
+            self.config_dir.as_deref(),
             self.governor.current_tier(),
             self.shader_mode,
             self.cfg.video.deband_mode,
             self.manual_deband,
-            &signals,
-            &metrics,
-            |shader| {
-                config_dir
-                    .as_deref()
-                    .is_some_and(|dir| resolve_shader_path(dir, shader).is_file())
-            },
-        );
-
-        if !self.ab_bypass {
-            apply_plan_to_mpv(mpv, &plan);
-        }
-        self.active_plan = Some(plan);
+            self.ab_bypass,
+        ));
     }
 
     fn apply_smart_cache(&mut self, mpv: &MpvHandle, is_network: bool) {
-        let is_image = mpv
-            .get_property_flag("current-tracks/video/image")
-            .unwrap_or(false)
-            && !mpv
-                .get_property_flag("current-tracks/video/albumart")
-                .unwrap_or(false);
-        let has_video = mpv.get_property_i64("vid").is_some();
-        let has_audio = mpv.get_property_i64("aid").is_some();
-        let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
-        let file_size_bytes =
-            neon_core::nonneg_i64_to_u64(mpv.get_property_i64("file-size").unwrap_or(0));
-
-        let decision = cache::compute_cache(&CacheInput {
-            enabled: self.cfg.cache.enabled,
-            network_only: self.cfg.cache.network_only,
-            is_network,
-            is_image,
-            is_audio_only: !has_video && has_audio,
-            duration_secs,
-            file_size_bytes,
-            system_ram_mib: self.system_ram_mib,
-            ram_override_mib: self.cfg.cache.ram_override_mib,
-        });
-
-        self.apply_cache_decision(mpv, decision);
+        self.active_cache =
+            cache_ctrl::compute_and_apply(mpv, &self.cfg.cache, self.system_ram_mib, is_network);
     }
 
-    fn apply_cache_decision(&mut self, mpv: &MpvHandle, mut decision: CacheDecision) {
-        if decision.active {
-            let _ = mpv.set_property_string("cache-on-disk", "no");
-            let ram = match self.cfg.cache.ram_override_mib {
-                0 => self.system_ram_mib,
-                n => n,
-            };
-            let ceilings = cache::ram_ceilings(ram);
-            decision.forward_mib = decision.forward_mib.min(ceilings.max_forward_mib);
-            decision.back_mib = decision.back_mib.min(ceilings.max_back_mib);
-            let fwd_bytes = decision.forward_mib * 1024 * 1024;
-            let back_bytes = decision.back_mib * 1024 * 1024;
-            let _ = mpv.set_property_string("demuxer-max-bytes", &fwd_bytes.to_string());
-            let _ = mpv.set_property_string("demuxer-max-back-bytes", &back_bytes.to_string());
-            let _ = mpv.set_property_string("cache-secs", &decision.cache_secs.to_string());
-        }
-        self.active_cache = decision;
+    fn apply_cache_decision(&mut self, mpv: &MpvHandle, decision: CacheDecision) {
+        self.active_cache =
+            cache_ctrl::apply_decision(mpv, &self.cfg.cache, self.system_ram_mib, decision);
     }
 
     fn refresh_dual_available(&mut self, mpv: &MpvHandle) {
-        let (audio, _, subs) = parse_track_list(mpv);
-        let cur_sid = mpv.get_property_i64("sid");
-        let cur_sec = mpv.get_property_i64("secondary-sid");
-        self.dual_available = is_dual_available(
-            audio.as_ref(),
-            &subs,
-            cur_sid,
-            cur_sec,
-            &self.sub_learner,
-            &self.cfg.subtitles.slang,
-        );
+        self.dual_available =
+            subs_ctrl::refresh_dual_available(mpv, &self.sub_learner, &self.cfg.subtitles.slang);
     }
 
     fn apply_smart_subtitles(&mut self, mpv: &MpvHandle) {
-        let (audio, _, subs) = parse_track_list(mpv);
-        let cur_sid = mpv.get_property_i64("sid");
-        let cur_sec = mpv.get_property_i64("secondary-sid");
-        self.dual_available = is_dual_available(
-            audio.as_ref(),
-            &subs,
-            cur_sid,
-            cur_sec,
-            &self.sub_learner,
-            &self.cfg.subtitles.slang,
-        );
-
-        let sel = select_subtitles(
+        self.dual_available = subs_ctrl::apply_smart_subtitles(
+            mpv,
             self.sub_mode,
-            audio.as_ref(),
-            &subs,
-            cur_sid,
-            cur_sec,
-            &self.sub_learner,
+            &mut self.sub_learner,
             &self.cfg.subtitles.slang,
         );
-        self.sub_learner.record_auto_selection(sel.primary_sid);
-
-        if self.sub_mode == SubtitleMode::Off {
-            let _ = mpv.set_property_string("sid", "no");
-            let _ = mpv.set_property_string("secondary-sid", "no");
-            let _ = mpv.set_property_string("sub-visibility", "no");
-            let _ = mpv.set_property_string("secondary-sub-visibility", "no");
-            return;
-        }
-
-        match sel.primary_sid {
-            Some(id) => {
-                let _ = mpv.set_property_string("sid", &id.to_string());
-                let _ = mpv.set_property_string("sub-visibility", "yes");
-            }
-            None => {
-                let _ = mpv.set_property_string("sid", "no");
-                let _ = mpv.set_property_string("sub-visibility", "no");
-            }
-        }
-        match sel.secondary_sid {
-            Some(id) => {
-                let _ = mpv.set_property_string("secondary-sid", &id.to_string());
-                let _ = mpv.set_property_string("secondary-sub-visibility", "yes");
-            }
-            None => {
-                let _ = mpv.set_property_string("secondary-sid", "no");
-                let _ = mpv.set_property_string("secondary-sub-visibility", "no");
-            }
-        }
     }
 
     fn init_skip_intervals(&mut self, mpv: &MpvHandle) {
@@ -439,7 +306,7 @@ impl PluginRuntime {
             return;
         }
         let duration = mpv.get_property_f64("duration").unwrap_or(0.0);
-        let chapters = parse_chapters(mpv);
+        let chapters = quality_ctrl::parse_chapters(mpv);
         self.skip
             .set_intervals(detect_chapter_skips(&chapters, duration));
         if self.skip.is_empty()
@@ -606,7 +473,7 @@ impl PluginRuntime {
                 } else if !on && self.ab_bypass {
                     self.ab_bypass = false;
                     if let Some(plan) = &self.active_plan {
-                        apply_plan_to_mpv(mpv, plan);
+                        quality_ctrl::apply_plan_to_mpv(mpv, plan);
                     }
                     self.publish_telemetry(mpv);
                 }
@@ -672,7 +539,9 @@ impl PluginRuntime {
         if !self.search.begin(query.clone(), Instant::now()) {
             return;
         }
-        let Some((external_path, stream_index, is_bitmap)) = active_sub_extract_info(mpv) else {
+        let Some((external_path, stream_index, is_bitmap)) =
+            subs_ctrl::active_sub_extract_info(mpv)
+        else {
             self.search.take_pending();
             publish(
                 mpv,
@@ -868,7 +737,7 @@ impl PluginRuntime {
                 .file_loaded_at
                 .is_some_and(|t| t.elapsed().as_secs() >= 30)
         {
-            if let Some(rate) = media_bytes_per_sec(
+            if let Some(rate) = cache_ctrl::media_bytes_per_sec(
                 mpv.get_property_f64("video-bitrate"),
                 mpv.get_property_f64("audio-bitrate"),
             ) {
@@ -889,53 +758,6 @@ impl PluginRuntime {
                 self.cache_readjusted = true;
             }
         }
-    }
-
-    fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
-        let (_, audio_langs, subs) = parse_track_list(mpv);
-        let sub_codecs = subs.into_iter().map(|s| s.codec).collect();
-        let chapter_titles = parse_chapters(mpv).into_iter().map(|c| c.title).collect();
-        let filename = mpv.get_property_string("filename").unwrap_or_default();
-        let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
-        let fps = mpv
-            .get_property_f64("container-fps")
-            .or_else(|| mpv.get_property_f64("estimated-vf-fps"))
-            .unwrap_or(0.0);
-
-        let signals = MediaSignals {
-            audio_langs,
-            sub_codecs,
-            chapter_titles,
-            filename,
-            duration_secs,
-            fps,
-        };
-
-        let metrics = VideoMetrics {
-            video_w: neon_core::nonneg_i64_to_u32(
-                mpv.get_property_i64("video-params/w").unwrap_or(0),
-            ),
-            video_h: neon_core::nonneg_i64_to_u32(
-                mpv.get_property_i64("video-params/h").unwrap_or(0),
-            ),
-            display_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("osd-width").unwrap_or(0)),
-            display_h: neon_core::nonneg_i64_to_u32(
-                mpv.get_property_i64("osd-height").unwrap_or(0),
-            ),
-            fps,
-            file_size_bytes: neon_core::nonneg_i64_to_u64(
-                mpv.get_property_i64("file-size").unwrap_or(0),
-            ),
-            duration_secs,
-            video_bitrate_bps: mpv.get_property_f64("video-bitrate").unwrap_or(0.0),
-            codec: mpv.get_property_string("video-codec").unwrap_or_default(),
-            pixel_format: mpv
-                .get_property_string("video-params/hw-pixelformat")
-                .or_else(|| mpv.get_property_string("video-params/pixelformat"))
-                .unwrap_or_default(),
-        };
-
-        (signals, metrics)
     }
 
     fn update_tracked_media(&mut self, mpv: &MpvHandle) {
@@ -1051,180 +873,6 @@ fn current_mpv_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
-    let sep = if cfg!(target_os = "windows") {
-        ";"
-    } else {
-        ":"
-    };
-    let joined = plan.shaders.join(sep);
-    let _ = mpv.set_property_string("glsl-shaders", &joined);
-    let _ = mpv.set_property_string("scale", plan.scale);
-    let _ = mpv.set_property_string("cscale", plan.cscale);
-    let _ = mpv.set_property_string("dscale", plan.dscale);
-    let _ = mpv.set_property_string(
-        "linear-downscaling",
-        if plan.linear_downscaling { "yes" } else { "no" },
-    );
-    let _ = mpv.set_property_string("deband", if plan.deband { "yes" } else { "no" });
-}
-
-fn resolve_shader_path(config_dir: &Path, mpv_path: &str) -> PathBuf {
-    if let Some(rest) = mpv_path.strip_prefix("~~/") {
-        config_dir.join(rest)
-    } else {
-        PathBuf::from(mpv_path)
-    }
-}
-
-fn is_network_path(path: &str) -> bool {
-    let clean = path.strip_prefix("ytdl://").unwrap_or(path);
-    clean.starts_with("http://") || clean.starts_with("https://")
-}
-
-fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Vec<SubTrack>) {
-    let mut selected_audio: Option<AudioTrack> = None;
-    let mut audio_langs = Vec::new();
-    let mut subs = Vec::new();
-    let Some(val) = mpv.get_property_json("track-list") else {
-        return (None, audio_langs, subs);
-    };
-    let Some(arr) = val.as_array() else {
-        return (None, audio_langs, subs);
-    };
-    for item in arr {
-        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let id = item
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        let lang = item
-            .get("lang")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let title = item
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let selected = item
-            .get("selected")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-
-        if kind == "audio" {
-            if !lang.is_empty() {
-                audio_langs.push(lang.clone());
-            }
-            if selected {
-                selected_audio = Some(AudioTrack {
-                    id,
-                    lang,
-                    title,
-                    selected,
-                });
-            }
-        } else if kind == "sub" {
-            subs.push(SubTrack {
-                id,
-                lang,
-                title,
-                codec: item
-                    .get("codec")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                default: item
-                    .get("default")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                forced: item
-                    .get("forced")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                hearing_impaired: item
-                    .get("hearing-impaired")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                external: item
-                    .get("external")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                selected,
-            });
-        }
-    }
-    (selected_audio, audio_langs, subs)
-}
-
-fn media_bytes_per_sec(video: Option<f64>, audio: Option<f64>) -> Option<f64> {
-    let rate: f64 = [video, audio]
-        .into_iter()
-        .flatten()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| v / 8.0)
-        .sum();
-    (rate.is_finite() && rate > 0.0).then_some(rate)
-}
-
-fn active_sub_extract_info(mpv: &MpvHandle) -> Option<(Option<String>, usize, bool)> {
-    let sid = mpv.get_property_i64("sid")?;
-    let val = mpv.get_property_json("track-list")?;
-    subtitle_extract_info(&val, sid)
-}
-
-fn subtitle_extract_info(
-    val: &serde_json::Value,
-    sid: i64,
-) -> Option<(Option<String>, usize, bool)> {
-    let item = val.as_array()?.iter().find(|item| {
-        item.get("type").and_then(|v| v.as_str()) == Some("sub")
-            && item.get("id").and_then(serde_json::Value::as_i64) == Some(sid)
-    })?;
-    let codec = item
-        .get("codec")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_bitmap = codec.contains("pgs")
-        || codec.contains("dvd_subtitle")
-        || codec.contains("vobsub")
-        || codec.contains("dvb");
-    if item
-        .get("external")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        let path = item.get("external-filename")?.as_str()?;
-        return (!path.is_empty()).then(|| (Some(path.to_string()), 0, is_bitmap));
-    }
-    let stream_index = usize::try_from(item.get("ff-index")?.as_u64()?).ok()?;
-    Some((None, stream_index, is_bitmap))
-}
-
-fn parse_chapters(mpv: &MpvHandle) -> Vec<Chapter> {
-    let Some(val) = mpv.get_property_json("chapter-list") else {
-        return Vec::new();
-    };
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .map(|c| Chapter {
-            title: c
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            start_secs: c
-                .get("time")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0),
-        })
-        .collect()
-}
-
 fn default_clips_dir() -> Option<PathBuf> {
     clips_dir_from(first_absolute_home([
         std::env::var_os("HOME"),
@@ -1310,7 +958,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         && rt.file_loaded_at.is_some()
                         && let Some(sid) = mpv.get_property_i64("sid")
                     {
-                        let (audio, _, subs) = parse_track_list(&mpv);
+                        let (audio, _, subs) = subs_ctrl::parse_track_list(&mpv);
                         if let Some(track) = subs.iter().find(|s| s.id == sid) {
                             let cls = classify_audio(audio.as_ref());
                             rt.sub_learner.on_user_sid_change(cls, track);
@@ -1371,20 +1019,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subtitle_search_uses_primary_id_and_absolute_ffmpeg_index() {
-        let tracks = serde_json::json!([
-            {"type":"sub", "id":2, "selected":true, "ff-index":5, "codec":"ass"},
-            {"type":"audio", "id":3, "ff-index":1},
-            {"type":"sub", "id":3, "selected":true, "ff-index":8, "codec":"subrip"},
-            {"type":"sub", "id":4, "external":true},
-            {"type":"sub", "id":5, "codec":"ass"}
-        ]);
-        assert_eq!(subtitle_extract_info(&tracks, 3), Some((None, 8, false)));
-        assert_eq!(subtitle_extract_info(&tracks, 4), None);
-        assert_eq!(subtitle_extract_info(&tracks, 5), None);
-    }
-
-    #[test]
     fn config_typo_surfaces_error_instead_of_silent_defaults() {
         let dir = std::env::temp_dir().join(format!("neon-config-typo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1419,15 +1053,5 @@ mod tests {
             clips_dir_from(Some(home.clone())),
             Some(home.join("Videos").join("neon-clips"))
         );
-    }
-
-    #[test]
-    fn cache_rate_uses_media_bits_per_second_and_ignores_missing_values() {
-        assert_eq!(
-            media_bytes_per_sec(Some(8_000_000.0), Some(128_000.0)),
-            Some(1_016_000.0)
-        );
-        assert_eq!(media_bytes_per_sec(Some(f64::NAN), None), None);
-        assert_eq!(media_bytes_per_sec(None, Some(128_000.0)), Some(16_000.0));
     }
 }

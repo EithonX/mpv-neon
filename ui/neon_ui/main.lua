@@ -333,6 +333,14 @@ local function close_search()
     render_widgets()
 end
 
+local function cancel_hover_switch()
+    if hover_timer then
+        hover_timer:kill()
+        hover_timer = nil
+    end
+    hover_pending = nil
+end
+
 local function ensure_scroll(panel)
     if panel.selected == 0 then return end
     if panel.selected < panel.scroll then
@@ -343,6 +351,7 @@ local function ensure_scroll(panel)
 end
 
 local function step_selection(delta)
+    cancel_hover_switch()
     note_keyboard_input()
     local p = panels[#panels]
     if not p or #p.items == 0 then
@@ -362,9 +371,12 @@ local function step_selection(delta)
     render_menus()
 end
 
-local function jump_selection(target)
-    note_keyboard_input()
-    local p = panels[#panels]
+local function jump_selection(target, panel, from_mouse)
+    cancel_hover_switch()
+    if not from_mouse then
+        note_keyboard_input()
+    end
+    local p = panel or panels[#panels]
     if not p or #p.items == 0 then
         return
     end
@@ -391,6 +403,7 @@ local function jump_selection(target)
 end
 
 local function typeahead(char)
+    cancel_hover_switch()
     note_keyboard_input()
     local now = mp.get_time()
     if now > typeahead_until then
@@ -466,7 +479,11 @@ local function rebuild_panels()
         end
         fresh.selected = sel
         fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
-        fresh.hovered = old.hovered and math.min(old.hovered, #fresh.items) or nil
+        local hov = old.hovered and math.min(old.hovered, #fresh.items) or nil
+        if hov and (not fresh.items[hov] or fresh.items[hov].kind == "separator" or fresh.items[hov].disabled) then
+            hov = nil
+        end
+        fresh.hovered = hov
         ensure_scroll(fresh)
         panels[i] = fresh
     end
@@ -494,14 +511,6 @@ local function activate_selected()
             act()
         end
     end
-end
-
-local function cancel_hover_switch()
-    if hover_timer then
-        hover_timer:kill()
-        hover_timer = nil
-    end
-    hover_pending = nil
 end
 
 local function row_at(panel, mx, my)
@@ -657,6 +666,8 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("UP", "neon-menu-up", function() step_selection(-1) end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-menu-down", function() step_selection(1) end, { repeatable = true })
     mp.add_forced_key_binding("LEFT", "neon-menu-left", function()
+        cancel_hover_switch()
+        note_keyboard_input()
         local p = panels[#panels]
         local item = p and p.items[p.selected]
         if item and item.kind == "slider" and item.on_slider then
@@ -670,6 +681,8 @@ local function open_menu(page_id, at_mouse)
         end
     end)
     mp.add_forced_key_binding("RIGHT", "neon-menu-right", function()
+        cancel_hover_switch()
+        note_keyboard_input()
         local p = panels[#panels]
         local item = p and p.items[p.selected]
         if item and item.kind == "slider" and item.on_slider then
@@ -684,6 +697,8 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
     mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
     mp.add_forced_key_binding("ESC", "neon-menu-esc", function()
+        cancel_hover_switch()
+        note_keyboard_input()
         if #panels > 1 then
             table.remove(panels)
             marquee_offset = 0
@@ -702,7 +717,7 @@ local function open_menu(page_id, at_mouse)
                 local max_scroll = math.max(1, #p.items - p.max_rows + 1)
                 p.scroll = math.max(1, math.min(max_scroll, p.scroll + delta))
                 if p.selected < p.scroll or p.selected >= p.scroll + p.max_rows then
-                    jump_selection(p.scroll)
+                    jump_selection(p.scroll, p, true)
                 else
                     render_menus()
                 end
@@ -797,6 +812,7 @@ local function open_search()
     end, { repeatable = true })
     mp.add_forced_key_binding("SPACE", "neon-search-space", function() push_char(" ") end)
     mp.add_forced_key_binding("UP", "neon-search-up", function()
+        note_keyboard_input()
         local n = result_count()
         if n > 0 then
             search_selected = ((search_selected - 2) % n) + 1
@@ -804,6 +820,7 @@ local function open_search()
         end
     end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-search-down", function()
+        note_keyboard_input()
         local n = result_count()
         if n > 0 then
             search_selected = (search_selected % n) + 1
@@ -1019,6 +1036,8 @@ mp.observe_property("user-data/neon/search_results", "native", function(_, val)
         return
     end
     search_state = next_state
+    local count = (next_state.results and #next_state.results) or 0
+    search_selected = math.max(1, math.min(search_selected, math.max(1, count)))
     render_widgets()
 end)
 

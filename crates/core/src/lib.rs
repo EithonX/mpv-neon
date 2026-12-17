@@ -9,7 +9,7 @@ pub mod skip;
 pub mod subs;
 pub mod title;
 
-pub(crate) fn nonneg_u64(value: f64) -> u64 {
+pub fn nonneg_u64(value: f64) -> u64 {
     if value.is_nan() || value <= 0.0 {
         0
     } else if value >= 18_446_744_073_709_551_616.0 {

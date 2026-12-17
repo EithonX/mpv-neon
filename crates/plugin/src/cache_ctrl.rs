@@ -1,0 +1,139 @@
+use neon_core::cache::{self, CacheDecision, CacheInput};
+use neon_core::config::CacheConfig;
+
+use crate::mpv_abi::MpvHandle;
+
+const CACHE_PROPERTIES: &[&str] = &[
+    "cache-on-disk",
+    "demuxer-max-bytes",
+    "demuxer-max-back-bytes",
+    "cache-secs",
+];
+
+pub fn is_network_path(path: &str) -> bool {
+    let clean = path.strip_prefix("ytdl://").unwrap_or(path);
+    clean.starts_with("http://") || clean.starts_with("https://")
+}
+
+pub fn media_bytes_per_sec(video: Option<f64>, audio: Option<f64>) -> Option<f64> {
+    let rate: f64 = [video, audio]
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v / 8.0)
+        .sum();
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+pub fn compute_and_apply(
+    mpv: &MpvHandle,
+    cfg: &CacheConfig,
+    system_ram_mib: u64,
+    is_network: bool,
+) -> CacheDecision {
+    let is_image = mpv
+        .get_property_flag("current-tracks/video/image")
+        .unwrap_or(false)
+        && !mpv
+            .get_property_flag("current-tracks/video/albumart")
+            .unwrap_or(false);
+    let has_video = mpv.get_property_i64("vid").is_some();
+    let has_audio = mpv.get_property_i64("aid").is_some();
+    let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
+    let file_size_bytes =
+        neon_core::nonneg_i64_to_u64(mpv.get_property_i64("file-size").unwrap_or(0));
+
+    let decision = cache::compute_cache(&CacheInput {
+        enabled: cfg.enabled,
+        network_only: cfg.network_only,
+        is_network,
+        is_image,
+        is_audio_only: !has_video && has_audio,
+        duration_secs,
+        file_size_bytes,
+        system_ram_mib,
+        ram_override_mib: cfg.ram_override_mib,
+    });
+
+    apply_decision(mpv, cfg, system_ram_mib, decision)
+}
+
+pub fn apply_decision(
+    mpv: &MpvHandle,
+    cfg: &CacheConfig,
+    system_ram_mib: u64,
+    mut decision: CacheDecision,
+) -> CacheDecision {
+    if decision.active {
+        let _ = mpv.set_property_string("cache-on-disk", "no");
+        let ram = match cfg.ram_override_mib {
+            0 => system_ram_mib,
+            n => n,
+        };
+        let ceilings = cache::ram_ceilings(ram);
+        decision.forward_mib = decision.forward_mib.min(ceilings.max_forward_mib);
+        decision.back_mib = decision.back_mib.min(ceilings.max_back_mib);
+        let fwd_bytes = decision.forward_mib * 1024 * 1024;
+        let back_bytes = decision.back_mib * 1024 * 1024;
+        let _ = mpv.set_property_string("demuxer-max-bytes", &fwd_bytes.to_string());
+        let _ = mpv.set_property_string("demuxer-max-back-bytes", &back_bytes.to_string());
+        let _ = mpv.set_property_string("cache-secs", &decision.cache_secs.to_string());
+    }
+    decision
+}
+
+pub fn restore_cache_properties(mpv: &MpvHandle) {
+    mpv.restore_initial_properties(CACHE_PROPERTIES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpv_abi::test_support::MockMpv;
+
+    #[test]
+    fn cache_rate_uses_media_bits_per_second_and_ignores_missing_values() {
+        assert_eq!(
+            media_bytes_per_sec(Some(8_000_000.0), Some(128_000.0)),
+            Some(1_016_000.0)
+        );
+        assert_eq!(media_bytes_per_sec(Some(f64::NAN), None), None);
+        assert_eq!(media_bytes_per_sec(None, Some(128_000.0)), Some(16_000.0));
+    }
+
+    #[test]
+    fn apply_decision_clamps_ram_and_restores_initial_values() {
+        let mock = MockMpv::new(&[
+            ("cache-on-disk", "yes"),
+            ("demuxer-max-bytes", "67108864"),
+            ("demuxer-max-back-bytes", "16777216"),
+            ("cache-secs", "30"),
+        ]);
+        let cfg = CacheConfig::default();
+        let applied = apply_decision(
+            mock.handle(),
+            &cfg,
+            8192,
+            CacheDecision {
+                active: true,
+                forward_mib: 512,
+                back_mib: 256,
+                cache_secs: 90,
+                bitrate_mbps: 40.0,
+            },
+        );
+        assert_eq!(applied.forward_mib, 160);
+        assert_eq!(applied.back_mib, 80);
+        assert_eq!(mock.prop("cache-on-disk").as_deref(), Some("no"));
+        assert_eq!(
+            mock.prop("demuxer-max-bytes"),
+            Some((160u64 * 1024 * 1024).to_string())
+        );
+
+        restore_cache_properties(mock.handle());
+        assert_eq!(mock.prop("cache-on-disk").as_deref(), Some("yes"));
+        assert_eq!(mock.prop("demuxer-max-bytes").as_deref(), Some("67108864"));
+        assert_eq!(mock.prop("cache-secs").as_deref(), Some("30"));
+        assert!(mock.handle().overridden_properties().is_empty());
+    }
+}
