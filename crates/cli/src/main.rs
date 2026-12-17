@@ -928,10 +928,16 @@ fn cmd_doctor(paths: &InstallPaths, markdown: bool, json: bool) -> ExitCode {
     }
 }
 
+fn blocked_by_file(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|meta| !meta.is_dir()))
+}
+
 fn remove_path(path: &Path, failures: &mut Vec<String>) {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !blocked_by_file(path) => return,
         Err(e) => {
             failures.push(format!("{}: {e}", path.display()));
             return;
@@ -1713,6 +1719,11 @@ mod tests {
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
             std::fs::write(dest, "asset").unwrap();
         }
+        #[cfg(target_os = "windows")]
+        for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
+            std::fs::write(paths.root_dir.join(name), "bin").unwrap();
+        }
+        #[cfg(not(target_os = "windows"))]
         std::fs::write(paths.root_dir.join("mpv"), "mpv").unwrap();
         assert!(missing_offline_requirements(&paths, &cfg, false).is_empty());
         let _ = std::fs::remove_dir_all(&base);

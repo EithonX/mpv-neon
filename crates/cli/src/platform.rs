@@ -1204,9 +1204,14 @@ mod tests {
         assert_eq!(absolute_env_path(None), None);
         assert_eq!(absolute_env_path(Some("".into())), None);
         assert_eq!(absolute_env_path(Some("relative/home".into())), None);
+        let absolute = if cfg!(windows) {
+            r"D:\Users\user"
+        } else {
+            "/home/user"
+        };
         assert_eq!(
-            absolute_env_path(Some("/home/user".into())),
-            Some(PathBuf::from("/home/user"))
+            absolute_env_path(Some(absolute.into())),
+            Some(PathBuf::from(absolute))
         );
         assert_eq!(unix_default_root(None, None), None);
         assert_eq!(

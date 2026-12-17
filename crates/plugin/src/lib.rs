@@ -1043,9 +1043,14 @@ mod tests {
         assert_eq!(clips_dir_from(Some(PathBuf::from("."))), None);
         assert_eq!(clips_dir_from(Some(PathBuf::from(""))), None);
         assert_eq!(clips_dir_from(Some(PathBuf::from("relative/home"))), None);
+        let absolute = if cfg!(windows) {
+            r"D:\Users\user"
+        } else {
+            "/home/user"
+        };
         assert_eq!(
-            first_absolute_home([Some("".into()), Some("/home/user".into())]),
-            Some(PathBuf::from("/home/user"))
+            first_absolute_home([Some("".into()), Some(absolute.into())]),
+            Some(PathBuf::from(absolute))
         );
         assert_eq!(first_absolute_home([Some("relative".into()), None]), None);
         let home = std::env::temp_dir();
