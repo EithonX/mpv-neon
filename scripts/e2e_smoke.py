@@ -290,6 +290,18 @@ def smoke() -> int:
             print("error: neon-history.jsonl was created despite save-watch-history=no", file=sys.stderr)
             return 1
 
+        missing_doc = run([str(cli_bin), "--dir", str(cfg_dir), "doctor", "--json"])
+        if missing_doc.returncode == 0:
+            print("error: expected neon doctor to fail when bundled fonts are missing", file=sys.stderr)
+            return 1
+
+        manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+        for asset in manifest.get("assets", []):
+            if asset.get("kind") == "font":
+                dest = cfg_dir / asset["dest"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"placeholder-font")
+
         doc_res = run([str(cli_bin), "--dir", str(cfg_dir), "doctor"])
         print(doc_res.stdout)
         if doc_res.returncode != 0:

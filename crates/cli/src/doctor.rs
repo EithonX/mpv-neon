@@ -247,15 +247,15 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
                 .unwrap_or("mpv")
                 .trim()
                 .to_string();
-            let status = if version_at_least_042(&first) {
-                CheckStatus::Ok
+            let (status, detail) = if version_at_least_042(&first) {
+                (CheckStatus::Ok, first)
             } else {
-                CheckStatus::Fail
+                (CheckStatus::Warn, format!("{first} (recommended >= 0.42)"))
             };
             CheckItem {
                 component: "mpv".to_string(),
                 status,
-                detail: first,
+                detail,
             }
         }
         _ => CheckItem {
