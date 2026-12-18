@@ -2365,14 +2365,14 @@ mod tests {
         #[cfg(target_os = "windows")]
         wrong[132..134].copy_from_slice(&0xaa64u16.to_le_bytes());
         #[cfg(target_os = "macos")]
-        wrong[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+        wrong[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         wrong[18..20].copy_from_slice(&183u16.to_le_bytes());
         if cfg!(target_arch = "aarch64") {
             #[cfg(target_os = "windows")]
             wrong[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
             #[cfg(target_os = "macos")]
-            wrong[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+            wrong[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             wrong[18..20].copy_from_slice(&62u16.to_le_bytes());
         }
