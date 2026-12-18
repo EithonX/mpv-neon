@@ -49,7 +49,7 @@ case "$INSTALL_DIR" in
 esac
 
 IS_TTY=0
-if [[ -t 1 ]]; then
+if [[ -t 1 && -t 2 && -n "${TERM:-}" && "$TERM" != "dumb" && -z "${NO_COLOR+x}" && "${CLICOLOR:-1}" != "0" ]]; then
     IS_TTY=1
 fi
 
@@ -57,10 +57,15 @@ BIN_DIR="${HOME}/.local/bin"
 LOCK_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/neon-install.lock"
 LOCK_HELD=0
 TMP_DIR=""
+MANAGER_STAGE=""
+PATH_SUMMARY=""
 
 cleanup() {
     if [[ -n "$TMP_DIR" ]]; then
         rm -rf "$TMP_DIR"
+    fi
+    if [[ -n "$MANAGER_STAGE" ]]; then
+        rm -rf "$MANAGER_STAGE"
     fi
     if [[ "$LOCK_HELD" -eq 1 ]]; then
         rmdir "$LOCK_DIR" 2>/dev/null || true
@@ -74,13 +79,6 @@ acquire_lock() {
         die "another neon install appears to be running (lock: $LOCK_DIR); if none is, remove that directory and retry"
     fi
     LOCK_HELD=1
-}
-
-release_lock() {
-    if [[ "$LOCK_HELD" -eq 1 ]]; then
-        rmdir "$LOCK_DIR" 2>/dev/null || true
-        LOCK_HELD=0
-    fi
 }
 
 ensure_unix_path() {
@@ -115,7 +113,7 @@ ensure_unix_path() {
     fi
     mkdir -p "$(dirname "$shell_rc")" || die "cannot create $(dirname "$shell_rc") for PATH setup"
     printf '\n%s\n' "$line" >> "$shell_rc" || die "cannot write PATH entry to $shell_rc"
-    export NEON_PATH_SUMMARY="added ${BIN_DIR} to ${shell_rc} (open a new shell to pick it up)"
+    PATH_SUMMARY="added ${BIN_DIR} to ${shell_rc} (open a new shell to pick it up)"
 }
 
 OS="$(uname -s)"
@@ -185,7 +183,7 @@ if fallback:
 resolve_beta_tag() {
     local page api_json tag fallback=""
     for page in 1 2 3; do
-        api_json="$(curl -fsSL --retry 3 --connect-timeout 15 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}")" \
+        api_json="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}")" \
             || die "could not query GitHub releases for ${REPO} (network or rate limit)"
         tag="$(printf '%s' "$api_json" | beta_tag_from_json)" \
             || die "could not parse the GitHub releases response for ${REPO}"
@@ -209,20 +207,21 @@ resolve_beta_tag() {
 
 download() {
     local url="$1" out="$2"
-    curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$out" \
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 "$url" -o "$out" \
         || die "download failed: $url"
 }
 
 acquire_lock
 
 if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
-    ensure_unix_path
-    release_lock
     if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then
-        exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+        "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
     else
-        exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
+        "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
     fi
+    ensure_unix_path
+    if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY"; fi
+    exit 0
 fi
 
 if [[ "$CHANNEL" == "beta" ]]; then
@@ -268,10 +267,13 @@ if [[ ! -s "${BUNDLE_DIR}/neon" || ! -s "${BUNDLE_DIR}/${PLUGIN}" || ! -s "${BUN
     die "incomplete release archive: missing or empty neon, ${PLUGIN}, or ui/neon_ui/main.lua"
 fi
 mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
-install -m 0755 "${BUNDLE_DIR}/neon" "${BIN_DIR}/neon" || die "could not install neon into $BIN_DIR"
+[[ ! -d "$BIN_DIR/neon" ]] || die "a directory already exists at $BIN_DIR/neon"
+MANAGER_STAGE="$(mktemp -d "$BIN_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in $BIN_DIR"
+install -m 0755 "${BUNDLE_DIR}/neon" "${MANAGER_STAGE}/neon" || die "could not stage neon in $BIN_DIR"
 export NEON_RELEASE_SUMMARY="${ARCHIVE} (sha256 ${ACTUAL:0:12})"
-ensure_unix_path
-
 if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K'; fi
-"${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" \
-    || die "neon install failed; the downloaded bundle was verified but setup did not complete"
+"${MANAGER_STAGE}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" \
+    || die "setup failed; the existing CLI and PATH were not changed"
+mv -f "${MANAGER_STAGE}/neon" "${BIN_DIR}/neon" || die "setup completed, but Neon could not be placed on PATH; re-run the installer"
+ensure_unix_path
+if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY"; fi

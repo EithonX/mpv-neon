@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$InteractiveTerminal = -not [Console]::IsOutputRedirected -and -not [Console]::IsErrorRedirected -and $Host.UI.SupportsVirtualTerminal -and -not (Test-Path Env:NO_COLOR) -and $env:CLICOLOR -ne "0"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -14,18 +15,14 @@ function Get-ReleaseFile {
     param([string]$Uri, [string]$OutFile)
     $Curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($Curl) {
-        if ([Console]::IsOutputRedirected) {
-            & $Curl.Source -fsSL --retry 3 --connect-timeout 15 -o $OutFile $Uri
-        } else {
-            & $Curl.Source -fsSL --retry 3 --connect-timeout 15 -o $OutFile $Uri
-        }
+        & $Curl.Source -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 -o $OutFile $Uri
         if ($LASTEXITCODE -ne 0) { throw "Download failed for $Uri (curl exit $LASTEXITCODE)." }
         return
     }
     $PrevPref = $ProgressPreference
     $ProgressPreference = "SilentlyContinue"
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $Uri -OutFile $OutFile
     } finally {
         $ProgressPreference = $PrevPref
     }
@@ -92,7 +89,7 @@ function Resolve-BetaTag {
     $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "neon-installer" }
     $Fallback = $null
     foreach ($Page in 1..3) {
-        $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases?per_page=100&page=$Page" -Headers $Headers
+        $Releases = Invoke-RestMethod -TimeoutSec 60 -Uri "https://api.github.com/repos/$RepoName/releases?per_page=100&page=$Page" -Headers $Headers
         if (@($Releases).Count -eq 0) { break }
         $Pre = @($Releases | Where-Object { (-not $_.draft) -and $_.prerelease -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
         $Beta = $Pre | Where-Object { $_.tag_name -like '*-beta.*' } | Select-Object -First 1
@@ -124,35 +121,40 @@ if (-not $MutexHeld) {
     throw "Another neon install appears to be running; wait for it to finish and retry."
 }
 
-$ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
-$ExePath = Join-Path $Dir "neon.exe"
-if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
-    if (-not $NoPath) { Add-UserPathEntry -TargetDir $Dir }
-    if ($ChannelExplicit) {
-        & $ExePath --dir $Dir update --channel $Channel
-    } else {
-        & $ExePath --dir $Dir update
-    }
-    if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
-    $InstallMutex.ReleaseMutex()
-    return
-}
-
-$BaseUrl = if ($Channel -eq "beta") {
-    $BetaTag = Resolve-BetaTag -RepoName $Repo
-    "https://github.com/$Repo/releases/download/$BetaTag"
-} else {
-    "https://github.com/$Repo/releases/latest/download"
-}
-
-$Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
-$BundleDir = Join-Path $Tmp "bundle"
-New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
-
+$Tmp = $null
+$StagedExe = $null
+Remove-Item Env:NEON_PATH_SUMMARY -ErrorAction SilentlyContinue
 try {
+    $ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
+    $ExePath = Join-Path $Dir "neon.exe"
+    if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
+        if ($ChannelExplicit) {
+            & $ExePath --dir $Dir update --channel $Channel
+        } else {
+            & $ExePath --dir $Dir update
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
+        if (-not $NoPath) {
+            Add-UserPathEntry -TargetDir $Dir
+            if ($env:NEON_PATH_SUMMARY) { Write-Host "PATH  $env:NEON_PATH_SUMMARY" }
+        }
+        return
+    }
+
+    $BaseUrl = if ($Channel -eq "beta") {
+        $BetaTag = Resolve-BetaTag -RepoName $Repo
+        "https://github.com/$Repo/releases/download/$BetaTag"
+    } else {
+        "https://github.com/$Repo/releases/latest/download"
+    }
+
+    $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
+    $BundleDir = Join-Path $Tmp "bundle"
+    New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
+
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
-    if (-not [Console]::IsOutputRedirected) { Write-Host "Downloading Neon..." -NoNewline }
+    if ($InteractiveTerminal) { Write-Host "Downloading Neon..." -NoNewline }
     Get-ReleaseFile -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Get-ReleaseFile -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
@@ -176,14 +178,24 @@ try {
         }
     }
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $ExePath -Force
+    if (Test-Path -LiteralPath $ExePath) {
+        $Existing = [System.IO.File]::Open($ExePath, "Open", "Write", "None")
+        $Existing.Dispose()
+    }
+    $StagedExe = Join-Path $Dir (".neon-install-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
+    Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
-    if (-not $NoPath) { Add-UserPathEntry -TargetDir $Dir }
-
-    if (-not [Console]::IsOutputRedirected) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
-    & $ExePath --dir $Dir install --channel $Channel --bundle-dir $BundleDir
-    if ($LASTEXITCODE -ne 0) { throw "Neon install failed ($LASTEXITCODE)." }
+    if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
+    & $StagedExe --dir $Dir install --channel $Channel --bundle-dir $BundleDir
+    if ($LASTEXITCODE -ne 0) { throw "Neon setup failed ($LASTEXITCODE). The existing CLI and PATH were not changed." }
+    Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force
+    if (-not $NoPath) {
+        Add-UserPathEntry -TargetDir $Dir
+        if ($env:NEON_PATH_SUMMARY) { Write-Host "PATH  $env:NEON_PATH_SUMMARY" }
+    }
 } finally {
-    Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+    if ($StagedExe) { Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue }
+    if ($Tmp) { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    $InstallMutex.ReleaseMutex()
+    $InstallMutex.Dispose()
 }
-$InstallMutex.ReleaseMutex()

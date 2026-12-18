@@ -151,6 +151,7 @@ jobs:
           if HOME="$RUNNER_TEMP" bash scripts/install.sh --channel; then exit 1; fi
           if HOME="$RUNNER_TEMP" bash scripts/install.sh --bogus; then exit 1; fi
           if HOME="$RUNNER_TEMP" bash scripts/install.sh --dir relative/path; then exit 1; fi
+          python3 scripts/install_edge.py
 
   installers-pwsh:
     name: Installer PowerShell checks

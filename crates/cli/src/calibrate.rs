@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use neon_core::config::{HardwareTier, TargetOs};
@@ -19,6 +20,83 @@ const HIGH_MAX_MS: f64 = 18.0;
 const BALANCED_MAX_MS: f64 = 26.0;
 const HIGH_PROBE_MAX_MS: f64 = 14.0;
 const MAX_BENCH_DROPS: u64 = 3;
+const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(60);
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+struct InterruptGuard(libc::sigaction);
+
+#[cfg(unix)]
+extern "C" fn interrupt(_: libc::c_int) {
+    CANCELLED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+impl InterruptGuard {
+    fn install() -> std::io::Result<Self> {
+        CANCELLED.store(false, Ordering::Relaxed);
+        // SAFETY: Zero is valid for the sigaction storage before initialization.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = interrupt as *const () as usize;
+        // SAFETY: The mask is writable sigset_t storage.
+        unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
+        let mut previous = std::mem::MaybeUninit::uninit();
+        // SAFETY: Both sigaction pointers are valid for the duration of the call.
+        if unsafe { libc::sigaction(libc::SIGINT, &raw const action, previous.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: Successful sigaction initialized the previous handler.
+        Ok(Self(unsafe { previous.assume_init() }))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the handler returned by sigaction.
+        unsafe { libc::sigaction(libc::SIGINT, &raw const self.0, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(windows)]
+struct InterruptGuard;
+
+#[cfg(windows)]
+extern "system" fn interrupt(event: u32) -> i32 {
+    if event == 0 || event == 1 {
+        CANCELLED.store(true, Ordering::Relaxed);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+}
+
+#[cfg(windows)]
+impl InterruptGuard {
+    fn install() -> std::io::Result<Self> {
+        CANCELLED.store(false, Ordering::Relaxed);
+        // SAFETY: The handler has the required ABI and static lifetime.
+        if unsafe { SetConsoleCtrlHandler(interrupt, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        // SAFETY: Removes the same handler registered during installation.
+        unsafe { SetConsoleCtrlHandler(interrupt, 0) };
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
@@ -33,19 +111,33 @@ struct BenchmarkSample {
     drops: u64,
 }
 
-pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> CalibrationResult {
+pub fn run_calibration(
+    paths: &InstallPaths,
+    hw: &HardwareProfile,
+) -> Result<Option<CalibrationResult>, String> {
+    let _interrupt = InterruptGuard::install()
+        .map_err(|e| format!("Could not enable calibration cancellation: {e}"))?;
+    let deadline = Instant::now() + CALIBRATION_TIMEOUT;
     let temp_dir = std::env::temp_dir().join(format!("neon-cal-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&temp_dir);
+    std::fs::create_dir(&temp_dir)
+        .map_err(|e| format!("Could not create calibration directory: {e}"))?;
+    let _cleanup = crate::Cleanup(temp_dir.clone());
     let shader_cache_dir = paths.config_dir.join("cache").join("shaders");
     let _ = std::fs::create_dir_all(&shader_cache_dir);
     let sample_path = temp_dir.join("pattern_720p.mkv");
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
+    ui::subtitle("GPU test: up to 60 seconds. A 1920x1080 window will run uncapped.");
+    ui::subtitle("The desktop may stutter. Press Esc in the test window or Ctrl+C here to cancel.");
     ui::status_live("Calibration", "generating sample...");
-    ui::detail(
-        "One 1920x1080 test window will open and cycle through the shader tiers. The GPU runs uncapped, so the desktop may stutter for a few seconds. Press Esc in the window to cancel.",
+    let ffmpeg_ok = generate_test_pattern(
+        &ffmpeg_bin,
+        &sample_path,
+        deadline.min(Instant::now() + SAMPLE_TIMEOUT),
     );
-    let ffmpeg_ok = generate_test_pattern(&ffmpeg_bin, &sample_path);
+    if CANCELLED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let heuristic = hw.heuristic_tier();
 
     let mut balanced_sample: Option<BenchmarkSample> = None;
@@ -66,7 +158,11 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
             &temp_dir,
             &shader_cache_dir,
             heuristic,
+            deadline,
         );
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
         balanced_sample = outcome.balanced;
         high_sample = outcome.high;
         lite_sample = outcome.lite;
@@ -82,7 +178,9 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
         }
     }
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    if CANCELLED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     ui::clear_live();
 
     let (chosen_tier, used_live_benchmark) = select_calibrated_tier(
@@ -99,11 +197,11 @@ pub fn run_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Calibratio
         &hw.gpu_name,
         window_mismatch,
     );
-    CalibrationResult {
+    Ok(Some(CalibrationResult {
         chosen_tier,
         used_live_benchmark,
         summary_detail,
-    }
+    }))
 }
 
 fn format_summary_detail(
@@ -163,7 +261,8 @@ fn run_benchmark_session(
     temp_dir: &Path,
     shader_cache_dir: &Path,
     heuristic: HardwareTier,
-) -> SessionOutcome {
+    deadline: Instant,
+) -> Option<SessionOutcome> {
     let balanced = tier_benchmark_shaders(&paths.config_dir, HardwareTier::Balanced);
     let high = tier_benchmark_shaders(&paths.config_dir, HardwareTier::High);
     let result_path = temp_dir.join("cal-session.txt");
@@ -171,6 +270,12 @@ fn run_benchmark_session(
     ui::status_live("Calibration", "benchmarking in one window...");
     let mut outcome = SessionOutcome::default();
     for gpu_api in gpu_api_candidates(TargetOs::current()) {
+        if CANCELLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
         match benchmark_mpv(
             &paths.mpv_bin,
             sample_path,
@@ -181,28 +286,29 @@ fn run_benchmark_session(
             shader_cache_dir,
             &script_path,
             &result_path,
+            deadline,
         ) {
-            Ok(session) => return session,
+            Ok(session) => return Some(session),
             Err(BenchReject::Window(w, h)) => {
                 outcome.window_mismatch = Some((w, h));
-                return outcome;
+                return Some(outcome);
             }
-            Err(BenchReject::Aborted) => return outcome,
+            Err(BenchReject::Aborted) => return None,
+            Err(BenchReject::Invalid) if result_path.exists() => break,
             Err(BenchReject::Invalid) => {}
         }
     }
-    outcome
+    Some(outcome)
 }
 
-fn bounded_status(cmd: &mut Command) -> bool {
+fn bounded_status(cmd: &mut Command, deadline: Instant) -> bool {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
+    while !CANCELLED.load(Ordering::Relaxed) && Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -214,7 +320,7 @@ fn bounded_status(cmd: &mut Command) -> bool {
     false
 }
 
-fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
+fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path, deadline: Instant) -> bool {
     bounded_status(
         Command::new(ffmpeg_bin)
             .args([
@@ -233,6 +339,7 @@ fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path) -> bool {
                 "ultrafast",
             ])
             .arg(out),
+        deadline,
     )
 }
 
@@ -258,7 +365,11 @@ fn tier_benchmark_shaders(config_dir: &Path, tier: HardwareTier) -> Option<Vec<S
 }
 
 fn lua_long_string(value: &str) -> String {
-    format!("[=[{}]=]", value.replace("]=]", ""))
+    let mut equals = "=".to_string();
+    while value.contains(&format!("]{equals}]")) {
+        equals.push('=');
+    }
+    format!("[{equals}[{value}]{equals}]")
 }
 
 fn build_bench_lua(
@@ -380,7 +491,7 @@ mp.observe_property("estimated-frame-number", "number", function(_, frame)
     end
 end)
 
-mp.add_forced_key_binding("ESC", "neon-cal-abort", function()
+local function abort()
     if done then return end
     done = true
     local f = io.open(out_path, "w")
@@ -389,10 +500,20 @@ mp.add_forced_key_binding("ESC", "neon-cal-abort", function()
         f:close()
     end
     mp.commandv("quit")
-end)
+end
+mp.add_forced_key_binding("ESC", "neon-cal-abort", abort)
+mp.add_forced_key_binding("Ctrl+c", "neon-cal-interrupt", abort)
+mp.add_forced_key_binding("CLOSE_WIN", "neon-cal-close", abort)
 
 mp.register_event("file-loaded", function()
-    if tier_idx == 0 then start_tier() end
+    if tier_idx == 0 then
+        local f = io.open(out_path, "w")
+        if f then
+            f:write("started\n")
+            f:close()
+        end
+        start_tier()
+    end
 end)
 "#
 }
@@ -432,6 +553,9 @@ fn build_mpv_benchmark_args(
         OsString::from("--msg-level=all=error"),
         script_arg,
     ];
+    if !cfg!(windows) {
+        args.push(OsString::from("--focus-on=never"));
+    }
     match gpu_api {
         "vulkan" => args.push(OsString::from("--vulkan-swap-mode=immediate")),
         "opengl" => args.push(OsString::from("--opengl-swapinterval=0")),
@@ -444,7 +568,6 @@ fn build_mpv_benchmark_args(
 
 fn parse_benchmark_result(raw: &str, gpu_api: &str) -> Result<SessionOutcome, BenchReject> {
     let mut outcome = SessionOutcome::default();
-    let mut seen = false;
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if line == "aborted" {
             return Err(BenchReject::Aborted);
@@ -473,15 +596,17 @@ fn parse_benchmark_result(raw: &str, gpu_api: &str) -> Result<SessionOutcome, Be
             ms_per_frame,
             drops,
         };
-        match parts[0] {
-            "balanced" => outcome.balanced = Some(sample),
-            "high" => outcome.high = Some(sample),
-            "lite" => outcome.lite = Some(sample),
+        let slot = match parts[0] {
+            "balanced" => &mut outcome.balanced,
+            "high" => &mut outcome.high,
+            "lite" => &mut outcome.lite,
             _ => return Err(BenchReject::Invalid),
+        };
+        if slot.replace(sample).is_some() {
+            return Err(BenchReject::Invalid);
         }
-        seen = true;
     }
-    if seen {
+    if outcome.lite.is_some() {
         Ok(outcome)
     } else {
         Err(BenchReject::Invalid)
@@ -528,6 +653,7 @@ fn benchmark_mpv(
     shader_cache_dir: &Path,
     script_path: &Path,
     result_path: &Path,
+    deadline: Instant,
 ) -> Result<SessionOutcome, BenchReject> {
     let _ = std::fs::remove_file(result_path);
     std::fs::write(
@@ -538,10 +664,17 @@ fn benchmark_mpv(
     let args = build_mpv_benchmark_args(sample, gpu_api, shader_cache_dir, script_path);
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
-    if !bounded_status(&mut cmd) {
-        return Err(BenchReject::Invalid);
+    let completed = bounded_status(&mut cmd, deadline);
+    if CANCELLED.load(Ordering::Relaxed) {
+        return Err(BenchReject::Aborted);
     }
     let raw = std::fs::read_to_string(result_path).map_err(|_| BenchReject::Invalid)?;
+    if raw.trim() == "aborted" {
+        return Err(BenchReject::Aborted);
+    }
+    if !completed {
+        return Err(BenchReject::Invalid);
+    }
     parse_benchmark_result(&raw, gpu_api)
 }
 
@@ -692,6 +825,8 @@ mod tests {
             "balanced -5.0 0 40 1920 1080 gpu-next vulkan 1\n",
             "balanced NaN 0 40 1920 1080 gpu-next vulkan 1\n",
             "balanced 12.0\n",
+            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1\n",
+            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1\n",
             "balanced 12.0 0 19 1920 1080 gpu-next vulkan 1\n",
             "balanced 12.0 0 40 1920 1080 gpu vulkan 1\n",
             "balanced 12.0 0 40 1920 1080 gpu-next opengl 1\n",
@@ -793,6 +928,11 @@ mod tests {
             format_summary_detail(false, None, None, None, "GPU", Some((1280, 720))),
             "heuristic for GPU (benchmark window 1280x720, need 1920x1080)"
         );
+    }
+
+    #[test]
+    fn lua_path_delimiter_preserves_path() {
+        assert_eq!(lua_long_string("/tmp/cal]=]dir"), "[==[/tmp/cal]=]dir]==]");
     }
 
     #[test]

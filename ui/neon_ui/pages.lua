@@ -204,14 +204,16 @@ local function build_audio(state)
         action = function() mp.commandv("cycle", "mute") end,
     }
     local volume = mp.get_property_number("volume", 70)
+    local volume_max = math.max(1, mp.get_property_number("volume-max", 200))
     items[#items + 1] = {
         kind = "slider",
         label = "Volume",
         value = tostring(math.floor(volume + 0.5)) .. "%",
-        slider_value = math.max(0, volume / 100),
+        slider_value = math.max(0, math.min(1, volume / volume_max)),
+        slider_step = 5 / volume_max,
         keep_open = true,
         on_slider = function(frac)
-            mp.set_property_number("volume", math.max(0, math.min(200, math.floor(frac * 100 + 0.5))))
+            mp.set_property_number("volume", math.max(0, math.min(volume_max, math.floor(frac * volume_max + 0.5))))
         end,
     }
     items[#items + 1] = {

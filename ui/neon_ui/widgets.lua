@@ -166,7 +166,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     local hit_rows = {}
     if count == 0 then
         lines[#lines + 1] = R.draw_text(x + pad, y + title_h + R.scaled(6, scale),
-            "Drop a file anywhere, or use one of these.", {
+            "Drop a file anywhere.", {
                 font = R.FONT_UI,
                 size = R.scaled(15, scale),
                 color = R.TOKENS.muted,
@@ -180,16 +180,20 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         if sel then
             lines[#lines + 1] = R.draw_round_rect(x + R.scaled(14, scale), ry - R.scaled(4, scale),
                 w - R.scaled(28, scale), row_h - R.scaled(4, scale), 7, R.TOKENS.surface, "00", R.TOKENS.surface, 0)
+            local accent = resolve_accent(telemetry)
+            lines[#lines + 1] = R.draw_round_rect(x + R.scaled(16, scale), ry + R.scaled(5, scale),
+                R.scaled(3, scale), row_h - R.scaled(22, scale), 1, accent, "00", accent, 0)
         end
         local remaining = format_remaining(e)
         local reserve = remaining and (R.estimate_width(remaining, R.scaled(12, scale)) + R.scaled(24, scale)) or 0
-        local max_chars = math.max(10, math.floor((w - pad * 2 - reserve) / (R.scaled(16, scale) * 0.55)))
+        local title_w = math.max(0, w - pad * 2 - reserve)
         lines[#lines + 1] = R.draw_text(x + pad, ry + R.scaled(6, scale),
-            R.utf8_truncate(tostring((type(e) == "table" and (e.title or e.path)) or ""), max_chars), {
+            R.fit_text((type(e) == "table" and (e.title or e.path)) or "", R.scaled(16, scale), title_w), {
                 font = R.FONT_UI,
                 size = R.scaled(16, scale),
                 color = R.TOKENS.text,
                 bold = sel,
+                clip = { x + pad, ry, x + pad + title_w, ry + row_h },
             })
         if remaining then
             lines[#lines + 1] = R.draw_text(x + w - pad, ry + R.scaled(9, scale), remaining, {
@@ -236,15 +240,24 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         { label = "Open file", action = open_file_action },
         { label = "Play from clipboard", action = clipboard_action },
     }
+    local action_font = R.scaled(15, scale)
+    local gap = R.scaled(18, scale)
+    local button_pad = R.scaled(20, scale)
+    local total_action_w = R.estimate_width(actions[1].label, action_font)
+        + R.estimate_width(actions[2].label, action_font) + button_pad * 2 + gap
+    if total_action_w > w - pad * 2 then
+        actions[2].label = "Play clipboard"
+    end
     local ax = x + pad
     for i, act in ipairs(actions) do
         local sel = (selected_idx == count + i)
-        local aw = R.estimate_width(act.label, R.scaled(15, scale)) + R.scaled(20, scale)
+        local label = R.fit_text(act.label, action_font, math.max(0, x + w - pad - ax))
+        local aw = R.estimate_width(label, action_font) + button_pad
         if sel then
             lines[#lines + 1] = R.draw_round_rect(ax - R.scaled(10, scale), text_y - R.scaled(6, scale),
                 aw, R.scaled(34, scale), 6, R.TOKENS.surface, "00", R.TOKENS.surface, 0)
         end
-        lines[#lines + 1] = R.draw_text(ax, text_y, act.label, {
+        lines[#lines + 1] = R.draw_text(ax, text_y, label, {
             font = R.FONT_UI,
             size = R.scaled(15, scale),
             color = sel and R.TOKENS.text or R.TOKENS.muted,
@@ -254,9 +267,9 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
             x = ax - R.scaled(10, scale), y = text_y - R.scaled(6, scale),
             w = aw, h = R.scaled(34, scale), action = act.action,
         }
-        ax = ax + aw + R.scaled(18, scale)
+        ax = ax + aw + gap
     end
-    if count > 0 then
+    if count > 0 and ax + R.estimate_width("Drop a file anywhere", R.scaled(14, scale)) <= x + w - pad then
         lines[#lines + 1] = R.draw_text(x + w - pad, text_y + R.scaled(2, scale), "Drop a file anywhere", {
             font = R.FONT_UI,
             size = R.scaled(14, scale),
@@ -281,25 +294,28 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local y = math.max(R.scaled(32, scale), math.floor(osd_h * 0.16))
     if y + h > osd_h - 16 then y = math.max(16, osd_h - h - 16) end
 
-    local display_q = query or ""
-    local q_chars = R.utf8_chars(display_q)
-    if #q_chars > 46 then
-        display_q = "..." .. table.concat(q_chars, "", #q_chars - 42)
-    end
+    local input_font = R.scaled(16, scale)
+    local count_font = R.scaled(12, scale)
+    local count_txt = #results > 0 and (tostring(#results) .. (#results == 1 and " line" or " lines")) or ""
+    local count_w = count_txt ~= "" and R.estimate_width(count_txt, count_font) + R.scaled(18, scale) or 0
+    local input_x = x + R.scaled(32, scale)
+    local input_right = x + w - R.scaled(32, scale) - count_w
+    local display_q = R.fit_text(query, input_font,
+        input_right - input_x - R.estimate_width("Search: _", input_font), true)
 
     local lines = {
         R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "10", R.TOKENS.border, 1),
         R.draw_round_rect(x + R.scaled(16, scale), y + R.scaled(14, scale), w - R.scaled(32, scale),
             R.scaled(44, scale), 8, R.TOKENS.surface, "00", R.TOKENS.border, 1),
-        R.draw_text(x + R.scaled(32, scale), y + R.scaled(25, scale), "Search: " .. display_q .. "_", {
+        R.draw_text(input_x, y + R.scaled(25, scale), "Search: " .. display_q .. "_", {
             font = R.FONT_UI,
-            size = R.scaled(16, scale),
+            size = input_font,
             color = R.TOKENS.text,
+            clip = { input_x, y, input_right, y + input_h },
         }),
     }
     if #results > 0 then
-        local count_txt = (#results == 1) and "1 line" or (tostring(#results) .. " lines")
         lines[#lines + 1] = R.draw_text(x + w - R.scaled(32, scale), y + R.scaled(28, scale), count_txt, {
             font = R.FONT_MONO,
             size = R.scaled(12, scale),
@@ -312,7 +328,8 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     if #results == 0 then
         local status = (search_state and search_state.status) or "Type to search dialogue"
         if status == "ready" then status = "No matching lines" end
-        lines[#lines + 1] = R.draw_text(x + R.scaled(32, scale), y + input_h + R.scaled(24, scale), status, {
+        lines[#lines + 1] = R.draw_text(x + R.scaled(32, scale), y + input_h + R.scaled(24, scale),
+            R.fit_text(status, R.scaled(15, scale), w - R.scaled(64, scale)), {
             font = R.FONT_UI,
             size = R.scaled(15, scale),
             color = R.TOKENS.muted,
@@ -328,6 +345,9 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
                 lines[#lines + 1] = R.draw_round_rect(x + R.scaled(10, scale), ry - R.scaled(3, scale),
                     w - R.scaled(20, scale), row_h - R.scaled(4, scale), 7,
                     R.TOKENS.selection, "00", R.TOKENS.selection, 0)
+                local accent = resolve_accent(telemetry)
+                lines[#lines + 1] = R.draw_round_rect(x + R.scaled(12, scale), ry + R.scaled(5, scale),
+                    R.scaled(3, scale), row_h - R.scaled(20, scale), 1, accent, "00", accent, 0)
             end
             lines[#lines + 1] = R.draw_text(x + R.scaled(28, scale), ry + R.scaled(8, scale),
                 r.timestamp_str or "00:00", {
@@ -335,12 +355,14 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
                     size = R.scaled(13, scale),
                     color = R.TOKENS.muted,
                 })
-            local max_chars = math.max(12, math.floor((w - R.scaled(150, scale)) / (R.scaled(15, scale) * 0.55)))
-            lines[#lines + 1] = R.draw_text(x + R.scaled(118, scale), ry + R.scaled(7, scale),
-                R.utf8_truncate(r.snippet or "", max_chars), {
+            local snippet_x = x + R.scaled(118, scale)
+            local snippet_right = x + w - R.scaled(32, scale)
+            lines[#lines + 1] = R.draw_text(snippet_x, ry + R.scaled(7, scale),
+                R.fit_text(r.snippet, R.scaled(15, scale), snippet_right - snippet_x), {
                     font = R.FONT_UI,
                     size = R.scaled(15, scale),
                     color = R.TOKENS.text,
+                    clip = { snippet_x, ry, snippet_right, ry + row_h },
                 })
             hit_rows[i] = {
                 x = x + R.scaled(10, scale), y = ry - R.scaled(3, scale),

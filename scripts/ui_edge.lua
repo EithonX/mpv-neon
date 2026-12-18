@@ -403,6 +403,29 @@ handlers["neon-menu-open-here"]() observers["user-data/neon/state"]("x","{}") mo
 check("invalid accent menu renders", keys["neon-menu-esc"]~=nil)
 close_all()
 
+local narrow_q = string.rep("W", 46)
+local search_ass = Widgets.render_search_overlay(narrow_q, {
+    status="ready", results={{timestamp_str="01:23:45",snippet=string.rep("界",60),start_sec=1}}
+}, 1, 320, 240, state)
+check("narrow search query leaves room for result count", not search_ass:find(narrow_q, 1, true))
+local long_value = string.rep("W", 80)
+local panel = {x=12,y=12,w=296,h=100,items={{label="Audio",value=long_value,submenu="audio"}},
+    selected=1,max_rows=1,scroll=1,scale=.75}
+local panel_ass = R.render_panel(panel, "#FF8232", 0)
+check("long menu value bounded", not panel_ass:find(long_value, 1, true))
+check("selection uses configured accent", panel_ass:find("3282FF",1,true)~=nil)
+props["volume-max"] = 200
+props.volume = 150
+local volume
+for _, item in ipairs(Pages.build_page("audio",state).items) do
+    if item.kind == "slider" then volume = item end
+end
+check("volume slider represents configured range", volume and volume.slider_value==.75)
+volume.on_slider(1)
+check("mouse reaches configured volume maximum", props.volume==200)
+props["volume-max"] = nil
+props.volume = 85
+
 local fixture_file=io.open("scripts/telemetry_fixture.json","r")
 check("telemetry fixture readable", fixture_file~=nil)
 local fixture_text=fixture_file and fixture_file:read("*a") or ""

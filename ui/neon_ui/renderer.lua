@@ -97,10 +97,9 @@ function M.utf8_truncate(str, max_chars)
     if #chars <= max_chars then
         return str
     end
-    if max_chars <= 3 then
-        return table.concat(chars, "", 1, math.max(1, max_chars))
-    end
-    return table.concat(chars, "", 1, max_chars - 1) .. "..."
+    if max_chars <= 0 then return "" end
+    if max_chars == 1 then return "…" end
+    return table.concat(chars, "", 1, max_chars - 1) .. "…"
 end
 
 function M.marquee_slice(str, max_chars, offset)
@@ -125,6 +124,13 @@ function M.marquee_slice(str, max_chars, offset)
     return table.concat(out)
 end
 
+local function char_units(c)
+    if #c > 1 or c:match("[MW@%%]") then return 1 end
+    if c:match("[ilI%.,:;!|']") then return 0.35 end
+    if c:match("[%u]") then return 0.75 end
+    return 0.6
+end
+
 function M.estimate_width(str, font_size)
     local key = tostring(font_size) .. ":" .. tostring(str)
     local cached = width_cache[key]
@@ -138,19 +144,32 @@ function M.estimate_width(str, font_size)
     local chars = M.utf8_chars(str)
     local units = 0
     for i = 1, #chars do
-        local c = chars[i]
-        if #c > 1 then
-            units = units + 0.95
-        elseif c:match("[%l%d%s%.,:;!|']") then
-            units = units + 0.52
-        else
-            units = units + 0.62
-        end
+        units = units + char_units(chars[i])
     end
     local w = math.ceil(units * (font_size or 16))
     width_cache[key] = w
     width_cache_count = width_cache_count + 1
     return w
+end
+
+function M.fit_text(str, font_size, width, from_end)
+    str = tostring(str or "")
+    if width <= 0 then return "" end
+    if M.estimate_width(str, font_size) <= width then return str end
+    local remaining = width - font_size
+    if remaining < 0 then return "" end
+    local chars = M.utf8_chars(str)
+    local count = 0
+    for i = 1, #chars do
+        local c = chars[from_end and (#chars - i + 1) or i]
+        remaining = remaining - char_units(c) * font_size
+        if remaining < 0 then break end
+        count = i
+    end
+    if from_end then
+        return "…" .. table.concat(chars, "", #chars - count + 1)
+    end
+    return table.concat(chars, "", 1, count) .. "…"
 end
 
 function M.draw_round_rect(x, y, w, h, r, fill_hex, alpha_hex, border_hex, border_px)
@@ -180,9 +199,11 @@ function M.draw_text(x, y, text, opts)
     local align = opts.align or 7
     local bold = opts.bold and 1 or 0
     local alpha = opts.alpha or "00"
+    local clip = opts.clip and string.format("\\clip(%d,%d,%d,%d)",
+        opts.clip[1], opts.clip[2], opts.clip[3], opts.clip[4]) or ""
     return string.format(
-        "{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%d\\b%d\\bord0\\shad0\\1c&H%s&\\1a&H%s&}%s",
-        align, x, y, font, size, bold, color, alpha, M.ass_escape(text)
+        "{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%d\\b%d\\bord0\\shad0\\1c&H%s&\\1a&H%s&%s}%s",
+        align, x, y, font, size, bold, color, alpha, clip, M.ass_escape(text)
     )
 end
 
@@ -284,6 +305,10 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             if is_selected or is_hovered then
                 local fill = is_selected and M.TOKENS.selection or M.TOKENS.hover
                 lines[#lines + 1] = M.draw_round_rect(rx, ry, rw, rh, 6, fill, "00", fill, 0)
+                if is_selected and accent_hex then
+                    lines[#lines + 1] = M.draw_round_rect(rx + 2, ry + M.scaled(9, scale),
+                        M.scaled(3, scale), rh - M.scaled(18, scale), 1, accent_hex, "00", accent_hex, 0)
+                end
             end
 
             local checked = item.checked or item.pill_active
@@ -294,30 +319,32 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 label_x = label_x + M.scaled(24, scale)
             end
 
-            local right_w = M.scaled(14, scale)
-            if item.submenu then right_w = right_w + M.scaled(20, scale) end
-            if item.value and item.value ~= "" and item.kind ~= "slider" then
-                right_w = right_w + M.estimate_width(item.value, font_value) + M.scaled(12, scale)
-            end
-            if item.kind == "slider" then
-                right_w = right_w + M.scaled(170, scale)
-            end
-            local avail = math.max(M.scaled(40, scale), rw - (label_x - rx) - right_w)
-            local max_chars = math.max(6, math.floor(avail / (font_item * 0.55)))
-            local label = item.label or ""
-            if is_selected and #M.utf8_chars(label) > max_chars then
-                label = M.marquee_slice(label, max_chars, marquee_offset)
-            else
-                label = M.utf8_truncate(label, max_chars)
-            end
-            lines[#lines + 1] = M.draw_text(label_x, ry + math.floor((rh - font_item) / 2), label, {
-                font = M.FONT_UI,
-                size = font_item,
-                color = item.disabled and M.TOKENS.muted or M.TOKENS.text,
-                bold = is_selected,
-            })
-
             local right_x = rx + rw - M.scaled(16, scale)
+            local arrow_w = item.submenu and M.scaled(20, scale) or 0
+            local value_x = right_x - arrow_w
+            local value = M.fit_text(item.value, font_value, math.floor(rw * 0.46))
+            local value_w = value ~= "" and M.estimate_width(value, font_value) + M.scaled(10, scale) or 0
+            local track_w = item.kind == "slider" and math.min(M.scaled(120, scale), math.floor(rw * 0.38)) or 0
+            local track_x = value_x - value_w - track_w
+            local label_end = track_x - M.scaled(8, scale)
+            local avail = math.max(0, label_end - label_x)
+            item._label_width = avail
+            local label = item.label or ""
+            if is_selected and M.estimate_width(label, font_item) > avail then
+                local max_chars = math.max(1, math.floor(avail / (font_item * 0.6)))
+                label = M.marquee_slice(label, max_chars, marquee_offset)
+            end
+            label = M.fit_text(label, font_item, avail)
+            if avail > 0 then
+                lines[#lines + 1] = M.draw_text(label_x, ry + math.floor((rh - font_item) / 2), label, {
+                    font = M.FONT_UI,
+                    size = font_item,
+                    color = item.disabled and M.TOKENS.muted or M.TOKENS.text,
+                    bold = is_selected,
+                    clip = { label_x, ry, label_end, ry + rh },
+                })
+            end
+
             if item.submenu then
                 lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_item) / 2), "›", {
                     font = M.FONT_UI, size = font_item, color = M.TOKENS.muted, align = 9,
@@ -326,8 +353,6 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             end
 
             if item.kind == "slider" then
-                local track_w = M.scaled(120, scale)
-                local track_x = right_x - M.scaled(50, scale) - track_w
                 local track_y = ry + math.floor(rh / 2)
                 local frac = math.max(0, math.min(1, item.slider_value or 0))
                 item._track_x, item._track_w = track_x, track_w
@@ -341,14 +366,15 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 local knob_r = M.scaled(6, scale)
                 lines[#lines + 1] = M.draw_round_rect(knob_x - knob_r, track_y - knob_r, knob_r * 2, knob_r * 2,
                     knob_r, M.TOKENS.text, "00", M.TOKENS.text, 0)
-                if item.value then
-                    lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), item.value, {
+                if value ~= "" then
+                    lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), value, {
                         font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
                     })
                 end
-            elseif item.value and item.value ~= "" then
-                lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), item.value, {
+            elseif value ~= "" then
+                lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), value, {
                     font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
+                    clip = { value_x - value_w, ry, value_x, ry + rh },
                 })
             end
         end

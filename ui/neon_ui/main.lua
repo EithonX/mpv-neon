@@ -94,8 +94,8 @@ local function selected_needs_marquee()
     if not item or not item.label then
         return false
     end
-    local max_chars = math.max(12, math.floor((p.w - 130 * (p.scale or 1)) / (9.5 * (p.scale or 1))))
-    return #R.utf8_chars(item.label) > max_chars
+    return item._label_width ~= nil
+        and R.estimate_width(item.label, R.scaled(17, p.scale)) > item._label_width
 end
 
 local function remove_hub_keys()
@@ -272,7 +272,7 @@ local function render_menus()
     local accent = current_accent()
     local parts = {}
     for i = 1, #panels do
-        parts[#parts + 1] = R.render_panel(panels[i], accent, marquee_offset)
+        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and accent or nil, marquee_offset)
     end
     menu_ov.data = table.concat(parts, "\n")
     menu_ov:update()
@@ -452,6 +452,7 @@ local function open_child_submenu(parent_idx, item_idx)
 end
 
 local function rebuild_panels()
+    cancel_hover_switch()
     for i = 1, #panels do
         local old = panels[i]
         local fresh = layout_panel(old.id, old.x, old.y)
@@ -671,7 +672,7 @@ local function open_menu(page_id, at_mouse)
         local p = panels[#panels]
         local item = p and p.items[p.selected]
         if item and item.kind == "slider" and item.on_slider then
-            item.on_slider(math.max(0, (item.slider_value or 0) - 0.05))
+            item.on_slider(math.max(0, (item.slider_value or 0) - (item.slider_step or 0.05)))
             rebuild_panels()
             render_menus()
         elseif #panels > 1 then
@@ -687,7 +688,8 @@ local function open_menu(page_id, at_mouse)
         local item = p and p.items[p.selected]
         if item and item.kind == "slider" and item.on_slider then
             local cur = item.slider_value or 0
-            item.on_slider(cur <= 1 and math.min(1, cur + 0.05) or math.min(2, cur + 0.05))
+            local step = item.slider_step or 0.05
+            item.on_slider(cur <= 1 and math.min(1, cur + step) or math.min(2, cur + step))
             rebuild_panels()
             render_menus()
         elseif item and item.submenu then

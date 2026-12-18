@@ -289,7 +289,7 @@ keys["neon-search-esc"]()
 -- Long search queries truncate with leading ellipsis.
 local long_q = string.rep("x", 120)
 local long_ass, _ = Widgets.render_search_overlay(long_q, { status = "ready", results = {} }, 1, 1280, 720, sample_state)
-assert(long_ass:find("Search: ..." .. string.rep("x", 43) .. "_", 1, true), "long search query was not truncated with ellipsis")
+assert(long_ass:find("Search: …", 1, true) and not long_ass:find(long_q, 1, true), "long search query was not truncated with ellipsis")
 
 -- Inspect actual panel layouts without replacing Pages.
 local old_render_panel = R.render_panel

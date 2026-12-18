@@ -8,7 +8,7 @@ pub fn is_tty() -> bool {
 
 fn parse_columns(raw: Option<&str>) -> Option<usize> {
     raw.and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|width| *width >= 20)
+        .filter(|width| *width > 0)
         .map(|width| width.min(500))
 }
 
@@ -28,7 +28,7 @@ fn ioctl_terminal_width() -> Option<usize> {
     const TIOCGWINSZ: u64 = 0x4008_7468;
     #[cfg(not(target_os = "macos"))]
     const TIOCGWINSZ: u64 = 0x5413;
-    for fd in [1, 2] {
+    for fd in [2, 1] {
         let mut size = Winsize {
             ws_row: 0,
             ws_col: 0,
@@ -37,7 +37,7 @@ fn ioctl_terminal_width() -> Option<usize> {
         };
         // SAFETY: TIOCGWINSZ takes a pointer to the initialized repr(C) Winsize passed here.
         let result = unsafe { ioctl(fd, TIOCGWINSZ, &raw mut size) };
-        if result == 0 && size.ws_col >= 20 {
+        if result == 0 && size.ws_col > 0 {
             return Some((size.ws_col as usize).min(500));
         }
     }
@@ -68,8 +68,8 @@ fn console_terminal_width() -> Option<usize> {
             info: *mut ConsoleScreenBufferInfo,
         ) -> i32;
     }
-    // SAFETY: GetStdHandle takes only the constant STD_OUTPUT_HANDLE selector.
-    let handle = unsafe { GetStdHandle(-11) };
+    // SAFETY: GetStdHandle takes only the constant STD_ERROR_HANDLE selector.
+    let handle = unsafe { GetStdHandle(-12) };
     if handle.is_null() || handle as isize == -1 {
         return None;
     }
@@ -85,7 +85,7 @@ fn console_terminal_width() -> Option<usize> {
         return None;
     }
     let width = i32::from(info.window[2]) - i32::from(info.window[0]) + 1;
-    if width >= 20 {
+    if width > 0 {
         Some((width as usize).min(500))
     } else {
         None
@@ -160,16 +160,6 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
-fn fit(text: &str, prefix_width: usize) -> String {
-    if !is_tty() {
-        return text.to_string();
-    }
-    match terminal_width() {
-        Some(width) => truncate_to_width(text, width.saturating_sub(prefix_width)),
-        None => text.to_string(),
-    }
-}
-
 fn write_best_effort_to<W: Write>(writer: &mut W, text: &str) {
     let _ = writer.write_all(text.as_bytes());
     let _ = writer.flush();
@@ -195,12 +185,12 @@ use std::time::Duration;
 
 fn interactive_terminal_mode(
     windows: bool,
-    stderr_tty: bool,
+    terminal: bool,
     no_color: bool,
     term: Option<&str>,
     vt_enabled: bool,
 ) -> bool {
-    if !stderr_tty || no_color {
+    if !terminal || no_color {
         return false;
     }
     if windows {
@@ -218,11 +208,12 @@ fn interactive_terminal() -> bool {
         let vt_enabled = true;
         interactive_terminal_mode(
             cfg!(windows),
-            io::stderr().is_terminal(),
-            std::env::var_os("NO_COLOR").is_some(),
+            io::stderr().is_terminal() && io::stdout().is_terminal(),
+            std::env::var_os("NO_COLOR").is_some()
+                || std::env::var("CLICOLOR").is_ok_and(|value| value == "0"),
             std::env::var("TERM").ok().as_deref(),
             vt_enabled,
-        )
+        ) && terminal_width().is_none_or(|width| width >= 24)
     })
 }
 
@@ -285,22 +276,14 @@ fn intro_text(title: &str, colors: bool, unicode_glyphs: bool) -> String {
 fn outro_text(message: &str, colors: bool, unicode_glyphs: bool) -> String {
     format!(
         "{}  {message}\n",
-        ansi_style(
-            colors,
-            "38;5;8",
-            prompt_glyph(unicode_glyphs, "└", "\u{2014}")
-        )
+        ansi_style(colors, "38;5;8", prompt_glyph(unicode_glyphs, "└", "-"))
     )
 }
 
 fn outro_cancel_text(message: &str, colors: bool, unicode_glyphs: bool) -> String {
     format!(
         "{}  {}\n",
-        ansi_style(
-            colors,
-            "38;5;8",
-            prompt_glyph(unicode_glyphs, "└", "\u{2014}")
-        ),
+        ansi_style(colors, "38;5;8", prompt_glyph(unicode_glyphs, "└", "-")),
         ansi_style(colors, "31", message)
     )
 }
@@ -342,8 +325,8 @@ fn enable_virtual_terminal() -> bool {
         fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
         fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
     }
-    // SAFETY: GetStdHandle takes only the constant STD_OUTPUT_HANDLE selector.
-    let handle = unsafe { GetStdHandle(-11) };
+    // SAFETY: GetStdHandle takes only the constant STD_ERROR_HANDLE selector.
+    let handle = unsafe { GetStdHandle(-12) };
     if handle.is_null() || handle as isize == -1 {
         return false;
     }
@@ -359,42 +342,12 @@ fn enable_virtual_terminal() -> bool {
     unsafe { SetConsoleMode(handle, mode | 0x0004) != 0 }
 }
 
-fn terminal_supports_color() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        enable_virtual_terminal()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        interactive_terminal()
-    }
-}
-
 fn color_output_enabled() -> bool {
-    static ONCE: OnceLock<bool> = OnceLock::new();
-    *ONCE.get_or_init(|| {
-        let supported = terminal_supports_color();
-        (supported && std::env::var("CLICOLOR").unwrap_or_else(|_| "1".into()) != "0")
-            || std::env::var("CLICOLOR_FORCE").unwrap_or_else(|_| "0".into()) != "0"
-    })
+    interactive_terminal()
 }
 
 fn unicode_glyphs_supported() -> bool {
-    static ONCE: OnceLock<bool> = OnceLock::new();
-    *ONCE.get_or_init(|| {
-        #[cfg(target_os = "macos")]
-        {
-            true
-        }
-        #[cfg(target_os = "windows")]
-        {
-            std::env::var("WT_SESSION").is_ok()
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            std::env::var("LANG").is_ok_and(|lang| lang.to_uppercase().ends_with("UTF-8"))
-        }
-    })
+    unicode_supported()
 }
 
 fn prompt_intro(title: &str) {
@@ -506,34 +459,57 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if display_width(&candidate) <= width {
-            current = candidate;
-        } else {
-            if !current.is_empty() {
-                lines.push(current);
+        if !current.is_empty() && display_width(&current) + 1 + display_width(word) > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        for ch in word.chars() {
+            if !current.is_empty() && display_width(&current) + char_width(ch) > width {
+                lines.push(std::mem::take(&mut current));
             }
-            current = truncate_to_width(word, width);
+            current.push(ch);
         }
     }
-    if !current.is_empty() {
+    if !current.is_empty() || lines.is_empty() {
         lines.push(current);
     }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
     lines
+}
+
+fn wrap_summary(phase: &str, summary: &str) -> String {
+    let width = terminal_width().unwrap_or(80).saturating_sub(4);
+    let combined = format!("{phase}  {summary}");
+    if !summary.contains('\n') && display_width(&combined) <= width {
+        return combined;
+    }
+    let detail = summary
+        .lines()
+        .flat_map(|line| wrap_text(line, width))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{phase}\n{detail}")
+}
+
+fn block_title(title: &str, frame: &str, color: &str, elapsed: u64, width: usize) -> String {
+    let suffix = if elapsed >= 2 {
+        format!("  {elapsed}s")
+    } else {
+        String::new()
+    };
+    let available = width.saturating_sub(display_width(frame) + 2 + display_width(&suffix));
+    format!(
+        "\x1b[{color}m{frame}\x1b[0m  {}\x1b[90m{suffix}\x1b[0m",
+        truncate_to_width(title, available)
+    )
 }
 
 fn block_lines(step: &Step, failed: bool) -> Vec<String> {
     let width = terminal_width().unwrap_or(80).max(24);
     let elapsed = step.started.elapsed().as_secs();
     let title = if failed {
-        format!("\x1b[31m{}\x1b[0m  {}", glyph("■", "x"), step.title)
+        block_title(&step.title, glyph("■", "x"), "31", 0, width - 1)
     } else {
         let frames: &[&str] = if unicode_supported() {
             &["◒", "◐", "◓", "◑"]
@@ -541,17 +517,9 @@ fn block_lines(step: &Step, failed: bool) -> Vec<String> {
             &["-", "\\", "|", "/"]
         };
         let frame = frames[FRAME.load(Ordering::Relaxed) % frames.len()];
-        let suffix = if elapsed >= 2 {
-            format!("  \x1b[90m{elapsed}s\x1b[0m")
-        } else {
-            String::new()
-        };
-        format!(
-            "\x1b[38;2;255;130;50m{frame}\x1b[0m  {}{suffix}",
-            step.title
-        )
+        block_title(&step.title, frame, "38;2;255;130;50", elapsed, width - 1)
     };
-    let mut lines = vec![truncate_to_width(&title, width - 1)];
+    let mut lines = vec![title];
     for detail in &step.details {
         for wrapped in wrap_text(detail, width.saturating_sub(6)) {
             lines.push(format!("\x1b[90m{}  {wrapped}\x1b[0m", rail_glyph()));
@@ -652,9 +620,9 @@ fn take_step() -> Option<Step> {
 pub fn header(title: &str) {
     SESSION.store(true, Ordering::Relaxed);
     if interactive_terminal() {
-        prompt_intro(&fit(title, 3));
+        prompt_intro(title);
     } else {
-        emit_line(&fit(title, 0));
+        emit_line(title);
     }
 }
 
@@ -671,7 +639,7 @@ pub fn subtitle(detail: &str) {
             &format!("\x1b[90m{}\x1b[0m\n", rail_glyph()),
         );
     } else {
-        emit_line(&fit(detail, 0));
+        emit_line(detail);
     }
 }
 
@@ -771,7 +739,7 @@ fn collapse(phase: &str, summary: &str, kind: &str) {
         if let Some(mut step) = step {
             clear_block(&mut step);
         }
-        let line = format!("{phase}  {}", fit(&summary, phase.len() + 5));
+        let line = wrap_summary(phase, &summary);
         match kind {
             "warn" => log_warning(&line),
             "info" => log_info(&line),
@@ -797,7 +765,7 @@ pub fn phase_warn(phase: &str, summary: &str) {
     if active_matches || !interactive_terminal() {
         collapse(phase, summary, "warn");
     } else {
-        log_warning(&format!("{phase}  {}", fit(summary, phase.len() + 5)));
+        log_warning(&wrap_summary(phase, summary));
     }
 }
 
@@ -809,9 +777,9 @@ pub fn outro(msg: &str) {
     }
     SESSION.store(false, Ordering::Relaxed);
     if interactive_terminal() {
-        prompt_outro(&fit(msg, 3));
+        prompt_outro(msg);
     } else {
-        emit_line(&fit(msg, 0));
+        emit_line(msg);
     }
 }
 
@@ -845,13 +813,6 @@ pub fn fail_session(error: &str, log_path: &Path) -> bool {
                 log_error(&line);
             }
         }
-        write_best_effort_to(
-            &mut io::stderr().lock(),
-            &format!(
-                "\x1b[90m{}  Staging was discarded. Existing installation and config snapshots were not deleted.\x1b[0m\n",
-                rail_glyph()
-            ),
-        );
         if log_written {
             write_best_effort_to(
                 &mut io::stderr().lock(),
@@ -871,9 +832,6 @@ pub fn fail_session(error: &str, log_path: &Path) -> bool {
             }
         }
         emit_line(&format!("error: {error}"));
-        emit_line(
-            "Staging was discarded. Existing installation and config snapshots were not deleted.",
-        );
         if log_written {
             emit_line(&format!("Log: {}", log_path.display()));
         }
@@ -906,6 +864,7 @@ mod tests {
         assert_eq!(truncate_to_width("abc", 1), "…");
         assert_eq!(truncate_to_width("abc", 0), "");
         assert_eq!(parse_columns(Some("120")), Some(120));
+        assert_eq!(parse_columns(Some("12")), Some(12));
         assert_eq!(parse_columns(Some("")), None);
         assert_eq!(parse_columns(Some("0")), None);
         assert_eq!(parse_columns(Some("wide")), None);
@@ -945,6 +904,26 @@ mod tests {
         }
         assert_eq!(details.len(), 8);
         assert_eq!(details[0], "item12 done");
+    }
+
+    #[test]
+    fn styled_title_fits_without_truncating_escape_sequences() {
+        let title = block_title("Configuration", "◒", "38;2;255;130;50", 8, 23);
+        assert_eq!(
+            title,
+            "\x1b[38;2;255;130;50m◒\x1b[0m  Configuration\x1b[90m  8s\x1b[0m"
+        );
+        let narrow = block_title("Configuration", "◒", "38;2;255;130;50", 8, 14);
+        assert!(narrow.ends_with("\x1b[90m  8s\x1b[0m"));
+        assert!(narrow.contains("Config…\x1b["));
+    }
+
+    #[test]
+    fn wraps_paths_without_discarding_characters() {
+        let path = "/install/PortableConfig/long-file-name.glsl";
+        let lines = wrap_text(path, 12);
+        assert_eq!(lines.concat(), path);
+        assert!(lines.iter().all(|line| display_width(line) <= 12));
     }
 
     #[test]
@@ -1012,15 +991,12 @@ mod tests {
             outro_text("Ready.", true, true),
             "\x1b[38;5;8m└\x1b[0m  Ready.\n"
         );
-        assert_eq!(outro_text("Ready.", false, false), "\u{2014}  Ready.\n");
+        assert_eq!(outro_text("Ready.", false, false), "-  Ready.\n");
         assert_eq!(
             outro_cancel_text("Stopped.", true, true),
             "\x1b[38;5;8m└\x1b[0m  \x1b[31mStopped.\x1b[0m\n"
         );
-        assert_eq!(
-            outro_cancel_text("Stopped.", false, false),
-            "\u{2014}  Stopped.\n"
-        );
+        assert_eq!(outro_cancel_text("Stopped.", false, false), "-  Stopped.\n");
     }
 
     #[test]
