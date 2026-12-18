@@ -140,12 +140,13 @@ struct HistoryLock {
 
 impl HistoryLock {
     fn acquire(dir: &Path) -> Option<Self> {
-        Self::acquire_with(dir, 500)
+        Self::acquire_with(dir, std::time::Duration::from_secs(2))
     }
 
-    fn acquire_with(dir: &Path, attempts: usize) -> Option<Self> {
+    fn acquire_with(dir: &Path, wait: std::time::Duration) -> Option<Self> {
         let path = dir.join("neon-history.jsonl.lock");
-        for _ in 0..attempts.max(1) {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -162,16 +163,18 @@ impl HistoryLock {
                         .ok()
                         .and_then(|t| t.elapsed().ok())
                         .is_some_and(|age| age.as_secs() >= 10);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
+                    if stale && std::fs::remove_file(&path).is_ok() {
                         continue;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
                 }
                 Err(_) => return None,
             }
         }
-        None
     }
 }
 
@@ -199,10 +202,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neon-history-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let first = HistoryLock::acquire_with(&dir, 1).expect("first lock");
-        assert!(HistoryLock::acquire_with(&dir, 1).is_none());
+        let first = HistoryLock::acquire_with(&dir, std::time::Duration::ZERO).expect("first lock");
+        assert!(HistoryLock::acquire_with(&dir, std::time::Duration::ZERO).is_none());
         drop(first);
-        assert!(HistoryLock::acquire_with(&dir, 1).is_some());
+        assert!(HistoryLock::acquire_with(&dir, std::time::Duration::ZERO).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -218,7 +221,7 @@ mod tests {
             time_pos: 50.0,
             duration: 100.0,
         });
-        let held = HistoryLock::acquire_with(&dir, 1).expect("held lock");
+        let held = HistoryLock::acquire_with(&dir, std::time::Duration::ZERO).expect("held lock");
         state.persist(Some(&dir));
         assert!(state.current.is_some());
         drop(held);

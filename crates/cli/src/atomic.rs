@@ -678,7 +678,8 @@ fn all_digits(value: &str) -> bool {
 
 pub(crate) fn is_orphan_name(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix(".neon-stage-") {
-        return all_digits(rest);
+        let parts: Vec<&str> = rest.split('-').collect();
+        return (parts.len() == 1 || parts.len() == 2) && parts.iter().all(|part| all_digits(part));
     }
     if let Some(rest) = name.strip_prefix(".neon-swap-") {
         let parts: Vec<&str> = rest.split('-').collect();
@@ -2020,6 +2021,7 @@ mod tests {
         let cfg = base.join("config");
         for dir in [
             base.join(".neon-stage-important"),
+            base.join(".neon-stage-123456789-4242"),
             cfg.join(".neon-swap-keep"),
             cfg.join("scripts/.neon-swap-123-456-0"),
             base.join("snapshots/snap-backup"),
@@ -2029,6 +2031,7 @@ mod tests {
         }
         cleanup_removable_swaps(&base, &cfg).unwrap();
         assert!(base.join(".neon-stage-important").is_dir());
+        assert!(!base.join(".neon-stage-123456789-4242").exists());
         assert!(cfg.join(".neon-swap-keep").is_dir());
         assert!(!cfg.join("scripts/.neon-swap-123-456-0").exists());
         assert!(base.join("snapshots/snap-backup").is_dir());
