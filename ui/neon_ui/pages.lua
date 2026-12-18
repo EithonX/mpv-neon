@@ -21,9 +21,15 @@ local function current_track_label(kind, prop)
     local cur = mp.get_property_number(prop, 0)
     for _, t in ipairs(mp.get_property_native("track-list") or {}) do
         if t.type == kind and t.id == cur then
-            if t.title and t.title ~= "" then return t.title end
-            if t.lang and t.lang ~= "" then return t.lang end
-            if t.codec and t.codec ~= "" then return t.codec end
+            local parts = {}
+            if t.lang and t.lang ~= "" then parts[#parts + 1] = t.lang end
+            if kind == "audio" and t.codec and t.codec ~= "" then
+                parts[#parts + 1] = t.codec
+            end
+            if kind == "audio" and t["demux-channel-count"] then
+                parts[#parts + 1] = tostring(t["demux-channel-count"]) .. "ch"
+            end
+            if #parts > 0 then return table.concat(parts, " · ") end
             return "Track " .. t.id
         end
     end
@@ -36,7 +42,7 @@ local function build_root(state)
     local chapter = mp.get_property_number("chapter", -1)
     local chapter_value = nil
     if chapters[chapter + 1] then
-        chapter_value = chapters[chapter + 1].title
+        chapter_value = string.format("%d/%d", chapter + 1, #chapters)
     end
     return {
         title = nil,
@@ -174,9 +180,6 @@ local function build_audio(state)
             local meta = {}
             if t.codec and t.codec ~= "" then meta[#meta + 1] = t.codec end
             if t["demux-channel-count"] then meta[#meta + 1] = tostring(t["demux-channel-count"]) .. "ch" end
-            if t["demux-samplerate"] then
-                meta[#meta + 1] = string.format("%g kHz", t["demux-samplerate"] / 1000)
-            end
             items[#items + 1] = {
                 label = label,
                 value = (#meta > 0) and table.concat(meta, " · ") or nil,
@@ -222,7 +225,7 @@ local function build_audio(state)
         keep_open = true,
         action = function() mp.commandv("add", "audio-delay", "-0.1") end,
     }
-    return { title = "Audio", width = 410, items = items }
+    return { title = "Audio", width = 440, items = items }
 end
 
 local function build_sub_tracks(is_secondary)

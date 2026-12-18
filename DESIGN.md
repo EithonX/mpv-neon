@@ -14,7 +14,8 @@ Panels use dark charcoal surfaces paired with a warm amber focus accent (`#FF823
 | Selection (`selection`) | `#24242A` | Selected menu row fill, neutral grey |
 | Border (`border`) | `#2C2C34` | 1 px panel hairline stroke, separators, progress track background |
 | Text (`text`) | `#F3F3F5` | Menu titles, active items, dialogue matches, HUD telemetry |
-| Muted (`muted`) | `#A3A3AD` | Section headers, secondary values, disabled items, time hints |
+| Muted (`muted`) | `#A3A3AD` | Section headers, disabled items, time hints |
+| Value (`value`) | `#C9C9D1` | Menu values |
 | Accent (`accent`) | `#FF8232` | ModernZ seekbar fill and hover only |
 | Shadow (`shadow`) | `#08080A` | Single elevation shadow beneath panels and pills |
 
@@ -30,7 +31,7 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 
 - **UI labels and dialogue search:** Inter (`v4.1`).
 - **Telemetry HUD, timecodes, pills, and BPP metrics:** JetBrains Mono (`v2.304`) with tabular numerals.
-- **Scale:** 1080p design sizes (menu rows 44 px, items 17 px, values 13 px, HUD 13 px), scaled by `clamp(osd_h / 1080, 0.75, 1.6)`.
+- **Scale:** 1080p design sizes (menu rows 44 px, items 17 px, values 15 px, HUD 13 px), scaled by `clamp(osd_h / 1080, 0.75, 1.6)`.
 
 ## Interface Rules
 

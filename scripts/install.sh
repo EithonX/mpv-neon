@@ -53,44 +53,6 @@ if [[ -t 1 ]]; then
     IS_TTY=1
 fi
 
-if [[ "$IS_TTY" -eq 1 && -z "${NO_COLOR:-}" ]]; then
-    C_ACCENT=$'\033[33m'
-    C_GREEN=$'\033[32m'
-    C_DIM=$'\033[90m'
-    C_BOLD=$'\033[1m'
-    C_RESET=$'\033[0m'
-else
-    C_ACCENT="" C_GREEN="" C_DIM="" C_BOLD="" C_RESET=""
-fi
-
-header() {
-    printf "\n%s┌%s  %s%s%s\n%s│%s  %s%s%s\n" \
-        "$C_ACCENT" "$C_RESET" "$C_BOLD" "$1" "$C_RESET" \
-        "$C_DIM" "$C_RESET" "$C_DIM" "$2" "$C_RESET"
-}
-
-status_live() {
-    if [[ "$IS_TTY" -eq 1 ]]; then
-        printf "\r\033[2K%s◇%s  %-13s %s" "$C_ACCENT" "$C_RESET" "$1" "$2"
-    fi
-}
-
-clear_live() {
-    if [[ "$IS_TTY" -eq 1 ]]; then
-        printf "\r\033[2K"
-    fi
-}
-
-phase_done() {
-    clear_live
-    printf "%s●%s  %-13s %s\n" "$C_GREEN" "$C_RESET" "$1" "$2"
-}
-
-phase_info() {
-    clear_live
-    printf "%s○%s  %-13s %s\n" "$C_DIM" "$C_RESET" "$1" "$2"
-}
-
 BIN_DIR="${HOME}/.local/bin"
 LOCK_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/neon-install.lock"
 LOCK_HELD=0
@@ -153,7 +115,7 @@ ensure_unix_path() {
     fi
     mkdir -p "$(dirname "$shell_rc")" || die "cannot create $(dirname "$shell_rc") for PATH setup"
     printf '\n%s\n' "$line" >> "$shell_rc" || die "cannot write PATH entry to $shell_rc"
-    phase_done "PATH" "added ${BIN_DIR} to ${shell_rc} (open a new shell to pick it up)"
+    export NEON_PATH_SUMMARY="added ${BIN_DIR} to ${shell_rc} (open a new shell to pick it up)"
 }
 
 OS="$(uname -s)"
@@ -246,26 +208,20 @@ resolve_beta_tag() {
 }
 
 download() {
-    local url="$1" out="$2" progress="$3"
-    if [[ "$progress" -eq 1 && "$IS_TTY" -eq 1 ]]; then
-        curl -fL --progress-bar --retry 3 --connect-timeout 15 "$url" -o "$out" \
-            || { clear_live; die "download failed: $url"; }
-    else
-        curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$out" \
-            || { clear_live; die "download failed: $url"; }
-    fi
+    local url="$1" out="$2"
+    curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$out" \
+        || die "download failed: $url"
 }
 
-header "Neon (${CHANNEL})" "${TARGET} · ${INSTALL_DIR}"
 acquire_lock
 
 if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
     ensure_unix_path
     release_lock
     if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then
-        NEON_NO_HEADER=1 exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+        exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
     else
-        NEON_NO_HEADER=1 exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
+        exec "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
     fi
 fi
 
@@ -281,15 +237,14 @@ fi
 
 TMP_DIR="$(mktemp -d)" || die "could not create a temporary directory"
 
-status_live "Release" "downloading ${ARCHIVE}..."
-download "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}" 1
-download "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 0
-[[ -s "${TMP_DIR}/${ARCHIVE}" ]] || { clear_live; die "downloaded ${ARCHIVE} is empty"; }
-[[ -s "${TMP_DIR}/SHA256SUMS.txt" ]] || { clear_live; die "downloaded SHA256SUMS.txt is empty; refusing to install unverified bytes"; }
+if [[ "$IS_TTY" -eq 1 ]]; then printf 'Downloading Neon...'; fi
+download "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
+download "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
+[[ -s "${TMP_DIR}/${ARCHIVE}" ]] || { die "downloaded ${ARCHIVE} is empty"; }
+[[ -s "${TMP_DIR}/SHA256SUMS.txt" ]] || { die "downloaded SHA256SUMS.txt is empty; refusing to install unverified bytes"; }
 
 EXPECTED="$(awk -v name="$ARCHIVE" '{sub(/\r$/, ""); sub(/^\*/, "", $2)} NF == 2 && $2 == name {print tolower($1)}' "$TMP_DIR/SHA256SUMS.txt")"
 if [[ "$(printf '%s\n' "$EXPECTED" | grep -c .)" -ne 1 || ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
-    clear_live
     die "SHA256SUMS.txt must contain exactly one valid checksum for $ARCHIVE; refusing to install"
 fi
 
@@ -298,27 +253,25 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
     ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
 else
-    clear_live
     die "neither sha256sum nor shasum is available; refusing to install unverified bytes"
 fi
 
 if [[ "$ACTUAL" != "$EXPECTED" ]]; then
-    clear_live
     die "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}; refusing to install"
 fi
 
 BUNDLE_DIR="${TMP_DIR}/bundle"
 mkdir -p "$INSTALL_DIR" || die "cannot create install directory $INSTALL_DIR"
 mkdir -p "$BUNDLE_DIR"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { clear_live; die "could not extract ${ARCHIVE}"; }
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
 if [[ ! -s "${BUNDLE_DIR}/neon" || ! -s "${BUNDLE_DIR}/${PLUGIN}" || ! -s "${BUNDLE_DIR}/ui/neon_ui/main.lua" ]]; then
-    clear_live
     die "incomplete release archive: missing or empty neon, ${PLUGIN}, or ui/neon_ui/main.lua"
 fi
 mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
 install -m 0755 "${BUNDLE_DIR}/neon" "${BIN_DIR}/neon" || die "could not install neon into $BIN_DIR"
-phase_done "Release" "${ARCHIVE} (sha256 ${ACTUAL:0:12})"
+export NEON_RELEASE_SUMMARY="${ARCHIVE} (sha256 ${ACTUAL:0:12})"
 ensure_unix_path
 
-NEON_NO_HEADER=1 "${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" \
+if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K'; fi
+"${BIN_DIR}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" \
     || die "neon install failed; the downloaded bundle was verified but setup did not complete"

@@ -286,6 +286,13 @@ for _, id in ipairs({"playlist","chapters","audio","sub_primary"}) do
     local page=Pages.build_page(id,state)
     check("extreme page "..id, #page.items>=3, #page.items)
 end
+props.aid=1 props.sid=101
+local root_long=Pages.build_page("root",state)
+check("root audio value short", root_long.items[3].value=="en · aac", root_long.items[3].value)
+check("root sub value short", root_long.items[4].value=="ja", root_long.items[4].value)
+props.chapter=4
+check("root chapter value count", Pages.build_page("root",state).items[2].value=="5/100")
+props.chapter=-1
 props["chapter-list"]={} props.playlist={}
 check("chapters 0 disabled row", Pages.build_page("chapters",state).items[1].disabled==true)
 check("playlist 0 builds", #Pages.build_page("playlist",state).items>0)

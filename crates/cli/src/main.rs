@@ -213,7 +213,9 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            ui::error_line(&format!("error: {e}"));
+            if !ui::fail_session(&e, &paths.root_dir.join("install.log")) {
+                ui::error_line(&format!("error: {e}"));
+            }
             ExitCode::FAILURE
         }
     }
@@ -538,6 +540,7 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
             paths.root_dir.display()
         ));
     }
+    ui::bootstrap_summaries();
 
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
@@ -620,7 +623,7 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
     }
 
     if !opts.offline && (!cfg!(windows) || !opts.skip_binaries) {
-        ui::status_live("Desktop", "registering file associations...");
+        ui::status_live("Desktop", "registering app entry and file associations...");
         match platform::register_file_associations(paths) {
             Ok(()) => ui::phase_done("Desktop", "registered app entry and file associations"),
             Err(e) => ui::phase_warn("Desktop", &format!("incomplete: {e}")),
@@ -698,6 +701,7 @@ fn cmd_update(
             paths.root_dir.display()
         ));
     }
+    ui::bootstrap_summaries();
     let resolved = if offline {
         None
     } else {

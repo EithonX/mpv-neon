@@ -1,11 +1,9 @@
 use std::io::{self, IsTerminal, Write};
+use std::sync::Mutex;
+use std::time::Instant;
 
 pub fn is_tty() -> bool {
     io::stdout().is_terminal()
-}
-
-pub fn ansi_enabled() -> bool {
-    is_tty() && std::env::var_os("NO_COLOR").is_none()
 }
 
 fn parse_columns(raw: Option<&str>) -> Option<usize> {
@@ -189,77 +187,631 @@ fn emit_line(line: &str) {
     print_text(&format!("{line}\n"));
 }
 
-pub fn header(title: &str) {
-    let title = fit(title, 3);
-    if ansi_enabled() {
-        emit_line(&format!("\x1b[33m┌\x1b[0m  \x1b[1m{title}\x1b[0m"));
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+fn fancy() -> bool {
+    is_tty()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+}
+
+fn unicode() -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|key| {
+        std::env::var(key).is_ok_and(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("utf-8") || value.contains("utf8")
+        })
+    })
+}
+
+fn glyph(unicode_glyph: &'static str, ascii: &'static str) -> &'static str {
+    if unicode() { unicode_glyph } else { ascii }
+}
+
+fn bar() -> &'static str {
+    glyph("│", "|")
+}
+
+fn prompt_glyph(emoji: bool, unicode_glyph: &'static str, fallback: &'static str) -> &'static str {
+    if emoji { unicode_glyph } else { fallback }
+}
+
+fn paint(colors: bool, code: &str, text: &str) -> String {
+    if colors {
+        format!("\x1b[{code}m{text}\x1b[0m")
     } else {
-        emit_line(&format!("┌  {title}"));
+        text.to_string()
+    }
+}
+
+fn frame_bar(colors: bool, emoji: bool) -> String {
+    paint(colors, "38;5;8", prompt_glyph(emoji, "│", "|"))
+}
+
+fn intro_text(title: &str, colors: bool, emoji: bool) -> String {
+    format!(
+        "{}  {title}\n{}\n",
+        paint(colors, "38;5;8", prompt_glyph(emoji, "┌", "T")),
+        frame_bar(colors, emoji)
+    )
+}
+
+fn outro_text(message: &str, colors: bool, emoji: bool) -> String {
+    format!(
+        "{}  {message}\n",
+        paint(colors, "38;5;8", prompt_glyph(emoji, "└", "\u{2014}"))
+    )
+}
+
+fn outro_cancel_text(message: &str, colors: bool, emoji: bool) -> String {
+    format!(
+        "{}  {}\n",
+        paint(colors, "38;5;8", prompt_glyph(emoji, "└", "\u{2014}")),
+        paint(colors, "31", message)
+    )
+}
+
+fn log_text(symbol: &str, text: &str, colors: bool, emoji: bool) -> String {
+    let mut parts = Vec::new();
+    let mut lines = text.lines().chain("\n".lines());
+    if let Some(first) = lines.next() {
+        parts.push(format!("{symbol}  {first}"));
+    }
+    for line in lines {
+        parts.push(format!("{}  {line}", frame_bar(colors, emoji)));
+    }
+    parts.push(String::new());
+    parts.join("\n")
+}
+
+fn step_symbol(colors: bool, emoji: bool) -> String {
+    paint(colors, "32", prompt_glyph(emoji, "◇", "o"))
+}
+
+fn info_symbol(colors: bool, emoji: bool) -> String {
+    paint(colors, "38;5;208", prompt_glyph(emoji, "●", "*"))
+}
+
+fn warning_symbol(colors: bool, emoji: bool) -> String {
+    paint(colors, "38;5;208", prompt_glyph(emoji, "▲", "!"))
+}
+
+fn error_symbol(colors: bool, emoji: bool) -> String {
+    paint(colors, "31", prompt_glyph(emoji, "■", "x"))
+}
+
+#[cfg(target_os = "windows")]
+fn enable_virtual_terminal() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(std_handle: i32) -> *mut std::ffi::c_void;
+        fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+    }
+    // SAFETY: GetStdHandle takes only the constant STD_OUTPUT_HANDLE selector.
+    let handle = unsafe { GetStdHandle(-11) };
+    if handle.is_null() || handle as isize == -1 {
+        return false;
+    }
+    let mut mode = 0u32;
+    // SAFETY: handle was checked valid above; mode is an initialized out-param.
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return false;
+    }
+    if mode & 0x0004 != 0 {
+        return true;
+    }
+    // SAFETY: handle was checked valid above and mode came from GetConsoleMode.
+    unsafe { SetConsoleMode(handle, mode | 0x0004) != 0 }
+}
+
+fn color_terminal() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        enable_virtual_terminal()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fancy()
+    }
+}
+
+fn style_colors() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        let supported = color_terminal();
+        (supported && std::env::var("CLICOLOR").unwrap_or_else(|_| "1".into()) != "0")
+            || std::env::var("CLICOLOR_FORCE").unwrap_or_else(|_| "0".into()) != "0"
+    })
+}
+
+fn emoji_supported() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var("WT_SESSION").is_ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            std::env::var("LANG").is_ok_and(|lang| lang.to_uppercase().ends_with("UTF-8"))
+        }
+    })
+}
+
+fn prompt_intro(title: &str) {
+    write_best_effort_to(
+        &mut io::stderr().lock(),
+        &intro_text(title, style_colors(), emoji_supported()),
+    );
+}
+
+fn prompt_outro(message: &str) {
+    write_best_effort_to(
+        &mut io::stderr().lock(),
+        &outro_text(message, style_colors(), emoji_supported()),
+    );
+}
+
+fn prompt_outro_cancel(message: &str) {
+    write_best_effort_to(
+        &mut io::stderr().lock(),
+        &outro_cancel_text(message, style_colors(), emoji_supported()),
+    );
+}
+
+fn log_with(symbol: &str, text: &str) {
+    write_best_effort_to(
+        &mut io::stderr().lock(),
+        &log_text(symbol, text, style_colors(), emoji_supported()),
+    );
+}
+
+fn log_step(text: &str) {
+    log_with(&step_symbol(style_colors(), emoji_supported()), text);
+}
+
+fn log_info(text: &str) {
+    log_with(&info_symbol(style_colors(), emoji_supported()), text);
+}
+
+fn log_warning(text: &str) {
+    log_with(&warning_symbol(style_colors(), emoji_supported()), text);
+}
+
+fn log_error(text: &str) {
+    log_with(&error_symbol(style_colors(), emoji_supported()), text);
+}
+
+static SESSION: AtomicBool = AtomicBool::new(false);
+static FRAME: AtomicUsize = AtomicUsize::new(0);
+
+struct Step {
+    title: String,
+    details: Vec<String>,
+    started: Instant,
+    drawn: usize,
+}
+
+static STEP: Mutex<Option<Step>> = Mutex::new(None);
+static TICKER: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>> = Mutex::new(None);
+
+fn detail_key(detail: &str) -> String {
+    let mut words = detail.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    match words.next() {
+        Some(second) if !second.starts_with('[') => format!("{first} {second}"),
+        _ => first.to_string(),
+    }
+}
+
+fn upsert_detail(details: &mut Vec<String>, detail: &str) {
+    let detail = detail.trim();
+    if detail.is_empty() || details.iter().any(|existing| existing == detail) {
+        return;
+    }
+    let key = detail_key(detail);
+    if let Some(existing) = details
+        .iter_mut()
+        .find(|existing| detail_key(existing) == key)
+    {
+        *existing = detail.to_string();
+    } else {
+        details.push(detail.to_string());
+    }
+    while details.len() > 8 {
+        details.remove(0);
+    }
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if display_width(&candidate) <= width {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                lines.push(current);
+            }
+            current = truncate_to_width(word, width);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn block_lines(step: &Step, failed: bool) -> Vec<String> {
+    let width = terminal_width().unwrap_or(80).max(24);
+    let elapsed = step.started.elapsed().as_secs();
+    let title = if failed {
+        format!("\x1b[31m{}\x1b[0m  {}", glyph("■", "x"), step.title)
+    } else {
+        let frames: &[&str] = if unicode() {
+            &["◒", "◐", "◓", "◑"]
+        } else {
+            &["-", "\\", "|", "/"]
+        };
+        let frame = frames[FRAME.load(Ordering::Relaxed) % frames.len()];
+        let suffix = if elapsed >= 2 {
+            format!("  \x1b[90m{elapsed}s\x1b[0m")
+        } else {
+            String::new()
+        };
+        format!(
+            "\x1b[38;2;255;130;50m{frame}\x1b[0m  {}{suffix}",
+            step.title
+        )
+    };
+    let mut lines = vec![truncate_to_width(&title, width - 1)];
+    for detail in &step.details {
+        for wrapped in wrap_text(detail, width.saturating_sub(6)) {
+            lines.push(format!("\x1b[90m{}  {wrapped}\x1b[0m", bar()));
+        }
+    }
+    lines
+}
+
+fn draw_block(step: &mut Step, failed: bool) {
+    let lines = block_lines(step, failed);
+    let mut out = String::new();
+    if step.drawn > 1 {
+        out.push_str(&format!("\x1b[{}A", step.drawn - 1));
+    }
+    let total = lines.len().max(step.drawn);
+    for index in 0..total {
+        out.push_str("\r\x1b[2K");
+        if let Some(line) = lines.get(index) {
+            out.push_str(line);
+        }
+        if index + 1 < total {
+            out.push('\n');
+        }
+    }
+    if total > lines.len() {
+        out.push_str(&format!("\x1b[{}A", total - lines.len()));
+    }
+    step.drawn = lines.len();
+    write_best_effort_to(&mut io::stderr().lock(), &out);
+}
+
+fn clear_block(step: &mut Step) {
+    if step.drawn == 0 {
+        return;
+    }
+    let mut out = String::new();
+    if step.drawn > 1 {
+        out.push_str(&format!("\x1b[{}A", step.drawn - 1));
+    }
+    for index in 0..step.drawn {
+        out.push_str("\r\x1b[2K");
+        if index + 1 < step.drawn {
+            out.push('\n');
+        }
+    }
+    if step.drawn > 1 {
+        out.push_str(&format!("\x1b[{}A", step.drawn - 1));
+    }
+    out.push('\r');
+    step.drawn = 0;
+    write_best_effort_to(&mut io::stderr().lock(), &out);
+}
+
+fn start_ticker() {
+    let mut ticker = TICKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ticker.is_some() {
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
+            FRAME.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut guard) = STEP.lock()
+                && let Some(step) = guard.as_mut()
+            {
+                draw_block(step, false);
+            }
+        }
+    });
+    *ticker = Some((stop, handle));
+}
+
+fn stop_ticker() {
+    let ticker = TICKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((stop, handle)) = ticker {
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+}
+
+fn take_step() -> Option<Step> {
+    stop_ticker();
+    STEP.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+pub fn header(title: &str) {
+    SESSION.store(true, Ordering::Relaxed);
+    if fancy() {
+        prompt_intro(&fit(title, 3));
+    } else {
+        emit_line(&fit(title, 0));
     }
 }
 
 pub fn subtitle(detail: &str) {
-    let detail = fit(detail, 3);
-    if ansi_enabled() {
-        emit_line(&format!("\x1b[90m│\x1b[0m  \x1b[90m{detail}\x1b[0m"));
+    if fancy() {
+        for line in wrap_text(detail, terminal_width().unwrap_or(80).saturating_sub(6)) {
+            write_best_effort_to(
+                &mut io::stderr().lock(),
+                &format!("\x1b[90m{}  {line}\x1b[0m\n", bar()),
+            );
+        }
+        write_best_effort_to(
+            &mut io::stderr().lock(),
+            &format!("\x1b[90m{}\x1b[0m\n", bar()),
+        );
     } else {
-        emit_line(&format!("│  {detail}"));
+        emit_line(&fit(detail, 0));
+    }
+}
+
+pub fn bootstrap_summaries() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    for (key, phase) in [
+        ("NEON_RELEASE_SUMMARY", "Release"),
+        ("NEON_PATH_SUMMARY", "PATH"),
+    ] {
+        if let Ok(summary) = std::env::var(key)
+            && !summary.trim().is_empty()
+        {
+            phase_done(phase, summary.trim());
+        }
     }
 }
 
 pub fn status_live(phase: &str, detail: &str) {
-    if !is_tty() {
+    if !fancy() {
+        let mut guard = STEP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(step) if step.title == phase => upsert_detail(&mut step.details, detail),
+            _ => {
+                *guard = Some(Step {
+                    title: phase.to_string(),
+                    details: vec![detail.to_string()],
+                    started: Instant::now(),
+                    drawn: 0,
+                });
+            }
+        }
         return;
     }
-    let width = terminal_width().unwrap_or(80);
-    let detail = truncate_to_width(detail, width.saturating_sub(18));
-    let line = if ansi_enabled() {
-        format!("\r\x1b[2K\x1b[33m◇\x1b[0m  {phase:<13} {detail}")
-    } else {
-        format!("\r\x1b[2K◇  {phase:<13} {detail}")
+    {
+        let mut guard = STEP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(step) if step.title == phase => {
+                upsert_detail(&mut step.details, detail);
+                draw_block(step, false);
+            }
+            _ => {
+                if let Some(mut previous) = guard.take() {
+                    clear_block(&mut previous);
+                    drop(guard);
+                    log_step(&previous.title);
+                    guard = STEP
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                let mut step = Step {
+                    title: phase.to_string(),
+                    details: Vec::new(),
+                    started: Instant::now(),
+                    drawn: 0,
+                };
+                upsert_detail(&mut step.details, detail);
+                draw_block(&mut step, false);
+                *guard = Some(step);
+            }
+        }
+    }
+    start_ticker();
+}
+
+pub fn detail(text: &str) {
+    if let Ok(mut guard) = STEP.lock()
+        && let Some(step) = guard.as_mut()
+    {
+        upsert_detail(&mut step.details, text);
+        if fancy() {
+            draw_block(step, false);
+        }
+    }
+}
+
+pub fn clear_live() {}
+
+fn collapse(phase: &str, summary: &str, kind: &str) {
+    let step = take_step();
+    let elapsed = step
+        .as_ref()
+        .filter(|step| step.title == phase)
+        .map(|step| step.started.elapsed().as_secs_f64())
+        .filter(|secs| *secs >= 10.0);
+    let summary = match elapsed {
+        Some(secs) => format!("{summary}  ({secs:.1}s)"),
+        None => summary.to_string(),
     };
-    print_text(&line);
-}
-
-pub fn clear_live() {
-    if !is_tty() {
-        return;
-    }
-    print_text("\r\x1b[2K");
-}
-
-fn phase(symbol: &str, color: &str, phase: &str, summary: &str) {
-    clear_live();
-    let summary = fit(summary, 17);
-    if ansi_enabled() {
-        emit_line(&format!(
-            "\x1b[{color}m{symbol}\x1b[0m  {phase:<13} {summary}"
-        ));
+    if fancy() {
+        if let Some(mut step) = step {
+            clear_block(&mut step);
+        }
+        let line = format!("{phase}  {}", fit(&summary, phase.len() + 5));
+        match kind {
+            "warn" => log_warning(&line),
+            "info" => log_info(&line),
+            _ => log_step(&line),
+        }
     } else {
-        emit_line(&format!("{symbol}  {phase:<13} {summary}"));
+        emit_line(&format!("{phase}  {summary}"));
     }
 }
 
-pub fn phase_done(phase_name: &str, summary: &str) {
-    phase("●", "32", phase_name, summary);
+pub fn phase_done(phase: &str, summary: &str) {
+    collapse(phase, summary, "done");
 }
 
-pub fn phase_info(phase_name: &str, summary: &str) {
-    phase("○", "90", phase_name, summary);
+pub fn phase_info(phase: &str, summary: &str) {
+    collapse(phase, summary, "info");
 }
 
-pub fn phase_warn(phase_name: &str, summary: &str) {
-    phase("◆", "33", phase_name, summary);
+pub fn phase_warn(phase: &str, summary: &str) {
+    let active_matches = STEP
+        .lock()
+        .is_ok_and(|guard| guard.as_ref().is_some_and(|step| step.title == phase));
+    if active_matches || !fancy() {
+        collapse(phase, summary, "warn");
+    } else {
+        log_warning(&format!("{phase}  {}", fit(summary, phase.len() + 5)));
+    }
 }
 
 pub fn outro(msg: &str) {
-    clear_live();
-    let msg = fit(msg, 3);
-    if ansi_enabled() {
-        emit_line(&format!("\x1b[32m└\x1b[0m  {msg}"));
-    } else {
-        emit_line(&format!("└  {msg}"));
+    if let Some(mut step) = take_step()
+        && fancy()
+    {
+        clear_block(&mut step);
     }
+    SESSION.store(false, Ordering::Relaxed);
+    if fancy() {
+        prompt_outro(&fit(msg, 3));
+    } else {
+        emit_line(&fit(msg, 0));
+    }
+}
+
+pub fn fail_session(error: &str, log_path: &Path) -> bool {
+    if !SESSION.load(Ordering::Relaxed) {
+        return false;
+    }
+    SESSION.store(false, Ordering::Relaxed);
+    let step = take_step();
+    let mut log = String::new();
+    if let Some(step) = &step {
+        log.push_str(&format!("step: {}\n", step.title));
+        for detail in &step.details {
+            log.push_str(&format!("detail: {detail}\n"));
+        }
+    }
+    log.push_str(&format!("error: {error}\n"));
+    let log_written = std::fs::write(log_path, log).is_ok();
+    if fancy() {
+        if let Some(mut step) = step {
+            draw_block(&mut step, true);
+            write_best_effort_to(&mut io::stderr().lock(), "\n");
+            for line in wrap_text(error, terminal_width().unwrap_or(80).saturating_sub(6)) {
+                write_best_effort_to(
+                    &mut io::stderr().lock(),
+                    &format!("\x1b[90m{}  {line}\x1b[0m\n", bar()),
+                );
+            }
+        } else {
+            for line in wrap_text(error, terminal_width().unwrap_or(80).saturating_sub(6)) {
+                log_error(&line);
+            }
+        }
+        write_best_effort_to(
+            &mut io::stderr().lock(),
+            &format!(
+                "\x1b[90m{}  Staging was discarded. Existing installation and config snapshots were not deleted.\x1b[0m\n",
+                bar()
+            ),
+        );
+        if log_written {
+            write_best_effort_to(
+                &mut io::stderr().lock(),
+                &format!("\x1b[90m{}  Log: {}\x1b[0m\n", bar(), log_path.display()),
+            );
+        }
+        prompt_outro_cancel("Stopped. Fix the cause above, then re-run.");
+    } else {
+        if let Some(step) = step {
+            emit_line(&format!("{}  failed", step.title));
+            for detail in &step.details {
+                emit_line(&format!("  {detail}"));
+            }
+        }
+        emit_line(&format!("error: {error}"));
+        emit_line(
+            "Staging was discarded. Existing installation and config snapshots were not deleted.",
+        );
+        if log_written {
+            emit_line(&format!("Log: {}", log_path.display()));
+        }
+        emit_line("Stopped. Fix the cause above, then re-run.");
+    }
+    true
 }
 
 #[cfg(test)]
@@ -297,5 +849,92 @@ mod tests {
         let mut sink: Vec<u8> = Vec::new();
         write_best_effort_to(&mut sink, "ok\n");
         assert_eq!(sink, b"ok\n");
+    }
+
+    #[test]
+    fn detail_updates_replace_progress_for_same_item() {
+        let mut details = Vec::new();
+        upsert_detail(
+            &mut details,
+            "mpv.exe [████░░░░] 50%  10 MB / 20 MB  2 MB/s",
+        );
+        upsert_detail(
+            &mut details,
+            "mpv.exe [████████] 100%  20 MB / 20 MB  2 MB/s",
+        );
+        upsert_detail(&mut details, "extracting mpv.exe...");
+        upsert_detail(&mut details, "verifying scripts/ModernZ/main.lua...");
+        upsert_detail(&mut details, "verifying fonts/Inter.ttf...");
+        assert_eq!(details.len(), 4);
+        assert!(details[0].contains("100%"));
+    }
+
+    #[test]
+    fn detail_history_is_bounded() {
+        let mut details = Vec::new();
+        for index in 0..20 {
+            upsert_detail(&mut details, &format!("item{index} done"));
+        }
+        assert_eq!(details.len(), 8);
+        assert_eq!(details[0], "item12 done");
+    }
+
+    #[test]
+    fn wraps_long_detail_lines() {
+        let lines = wrap_text("one two three four five", 9);
+        assert_eq!(lines, vec!["one two", "three", "four five"]);
+    }
+
+    #[test]
+    fn prompt_frame_bytes_are_exact() {
+        assert_eq!(
+            intro_text("Neon (beta)", true, true),
+            "\x1b[38;5;8m┌\x1b[0m  Neon (beta)\n\x1b[38;5;8m│\x1b[0m\n"
+        );
+        assert_eq!(intro_text("Neon", false, false), "T  Neon\n|\n");
+        assert_eq!(
+            outro_text("Ready.", true, true),
+            "\x1b[38;5;8m└\x1b[0m  Ready.\n"
+        );
+        assert_eq!(outro_text("Ready.", false, false), "\u{2014}  Ready.\n");
+        assert_eq!(
+            outro_cancel_text("Stopped.", true, true),
+            "\x1b[38;5;8m└\x1b[0m  \x1b[31mStopped.\x1b[0m\n"
+        );
+        assert_eq!(
+            outro_cancel_text("Stopped.", false, false),
+            "\u{2014}  Stopped.\n"
+        );
+    }
+
+    #[test]
+    fn prompt_log_bytes_are_exact() {
+        assert_eq!(
+            log_text(&step_symbol(true, true), "Release  v1", true, true),
+            "\x1b[32m◇\x1b[0m  Release  v1\n\x1b[38;5;8m│\x1b[0m  \n"
+        );
+        assert_eq!(
+            log_text(&info_symbol(true, true), "PATH  ok", true, true),
+            "\x1b[38;5;208m●\x1b[0m  PATH  ok\n\x1b[38;5;8m│\x1b[0m  \n"
+        );
+        assert_eq!(
+            log_text(&warning_symbol(true, true), "Config  kept", true, true),
+            "\x1b[38;5;208m▲\x1b[0m  Config  kept\n\x1b[38;5;8m│\x1b[0m  \n"
+        );
+        assert_eq!(
+            log_text(&error_symbol(true, true), "missing", true, true),
+            "\x1b[31m■\x1b[0m  missing\n\x1b[38;5;8m│\x1b[0m  \n"
+        );
+        assert_eq!(
+            log_text(&step_symbol(false, false), "first\nsecond", false, false),
+            "o  first\n|  second\n|  \n"
+        );
+        assert_eq!(
+            log_text(&step_symbol(false, false), "", false, false),
+            "o  \n"
+        );
+        assert_eq!(info_symbol(false, false), "*");
+        assert_eq!(warning_symbol(false, false), "!");
+        assert_eq!(error_symbol(false, false), "x");
     }
 }

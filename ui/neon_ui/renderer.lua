@@ -11,6 +11,7 @@ M.TOKENS = {
     border = "#2C2C34",
     text = "#F3F3F5",
     muted = "#A3A3AD",
+    value = "#C9C9D1",
     accent = "#FF8232",
     shadow = "#08080A",
 }
@@ -237,7 +238,7 @@ function M.render_panel(panel, accent_hex, marquee_offset)
     local pad = panel.pad or M.scaled(10, scale)
     local header_h = panel.header_h or (panel.title and M.scaled(40, scale) or 0)
     local font_item = M.scaled(17, scale)
-    local font_value = M.scaled(13, scale)
+    local font_value = M.scaled(15, scale)
     local font_title = M.scaled(15, scale)
 
     lines[#lines + 1] = M.draw_round_rect(x, y + 4, w, h, 8, M.TOKENS.shadow, "66", M.TOKENS.shadow, 0)
@@ -342,12 +343,12 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                     knob_r, M.TOKENS.text, "00", M.TOKENS.text, 0)
                 if item.value then
                     lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), item.value, {
-                        font = M.FONT_MONO, size = font_value, color = M.TOKENS.muted, align = 9,
+                        font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
                     })
                 end
             elseif item.value and item.value ~= "" then
                 lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), item.value, {
-                    font = M.FONT_MONO, size = font_value, color = M.TOKENS.muted, align = 9,
+                    font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
                 })
             end
         end

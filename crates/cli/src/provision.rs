@@ -481,6 +481,7 @@ pub fn provision_manifest_assets(
     versions: &mut Versions,
 ) -> Result<ProvisionSummary, String> {
     let started = Instant::now();
+    ui::status_live("Assets", "checking manifest...");
     let assets: Vec<&ManifestAsset> = manifest
         .assets_for_tier(tier)
         .into_iter()

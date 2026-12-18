@@ -10,36 +10,6 @@ $ErrorActionPreference = "Stop"
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-function Write-Header {
-    param([string]$Title, [string]$Detail)
-    Write-Host "$([char]0x250C)  $Title" -ForegroundColor DarkYellow
-    Write-Host "$([char]0x2502)  $Detail" -ForegroundColor DarkGray
-}
-
-function Write-StatusLive {
-    param([string]$Phase, [string]$Detail)
-    if (-not [Console]::IsOutputRedirected) {
-        $Padded = $Phase.PadRight(13)
-        Write-Host ("`r" + [char]27 + "[2K") -NoNewline
-        Write-Host "$([char]0x25C7)  " -ForegroundColor DarkYellow -NoNewline
-        Write-Host "$Padded $Detail" -NoNewline
-    }
-}
-
-function Clear-StatusLive {
-    if (-not [Console]::IsOutputRedirected) {
-        Write-Host ("`r" + [char]27 + "[2K") -NoNewline
-    }
-}
-
-function Write-PhaseDone {
-    param([string]$Phase, [string]$Summary)
-    Clear-StatusLive
-    $Padded = $Phase.PadRight(13)
-    Write-Host "$([char]0x25CF)  " -ForegroundColor Green -NoNewline
-    Write-Host "$Padded $Summary"
-}
-
 function Get-ReleaseFile {
     param([string]$Uri, [string]$OutFile)
     $Curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
@@ -47,13 +17,13 @@ function Get-ReleaseFile {
         if ([Console]::IsOutputRedirected) {
             & $Curl.Source -fsSL --retry 3 --connect-timeout 15 -o $OutFile $Uri
         } else {
-            & $Curl.Source -fL --progress-bar --retry 3 --connect-timeout 15 -o $OutFile $Uri
+            & $Curl.Source -fsSL --retry 3 --connect-timeout 15 -o $OutFile $Uri
         }
         if ($LASTEXITCODE -ne 0) { throw "Download failed for $Uri (curl exit $LASTEXITCODE)." }
         return
     }
     $PrevPref = $ProgressPreference
-    $ProgressPreference = if ([Console]::IsOutputRedirected) { "SilentlyContinue" } else { "Continue" }
+    $ProgressPreference = "SilentlyContinue"
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
     } finally {
@@ -84,7 +54,7 @@ function Add-UserPathEntry {
         if (-not $Present) {
             $NewUserPath = if ($Entries.Count -gt 0) { ($Entries + $Normalized) -join ';' } else { $Normalized }
             $EnvKey.SetValue("Path", $NewUserPath, $Kind)
-            Write-PhaseDone "PATH" "added $Normalized to user PATH"
+            $env:NEON_PATH_SUMMARY = "added $Normalized to user PATH"
             try {
                 if (-not ("Neon.NeonEnvBroadcast" -as [type])) {
                     $Sig = '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
@@ -142,8 +112,6 @@ if ([string]::IsNullOrWhiteSpace($Dir) -or -not [System.IO.Path]::IsPathRooted($
     throw "Install directory must be an absolute path (got '$Dir'); set NEON_DIR or pass -Dir."
 }
 
-Write-Host ""
-Write-Header "Neon ($Channel)" "$Target $([char]0x00B7) $Dir"
 
 $InstallMutex = New-Object System.Threading.Mutex($false, "Local\NeonInstall")
 $MutexHeld = $false
@@ -160,7 +128,6 @@ $ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]:
 $ExePath = Join-Path $Dir "neon.exe"
 if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
     if (-not $NoPath) { Add-UserPathEntry -TargetDir $Dir }
-    $env:NEON_NO_HEADER = "1"
     if ($ChannelExplicit) {
         & $ExePath --dir $Dir update --channel $Channel
     } else {
@@ -185,37 +152,35 @@ New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
 try {
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
-    Write-StatusLive "Release" "downloading $Archive..."
+    if (-not [Console]::IsOutputRedirected) { Write-Host "Downloading Neon..." -NoNewline }
     Get-ReleaseFile -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Get-ReleaseFile -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
 
     $Pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Archive) + '$'
     $Entries = @(Get-Content $SumsPath | Where-Object { $_ -cmatch $Pattern })
-    if ($Entries.Count -ne 1) { Clear-StatusLive; throw "Expected one checksum for $Archive." }
+    if ($Entries.Count -ne 1) { throw "Expected one checksum for $Archive." }
     $Expected = $Entries[0].Substring(0, 64)
 
     $Actual = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected.ToLowerInvariant()) {
-        Clear-StatusLive
         throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)."
     }
 
-    if ((Get-Item $ArchivePath).Length -eq 0) { Clear-StatusLive; throw "Downloaded $Archive is empty; refusing to install." }
+    if ((Get-Item $ArchivePath).Length -eq 0) { throw "Downloaded $Archive is empty; refusing to install." }
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
     foreach ($Required in @("neon.exe", "neon.dll", "ui\neon_ui\main.lua")) {
         $RequiredPath = Join-Path $BundleDir $Required
         if (-not (Test-Path -LiteralPath $RequiredPath) -or (Get-Item -LiteralPath $RequiredPath).Length -eq 0) {
-            Clear-StatusLive
             throw "Incomplete release archive: missing or empty $Required; refusing to install."
         }
     }
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $ExePath -Force
-    Write-PhaseDone "Release" "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
+    $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if (-not $NoPath) { Add-UserPathEntry -TargetDir $Dir }
 
-    $env:NEON_NO_HEADER = "1"
+    if (-not [Console]::IsOutputRedirected) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
     & $ExePath --dir $Dir install --channel $Channel --bundle-dir $BundleDir
     if ($LASTEXITCODE -ne 0) { throw "Neon install failed ($LASTEXITCODE)." }
 } finally {
