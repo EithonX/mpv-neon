@@ -193,15 +193,42 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-fn fancy() -> bool {
-    is_tty()
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+fn interactive_terminal_mode(
+    windows: bool,
+    stderr_tty: bool,
+    no_color: bool,
+    term: Option<&str>,
+    vt_enabled: bool,
+) -> bool {
+    if !stderr_tty || no_color {
+        return false;
+    }
+    if windows {
+        return vt_enabled;
+    }
+    term.is_some_and(|term| term != "dumb")
 }
 
-fn unicode() -> bool {
+fn interactive_terminal() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        let vt_enabled = enable_virtual_terminal();
+        #[cfg(not(target_os = "windows"))]
+        let vt_enabled = true;
+        interactive_terminal_mode(
+            cfg!(windows),
+            io::stderr().is_terminal(),
+            std::env::var_os("NO_COLOR").is_some(),
+            std::env::var("TERM").ok().as_deref(),
+            vt_enabled,
+        )
+    })
+}
+
+fn unicode_supported() -> bool {
     if cfg!(windows) {
-        return true;
+        return std::env::var_os("WT_SESSION").is_some() || std::env::var_os("TERM").is_some();
     }
     ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|key| {
         std::env::var(key).is_ok_and(|value| {
@@ -212,18 +239,30 @@ fn unicode() -> bool {
 }
 
 fn glyph(unicode_glyph: &'static str, ascii: &'static str) -> &'static str {
-    if unicode() { unicode_glyph } else { ascii }
+    if unicode_supported() {
+        unicode_glyph
+    } else {
+        ascii
+    }
 }
 
-fn bar() -> &'static str {
+fn rail_glyph() -> &'static str {
     glyph("│", "|")
 }
 
-fn prompt_glyph(emoji: bool, unicode_glyph: &'static str, fallback: &'static str) -> &'static str {
-    if emoji { unicode_glyph } else { fallback }
+fn prompt_glyph(
+    unicode_glyphs: bool,
+    unicode_glyph: &'static str,
+    fallback: &'static str,
+) -> &'static str {
+    if unicode_glyphs {
+        unicode_glyph
+    } else {
+        fallback
+    }
 }
 
-fn paint(colors: bool, code: &str, text: &str) -> String {
+fn ansi_style(colors: bool, code: &str, text: &str) -> String {
     if colors {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {
@@ -231,60 +270,68 @@ fn paint(colors: bool, code: &str, text: &str) -> String {
     }
 }
 
-fn frame_bar(colors: bool, emoji: bool) -> String {
-    paint(colors, "38;5;8", prompt_glyph(emoji, "│", "|"))
+fn frame_rail(colors: bool, unicode_glyphs: bool) -> String {
+    ansi_style(colors, "38;5;8", prompt_glyph(unicode_glyphs, "│", "|"))
 }
 
-fn intro_text(title: &str, colors: bool, emoji: bool) -> String {
+fn intro_text(title: &str, colors: bool, unicode_glyphs: bool) -> String {
     format!(
         "{}  {title}\n{}\n",
-        paint(colors, "38;5;8", prompt_glyph(emoji, "┌", "T")),
-        frame_bar(colors, emoji)
+        ansi_style(colors, "38;5;8", prompt_glyph(unicode_glyphs, "┌", "T")),
+        frame_rail(colors, unicode_glyphs)
     )
 }
 
-fn outro_text(message: &str, colors: bool, emoji: bool) -> String {
+fn outro_text(message: &str, colors: bool, unicode_glyphs: bool) -> String {
     format!(
         "{}  {message}\n",
-        paint(colors, "38;5;8", prompt_glyph(emoji, "└", "\u{2014}"))
+        ansi_style(
+            colors,
+            "38;5;8",
+            prompt_glyph(unicode_glyphs, "└", "\u{2014}")
+        )
     )
 }
 
-fn outro_cancel_text(message: &str, colors: bool, emoji: bool) -> String {
+fn outro_cancel_text(message: &str, colors: bool, unicode_glyphs: bool) -> String {
     format!(
         "{}  {}\n",
-        paint(colors, "38;5;8", prompt_glyph(emoji, "└", "\u{2014}")),
-        paint(colors, "31", message)
+        ansi_style(
+            colors,
+            "38;5;8",
+            prompt_glyph(unicode_glyphs, "└", "\u{2014}")
+        ),
+        ansi_style(colors, "31", message)
     )
 }
 
-fn log_text(symbol: &str, text: &str, colors: bool, emoji: bool) -> String {
+fn log_text(symbol: &str, text: &str, colors: bool, unicode_glyphs: bool) -> String {
     let mut parts = Vec::new();
     let mut lines = text.lines().chain("\n".lines());
     if let Some(first) = lines.next() {
         parts.push(format!("{symbol}  {first}"));
     }
     for line in lines {
-        parts.push(format!("{}  {line}", frame_bar(colors, emoji)));
+        parts.push(format!("{}  {line}", frame_rail(colors, unicode_glyphs)));
     }
     parts.push(String::new());
     parts.join("\n")
 }
 
-fn step_symbol(colors: bool, emoji: bool) -> String {
-    paint(colors, "32", prompt_glyph(emoji, "◇", "o"))
+fn step_symbol(colors: bool, unicode_glyphs: bool) -> String {
+    ansi_style(colors, "32", prompt_glyph(unicode_glyphs, "◇", "o"))
 }
 
-fn info_symbol(colors: bool, emoji: bool) -> String {
-    paint(colors, "38;5;208", prompt_glyph(emoji, "●", "*"))
+fn info_symbol(colors: bool, unicode_glyphs: bool) -> String {
+    ansi_style(colors, "38;5;208", prompt_glyph(unicode_glyphs, "●", "*"))
 }
 
-fn warning_symbol(colors: bool, emoji: bool) -> String {
-    paint(colors, "38;5;208", prompt_glyph(emoji, "▲", "!"))
+fn warning_symbol(colors: bool, unicode_glyphs: bool) -> String {
+    ansi_style(colors, "38;5;208", prompt_glyph(unicode_glyphs, "▲", "!"))
 }
 
-fn error_symbol(colors: bool, emoji: bool) -> String {
-    paint(colors, "31", prompt_glyph(emoji, "■", "x"))
+fn error_symbol(colors: bool, unicode_glyphs: bool) -> String {
+    ansi_style(colors, "31", prompt_glyph(unicode_glyphs, "■", "x"))
 }
 
 #[cfg(target_os = "windows")]
@@ -312,27 +359,27 @@ fn enable_virtual_terminal() -> bool {
     unsafe { SetConsoleMode(handle, mode | 0x0004) != 0 }
 }
 
-fn color_terminal() -> bool {
+fn terminal_supports_color() -> bool {
     #[cfg(target_os = "windows")]
     {
         enable_virtual_terminal()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        fancy()
+        interactive_terminal()
     }
 }
 
-fn style_colors() -> bool {
+fn color_output_enabled() -> bool {
     static ONCE: OnceLock<bool> = OnceLock::new();
     *ONCE.get_or_init(|| {
-        let supported = color_terminal();
+        let supported = terminal_supports_color();
         (supported && std::env::var("CLICOLOR").unwrap_or_else(|_| "1".into()) != "0")
             || std::env::var("CLICOLOR_FORCE").unwrap_or_else(|_| "0".into()) != "0"
     })
 }
 
-fn emoji_supported() -> bool {
+fn unicode_glyphs_supported() -> bool {
     static ONCE: OnceLock<bool> = OnceLock::new();
     *ONCE.get_or_init(|| {
         #[cfg(target_os = "macos")]
@@ -353,45 +400,62 @@ fn emoji_supported() -> bool {
 fn prompt_intro(title: &str) {
     write_best_effort_to(
         &mut io::stderr().lock(),
-        &intro_text(title, style_colors(), emoji_supported()),
+        &intro_text(title, color_output_enabled(), unicode_glyphs_supported()),
     );
 }
 
 fn prompt_outro(message: &str) {
     write_best_effort_to(
         &mut io::stderr().lock(),
-        &outro_text(message, style_colors(), emoji_supported()),
+        &outro_text(message, color_output_enabled(), unicode_glyphs_supported()),
     );
 }
 
 fn prompt_outro_cancel(message: &str) {
     write_best_effort_to(
         &mut io::stderr().lock(),
-        &outro_cancel_text(message, style_colors(), emoji_supported()),
+        &outro_cancel_text(message, color_output_enabled(), unicode_glyphs_supported()),
     );
 }
 
 fn log_with(symbol: &str, text: &str) {
     write_best_effort_to(
         &mut io::stderr().lock(),
-        &log_text(symbol, text, style_colors(), emoji_supported()),
+        &log_text(
+            symbol,
+            text,
+            color_output_enabled(),
+            unicode_glyphs_supported(),
+        ),
     );
 }
 
 fn log_step(text: &str) {
-    log_with(&step_symbol(style_colors(), emoji_supported()), text);
+    log_with(
+        &step_symbol(color_output_enabled(), unicode_glyphs_supported()),
+        text,
+    );
 }
 
 fn log_info(text: &str) {
-    log_with(&info_symbol(style_colors(), emoji_supported()), text);
+    log_with(
+        &info_symbol(color_output_enabled(), unicode_glyphs_supported()),
+        text,
+    );
 }
 
 fn log_warning(text: &str) {
-    log_with(&warning_symbol(style_colors(), emoji_supported()), text);
+    log_with(
+        &warning_symbol(color_output_enabled(), unicode_glyphs_supported()),
+        text,
+    );
 }
 
 fn log_error(text: &str) {
-    log_with(&error_symbol(style_colors(), emoji_supported()), text);
+    log_with(
+        &error_symbol(color_output_enabled(), unicode_glyphs_supported()),
+        text,
+    );
 }
 
 static SESSION: AtomicBool = AtomicBool::new(false);
@@ -471,7 +535,7 @@ fn block_lines(step: &Step, failed: bool) -> Vec<String> {
     let title = if failed {
         format!("\x1b[31m{}\x1b[0m  {}", glyph("■", "x"), step.title)
     } else {
-        let frames: &[&str] = if unicode() {
+        let frames: &[&str] = if unicode_supported() {
             &["◒", "◐", "◓", "◑"]
         } else {
             &["-", "\\", "|", "/"]
@@ -490,7 +554,7 @@ fn block_lines(step: &Step, failed: bool) -> Vec<String> {
     let mut lines = vec![truncate_to_width(&title, width - 1)];
     for detail in &step.details {
         for wrapped in wrap_text(detail, width.saturating_sub(6)) {
-            lines.push(format!("\x1b[90m{}  {wrapped}\x1b[0m", bar()));
+            lines.push(format!("\x1b[90m{}  {wrapped}\x1b[0m", rail_glyph()));
         }
     }
     lines
@@ -587,7 +651,7 @@ fn take_step() -> Option<Step> {
 
 pub fn header(title: &str) {
     SESSION.store(true, Ordering::Relaxed);
-    if fancy() {
+    if interactive_terminal() {
         prompt_intro(&fit(title, 3));
     } else {
         emit_line(&fit(title, 0));
@@ -595,16 +659,16 @@ pub fn header(title: &str) {
 }
 
 pub fn subtitle(detail: &str) {
-    if fancy() {
+    if interactive_terminal() {
         for line in wrap_text(detail, terminal_width().unwrap_or(80).saturating_sub(6)) {
             write_best_effort_to(
                 &mut io::stderr().lock(),
-                &format!("\x1b[90m{}  {line}\x1b[0m\n", bar()),
+                &format!("\x1b[90m{}  {line}\x1b[0m\n", rail_glyph()),
             );
         }
         write_best_effort_to(
             &mut io::stderr().lock(),
-            &format!("\x1b[90m{}\x1b[0m\n", bar()),
+            &format!("\x1b[90m{}\x1b[0m\n", rail_glyph()),
         );
     } else {
         emit_line(&fit(detail, 0));
@@ -629,7 +693,7 @@ pub fn bootstrap_summaries() {
 }
 
 pub fn status_live(phase: &str, detail: &str) {
-    if !fancy() {
+    if !interactive_terminal() {
         let mut guard = STEP
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -684,7 +748,7 @@ pub fn detail(text: &str) {
         && let Some(step) = guard.as_mut()
     {
         upsert_detail(&mut step.details, text);
-        if fancy() {
+        if interactive_terminal() {
             draw_block(step, false);
         }
     }
@@ -703,7 +767,7 @@ fn collapse(phase: &str, summary: &str, kind: &str) {
         Some(secs) => format!("{summary}  ({secs:.1}s)"),
         None => summary.to_string(),
     };
-    if fancy() {
+    if interactive_terminal() {
         if let Some(mut step) = step {
             clear_block(&mut step);
         }
@@ -730,7 +794,7 @@ pub fn phase_warn(phase: &str, summary: &str) {
     let active_matches = STEP
         .lock()
         .is_ok_and(|guard| guard.as_ref().is_some_and(|step| step.title == phase));
-    if active_matches || !fancy() {
+    if active_matches || !interactive_terminal() {
         collapse(phase, summary, "warn");
     } else {
         log_warning(&format!("{phase}  {}", fit(summary, phase.len() + 5)));
@@ -739,12 +803,12 @@ pub fn phase_warn(phase: &str, summary: &str) {
 
 pub fn outro(msg: &str) {
     if let Some(mut step) = take_step()
-        && fancy()
+        && interactive_terminal()
     {
         clear_block(&mut step);
     }
     SESSION.store(false, Ordering::Relaxed);
-    if fancy() {
+    if interactive_terminal() {
         prompt_outro(&fit(msg, 3));
     } else {
         emit_line(&fit(msg, 0));
@@ -766,14 +830,14 @@ pub fn fail_session(error: &str, log_path: &Path) -> bool {
     }
     log.push_str(&format!("error: {error}\n"));
     let log_written = std::fs::write(log_path, log).is_ok();
-    if fancy() {
+    if interactive_terminal() {
         if let Some(mut step) = step {
             draw_block(&mut step, true);
             write_best_effort_to(&mut io::stderr().lock(), "\n");
             for line in wrap_text(error, terminal_width().unwrap_or(80).saturating_sub(6)) {
                 write_best_effort_to(
                     &mut io::stderr().lock(),
-                    &format!("\x1b[90m{}  {line}\x1b[0m\n", bar()),
+                    &format!("\x1b[90m{}  {line}\x1b[0m\n", rail_glyph()),
                 );
             }
         } else {
@@ -785,13 +849,17 @@ pub fn fail_session(error: &str, log_path: &Path) -> bool {
             &mut io::stderr().lock(),
             &format!(
                 "\x1b[90m{}  Staging was discarded. Existing installation and config snapshots were not deleted.\x1b[0m\n",
-                bar()
+                rail_glyph()
             ),
         );
         if log_written {
             write_best_effort_to(
                 &mut io::stderr().lock(),
-                &format!("\x1b[90m{}  Log: {}\x1b[0m\n", bar(), log_path.display()),
+                &format!(
+                    "\x1b[90m{}  Log: {}\x1b[0m\n",
+                    rail_glyph(),
+                    log_path.display()
+                ),
             );
         }
         prompt_outro_cancel("Stopped. Fix the cause above, then re-run.");
@@ -883,6 +951,54 @@ mod tests {
     fn wraps_long_detail_lines() {
         let lines = wrap_text("one two three four five", 9);
         assert_eq!(lines, vec!["one two", "three", "four five"]);
+    }
+
+    #[test]
+    fn interactive_terminal_windows_matrix() {
+        assert!(interactive_terminal_mode(true, true, false, None, true));
+        assert!(interactive_terminal_mode(
+            true,
+            true,
+            false,
+            Some("dumb"),
+            true
+        ));
+        assert!(!interactive_terminal_mode(true, true, false, None, false));
+        assert!(!interactive_terminal_mode(true, false, false, None, true));
+        assert!(!interactive_terminal_mode(true, true, true, None, true));
+    }
+
+    #[test]
+    fn interactive_terminal_unix_matrix() {
+        assert!(interactive_terminal_mode(
+            false,
+            true,
+            false,
+            Some("xterm-256color"),
+            true
+        ));
+        assert!(!interactive_terminal_mode(
+            false,
+            true,
+            false,
+            Some("dumb"),
+            true
+        ));
+        assert!(!interactive_terminal_mode(false, true, false, None, true));
+        assert!(!interactive_terminal_mode(
+            false,
+            false,
+            false,
+            Some("xterm"),
+            true
+        ));
+        assert!(!interactive_terminal_mode(
+            false,
+            true,
+            true,
+            Some("xterm"),
+            true
+        ));
     }
 
     #[test]
