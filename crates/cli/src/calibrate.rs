@@ -126,6 +126,7 @@ pub enum CalibrationOutcome {
     Cancelled,
     TimedOut,
     Incomplete(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Terminated,
 }
 

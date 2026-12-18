@@ -364,7 +364,7 @@ pub(crate) fn native_binary_ok(path: &Path) -> bool {
         if head[..2] != *b"MZ" {
             return false;
         }
-        let offset = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as u64;
+        let offset = u64::from(u32::from_le_bytes([head[60], head[61], head[62], head[63]]));
         if offset == 0 || offset > 1024 * 1024 {
             return false;
         }
