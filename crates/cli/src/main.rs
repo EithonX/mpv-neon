@@ -161,6 +161,20 @@ fn main() -> ExitCode {
         ui::error_line(&format!("error: {e}"));
         return ExitCode::FAILURE;
     }
+    let is_install = matches!(cli.command, Commands::Install { .. });
+    let is_uninstall = matches!(cli.command, Commands::Uninstall { .. });
+    if !is_install
+        && !atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+        && !paths.neon_toml_path().is_file()
+        && !atomic::has_transaction_journal(&paths.root_dir)
+        && atomic::list_snapshots(&paths.root_dir).is_empty()
+    {
+        ui::error_line(&format!(
+            "error: No Neon installation found at {}; run neon install first",
+            paths.root_dir.display()
+        ));
+        return ExitCode::FAILURE;
+    }
     let mut guard = match atomic::lock(&paths.root_dir) {
         Ok(file) => Some(file),
         Err(e) => {
@@ -221,7 +235,23 @@ fn main() -> ExitCode {
     };
 
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if !is_uninstall
+                && (!explicit_dir || platform::is_registered_install(&paths.root_dir))
+                && std::env::current_exe().is_ok_and(|exe| {
+                    platform::env_absolute_path("HOME").is_some_and(|home| {
+                        home.join(".local")
+                            .join("bin")
+                            .join("neon")
+                            .canonicalize()
+                            .is_ok_and(|manager| manager == exe)
+                    })
+                })
+            {
+                atomic::record_path_manager_ownership(&paths.root_dir);
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             if !ui::fail_session(&e, &paths.root_dir.join("install.log")) {
                 ui::error_line(&format!("error: {e}"));
@@ -1447,6 +1477,11 @@ fn run_uninstall(
         &atomic::ownership_path(&paths.config_dir),
     )?;
     let receipt = atomic::load_ownership(&paths.config_dir)?;
+    let path_manager = if touch_host_integration {
+        atomic::path_manager_status(&paths.root_dir, receipt.is_some())
+    } else {
+        None
+    };
     ui::header("Neon Uninstall");
     atomic::verify_unlocked_for_uninstall(&paths.root_dir, &paths.config_dir)?;
 
@@ -1521,7 +1556,10 @@ fn run_uninstall(
 
     if touch_host_integration {
         let removed_registration = platform::unregister_file_associations(paths)?;
-        let removed_path = platform::remove_from_user_path(&paths.root_dir)?;
+        let removed_path = platform::remove_from_user_path(
+            &paths.root_dir,
+            path_manager.as_ref().is_some_and(|status| status.owned),
+        )?;
         #[cfg(target_os = "windows")]
         {
             let mut removed = Vec::new();
@@ -1672,20 +1710,34 @@ fn run_uninstall(
     if touch_host_integration {
         #[cfg(unix)]
         {
-            let expected = platform::env_absolute_path("HOME")
-                .map(|home| home.join(".local").join("bin").join("neon"));
-            if let Some(manager) = &expected
-                && std::fs::symlink_metadata(manager).is_ok_and(|meta| !meta.is_dir())
-            {
-                remove_path(manager, &mut failures);
-                if !manager.exists() {
-                    ui::phase_done("Binary", &format!("removed {}", manager.display()));
+            if let Some(status) = &path_manager {
+                if status.owned {
+                    if status.present {
+                        remove_path(&status.manager, &mut failures);
+                        if std::fs::symlink_metadata(&status.manager).is_err() {
+                            ui::phase_done(
+                                "Binary",
+                                &format!("removed {}", status.manager.display()),
+                            );
+                        }
+                    }
+                    remove_path(&status.marker, &mut failures);
+                } else if status.present {
+                    ui::phase_info(
+                        "Binary",
+                        &format!(
+                            "manager binary kept at {} (not proven to belong to this installation; remove it and its PATH entry manually)",
+                            status.manager.display()
+                        ),
+                    );
                 }
             }
             if let Ok(exe) = std::env::current_exe()
                 && exe.exists()
                 && !exe.starts_with(&paths.root_dir)
-                && expected.as_ref() != Some(&exe)
+                && path_manager
+                    .as_ref()
+                    .is_none_or(|status| status.manager.canonicalize().ok() != Some(exe.clone()))
                 && exe.file_name().is_some_and(|name| name == "neon")
             {
                 ui::phase_info(

@@ -18,7 +18,7 @@ PLUGIN = "libneon.so" if platform.system() == "Linux" else "libneon.dylib"
 ARCHIVE = f"neon-{TARGET}.tar.gz"
 
 
-def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existing=False, update=False, no_path=False, beta=False, missing_ui=False, unsafe_tar=False, spaced_dir=False):
+def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existing=False, update=False, no_path=False, beta=False, missing_ui=False, unsafe_tar=False, spaced_dir=False, large_listing=False):
     with tempfile.TemporaryDirectory(prefix="neon-bootstrap-") as tmp:
         root = Path(tmp)
         home = root / "home"
@@ -50,6 +50,9 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
                 evil = tarfile.TarInfo("link/evil.txt")
                 evil.size = len(payload)
                 tar.addfile(evil, io.BytesIO(payload))
+                if large_listing:
+                    for index in range(8000):
+                        tar.addfile(tarfile.TarInfo(f"filler/{index:04d}-{'x' * 40}.txt"))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (release / "SHA256SUMS.txt").write_text(f"{'0' * 64 if bad_hash else digest}  {ARCHIVE}\n")
         (release / "releases.json").write_text(json.dumps([
@@ -101,18 +104,26 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         success = not (manager_exit or bad_hash or failed_download or missing_ui or unsafe_tar)
         assert (result.returncode == 0) == success, (name, result)
         assert profile.exists() == (success and not no_path), (name, "unexpected PATH state", result)
+        marker = binary.parent / ".neon-manager-owner"
         if success:
             assert binary.read_bytes() == manager.read_bytes(), name
+            assert marker.read_text() == (
+                f"schema=1\ninstall_root={install_dir}\n"
+                f"manager_sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}\n"
+            ), (name, "PATH manager ownership marker missing or wrong")
         elif existing:
             assert binary.read_bytes() == previous, name
+            assert not marker.exists(), (name, "failed installation recorded ownership")
         else:
             assert not binary.exists(), (name, "failed installation published a CLI")
+            assert not marker.exists(), (name, "failed installation recorded ownership")
         assert not list((home / "cache").glob("neon-install.lock")), name
         assert not list(binary.parent.glob(".neon-install.*")), name
         if beta:
             urls = (release / "urls.log").read_text()
             assert "download/v0.2.0-beta.10/" in urls, (name, urls)
         if unsafe_tar:
+            assert "release archive contains a link entry" in result.stderr, (name, result)
             assert not (root / "external" / "evil.txt").exists(), name
         print(f"{name}: passed")
 
@@ -128,4 +139,5 @@ if __name__ == "__main__":
     run_case("beta picks highest version", beta=True)
     run_case("incomplete bundle rejected", missing_ui=True)
     run_case("unsafe tar link rejected", unsafe_tar=True)
+    run_case("unsafe tar link in large archive rejected", unsafe_tar=True, large_listing=True)
     run_case("spaced non-ascii install dir", spaced_dir=True)

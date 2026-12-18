@@ -73,6 +73,53 @@ def locate_binaries() -> tuple[Path, Path]:
     raise FileNotFoundError("Build the workspace first (cargo build --workspace).")
 
 
+def seed_install(cfg_dir: Path, plugin_bin: Path) -> None:
+    scripts_dir = cfg_dir / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "neon.toml").write_text(
+        'schema_version = 1\n\n[hardware]\ntier = "lite"\ncalibrated_tier = "lite"\n',
+        encoding="utf-8",
+    )
+    (cfg_dir / "mpv.conf").write_text("vo=null\n", encoding="utf-8")
+    (cfg_dir / "input.conf").write_text("q quit\n", encoding="utf-8")
+    (cfg_dir / "installed-versions.json").write_text('{"files": {}}\n', encoding="utf-8")
+    shutil.copy2(plugin_bin, scripts_dir / plugin_bin.name)
+    shutil.copytree(ROOT / "ui" / "neon_ui", scripts_dir / "neon_ui")
+    config_files = [
+        "input.conf",
+        "installed-versions.json",
+        "mpv.conf",
+        f"scripts/{plugin_bin.name}",
+    ]
+    config_files += [
+        path.relative_to(cfg_dir).as_posix()
+        for path in sorted((scripts_dir / "neon_ui").rglob("*"))
+        if path.is_file()
+    ]
+    manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+    for asset in manifest.get("assets", []):
+        if "lite" not in asset.get("tiers", []):
+            continue
+        dest = cfg_dir / asset["dest"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if asset.get("kind") == "script":
+            dest.write_text("return {}\n", encoding="utf-8")
+        elif asset.get("kind") == "font":
+            dest.write_bytes(b"placeholder-font")
+        else:
+            dest.write_bytes(b"placeholder\n")
+        if asset["dest"].split("/", 1)[0] in ("scripts", "fonts", "shaders"):
+            config_files.append(asset["dest"])
+    receipt = {
+        "schema_version": 1,
+        "config_files": sorted(config_files),
+        "runtime_files": [],
+    }
+    (cfg_dir / ".neon-ownership.json").write_text(
+        json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def generate_synthetic_clips(work_dir: Path) -> list[tuple[Path, str]]:
     clips: list[tuple[Path, str]] = []
 
@@ -184,16 +231,12 @@ def smoke() -> int:
     with tempfile.TemporaryDirectory(prefix="neon-e2e-") as td:
         tmp = Path(td)
         cfg_dir = tmp / "cfg"
-        scripts_dir = cfg_dir / "scripts"
-        scripts_dir.mkdir(parents=True, exist_ok=True)
+        seed_install(cfg_dir, plugin_bin)
 
         res = run([str(cli_bin), "--dir", str(cfg_dir), "apply"])
         if res.returncode != 0:
             print(f"neon apply failed:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
             return 1
-
-        shutil.copy2(plugin_bin, scripts_dir / plugin_bin.name)
-        shutil.copytree(ROOT / "ui" / "neon_ui", scripts_dir / "neon_ui")
 
         helper_lua = tmp / "neon_assert_helper.lua"
         helper_lua.write_text(LUA_ASSERT_HELPER, encoding="utf-8")
@@ -270,14 +313,11 @@ def smoke() -> int:
 
         # Verify save-watch-history=no in user.conf prevents neon-history.jsonl creation.
         no_hist_dir = tmp / "cfg_no_hist"
-        no_hist_scripts = no_hist_dir / "scripts"
-        no_hist_scripts.mkdir(parents=True, exist_ok=True)
+        seed_install(no_hist_dir, plugin_bin)
         res_nh = run([str(cli_bin), "--dir", str(no_hist_dir), "apply"])
         if res_nh.returncode != 0:
             print(f"neon apply (no_hist) failed:\n{res_nh.stdout}\n{res_nh.stderr}", file=sys.stderr)
             return 1
-        shutil.copy2(plugin_bin, no_hist_scripts / plugin_bin.name)
-        shutil.copytree(ROOT / "ui" / "neon_ui", no_hist_scripts / "neon_ui")
         (no_hist_dir / "user.conf").write_text("save-watch-history=no\n", encoding="utf-8")
         nh_res = run([
             "mpv",
@@ -304,17 +344,25 @@ def smoke() -> int:
             print("error: neon-history.jsonl was created despite save-watch-history=no", file=sys.stderr)
             return 1
 
-        missing_doc = run([str(cli_bin), "--dir", str(cfg_dir), "doctor", "--json"])
-        if missing_doc.returncode == 0:
-            print("error: expected neon doctor to fail when bundled fonts are missing", file=sys.stderr)
-            return 1
-
         manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
-        for asset in manifest.get("assets", []):
-            if asset.get("kind") == "font":
-                dest = cfg_dir / asset["dest"]
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(b"placeholder-font")
+        lite_assets = [
+            asset for asset in manifest.get("assets", []) if "lite" in asset.get("tiers", [])
+        ]
+        for kind, body in (("font", b"placeholder-font"), ("script", b"return {}\n")):
+            asset = next((a for a in lite_assets if a.get("kind") == kind), None)
+            if asset is None:
+                print(f"error: no lite {kind} asset in manifest", file=sys.stderr)
+                return 1
+            dest = cfg_dir / asset["dest"]
+            dest.unlink()
+            missing_doc = run([str(cli_bin), "--dir", str(cfg_dir), "doctor", "--json"])
+            if missing_doc.returncode == 0:
+                print(
+                    f"error: expected neon doctor to fail when {asset['dest']} is missing",
+                    file=sys.stderr,
+                )
+                return 1
+            dest.write_bytes(body)
 
         doc_res = run([str(cli_bin), "--dir", str(cfg_dir), "doctor"])
         print(doc_res.stdout)

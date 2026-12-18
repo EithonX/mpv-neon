@@ -714,6 +714,9 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("UP", "neon-menu-up", function() step_selection(-1) end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-menu-down", function() step_selection(1) end, { repeatable = true })
     mp.add_forced_key_binding("LEFT", "neon-menu-left", function(ev)
+        if ev and (ev.event == "up" or ev.canceled) then
+            return
+        end
         local p = panels[#panels]
         local item = p and p.items[p.selected]
         if ev and ev.event == "repeat" and not (item and item.kind == "slider") then
@@ -733,6 +736,9 @@ local function open_menu(page_id, at_mouse)
         end
     end, { complex = true, repeatable = true })
     mp.add_forced_key_binding("RIGHT", "neon-menu-right", function(ev)
+        if ev and (ev.event == "up" or ev.canceled) then
+            return
+        end
         local p = panels[#panels]
         local item = p and p.items[p.selected]
         if ev and ev.event == "repeat" and not (item and item.kind == "slider") then
@@ -803,7 +809,7 @@ local function open_menu(page_id, at_mouse)
         if p then jump_selection(p.selected + p.max_rows) end
     end)
     mp.add_forced_key_binding("ANY_UNICODE", "neon-menu-typeahead", function(ev)
-        if ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
+        if not ev.canceled and ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
             typeahead(ev.key_text)
         end
     end, { complex = true })
@@ -939,7 +945,7 @@ local function open_search()
     end)
 
     mp.add_forced_key_binding("ANY_UNICODE", "neon-search-unicode", function(ev)
-        if ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
+        if not ev.canceled and ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
             local b = ev.key_text:byte(1)
             if b and b >= 32 and b ~= 127 then
                 push_char(ev.key_text)

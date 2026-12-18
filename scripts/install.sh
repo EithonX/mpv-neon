@@ -137,6 +137,38 @@ ensure_unix_path() {
     PATH_SUMMARY="added ${BIN_DIR} to ${shell_rc} (open a new shell to pick it up)"
 }
 
+write_path_manager_marker() {
+    local digest tmp
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest="$(sha256sum "${BIN_DIR}/neon" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        digest="$(shasum -a 256 "${BIN_DIR}/neon" | awk '{print $1}')"
+    else
+        printf 'neon install: warning: could not record PATH manager ownership (no SHA-256 tool)\n' >&2
+        return
+    fi
+    case "$digest" in
+        *[!0-9a-f]*|'')
+            printf 'neon install: warning: could not record PATH manager ownership\n' >&2
+            return
+            ;;
+    esac
+    if [[ "${#digest}" -ne 64 ]]; then
+        printf 'neon install: warning: could not record PATH manager ownership\n' >&2
+        return
+    fi
+    tmp="$(mktemp "${BIN_DIR}/.neon-manager-owner.XXXXXX")" || {
+        printf 'neon install: warning: could not record PATH manager ownership\n' >&2
+        return
+    }
+    if ! printf 'schema=1\ninstall_root=%s\nmanager_sha256=%s\n' "$INSTALL_DIR" "$digest" > "$tmp" \
+        || ! chmod 0644 "$tmp" \
+        || ! mv -f "$tmp" "${BIN_DIR}/.neon-manager-owner"; then
+        rm -f "$tmp"
+        printf 'neon install: warning: could not record PATH manager ownership\n' >&2
+    fi
+}
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS:$ARCH" in
@@ -292,6 +324,7 @@ if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.
         "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
     fi
     ensure_unix_path
+    write_path_manager_marker
     if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi
     exit 0
 fi
@@ -340,7 +373,7 @@ while IFS= read -r entry; do
             die "unsafe path in release archive: $entry" ;;
     esac
 done < <(tar -tzf "${TMP_DIR}/${ARCHIVE}") || die "could not list ${ARCHIVE}"
-if tar -tvzf "${TMP_DIR}/${ARCHIVE}" | grep -q '^[lh]'; then
+if grep -q '^[lh]' < <(tar -tvzf "${TMP_DIR}/${ARCHIVE}"); then
     die "release archive contains a link entry; refusing to extract"
 fi
 tar --no-same-owner -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
@@ -359,4 +392,5 @@ if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K' >&2; DOWNLOADING=0; fi
     || die "setup failed; the existing CLI and PATH were not changed"
 mv -f "${MANAGER_STAGE}/neon" "${BIN_DIR}/neon" || die "setup completed, but Neon could not be placed on PATH; re-run the installer"
 ensure_unix_path
+write_path_manager_marker
 if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi

@@ -57,6 +57,30 @@ fn run_with_retry(
     panic!("run neon: executable stayed busy");
 }
 
+fn run_neon(exe: &std::path::Path, home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    run_with_retry(|| {
+        Command::new(exe)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+    })
+}
+
+fn write_marker(bin: &std::path::Path, root: &std::path::Path, manager: &[u8]) {
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(manager));
+    fs::write(
+        bin.parent().unwrap().join(".neon-manager-owner"),
+        format!(
+            "schema=1\ninstall_root={}\nmanager_sha256={digest}\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+}
+
 fn copy_with_retry(from: &std::path::Path, to: &std::path::Path) {
     for _ in 0..50 {
         match fs::copy(from, to) {
@@ -200,4 +224,214 @@ fn uninstall_from_root_manager_removes_path_manager_and_shell_entries() {
     );
     assert_eq!(fs::read_to_string(&fish).unwrap(), "set -gx EDITOR vim\n");
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn uninstall_preserves_unrelated_path_manager_and_manual_path_entry() {
+    let base = std::env::temp_dir().join(format!("neon-path-unrelated-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    let bin = home.join(".local/bin/neon");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    seed_complete_install(&root);
+    copy_with_retry(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &root.join("neon"),
+    );
+    fs::write(&bin, "#!/bin/sh\necho unrelated-tool\n").unwrap();
+    let profile = "export EDITOR=vim\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
+    fs::write(home.join(".bashrc"), profile).unwrap();
+    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let bin_kept = fs::read_to_string(&bin).unwrap();
+    let profile_kept = fs::read_to_string(home.join(".bashrc")).unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(base).unwrap();
+    assert!(output.status.success(), "{text}");
+    assert_eq!(bin_kept, "#!/bin/sh\necho unrelated-tool\n");
+    assert_eq!(profile_kept, profile);
+    assert!(
+        text.contains("not proven to belong to this installation"),
+        "{text}"
+    );
+}
+
+#[test]
+fn uninstall_ignores_forged_receipt_claim_on_path_manager() {
+    use sha2::Digest;
+    let base = std::env::temp_dir().join(format!("neon-path-forged-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    let bin = home.join(".local/bin/neon");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    seed_complete_install(&root);
+    copy_with_retry(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &root.join("neon"),
+    );
+    let unrelated = b"#!/bin/sh\necho unrelated-tool\n";
+    fs::write(&bin, unrelated).unwrap();
+    let digest = hex::encode(sha2::Sha256::digest(unrelated));
+    fs::write(
+        root.join(".neon-ownership.json"),
+        format!(
+            "{{\"schema_version\":1,\"config_files\":[\"mpv.conf\",\"input.conf\",\"installed-versions.json\"],\"runtime_files\":[],\"path_manager\":{{\"install_root\":\"{}\",\"manager_sha256\":\"{digest}\"}}}}",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let profile = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
+    fs::write(home.join(".bashrc"), profile).unwrap();
+    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let bin_kept = bin.is_file();
+    let profile_kept = fs::read_to_string(home.join(".bashrc")).unwrap();
+    fs::remove_dir_all(base).unwrap();
+    assert!(output.status.success());
+    assert!(
+        bin_kept,
+        "forged receipt authorized deleting the PATH manager"
+    );
+    assert_eq!(profile_kept, profile);
+}
+
+#[test]
+fn uninstall_preserves_symlinked_path_manager() {
+    let base = std::env::temp_dir().join(format!("neon-path-symlink-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    let bin = home.join(".local/bin/neon");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    seed_complete_install(&root);
+    copy_with_retry(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &root.join("neon"),
+    );
+    std::os::unix::fs::symlink(root.join("neon"), &bin).unwrap();
+    let profile = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
+    fs::write(home.join(".bashrc"), profile).unwrap();
+    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let link_kept = fs::symlink_metadata(&bin).is_ok_and(|meta| meta.file_type().is_symlink());
+    let profile_kept = fs::read_to_string(home.join(".bashrc")).unwrap();
+    fs::remove_dir_all(base).unwrap();
+    assert!(output.status.success());
+    assert!(link_kept, "symlinked PATH manager was removed");
+    assert_eq!(profile_kept, profile);
+}
+
+#[test]
+fn uninstall_preserves_path_manager_recorded_to_another_installation() {
+    let base = std::env::temp_dir().join(format!("neon-path-two-installs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    let other = home.join("other-mpv");
+    let bin = home.join(".local/bin/neon");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    seed_complete_install(&root);
+    seed_complete_install(&other);
+    copy_with_retry(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &root.join("neon"),
+    );
+    copy_with_retry(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &other.join("neon"),
+    );
+    copy_with_retry(std::path::Path::new(env!("CARGO_BIN_EXE_neon")), &bin);
+    write_marker(&bin, &other, &fs::read(&bin).unwrap());
+    let profile = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
+    fs::write(home.join(".bashrc"), profile).unwrap();
+    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    assert!(output.status.success());
+    assert!(
+        bin.is_file(),
+        "another installation's PATH manager was removed"
+    );
+    assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), profile);
+    let desktop = home.join(".local/share/applications/neon.desktop");
+    fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+    fs::write(
+        &desktop,
+        format!(
+            "[Desktop Entry]\nName=Neon\nGenericName=Media Player\nComment=Self-tuning mpv media player\nExec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes \"--config-dir={}\" -- %U\nIcon=mpv\nTerminal=false\nType=Application\nCategories=AudioVideo;Video;Player;\nMimeType=video/x-matroska;video/mp4;video/webm;video/x-msvideo;video/quicktime;video/x-m4v;video/mp2t;video/x-flv;video/x-ms-wmv;audio/mpeg;audio/flac;audio/opus;audio/ogg;audio/mp4;audio/wav;audio/x-wav;\n",
+            other.display()
+        ),
+    )
+    .unwrap();
+    let output = run_neon(
+        &other.join("neon"),
+        &home,
+        &["--dir", other.to_str().unwrap(), "uninstall"],
+    );
+    let bin_removed = !bin.exists();
+    let marker_removed = !bin.parent().unwrap().join(".neon-manager-owner").exists();
+    let profile_after = fs::read_to_string(home.join(".bashrc")).unwrap();
+    fs::remove_dir_all(base).unwrap();
+    assert!(output.status.success());
+    assert!(bin_removed, "recorded owner's PATH manager was left behind");
+    assert!(marker_removed, "ownership marker was left behind");
+    assert_eq!(profile_after, "");
+}
+
+#[test]
+fn apply_against_empty_dir_preserves_shared_bin_backup() {
+    let base = std::env::temp_dir().join(format!("neon-cleanup-empty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let empty = base.join("empty-install");
+    let backup = home.join(".local/bin/.neon-swap-123-456-0");
+    fs::create_dir_all(&backup).unwrap();
+    fs::create_dir_all(&empty).unwrap();
+    fs::write(backup.join("old"), "other-install-manager-backup").unwrap();
+    let output = run_neon(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &home,
+        &["--dir", empty.to_str().unwrap(), "apply"],
+    );
+    let backup_kept = fs::read_to_string(backup.join("old")).unwrap();
+    let empty_untouched = fs::read_dir(&empty).unwrap().next().is_none();
+    fs::remove_dir_all(base).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(backup_kept, "other-install-manager-backup");
+    assert!(
+        empty_untouched,
+        "apply against an empty dir created files there"
+    );
+}
+
+#[test]
+fn apply_against_installed_dir_preserves_shared_bin_backup() {
+    let base = std::env::temp_dir().join(format!("neon-cleanup-installed-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    let backup = home.join(".local/bin/.neon-swap-123-456-0");
+    fs::create_dir_all(&backup).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    seed_complete_install(&root);
+    fs::write(backup.join("old"), "other-install-manager-backup").unwrap();
+    let output = run_neon(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &home,
+        &["apply"],
+    );
+    let backup_kept = fs::read_to_string(backup.join("old")).unwrap();
+    fs::remove_dir_all(base).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(backup_kept, "other-install-manager-backup");
 }

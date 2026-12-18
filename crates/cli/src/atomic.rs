@@ -21,6 +21,7 @@ const KNOWN_SCRIPT_OPTS: &[&str] = &[
 const TOP_LEVEL_FILES: &[&str] = &["mpv.conf", "input.conf", "installed-versions.json"];
 const OWNERSHIP_FILE: &str = ".neon-ownership.json";
 const JOURNAL_FILE: &str = ".neon-tx.json";
+pub(crate) const PATH_MANAGER_MARKER: &str = ".neon-manager-owner";
 const MAX_SNAPSHOTS: usize = 3;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -76,6 +77,155 @@ fn manager_destination(root: &Path) -> PathBuf {
         return manager;
     }
     root.join(manager_filename())
+}
+
+pub struct PathManagerStatus {
+    pub manager: PathBuf,
+    pub marker: PathBuf,
+    pub present: bool,
+    pub owned: bool,
+}
+
+enum PathManagerMarker {
+    Absent,
+    Recorded(PathBuf, String),
+    Invalid,
+}
+
+fn read_path_manager_marker(marker: &Path) -> PathManagerMarker {
+    let meta = match fs::symlink_metadata(marker) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return PathManagerMarker::Absent,
+        Err(_) => return PathManagerMarker::Invalid,
+    };
+    if meta.is_symlink() || !meta.is_file() || meta.len() > 8192 {
+        return PathManagerMarker::Invalid;
+    }
+    let Ok(content) = fs::read_to_string(marker) else {
+        return PathManagerMarker::Invalid;
+    };
+    let mut schema = None;
+    let mut install_root = None;
+    let mut manager_sha256 = None;
+    for line in content.lines() {
+        if let Some(value) = line.strip_prefix("schema=") {
+            schema = Some(value);
+        } else if let Some(value) = line.strip_prefix("install_root=") {
+            install_root = Some(PathBuf::from(value));
+        } else if let Some(value) = line.strip_prefix("manager_sha256=") {
+            manager_sha256 = Some(value.to_string());
+        } else if !line.is_empty() {
+            return PathManagerMarker::Invalid;
+        }
+    }
+    match (schema, install_root, manager_sha256) {
+        (Some("1"), Some(root), Some(digest))
+            if root.is_absolute()
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            PathManagerMarker::Recorded(root, digest.to_ascii_lowercase())
+        }
+        _ => PathManagerMarker::Invalid,
+    }
+}
+
+fn same_install_root(a: &Path, b: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+pub fn path_manager_status(root: &Path, receipt_present: bool) -> Option<PathManagerStatus> {
+    let (home, manager) = path_manager()?;
+    let marker = manager.parent().map_or_else(
+        || PathBuf::from(PATH_MANAGER_MARKER),
+        |parent| parent.join(PATH_MANAGER_MARKER),
+    );
+    let present = fs::symlink_metadata(&manager).is_ok();
+    let recorded = read_path_manager_marker(&marker);
+    let owned = match &recorded {
+        PathManagerMarker::Recorded(recorded_root, digest) => {
+            same_install_root(recorded_root, root)
+                && validate_destination_ancestors(&home, &manager).is_ok()
+                && (!present
+                    || (fs::symlink_metadata(&manager)
+                        .is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
+                        && crate::provision::digest(&manager)
+                            .is_ok_and(|actual| &actual == digest)))
+        }
+        PathManagerMarker::Invalid => false,
+        PathManagerMarker::Absent => {
+            present
+                && validate_destination_ancestors(&home, &manager).is_ok()
+                && fs::symlink_metadata(&manager)
+                    .is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
+                && (matches!(
+                    (std::env::current_exe(), manager.canonicalize()),
+                    (Ok(current), Ok(expected)) if current == expected
+                ) || (receipt_present
+                    && fs::symlink_metadata(root.join(manager_filename()))
+                        .is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
+                    && matches!(
+                        (
+                            crate::provision::digest(&manager),
+                            crate::provision::digest(&root.join(manager_filename())),
+                        ),
+                        (Ok(actual), Ok(installed)) if actual == installed
+                    )))
+        }
+    };
+    Some(PathManagerStatus {
+        manager,
+        marker,
+        present,
+        owned,
+    })
+}
+
+fn write_path_manager_marker(root: &Path, digest: &str) {
+    let Some((home, manager)) = path_manager() else {
+        return;
+    };
+    if validate_destination_ancestors(&home, &manager).is_err()
+        || !fs::symlink_metadata(&manager).is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
+    {
+        return;
+    }
+    let Some(parent) = manager.parent() else {
+        return;
+    };
+    let recorded_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let content = format!(
+        "schema=1\ninstall_root={}\nmanager_sha256={digest}\n",
+        recorded_root.display()
+    );
+    let _ = write_atomic(&parent.join(PATH_MANAGER_MARKER), content.as_bytes());
+}
+
+pub fn record_path_manager_ownership(root: &Path) {
+    let Some(status) = path_manager_status(root, false) else {
+        return;
+    };
+    if !status.present {
+        return;
+    }
+    match read_path_manager_marker(&status.marker) {
+        PathManagerMarker::Recorded(recorded_root, _)
+            if !same_install_root(&recorded_root, root) =>
+        {
+            return;
+        }
+        PathManagerMarker::Invalid => return,
+        _ => {}
+    }
+    if let Ok(digest) = crate::provision::digest(&status.manager) {
+        write_path_manager_marker(root, &digest);
+    }
+}
+
+pub fn has_transaction_journal(root: &Path) -> bool {
+    fs::symlink_metadata(root.join(JOURNAL_FILE))
+        .is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
 }
 
 fn destination_root<'a>(
@@ -549,11 +699,6 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String>
     for sub in SHARED_SUBDIRS {
         parents.push(config.join(sub));
     }
-    if let Some((_, manager)) = path_manager()
-        && let Some(parent) = manager.parent()
-    {
-        parents.push(parent.to_path_buf());
-    }
     parents.sort();
     parents.dedup();
     let mut failures = Vec::new();
@@ -906,8 +1051,12 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
     if restore && !manager.is_file() {
         return Err("Snapshot lacks the matching CLI".into());
     }
+    let mut path_manager_digest = None;
     if manager.is_file() {
         let target = manager_destination(root);
+        if path_manager().is_some_and(|(_, expected)| expected == target) {
+            path_manager_digest = crate::provision::digest(&manager).ok();
+        }
         let root_manager = root.join(manager_filename());
         if root_manager != target {
             plan.push((Some(manager.clone()), root_manager));
@@ -946,6 +1095,9 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         }
     }
     swap_with_journal(root, &plan)?;
+    if let Some(digest) = path_manager_digest {
+        write_path_manager_marker(root, &digest);
+    }
     for sub in SHARED_SUBDIRS {
         prune_empty_dirs(&config.join(sub), &config.join(sub));
     }

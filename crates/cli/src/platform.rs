@@ -870,9 +870,13 @@ fn macos_launcher_belongs(content: &str, paths: &InstallPaths) -> bool {
     }
 }
 
-pub fn remove_from_user_path(root_dir: &Path) -> Result<bool, String> {
+pub fn remove_from_user_path(
+    root_dir: &Path,
+    remove_local_bin_entry: bool,
+) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
+        let _ = remove_local_bin_entry;
         let root_str = strip_unc_prefix(root_dir);
         let ps = concat!(
             "$ErrorActionPreference='Stop';",
@@ -923,10 +927,14 @@ pub fn remove_from_user_path(root_dir: &Path) -> Result<bool, String> {
         };
         let local_bin = home.join(".local").join("bin");
         let only_neon = match std::fs::read_dir(&local_bin) {
-            Ok(entries) => entries.flatten().all(|entry| entry.file_name() == "neon"),
+            Ok(entries) => entries.flatten().all(|entry| {
+                entry.file_name() == "neon"
+                    || entry.file_name() == crate::atomic::PATH_MANAGER_MARKER
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
         };
+        let remove_local_bin_entry = remove_local_bin_entry && only_neon;
         let mut changed = false;
         for path in profile_paths(&home) {
             let content = match std::fs::read_to_string(&path) {
@@ -934,7 +942,7 @@ pub fn remove_from_user_path(root_dir: &Path) -> Result<bool, String> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("read {}: {e}", path.display())),
             };
-            let stripped = strip_path_lines(&content, root_dir, only_neon);
+            let stripped = strip_path_lines(&content, root_dir, remove_local_bin_entry);
             if stripped != content {
                 write_profile(&path, &stripped)?;
                 changed = true;
