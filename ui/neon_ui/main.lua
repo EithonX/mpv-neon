@@ -33,6 +33,7 @@ local slider_drag = nil
 local mouse_anchor_x, mouse_anchor_y = nil, nil
 local typeahead_buffer = ""
 local typeahead_until = 0
+local ui_generation = 0
 
 local function note_keyboard_input()
     mouse_anchor_x, mouse_anchor_y = mp.get_mouse_pos()
@@ -106,7 +107,7 @@ local function remove_hub_keys()
     for _, name in ipairs({
         "neon-hub-up", "neon-hub-down", "neon-hub-enter", "neon-hub-kp-enter",
         "neon-hub-home", "neon-hub-end", "neon-hub-left", "neon-hub-right",
-        "neon-hub-wheel-up", "neon-hub-wheel-down", "neon-hub-move",
+        "neon-hub-wheel-up", "neon-hub-wheel-down", "neon-hub-move", "neon-hub-space",
     }) do
         mp.remove_key_binding(name)
     end
@@ -124,6 +125,7 @@ local function sync_hub_keys(hub_visible)
     end
     hub_keys_bound = true
     local function activate_hub()
+        note_keyboard_input()
         local hit = hub_hits[hub_selected]
         if hit and hit.action then
             remove_hub_keys()
@@ -166,6 +168,7 @@ local function sync_hub_keys(hub_visible)
             end
         end
     end, { complex = true })
+    mp.add_forced_key_binding("SPACE", "neon-hub-space", activate_hub)
     mp.add_forced_key_binding("ENTER", "neon-hub-enter", activate_hub)
     mp.add_forced_key_binding("KP_ENTER", "neon-hub-kp-enter", activate_hub)
 end
@@ -283,7 +286,7 @@ local function remove_menu_keys()
         "neon-menu-up", "neon-menu-down", "neon-menu-left", "neon-menu-right",
         "neon-menu-enter", "neon-menu-kp-enter", "neon-menu-esc", "neon-menu-click",
         "neon-menu-rclick", "neon-menu-wheel-up", "neon-menu-wheel-down", "neon-menu-move",
-        "neon-menu-home", "neon-menu-end", "neon-menu-pgup", "neon-menu-pgdn", "neon-menu-typeahead",
+        "neon-menu-home", "neon-menu-end", "neon-menu-pgup", "neon-menu-pgdn", "neon-menu-typeahead", "neon-menu-space",
     }
     for _, n in ipairs(names) do
         mp.remove_key_binding(n)
@@ -294,6 +297,7 @@ local function close_menu()
     if not menu_open then
         return
     end
+    ui_generation = ui_generation + 1
     menu_open = false
     panels = {}
     slider_drag = nil
@@ -328,6 +332,7 @@ local function close_search()
     if not search_open then
         return
     end
+    ui_generation = ui_generation + 1
     search_open = false
     remove_search_keys()
     render_widgets()
@@ -341,6 +346,12 @@ local function cancel_hover_switch()
     hover_pending = nil
 end
 
+local function clear_hover()
+    for _, panel in ipairs(panels) do
+        panel.hovered = nil
+    end
+end
+
 local function ensure_scroll(panel)
     if panel.selected == 0 then return end
     if panel.selected < panel.scroll then
@@ -352,6 +363,7 @@ end
 
 local function step_selection(delta)
     cancel_hover_switch()
+    clear_hover()
     note_keyboard_input()
     local p = panels[#panels]
     if not p or #p.items == 0 then
@@ -373,6 +385,7 @@ end
 
 local function jump_selection(target, panel, from_mouse)
     cancel_hover_switch()
+    clear_hover()
     if not from_mouse then
         note_keyboard_input()
     end
@@ -404,6 +417,7 @@ end
 
 local function typeahead(char)
     cancel_hover_switch()
+    clear_hover()
     note_keyboard_input()
     local now = mp.get_time()
     if now > typeahead_until then
@@ -459,12 +473,25 @@ local function rebuild_panels()
         local old_item = old.items[old.selected]
         local sel = nil
         if old_item and old_item.label then
+            local occurrence = 0
+            for j = 1, math.min(old.selected, #old.items) do
+                local it = old.items[j]
+                if it.label == old_item.label and it.submenu == old_item.submenu
+                    and it.kind == old_item.kind then
+                    occurrence = occurrence + 1
+                end
+            end
+            local seen = 0
             for j = 1, #fresh.items do
                 local it = fresh.items[j]
                 if it.label == old_item.label and it.submenu == old_item.submenu
                     and it.kind == old_item.kind and not it.disabled then
-                    sel = j
-                    break
+                    seen = seen + 1
+                    sel = sel or j
+                    if seen == occurrence then
+                        sel = j
+                        break
+                    end
                 end
             end
         end
@@ -491,6 +518,8 @@ local function rebuild_panels()
 end
 
 local function activate_selected()
+    note_keyboard_input()
+    clear_hover()
     local p = panels[#panels]
     if not p then
         return
@@ -568,6 +597,7 @@ local function handle_menu_mouse_move()
                 return
             end
             if p.hovered ~= row or p.selected ~= row then
+                clear_hover()
                 p.hovered = row
                 p.selected = row
                 marquee_offset = 0
@@ -608,6 +638,12 @@ local function handle_menu_mouse_move()
             return
         end
         if pi < #panels and R.point_in_corridor(mx, my, p, panels[pi + 1]) then
+            if hover_pending and hover_pending.panel == pi then
+                local pending_item = p.items[hover_pending.row]
+                if pending_item and not pending_item.submenu then
+                    cancel_hover_switch()
+                end
+            end
             return
         end
     end
@@ -632,8 +668,13 @@ local function handle_menu_click(ev)
             p.selected = row
             p.hovered = row
             if item.kind == "slider" then
-                slider_drag = { panel = pi, row = row }
-                apply_slider(p, item, mx)
+                local grace = R.scaled(12, p.scale)
+                if item._track_x and mx >= item._track_x - grace then
+                    slider_drag = { panel = pi, row = row }
+                    apply_slider(p, item, mx)
+                else
+                    render_menus()
+                end
                 return
             end
             if item.submenu then
@@ -661,16 +702,26 @@ local function open_menu(page_id, at_mouse)
     local x = at_mouse and mx or 36
     local y = at_mouse and my or 48
     panels = { layout_panel(page_id or "root", x, y) }
+    ui_generation = ui_generation + 1
+    if at_mouse then
+        mouse_anchor_x, mouse_anchor_y = nil, nil
+    else
+        note_keyboard_input()
+    end
     menu_open = true
     marquee_offset = 0
 
     mp.add_forced_key_binding("UP", "neon-menu-up", function() step_selection(-1) end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-menu-down", function() step_selection(1) end, { repeatable = true })
-    mp.add_forced_key_binding("LEFT", "neon-menu-left", function()
-        cancel_hover_switch()
-        note_keyboard_input()
+    mp.add_forced_key_binding("LEFT", "neon-menu-left", function(ev)
         local p = panels[#panels]
         local item = p and p.items[p.selected]
+        if ev and ev.event == "repeat" and not (item and item.kind == "slider") then
+            return
+        end
+        cancel_hover_switch()
+        clear_hover()
+        note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
             item.on_slider(math.max(0, (item.slider_value or 0) - (item.slider_step or 0.05)))
             rebuild_panels()
@@ -680,12 +731,16 @@ local function open_menu(page_id, at_mouse)
             marquee_offset = 0
             render_menus()
         end
-    end)
-    mp.add_forced_key_binding("RIGHT", "neon-menu-right", function()
-        cancel_hover_switch()
-        note_keyboard_input()
+    end, { complex = true, repeatable = true })
+    mp.add_forced_key_binding("RIGHT", "neon-menu-right", function(ev)
         local p = panels[#panels]
         local item = p and p.items[p.selected]
+        if ev and ev.event == "repeat" and not (item and item.kind == "slider") then
+            return
+        end
+        cancel_hover_switch()
+        clear_hover()
+        note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
             local cur = item.slider_value or 0
             local step = item.slider_step or 0.05
@@ -695,11 +750,13 @@ local function open_menu(page_id, at_mouse)
         elseif item and item.submenu then
             open_child_submenu(#panels, p.selected)
         end
-    end)
+    end, { complex = true, repeatable = true })
+    mp.add_forced_key_binding("SPACE", "neon-menu-space", activate_selected)
     mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
     mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
     mp.add_forced_key_binding("ESC", "neon-menu-esc", function()
         cancel_hover_switch()
+        clear_hover()
         note_keyboard_input()
         if #panels > 1 then
             table.remove(panels)
@@ -712,6 +769,8 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click, { complex = true })
     mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", close_menu)
     local function wheel_scroll(delta)
+        cancel_hover_switch()
+        clear_hover()
         local mx, my = mp.get_mouse_pos()
         for pi = #panels, 1, -1 do
             local p = panels[pi]
@@ -765,6 +824,8 @@ local function open_search()
     close_menu()
     remove_hub_keys()
     search_state = nil
+    ui_generation = ui_generation + 1
+    note_keyboard_input()
     search_open = true
     search_query = ""
     search_selected = 1
@@ -789,6 +850,7 @@ local function open_search()
         return (search_state and search_state.results and #search_state.results) or 0
     end
     local function accept_search()
+        note_keyboard_input()
         local hit = search_hits[search_selected]
         if hit then
             mp.commandv("seek", tostring(hit.start_sec), "absolute")
@@ -938,8 +1000,12 @@ mp.register_script_message("neon-potplayer-rclick", function()
         mp.commandv("cycle", "fullscreen")
         return
     end
+    local generation = ui_generation
     rclick_timer = mp.add_timeout(0.18, function()
         rclick_timer = nil
+        if generation ~= ui_generation then
+            return
+        end
         if menu_open then
             close_menu()
         else
@@ -972,9 +1038,10 @@ mp.register_script_message("neon-primary-click", function(mode)
     if mp.get_time() < pause_suppress_until or pause_timer then
         return
     end
+    local generation = ui_generation
     pause_timer = mp.add_timeout(0.18, function()
         pause_timer = nil
-        if not menu_open and not search_open then
+        if generation == ui_generation and not menu_open and not search_open then
             mp.commandv("cycle", "pause")
         end
     end)
@@ -1042,6 +1109,22 @@ mp.observe_property("user-data/neon/search_results", "native", function(_, val)
     search_selected = math.max(1, math.min(search_selected, math.max(1, count)))
     render_widgets()
 end)
+
+for _, prop in ipairs({
+    "volume", "volume-max", "mute", "speed", "aid", "sid", "secondary-sid",
+    "pause", "chapter", "playlist-pos", "loop-file", "loop-playlist",
+    "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay",
+    "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
+    "audio-device", "video-aspect-override", "video-rotate",
+    "track-list", "chapter-list", "playlist",
+}) do
+    mp.observe_property(prop, "native", function()
+        if menu_open then
+            rebuild_panels()
+            render_menus()
+        end
+    end)
+end
 
 mp.observe_property("idle-active", "bool", function()
     render_widgets()

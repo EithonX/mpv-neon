@@ -15,22 +15,17 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("bin")).unwrap();
         let fixture = Self(root);
-        fixture.tool("ffmpeg", "#!/bin/sh\nfor arg do :; done\ntouch \"$arg\"\n");
+        fixture.tool(
+            "ffmpeg",
+            "#!/bin/sh\nfor arg do :; done\nprintf x > \"$arg\"\n",
+        );
+        fs::create_dir_all(fixture.0.join("install")).unwrap();
+        fs::write(
+            fixture.0.join("install/neon.toml"),
+            "schema_version = 1\n[hardware]\ncalibrated_tier = \"high\"\n",
+        )
+        .unwrap();
         assert!(fixture.run("apply").status.success());
-        let path = fixture.0.join("install/neon.toml");
-        let original = fs::read_to_string(&path).unwrap();
-        let edited = original
-            .lines()
-            .map(|line| {
-                if line.starts_with("calibrated_tier = ") {
-                    "calibrated_tier = \"high\""
-                } else {
-                    line
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(path, format!("{edited}\n")).unwrap();
         fixture
     }
 
@@ -62,6 +57,29 @@ impl Fixture {
     fn config(&self) -> Vec<u8> {
         fs::read(self.0.join("install/neon.toml")).unwrap()
     }
+
+    fn shaders(&self) {
+        let dir = self.0.join("install/shaders");
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "CfL_Prediction_Lite.glsl",
+            "ArtCNN_C4F16.glsl",
+            "CfL_Prediction.glsl",
+            "ArtCNN_C4F32.glsl",
+        ] {
+            fs::write(dir.join(name), "//!HOOK LUMA\n").unwrap();
+        }
+    }
+
+    fn mpv_result(&self, body: &str) {
+        self.tool(
+            "mpv",
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nfor arg do\n    case \"$arg\" in --script=*) script=${{arg#--script=}};; esac\ndone\nout=$(sed -n 's/^local out_path = \\[=\\[\\(.*\\)\\]=\\]$/\\1/p' \"$script\")\n{body}\n",
+                self.0.join("mpv-called").display()
+            ),
+        );
+    }
 }
 
 impl Drop for Fixture {
@@ -73,6 +91,7 @@ impl Drop for Fixture {
 #[test]
 fn escape_preserves_existing_configuration() {
     let f = Fixture::new("escape");
+    f.shaders();
     f.tool(
         "mpv",
         r#"#!/bin/sh
@@ -87,12 +106,13 @@ printf 'aborted\n' > "$out"
     let result = f.run("calibrate");
     assert_eq!(f.config(), before);
     assert_eq!(result.status.code(), Some(130));
-    assert!(String::from_utf8_lossy(&result.stdout).contains("cancelled"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cancelled"));
 }
 
 #[test]
 fn terminal_interrupt_stops_child_and_preserves_configuration() {
     let f = Fixture::new("interrupt");
+    f.shaders();
     let marker = f.0.join("started");
     f.tool(
         "mpv",
@@ -121,12 +141,154 @@ fn terminal_interrupt_stops_child_and_preserves_configuration() {
             .success()
     );
     let status = child.wait().unwrap();
-    let still_running = Command::new("kill")
-        .args(["-0", pid.trim()])
-        .output()
-        .unwrap()
-        .status
-        .success();
+    let pid = pid.trim();
+    let mut still_running = true;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let zombie = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')));
+        still_running = !zombie
+            && Command::new("kill")
+                .args(["-0", pid])
+                .output()
+                .unwrap()
+                .status
+                .success();
+        if !still_running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if still_running {
+        let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+    }
+    assert_eq!(f.config(), before);
+    assert_eq!(status.code(), Some(130));
+    assert!(!still_running);
+}
+
+#[test]
+fn early_quit_after_start_preserves_existing_configuration() {
+    let f = Fixture::new("early-quit");
+    f.shaders();
+    f.mpv_result("printf 'started\\n' > \"$out\"");
+    let before = f.config();
+    let result = f.run("calibrate");
+    assert_eq!(f.config(), before);
+    assert_eq!(result.status.code(), Some(130));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cancelled"));
+}
+
+#[test]
+fn missing_shaders_skip_benchmark_window() {
+    let f = Fixture::new("missing-shaders");
+    f.mpv_result("printf 'lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    let result = f.run("calibrate");
+    assert!(result.status.success());
+    assert!(!f.0.join("mpv-called").exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("benchmark shaders missing"));
+}
+
+#[test]
+fn corrupt_config_fails_before_benchmark_window() {
+    let f = Fixture::new("corrupt-config");
+    f.shaders();
+    fs::write(f.0.join("install/neon.toml"), "not = [valid\n").unwrap();
+    f.mpv_result("printf 'aborted\\n' > \"$out\"");
+    let before = f.config();
+    let result = f.run("calibrate");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!f.0.join("mpv-called").exists());
+    assert_eq!(f.config(), before);
+}
+
+#[test]
+fn empty_sample_skips_benchmark_window() {
+    let f = Fixture::new("empty-sample");
+    f.shaders();
+    f.tool("ffmpeg", "#!/bin/sh\nfor arg do :; done\n: > \"$arg\"\n");
+    f.mpv_result("printf 'balanced 10.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    let result = f.run("calibrate");
+    assert!(result.status.success());
+    assert!(!f.0.join("mpv-called").exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("sample generation failed"));
+}
+
+#[test]
+fn shader_failure_selects_lite_instead_of_heuristic() {
+    let f = Fixture::new("shader-failure");
+    f.shaders();
+    f.mpv_result("printf 'balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    let result = f.run("calibrate");
+    assert!(result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("lite"), "{stderr}");
+    assert!(stderr.contains("shader failed"), "{stderr}");
+    assert!(String::from_utf8_lossy(&f.config()).contains("calibrated_tier = \"lite\""));
+}
+
+#[test]
+fn impossible_samples_are_rejected() {
+    let f = Fixture::new("impossible-samples");
+    f.shaders();
+    f.mpv_result("printf 'lite 4.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 3 0\\nbalanced 10.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 9 0\\n' > \"$out\"");
+    let result = f.run("calibrate");
+    assert!(result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("benchmark data invalid"), "{stderr}");
+    assert!(!stderr.contains("balanced 10.0ms"), "{stderr}");
+}
+
+#[test]
+fn terminal_interrupt_reaps_child_process_tree() {
+    let f = Fixture::new("interrupt-tree");
+    f.shaders();
+    let marker = f.0.join("grandchild");
+    f.tool(
+        "mpv",
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            marker.display()
+        ),
+    );
+    let before = f.config();
+    let mut child = f.command("calibrate").spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !marker.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("benchmark grandchild did not start");
+    }
+    let pid = fs::read_to_string(marker).unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = child.wait().unwrap();
+    let pid = pid.trim();
+    let mut still_running = true;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let zombie = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')));
+        still_running = !zombie
+            && Command::new("kill")
+                .args(["-0", pid])
+                .output()
+                .unwrap()
+                .status
+                .success();
+        if !still_running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if still_running {
         let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
     }

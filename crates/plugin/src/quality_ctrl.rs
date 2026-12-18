@@ -13,10 +13,10 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
     let chapter_titles = parse_chapters(mpv).into_iter().map(|c| c.title).collect();
     let filename = mpv.get_property_string("filename").unwrap_or_default();
     let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
-    let fps = mpv
-        .get_property_f64("container-fps")
-        .or_else(|| mpv.get_property_f64("estimated-vf-fps"))
-        .unwrap_or(0.0);
+    let fps = pick_fps(
+        mpv.get_property_f64("container-fps"),
+        mpv.get_property_f64("estimated-vf-fps"),
+    );
 
     let signals = MediaSignals {
         audio_langs,
@@ -39,13 +39,29 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
         duration_secs,
         video_bitrate_bps: mpv.get_property_f64("video-bitrate").unwrap_or(0.0),
         codec: mpv.get_property_string("video-codec").unwrap_or_default(),
-        pixel_format: mpv
-            .get_property_string("video-params/hw-pixelformat")
-            .or_else(|| mpv.get_property_string("video-params/pixelformat"))
-            .unwrap_or_default(),
+        pixel_format: pick_pixel_format(
+            mpv.get_property_string("video-params/hw-pixelformat"),
+            mpv.get_property_string("video-params/pixelformat"),
+        ),
     };
 
     (signals, metrics)
+}
+
+fn pick_fps(container_fps: Option<f64>, estimated_fps: Option<f64>) -> f64 {
+    [container_fps, estimated_fps]
+        .into_iter()
+        .flatten()
+        .find(|fps| fps.is_finite() && *fps > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn pick_pixel_format(hw_pixel_format: Option<String>, pixel_format: Option<String>) -> String {
+    [hw_pixel_format, pixel_format]
+        .into_iter()
+        .flatten()
+        .find(|format| !format.trim().is_empty())
+        .unwrap_or_default()
 }
 
 pub fn build_and_apply(
@@ -138,6 +154,28 @@ mod tests {
             resolve_shader_path(dir, "/opt/shaders/b.glsl"),
             PathBuf::from("/opt/shaders/b.glsl")
         );
+    }
+
+    #[test]
+    fn zero_container_fps_and_empty_hw_pixelformat_fall_through() {
+        assert!((pick_fps(Some(0.0), Some(23.976)) - 23.976).abs() < 0.001);
+        assert!((pick_fps(Some(f64::NAN), Some(24.0)) - 24.0).abs() < 0.001);
+        assert!((pick_fps(Some(59.94), Some(23.976)) - 59.94).abs() < 0.001);
+        assert_eq!(pick_fps(Some(0.0), Some(0.0)), 0.0);
+        assert_eq!(pick_fps(None, None), 0.0);
+        assert_eq!(
+            pick_pixel_format(Some(String::new()), Some("yuv420p10".to_string())),
+            "yuv420p10"
+        );
+        assert_eq!(
+            pick_pixel_format(Some("  ".to_string()), Some("yuv420p".to_string())),
+            "yuv420p"
+        );
+        assert_eq!(
+            pick_pixel_format(Some("nv12".to_string()), Some("yuv420p".to_string())),
+            "nv12"
+        );
+        assert_eq!(pick_pixel_format(None, None), "");
     }
 
     #[test]

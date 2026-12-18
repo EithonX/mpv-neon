@@ -21,7 +21,7 @@ on:
         required: false
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 permissions:
@@ -87,6 +87,10 @@ jobs:
             echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ "$REF_TYPE" == "branch" && "$REF_NAME" == "main" ]] || { echo "Beta releases must be dispatched from main" >&2; exit 1; }
           fi
 
           MAX_BETA=0
@@ -189,6 +193,7 @@ jobs:
           name: release-linux
           path: dist/neon-x86_64-unknown-linux-gnu.tar.gz
           retention-days: 1
+          if-no-files-found: error
 
   package-windows:
     name: Package Windows (x86_64)
@@ -226,6 +231,7 @@ jobs:
           name: release-windows
           path: dist/neon-x86_64-pc-windows-msvc.zip
           retention-days: 1
+          if-no-files-found: error
 
   package-macos:
     name: Package macOS (arm64 + x86_64)
@@ -265,6 +271,7 @@ jobs:
           name: release-macos
           path: dist/neon-*-apple-darwin.tar.gz
           retention-days: 1
+          if-no-files-found: error
 
   publish:
     permissions:
@@ -273,10 +280,10 @@ jobs:
     needs: [prepare, package-linux, package-windows, package-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
@@ -301,6 +308,7 @@ jobs:
           TITLE: ${{ needs.prepare.outputs.title }}
           PRE: ${{ needs.prepare.outputs.prerelease }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           SHA="$(git rev-parse HEAD)"
 
@@ -315,22 +323,37 @@ jobs:
             [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]] || { echo "Release tag points to a different commit" >&2; exit 1; }
           fi
 
+          archives=(dist/neon-x86_64-pc-windows-msvc.zip dist/neon-x86_64-unknown-linux-gnu.tar.gz dist/neon-aarch64-apple-darwin.tar.gz dist/neon-x86_64-apple-darwin.tar.gz)
+          assets=("${archives[@]}" dist/SHA256SUMS.txt)
+          for file in "${assets[@]}"; do
+            [[ -s "$file" ]]
+          done
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "${archives[@]}" --clobber
+            gh release upload "$TAG" dist/SHA256SUMS.txt --clobber
             while IFS= read -r asset; do
-              if [[ -n "$asset" && ! -f "dist/$asset" ]]; then
+              keep=false
+              for file in "${assets[@]}"; do
+                if [[ "$asset" == "${file#dist/}" ]]; then
+                  keep=true
+                fi
+              done
+              if [[ -n "$asset" && "$keep" == "false" ]]; then
                 gh release delete-asset "$TAG" "$asset" --yes
               fi
             done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             if [[ "$PRE" == "true" ]]; then
-              gh release edit "$TAG" --title "$TITLE" --prerelease --latest=false
+              gh release edit "$TAG" --title "$TITLE" --draft=false --prerelease --latest=false
             else
-              gh release edit "$TAG" --title "$TITLE" --prerelease=false --latest
+              gh release edit "$TAG" --title "$TITLE" --draft=false --prerelease=false --latest
             fi
           else
             if [[ "$PRE" == "true" ]]; then
-              gh release create "$TAG" dist/* --target "$SHA" --title "$TITLE" --generate-notes --prerelease --latest=false
+              gh release create "$TAG" "${archives[@]}" dist/SHA256SUMS.txt --target "$SHA" --title "$TITLE" --generate-notes --draft --prerelease
+              gh release edit "$TAG" --draft=false --prerelease --latest=false
             else
-              gh release create "$TAG" dist/* --target "$SHA" --title "$TITLE" --generate-notes --latest
+              gh release create "$TAG" "${archives[@]}" dist/SHA256SUMS.txt --target "$SHA" --title "$TITLE" --generate-notes --draft
+              gh release edit "$TAG" --draft=false --prerelease=false --latest
             fi
           fi

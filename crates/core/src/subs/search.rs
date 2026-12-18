@@ -80,11 +80,18 @@ fn collapse_ws(s: &str) -> String {
 
 pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
     let trimmed = content.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.contains("[Events]") || trimmed.starts_with("[Script Info]") {
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.contains("[events]") || lowered.starts_with("[script info]") {
         parse_ass(trimmed)
     } else {
         parse_srt_or_vtt(trimmed)
     }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = line.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &line[prefix.len()..])
 }
 
 pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
@@ -104,7 +111,7 @@ pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
         if !in_events {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("Format:") {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Format:") {
             let cols: Vec<String> = rest
                 .split(',')
                 .map(|c| c.trim().to_ascii_lowercase())
@@ -115,7 +122,7 @@ pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
             text_idx = cols.iter().position(|c| c == "text");
             continue;
         }
-        if let Some(rest) = line.strip_prefix("Dialogue:") {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Dialogue:") {
             let (Some(si), Some(ei), Some(ti)) = (start_idx, end_idx, text_idx) else {
                 continue;
             };
@@ -153,41 +160,45 @@ pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
 
 pub(crate) fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleCue> {
     let mut cues = Vec::new();
-    let normalized = content.replace("\r\n", "\n");
-    for block in normalized.split("\n\n") {
-        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
-        let Some(first) = lines.next() else {
-            continue;
-        };
-        let timing_line = if first.contains("-->") {
-            first
-        } else {
-            match lines.next() {
-                Some(l) if l.contains("-->") => l,
-                _ => continue,
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut block: Vec<&str> = Vec::new();
+    for line in normalized.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            if let Some(cue) = parse_srt_vtt_block(&block) {
+                cues.push(cue);
             }
-        };
-        let Some((lhs, rhs)) = timing_line.split_once("-->") else {
-            continue;
-        };
-        let Some(start) = parse_srt_vtt_time(lhs.trim()) else {
-            continue;
-        };
-        let rhs_time = rhs.split_whitespace().next().unwrap_or("");
-        let Some(end) = parse_srt_vtt_time(rhs_time).filter(|&end| end > start) else {
-            continue;
-        };
-        let joined: String = lines.collect::<Vec<_>>().join(" ");
-        let text = strip_ass_and_html_tags(&joined);
-        if !text.is_empty() {
-            cues.push(SubtitleCue {
-                start_secs: start,
-                end_secs: end,
-                text,
-            });
+            block.clear();
+        } else {
+            block.push(line.trim());
         }
     }
     cues
+}
+
+fn parse_srt_vtt_block(lines: &[&str]) -> Option<SubtitleCue> {
+    let (first, rest) = lines.split_first()?;
+    let (timing_line, text_lines) = if first.contains("-->") {
+        (*first, rest)
+    } else {
+        let (second, rest) = rest.split_first()?;
+        if !second.contains("-->") {
+            return None;
+        }
+        (*second, rest)
+    };
+    let (lhs, rhs) = timing_line.split_once("-->")?;
+    let start = parse_srt_vtt_time(lhs.trim())?;
+    let rhs_time = rhs.split_whitespace().next().unwrap_or("");
+    let end = parse_srt_vtt_time(rhs_time).filter(|&end| end > start)?;
+    let text = strip_ass_and_html_tags(&text_lines.join(" "));
+    if text.is_empty() {
+        return None;
+    }
+    Some(SubtitleCue {
+        start_secs: start,
+        end_secs: end,
+        text,
+    })
 }
 
 fn parse_ass_time(s: &str) -> Option<f64> {
@@ -317,6 +328,25 @@ Open the blue key box now.
         let ranked = search_cues(&cues, "red key", 12);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].timestamp_str, "00:10");
+    }
+
+    #[test]
+    fn blank_line_with_spaces_splits_srt_cues() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\nFirst line\n   \n2\n00:00:04,000 --> 00:00:06,000\nSecond line\n\t\n3\n00:00:07,000 --> 00:00:09,000\nThird line\n";
+        let cues = parse_subtitles(srt);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "First line");
+        assert_eq!(cues[1].text, "Second line");
+        assert_eq!(cues[2].text, "Third line");
+    }
+
+    #[test]
+    fn ass_format_and_dialogue_are_case_insensitive() {
+        let ass = "[script info]\nTitle: Test\n\n[events]\nformat: layer, start, end, style, text\ndialogue: 0,0:00:01.00,0:00:03.00,Default,Hello there\nDIALOGUE: 0,0:00:04.00,0:00:06.00,Default,Second line\n";
+        let cues = parse_subtitles(ass);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Hello there");
+        assert_eq!(cues[1].text, "Second line");
     }
 
     #[test]

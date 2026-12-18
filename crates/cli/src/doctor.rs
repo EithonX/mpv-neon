@@ -54,7 +54,7 @@ impl DoctorReport {
             self.hardware.arch,
             self.hardware.avx2,
             ram_label(self.hardware.ram_mib),
-            self.hardware.gpu_name
+            clean_text(&self.hardware.gpu_name)
         ));
         out.push_str(&format!(
             "{:<18} {:<6} {}\n",
@@ -63,9 +63,9 @@ impl DoctorReport {
         for c in &self.checks {
             out.push_str(&format!(
                 "{:<18} {:<6} {}\n",
-                c.component,
+                clean_text(&c.component),
                 c.status.as_str(),
-                c.detail
+                clean_text(&c.detail)
             ));
         }
         out
@@ -102,15 +102,22 @@ fn ram_label(ram_mib: Option<u64>) -> String {
     }
 }
 
+fn clean_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 fn escape_markdown_cell(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
+    clean_text(raw)
+        .replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace('`', "\\`")
         .replace(['\n', '\r'], " ")
 }
 
 fn escape_markdown_code(raw: &str) -> String {
-    raw.replace('`', "'").replace(['\n', '\r'], " ")
+    clean_text(raw).replace('`', "'")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,16 +183,55 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     let hardware = HardwareProfile::detect();
     let mut checks = Vec::new();
 
+    if let Err(error) = paths.validate_target_dir() {
+        checks.push(CheckItem {
+            component: "install-dir".to_string(),
+            status: CheckStatus::Fail,
+            detail: error,
+        });
+    }
     checks.push(check_neon_on_path(&paths.root_dir));
     checks.push(check_mpv(&paths.mpv_bin));
 
-    checks.push(file_check("plugin", &paths.plugin_dest()));
-    let ui_entry = paths
-        .config_dir
-        .join("scripts")
-        .join("neon_ui")
-        .join("main.lua");
-    checks.push(file_check("ui", &ui_entry));
+    let plugin = paths.plugin_dest();
+    checks.push(match file_state(&plugin) {
+        FileState::Present if crate::native_binary_ok(&plugin) => CheckItem {
+            component: "plugin".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("present ({})", plugin.display()),
+        },
+        FileState::Present => CheckItem {
+            component: "plugin".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "present but not a native binary for this platform ({})",
+                plugin.display()
+            ),
+        },
+        _ => file_check("plugin", &plugin),
+    });
+    let ui_dir = paths.config_dir.join("scripts").join("neon_ui");
+    let missing_ui: Vec<&str> = ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"]
+        .into_iter()
+        .filter(|name| file_state(&ui_dir.join(name)) != FileState::Present)
+        .collect();
+    checks.push(if missing_ui.is_empty() {
+        CheckItem {
+            component: "ui".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("present ({})", ui_dir.display()),
+        }
+    } else {
+        CheckItem {
+            component: "ui".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("missing or empty: {}", missing_ui.join(", ")),
+        }
+    });
+    checks.push(file_check(
+        "input.conf",
+        &paths.config_dir.join("input.conf"),
+    ));
 
     checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
     checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
@@ -236,8 +282,12 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
 
     let (manifest, manifest_check) = manifest_check(EMBEDDED_MANIFEST);
     checks.push(manifest_check);
-    if let (Some(c), Some(manifest)) = (&cfg, &manifest) {
-        let req = manifest.assets_for_tier(c.effective_tier());
+    if let Some(manifest) = &manifest {
+        let tier = cfg.as_ref().map_or(
+            neon_core::config::HardwareTier::Lite,
+            neon_core::config::NeonConfig::effective_tier,
+        );
+        let req = manifest.assets_for_tier(tier);
         let missing_shaders: Vec<String> = req
             .iter()
             .filter(|a| a.kind == AssetKind::Shader)
@@ -247,22 +297,21 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
                 FileState::Missing => Some(a.dest.clone()),
             })
             .collect();
-        checks.push(if missing_shaders.is_empty() {
-            CheckItem {
-                component: "shaders".to_string(),
-                status: CheckStatus::Ok,
-                detail: format!(
-                    "all shaders present for tier '{}'",
-                    c.effective_tier().as_str()
-                ),
-            }
-        } else {
-            CheckItem {
-                component: "shaders".to_string(),
-                status: CheckStatus::Fail,
-                detail: format!("missing: {}", missing_shaders.join(", ")),
-            }
-        });
+        if cfg.is_some() {
+            checks.push(if missing_shaders.is_empty() {
+                CheckItem {
+                    component: "shaders".to_string(),
+                    status: CheckStatus::Ok,
+                    detail: format!("all shaders present for tier '{}'", tier.as_str()),
+                }
+            } else {
+                CheckItem {
+                    component: "shaders".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("missing: {}", missing_shaders.join(", ")),
+                }
+            });
+        }
 
         let missing_fonts: Vec<String> = req
             .iter()
@@ -288,15 +337,53 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         });
     }
 
-    let user_conf = paths.config_dir.join("user.conf");
-    checks.push(CheckItem {
-        component: "user.conf".to_string(),
-        status: CheckStatus::Ok,
-        detail: if user_conf.is_file() {
-            "present (custom overrides active)".to_string()
+    if let Some(manifest) = &manifest {
+        let tier = cfg.as_ref().map_or(
+            neon_core::config::HardwareTier::Lite,
+            neon_core::config::NeonConfig::effective_tier,
+        );
+        let missing_scripts: Vec<String> = manifest
+            .assets_for_tier(tier)
+            .iter()
+            .filter(|a| a.kind == AssetKind::Script)
+            .filter_map(|a| match file_state(&paths.config_dir.join(&a.dest)) {
+                FileState::Present => None,
+                FileState::Empty => Some(format!("{} (empty)", a.dest)),
+                FileState::Missing => Some(a.dest.clone()),
+            })
+            .collect();
+        checks.push(if missing_scripts.is_empty() {
+            CheckItem {
+                component: "scripts".to_string(),
+                status: CheckStatus::Ok,
+                detail: "all bundled scripts present".to_string(),
+            }
         } else {
-            "not created (using Neon defaults)".to_string()
-        },
+            CheckItem {
+                component: "scripts".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("missing: {}", missing_scripts.join(", ")),
+            }
+        });
+    }
+
+    let user_conf = paths.config_dir.join("user.conf");
+    checks.push(if user_conf.exists() && !user_conf.is_file() {
+        CheckItem {
+            component: "user.conf".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("exists but is not a file at {}", user_conf.display()),
+        }
+    } else {
+        CheckItem {
+            component: "user.conf".to_string(),
+            status: CheckStatus::Ok,
+            detail: if user_conf.is_file() {
+                "present (custom overrides active)".to_string()
+            } else {
+                "not created (using Neon defaults)".to_string()
+            },
+        }
     });
 
     let mpv_conf = paths.config_dir.join("mpv.conf");
@@ -608,6 +695,34 @@ mod tests {
                 .expect("component present");
             assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_fails_on_partial_ui_and_missing_scripts() {
+        let dir = std::env::temp_dir().join(format!("neon-doctor-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = InstallPaths::resolve(Some(&dir));
+        std::fs::create_dir_all(paths.config_dir.join("scripts/neon_ui")).unwrap();
+        std::fs::write(paths.config_dir.join("scripts/neon_ui/main.lua"), "-- ui").unwrap();
+        std::fs::write(
+            paths.neon_toml_path(),
+            NeonConfig::default().to_toml_string().unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("user.conf")).unwrap();
+        let report = run_doctor(&paths);
+        for comp in ["ui", "scripts", "input.conf", "user.conf"] {
+            let item = report
+                .checks
+                .iter()
+                .find(|c| c.component == comp)
+                .expect("component present");
+            assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
+        }
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&json).is_ok());
+        assert!(!report.format_markdown().contains('\u{1b}'));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

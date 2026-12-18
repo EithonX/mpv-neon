@@ -24,7 +24,17 @@ pub fn env_absolute_path(key: &str) -> Option<PathBuf> {
 impl InstallPaths {
     pub fn resolve(explicit_dir: Option<&Path>) -> Self {
         let (root_dir, resolve_error) = match explicit_dir {
-            Some(dir) => (dir.to_path_buf(), None),
+            Some(dir) if dir.is_absolute() => (dir.to_path_buf(), None),
+            Some(dir) => match std::env::current_dir() {
+                Ok(cwd) => (cwd.join(dir), None),
+                Err(e) => (
+                    dir.to_path_buf(),
+                    Some(format!(
+                        "Cannot resolve relative install directory {}: {e}; pass an absolute --dir",
+                        dir.display()
+                    )),
+                ),
+            },
             None => match default_install_root() {
                 Some(root) => (root, None),
                 None => (
@@ -912,11 +922,13 @@ pub fn remove_from_user_path(root_dir: &Path) -> Result<bool, String> {
             return Err("HOME is not set or not absolute; PATH entries not removed".into());
         };
         let local_bin = home.join(".local").join("bin");
-        let only_neon = std::fs::read_dir(&local_bin)
-            .is_ok_and(|entries| entries.flatten().all(|entry| entry.file_name() == "neon"));
+        let only_neon = match std::fs::read_dir(&local_bin) {
+            Ok(entries) => entries.flatten().all(|entry| entry.file_name() == "neon"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
         let mut changed = false;
-        for rc in [".profile", ".bashrc", ".zshrc"] {
-            let path = home.join(rc);
+        for path in profile_paths(&home) {
             let content = match std::fs::read_to_string(&path) {
                 Ok(content) => content,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -924,7 +936,7 @@ pub fn remove_from_user_path(root_dir: &Path) -> Result<bool, String> {
             };
             let stripped = strip_path_lines(&content, root_dir, only_neon);
             if stripped != content {
-                crate::atomic::write_atomic(&path, stripped.as_bytes())?;
+                write_profile(&path, &stripped)?;
                 changed = true;
             }
         }
@@ -933,17 +945,57 @@ pub fn remove_from_user_path(root_dir: &Path) -> Result<bool, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn profile_paths(home: &Path) -> Vec<PathBuf> {
+    let config = env_absolute_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    vec![
+        home.join(".profile"),
+        home.join(".bashrc"),
+        home.join(".bash_profile"),
+        home.join(".zshrc"),
+        config.join("fish").join("config.fish"),
+    ]
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_profile(path: &Path, content: &str) -> Result<(), String> {
+    let target = if path.is_symlink() {
+        path.canonicalize()
+            .map_err(|e| format!("resolve {}: {e}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    if std::fs::metadata(&target).is_ok_and(|meta| meta.permissions().readonly()) {
+        return Err(format!(
+            "shell profile {} is read-only; PATH entries not removed",
+            path.display()
+        ));
+    }
+    crate::atomic::write_atomic(&target, content.as_bytes())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn strip_path_lines(content: &str, root_dir: &Path, remove_local_bin_line: bool) -> String {
     let root = root_dir.to_string_lossy();
+    let root = root.trim_end_matches('/');
     let mut out = String::with_capacity(content.len());
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim();
-        let installer_line = trimmed == r#"export PATH="$HOME/.local/bin:$PATH""#;
-        let root_line = trimmed.contains("PATH")
-            && !root.is_empty()
-            && trimmed
-                .split([':', '=', '"', '\'', ' '])
-                .any(|part| part.trim_end_matches('/') == root.trim_end_matches('/'));
+        let installer_line = trimmed == r#"export PATH="$HOME/.local/bin:$PATH""#
+            || trimmed == r#"fish_add_path "$HOME/.local/bin""#;
+        let root_line = !root.is_empty()
+            && [
+                format!(r#"export PATH="{root}:$PATH""#),
+                format!(r#"export PATH="$PATH:{root}""#),
+                format!("export PATH='{root}:$PATH'"),
+                format!("export PATH='$PATH:{root}'"),
+                format!(r#"PATH="{root}:$PATH""#),
+                format!(r#"PATH="$PATH:{root}""#),
+                format!(r#"fish_add_path "{root}""#),
+                format!("fish_add_path '{root}'"),
+                format!("fish_add_path {root}"),
+            ]
+            .iter()
+            .any(|candidate| candidate == trimmed);
         if (installer_line && remove_local_bin_line) || root_line {
             continue;
         }
@@ -1034,7 +1086,19 @@ pub fn is_registered_install(root_dir: &Path) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        is_default_root(root_dir)
+        if is_default_root(root_dir) {
+            return true;
+        }
+        let paths = InstallPaths::resolve(Some(root_dir));
+        #[cfg(target_os = "macos")]
+        return macos_app_bundle_path()
+            .map(|app| app.join("Contents").join("MacOS").join("Neon"))
+            .and_then(|launcher| std::fs::read_to_string(launcher).ok())
+            .is_some_and(|content| macos_launcher_belongs(&content, &paths));
+        #[cfg(not(target_os = "macos"))]
+        linux_desktop_path()
+            .and_then(|desktop| std::fs::read_to_string(desktop).ok())
+            .is_some_and(|content| desktop_entry_belongs(&content, &paths))
     }
 }
 
@@ -1136,6 +1200,55 @@ mod tests {
         let kept = strip_path_lines(content, Path::new("/opt/neon"), false);
         assert!(kept.contains(".local/bin"));
         assert!(!kept.contains("/opt/neon"));
+        let fish = "fish_add_path \"$HOME/.local/bin\"\nset -gx EDITOR vim\n";
+        assert_eq!(
+            strip_path_lines(fish, Path::new("/opt/neon"), true),
+            "set -gx EDITOR vim\n"
+        );
+        let combined = "export PATH=\"/opt/neon:$HOME/bin:$PATH\"\n# PATH notes for /opt/neon\n";
+        assert_eq!(
+            strip_path_lines(combined, Path::new("/opt/neon"), true),
+            combined
+        );
+        let spaced =
+            "export PATH=\"/opt/my neon:$PATH\"\n# PATH mentions /opt/my neon\nexport EDITOR=vim\n";
+        let stripped = strip_path_lines(spaced, Path::new("/opt/my neon"), false);
+        assert!(!stripped.contains("export PATH"));
+        assert!(stripped.contains("# PATH mentions"));
+        assert!(stripped.contains("EDITOR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_write_preserves_symlink_and_refuses_readonly() {
+        let base = std::env::temp_dir().join(format!("neon-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dotfiles")).unwrap();
+        let target = base.join("dotfiles/bashrc");
+        std::fs::write(&target, "old\n").unwrap();
+        let link = base.join(".bashrc");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_profile(&link, "new\n").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let paths = profile_paths(&base);
+        assert!(paths.contains(&base.join(".bash_profile")));
+        assert!(paths.iter().any(|path| path.ends_with("fish/config.fish")));
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let result = write_profile(&link, "changed\n");
+        let kept = std::fs::read_to_string(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(result.is_err());
+        assert_eq!(kept, "new\n");
+    }
+
+    #[test]
+    fn relative_install_dir_is_absolutized() {
+        let paths = InstallPaths::resolve(Some(Path::new("relative neon dir")));
+        assert!(paths.root_dir.is_absolute(), "{}", paths.root_dir.display());
+        assert!(paths.root_dir.ends_with("relative neon dir"));
     }
 
     #[test]

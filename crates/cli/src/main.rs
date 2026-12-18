@@ -117,7 +117,7 @@ enum Commands {
     Doctor {
         #[arg(long)]
         markdown: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "markdown")]
         json: bool,
     },
     #[command(about = "Register Neon with the desktop app launcher and file associations.")]
@@ -231,18 +231,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_or_create_config(paths: &InstallPaths) -> Result<NeonConfig, String> {
+fn load_existing_config(paths: &InstallPaths) -> Result<NeonConfig, String> {
     let toml_path = paths.neon_toml_path();
     if toml_path.is_file() {
         let raw = std::fs::read_to_string(&toml_path)
             .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
         NeonConfig::from_toml_str(&raw).map_err(|e| format!("parse {}: {e}", toml_path.display()))
+    } else if toml_path.exists() {
+        Err(format!(
+            "{} exists but is not a file; refusing to replace it",
+            toml_path.display()
+        ))
     } else {
-        let hw = HardwareProfile::detect();
-        let mut cfg = NeonConfig::default();
-        cfg.hardware.calibrated_tier = hw.heuristic_tier();
-        save_config(paths, &cfg)?;
-        Ok(cfg)
+        Err(format!(
+            "No Neon installation found at {}; run neon install first",
+            paths.root_dir.display()
+        ))
     }
 }
 
@@ -257,6 +261,11 @@ fn load_or_default_config(
         let cfg = NeonConfig::from_toml_str(&raw)
             .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
         Ok((cfg, false))
+    } else if toml_path.exists() {
+        Err(format!(
+            "{} exists but is not a file; refusing to replace it",
+            toml_path.display()
+        ))
     } else {
         let mut cfg = NeonConfig::default();
         cfg.hardware.calibrated_tier = hw.heuristic_tier();
@@ -264,20 +273,16 @@ fn load_or_default_config(
     }
 }
 
-fn save_config(paths: &InstallPaths, cfg: &NeonConfig) -> Result<(), String> {
-    let serialized = cfg
-        .to_toml_string()
-        .map_err(|e| format!("serialize config: {e}"))?;
-    let toml_path = paths.neon_toml_path();
-    atomic::write_atomic(&toml_path, serialized.as_bytes())
-        .map_err(|e| format!("write {}: {e}", toml_path.display()))
-}
-
 fn ensure_user_conf(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    match std::fs::File::create_new(dir.join("user.conf")) {
+    let path = dir.join("user.conf");
+    match std::fs::File::create_new(&path) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "{} exists but is not a file; refusing to replace it",
+            path.display()
+        )),
         Err(e) => Err(format!("create user.conf: {e}")),
     }
 }
@@ -310,40 +315,110 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn plugin_magic_ok(path: &Path) -> bool {
+pub(crate) fn native_binary_ok(path: &Path) -> bool {
     use std::io::Read;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    use std::io::{Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    if file.read_exact(&mut magic).is_err() {
+    if file.metadata().map_or(0, |m| m.len()) <= 4096 {
         return false;
     }
-    let len = file.metadata().map_or(0, |m| m.len());
-    len > 4096
-        && (magic == [0x7f, b'E', b'L', b'F']
-            || magic[..2] == *b"MZ"
-            || matches!(
-                magic,
-                [0xfe, 0xed, 0xfa, 0xce]
-                    | [0xce, 0xfa, 0xed, 0xfe]
-                    | [0xfe, 0xed, 0xfa, 0xcf]
-                    | [0xcf, 0xfa, 0xed, 0xfe]
-                    | [0xca, 0xfe, 0xba, 0xbe]
-                    | [0xbe, 0xba, 0xfe, 0xca]
-            ))
+    let mut head = [0u8; 64];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if head[..2] != *b"MZ" {
+            return false;
+        }
+        let offset = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as u64;
+        if offset == 0 || offset > 1024 * 1024 {
+            return false;
+        }
+        let mut pe = [0u8; 6];
+        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut pe).is_err() {
+            return false;
+        }
+        let machine = u16::from_le_bytes([pe[4], pe[5]]);
+        pe[..4] == *b"PE\0\0"
+            && machine
+                == if cfg!(target_arch = "x86_64") {
+                    0x8664
+                } else if cfg!(target_arch = "aarch64") {
+                    0xaa64
+                } else {
+                    0
+                }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let want: u32 = if cfg!(target_arch = "aarch64") {
+            0x0100_000c
+        } else if cfg!(target_arch = "x86_64") {
+            0x0100_0007
+        } else {
+            0
+        };
+        let magic = [head[0], head[1], head[2], head[3]];
+        if magic == [0xca, 0xfe, 0xba, 0xbe] || magic == [0xca, 0xfe, 0xba, 0xbf] {
+            let count = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+            if count == 0 || count > 16 {
+                return false;
+            }
+            let entry = if magic[3] == 0xbf { 32 } else { 20 };
+            let mut table = vec![0u8; entry * count as usize];
+            if file.seek(SeekFrom::Start(8)).is_err() || file.read_exact(&mut table).is_err() {
+                return false;
+            }
+            return table
+                .chunks_exact(entry)
+                .any(|arch| u32::from_be_bytes([arch[0], arch[1], arch[2], arch[3]]) == want);
+        }
+        let cpu = match magic {
+            [0xcf, 0xfa, 0xed, 0xfe] => u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
+            [0xfe, 0xed, 0xfa, 0xcf] => u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
+            _ => return false,
+        };
+        cpu == want
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if head[..4] != [0x7f, b'E', b'L', b'F'] || head[4] != 2 {
+            return false;
+        }
+        let machine = match head[5] {
+            1 => u16::from_le_bytes([head[18], head[19]]),
+            2 => u16::from_be_bytes([head[18], head[19]]),
+            _ => return false,
+        };
+        machine
+            == if cfg!(target_arch = "x86_64") {
+                62
+            } else if cfg!(target_arch = "aarch64") {
+                183
+            } else {
+                0
+            }
+    }
 }
 
 fn bundle_candidate_ok(base: &Path, plugin_filename: &str) -> Option<PathBuf> {
-    if !plugin_magic_ok(&base.join(plugin_filename)) {
+    let plugin = base.join(plugin_filename);
+    if plugin.is_symlink() || !native_binary_ok(&plugin) {
         return None;
     }
     let ui = [base.join("ui").join("neon_ui"), base.join("neon_ui")]
         .into_iter()
-        .find(|dir| dir.is_dir())?;
+        .find(|dir| dir.is_dir() && !dir.is_symlink())?;
     for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
         let file = ui.join(name);
-        if !file.is_file() || std::fs::metadata(&file).map_or(0, |m| m.len()) == 0 {
+        if file.is_symlink()
+            || !file.is_file()
+            || std::fs::metadata(&file).map_or(0, |m| m.len()) == 0
+        {
             return None;
         }
     }
@@ -472,38 +547,116 @@ fn nonempty_file(path: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
 fn tool_available(root_dir: &Path, name: &str) -> bool {
-    if nonempty_file(&root_dir.join(name)) {
+    if executable_file(&root_dir.join(name)) {
         return true;
     }
     std::env::var_os("PATH").is_some_and(|raw| {
         std::env::split_paths(&raw)
             .filter(|dir| dir.is_absolute())
-            .any(|dir| nonempty_file(&dir.join(name)))
+            .any(|dir| executable_file(&dir.join(name)))
     })
+}
+
+fn font_file_ok(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    let mut head = [0u8; 12];
+    if len < 12 || file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if !matches!(&head[..4], b"\0\x01\0\0" | b"true" | b"OTTO" | b"ttcf") {
+        return false;
+    }
+    if &head[..4] == b"ttcf" {
+        return len > 4096;
+    }
+    let tables = u64::from(u16::from_be_bytes([head[4], head[5]]));
+    if tables == 0 || 12 + tables * 16 > len {
+        return false;
+    }
+    let mut record = [0u8; 16];
+    for _ in 0..tables {
+        if file.read_exact(&mut record).is_err() {
+            return false;
+        }
+        let offset = u64::from(u32::from_be_bytes([
+            record[8], record[9], record[10], record[11],
+        ]));
+        let size = u64::from(u32::from_be_bytes([
+            record[12], record[13], record[14], record[15],
+        ]));
+        if offset.checked_add(size).is_none_or(|end| end > len) {
+            return false;
+        }
+    }
+    true
+}
+
+fn offline_asset_ok(asset: &neon_core::manifest::ManifestAsset, path: &Path) -> bool {
+    if !nonempty_file(path) || path.is_symlink() {
+        return false;
+    }
+    if asset.archive_member.is_some() {
+        return font_file_ok(path);
+    }
+    asset.sha256.len() == 64
+        && provision::digest(path).is_ok_and(|actual| actual.eq_ignore_ascii_case(&asset.sha256))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_tool_ok(path: &Path) -> bool {
+    native_binary_ok(path)
+}
+
+fn install_files_complete(paths: &InstallPaths) -> bool {
+    let Ok(Some(receipt)) = atomic::load_ownership(&paths.config_dir) else {
+        return false;
+    };
+    native_binary_ok(&paths.plugin_dest())
+        && ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"]
+            .iter()
+            .all(|name| nonempty_file(&paths.config_dir.join("scripts/neon_ui").join(name)))
+        && nonempty_file(&paths.config_dir.join("mpv.conf"))
+        && nonempty_file(&paths.config_dir.join("input.conf"))
+        && receipt
+            .config_files
+            .iter()
+            .all(|rel| nonempty_file(&paths.config_dir.join(rel)))
+        && receipt
+            .runtime_files
+            .iter()
+            .all(|rel| nonempty_file(&paths.root_dir.join(rel)))
 }
 
 fn missing_offline_requirements(
     paths: &InstallPaths,
     cfg: &NeonConfig,
     skip_binaries: bool,
+    manifest: &Manifest,
 ) -> Vec<String> {
     let mut missing = Vec::new();
-    match Manifest::from_json_str(EMBEDDED_MANIFEST) {
-        Ok(manifest) => {
-            for asset in manifest.assets_for_tier(cfg.effective_tier()) {
-                let dest = paths.config_dir.join(&asset.dest);
-                if !nonempty_file(&dest) {
-                    missing.push(asset.dest.clone());
-                }
-            }
+    for asset in manifest.assets_for_tier(cfg.effective_tier()) {
+        let dest = paths.config_dir.join(&asset.dest);
+        if !offline_asset_ok(asset, &dest) {
+            missing.push(asset.dest.clone());
         }
-        Err(error) => missing.push(format!("valid embedded manifest ({error})")),
     }
     if !skip_binaries {
         #[cfg(target_os = "windows")]
         for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
-            if !nonempty_file(&paths.root_dir.join(name)) {
+            if !windows_tool_ok(&paths.root_dir.join(name)) {
                 missing.push(name.to_string());
             }
         }
@@ -516,6 +669,16 @@ fn missing_offline_requirements(
 }
 
 fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
+    let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST)
+        .map_err(|e| format!("parse embedded manifest: {e}"))?;
+    cmd_install_with_manifest(paths, opts, &manifest)
+}
+
+fn cmd_install_with_manifest(
+    paths: &InstallPaths,
+    opts: &InstallOpts,
+    manifest: &Manifest,
+) -> Result<(), String> {
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
     if let Some(t) = opts.tier {
@@ -559,7 +722,7 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
         return Err("Use update --offline to preserve installed assets".into());
     }
     if opts.offline {
-        let missing = missing_offline_requirements(paths, &cfg, opts.skip_binaries);
+        let missing = missing_offline_requirements(paths, &cfg, opts.skip_binaries, manifest);
         if !missing.is_empty() {
             return Err(format!(
                 "Offline install cannot finish without: {}. Run online once or pre-seed them; nothing was installed",
@@ -578,8 +741,6 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
     let explicit_fixed_tier = opts.tier.is_some_and(|t| !matches!(t, CliTier::Auto));
 
     if opts.offline {
-        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST)
-            .map_err(|e| format!("parse embedded manifest: {e}"))?;
         for asset in manifest.assets_for_tier(cfg.effective_tier()) {
             let source = paths.config_dir.join(&asset.dest);
             atomic::validate_destination_ancestors(&paths.root_dir, &source)?;
@@ -603,11 +764,9 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
             std::fs::create_dir_all(staging.join(dir))
                 .map_err(|e| format!("mkdir {}: {e}", staging.join(dir).display()))?;
         }
-        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST)
-            .map_err(|e| format!("parse embedded manifest: {e}"))?;
         if !opts.skip_binaries {
             let rt = provision::provision_runtime_binaries(
-                &manifest,
+                manifest,
                 hw.avx2,
                 paths,
                 &staging,
@@ -626,7 +785,7 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
             cfg.effective_tier()
         };
         let assets = provision::provision_manifest_assets(
-            &manifest,
+            manifest,
             provision_tier,
             &staging,
             paths,
@@ -639,18 +798,23 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
 
     ui::status_live("Config", "compiling configuration...");
     compile_stage(&cfg, paths, &staging)?;
-    if paths.config_dir.join("mpv.conf").exists() {
+    if !atomic::known_managed_files(&paths.config_dir).is_empty() {
         let _ = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     }
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
 
-    if !opts.offline
-        && !opts.skip_calibrate
-        && !explicit_fixed_tier
-        && let Err(e) = apply_calibration(paths, &hw)
-    {
-        ui::phase_warn("Calibration", &format!("skipped ({e})"));
+    if !opts.offline && !opts.skip_calibrate && !explicit_fixed_tier {
+        match apply_calibration(paths, &hw) {
+            Ok(CalibrationApply::Terminated) => {
+                return Err(
+                    "Calibration terminated; install stopped before desktop registration"
+                        .to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => ui::phase_warn("Calibration", &format!("skipped ({e})")),
+        }
     }
 
     let mut desktop_ready = false;
@@ -669,7 +833,7 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
     }
 
     if opts.offline {
-        let missing = missing_offline_requirements(paths, &cfg, opts.skip_binaries);
+        let missing = missing_offline_requirements(paths, &cfg, opts.skip_binaries, manifest);
         if !missing.is_empty() {
             return Err(format!(
                 "Installed the plugin and config, but assets are still missing: {}",
@@ -704,6 +868,12 @@ fn stage_config(cfg: &NeonConfig, stage: &Path) -> Result<(), String> {
 fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result<(), String> {
     ensure_user_conf(&paths.config_dir)?;
     let overrides = paths.config_dir.join("user-input.conf");
+    if overrides.exists() && !overrides.is_file() {
+        return Err(format!(
+            "{} exists but is not a file; refusing to replace it",
+            overrides.display()
+        ));
+    }
     if overrides
         .try_exists()
         .map_err(|e| format!("stat {}: {e}", overrides.display()))?
@@ -722,7 +892,19 @@ fn cmd_update(
     force: bool,
     no_header: bool,
 ) -> Result<(), String> {
-    let mut cfg = load_or_create_config(paths)?;
+    let restore_toml = !paths.neon_toml_path().is_file()
+        && atomic::has_install_marker(&paths.root_dir, &paths.config_dir);
+    let mut cfg = if restore_toml {
+        NeonConfig::default()
+    } else {
+        load_existing_config(paths)?
+    };
+    if offline && !install_files_complete(paths) {
+        return Err(
+            "Offline update needs a complete Neon installation; run neon install or neon update online first"
+                .into(),
+        );
+    }
     if let Some(ch) = channel {
         cfg.updates.channel = match ch {
             CliChannel::Stable => UpdateChannel::Stable,
@@ -753,9 +935,7 @@ fn cmd_update(
     {
         let versions = provision::Versions::load(paths, false);
         if versions.source("neon") == Some(release.expected_hash.as_str())
-            && paths.plugin_dest().is_file()
-            && paths.config_dir.join("scripts/neon_ui/main.lua").is_file()
-            && paths.config_dir.join("mpv.conf").is_file()
+            && install_files_complete(paths)
         {
             ui::phase_done("Release", &format!("{ch_label} (up to date)"));
             ui::outro("Already up to date.");
@@ -813,7 +993,7 @@ fn cmd_update(
     }
     ui::status_live("Config", "compiling and snapshotting...");
     compile_stage(&cfg, paths, &staging)?;
-    if channel.is_some() {
+    if channel.is_some() || restore_toml {
         stage_config(&cfg, &staging)?;
     }
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
@@ -837,6 +1017,20 @@ fn cmd_update(
 }
 
 fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), String> {
+    let snaps = atomic::list_snapshots(&paths.root_dir);
+    match snapshot {
+        Some(name)
+            if !snaps
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(name)) =>
+        {
+            return Err(format!("Snapshot '{name}' not found"));
+        }
+        None if snaps.is_empty() => {
+            return Err("No snapshots available to roll back".into());
+        }
+        _ => {}
+    }
     ui::header("Neon Rollback");
     let restored = atomic::rollback(&paths.root_dir, &paths.config_dir, snapshot)?;
     ui::phase_done("Snapshot", &format!("restored {}", restored.display()));
@@ -844,12 +1038,51 @@ fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
-fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<bool, String> {
-    let Some(result) = calibrate::run_calibration(paths, hw)? else {
-        ui::phase_info("Calibration", "cancelled; settings unchanged");
-        return Ok(false);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalibrationApply {
+    Applied,
+    Cancelled,
+    TimedOut,
+    Incomplete,
+    Terminated,
+}
+
+fn validate_existing_config(paths: &InstallPaths) -> Result<(), String> {
+    let toml_path = paths.neon_toml_path();
+    if toml_path.is_file() {
+        let raw = std::fs::read_to_string(&toml_path)
+            .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
+        NeonConfig::from_toml_str(&raw)
+            .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
+    }
+    Ok(())
+}
+
+fn apply_calibration(
+    paths: &InstallPaths,
+    hw: &HardwareProfile,
+) -> Result<CalibrationApply, String> {
+    validate_existing_config(paths)?;
+    let result = match calibrate::run_calibration(paths, hw)? {
+        calibrate::CalibrationOutcome::Completed(result) => result,
+        calibrate::CalibrationOutcome::Cancelled => {
+            ui::phase_info("Calibration", "cancelled; settings unchanged");
+            return Ok(CalibrationApply::Cancelled);
+        }
+        calibrate::CalibrationOutcome::TimedOut => {
+            ui::phase_warn("Calibration", "timed out; settings unchanged");
+            return Ok(CalibrationApply::TimedOut);
+        }
+        calibrate::CalibrationOutcome::Incomplete(reason) => {
+            ui::phase_warn("Calibration", &format!("{reason}; settings unchanged"));
+            return Ok(CalibrationApply::Incomplete);
+        }
+        calibrate::CalibrationOutcome::Terminated => {
+            ui::phase_warn("Calibration", "terminated; settings unchanged");
+            return Ok(CalibrationApply::Terminated);
+        }
     };
-    let mut cfg = load_or_create_config(paths)?;
+    let mut cfg = load_existing_config(paths)?;
     let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.chosen_tier;
     apply_config_transaction(paths, &cfg, true)?;
@@ -895,18 +1128,34 @@ fn apply_calibration(paths: &InstallPaths, hw: &HardwareProfile) -> Result<bool,
             );
         }
     }
-    Ok(true)
+    Ok(CalibrationApply::Applied)
 }
 
 fn cmd_calibrate(paths: &InstallPaths) -> Result<ExitCode, String> {
+    load_existing_config(paths)?;
     ui::header("Neon Calibrate");
     let hw = HardwareProfile::detect();
-    if apply_calibration(paths, &hw)? {
-        ui::outro("Calibration applied.");
-        Ok(ExitCode::SUCCESS)
-    } else {
-        ui::outro("Calibration cancelled.");
-        Ok(ExitCode::from(130))
+    match apply_calibration(paths, &hw)? {
+        CalibrationApply::Applied => {
+            ui::outro("Calibration applied.");
+            Ok(ExitCode::SUCCESS)
+        }
+        CalibrationApply::Cancelled => {
+            ui::outro("Calibration cancelled.");
+            Ok(ExitCode::from(130))
+        }
+        CalibrationApply::TimedOut => {
+            ui::outro("Calibration timed out. Settings unchanged.");
+            Ok(ExitCode::FAILURE)
+        }
+        CalibrationApply::Incomplete => {
+            ui::outro("Calibration did not finish. Settings unchanged.");
+            Ok(ExitCode::FAILURE)
+        }
+        CalibrationApply::Terminated => {
+            ui::outro("Calibration terminated. Settings unchanged.");
+            Ok(ExitCode::from(143))
+        }
     }
 }
 
@@ -925,8 +1174,8 @@ fn apply_config_transaction(
 }
 
 fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
+    let cfg = load_existing_config(paths)?;
     ui::header("Neon Apply");
-    let cfg = load_or_create_config(paths)?;
     apply_config_transaction(paths, &cfg, false)?;
     ui::phase_done(
         "Config",
@@ -937,8 +1186,8 @@ fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
 }
 
 fn cmd_preset(paths: &InstallPaths, name: CliPreset) -> Result<(), String> {
+    let mut cfg = load_existing_config(paths)?;
     ui::header("Neon Preset");
-    let mut cfg = load_or_create_config(paths)?;
     cfg.input.preset = match name {
         CliPreset::Default => InputPreset::Default,
         CliPreset::Potplayer => InputPreset::Potplayer,
@@ -954,6 +1203,12 @@ fn cmd_preset(paths: &InstallPaths, name: CliPreset) -> Result<(), String> {
 }
 
 fn cmd_register(paths: &InstallPaths) -> Result<(), String> {
+    if !atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        return Err(format!(
+            "No Neon installation found at {}; run neon install first",
+            paths.root_dir.display()
+        ));
+    }
     ui::header("Neon Register");
     platform::register_file_associations(paths)?;
     ui::phase_done("Desktop", "registered app entry and file associations");
@@ -1007,7 +1262,7 @@ fn remove_path(path: &Path, failures: &mut Vec<String>) {
     }
 }
 
-fn remove_prefixed_entries(dir: &Path, prefixes: &[&str], failures: &mut Vec<String>) {
+fn remove_prefixed_entries(dir: &Path, failures: &mut Vec<String>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -1021,8 +1276,8 @@ fn remove_prefixed_entries(dir: &Path, prefixes: &[&str], failures: &mut Vec<Str
         let matched = p
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|name| prefixes.iter().any(|pre| name.starts_with(pre)));
-        if matched {
+            .is_some_and(atomic::is_orphan_name);
+        if matched && !p.is_symlink() && p.is_dir() {
             remove_path(&p, failures);
         }
     }
@@ -1149,7 +1404,7 @@ fn uninstall_plan(
     } else {
         Vec::new()
     };
-    let internal = [".neon-tx.json", "snapshots", ".neon-release"]
+    let internal = [".neon-tx.json", "snapshots", ".neon-release", "install.log"]
         .iter()
         .map(|rel| paths.root_dir.join(rel))
         .collect();
@@ -1238,6 +1493,21 @@ fn run_uninstall(
             }
         }
     }
+    for path in plan.internal.iter().chain(
+        [
+            paths.config_dir.join("cache/neon_cache"),
+            paths.config_dir.join("cache/shaders"),
+            paths.config_dir.join("scripts/neon_ui"),
+        ]
+        .iter(),
+    ) {
+        if path.is_symlink() && path.is_dir() {
+            return Err(format!(
+                "Refusing to uninstall through a linked directory: {}. Remove the link and rerun uninstall; no files were removed",
+                path.display()
+            ));
+        }
+    }
     let mut failures = Vec::new();
     for path in &plan.managed {
         remove_path(path, &mut failures);
@@ -1321,17 +1591,9 @@ fn run_uninstall(
     for path in &plan.internal {
         remove_path(path, &mut failures);
     }
-    remove_prefixed_entries(
-        &paths.root_dir,
-        &[".neon-stage-", ".neon-swap-"],
-        &mut failures,
-    );
+    remove_prefixed_entries(&paths.root_dir, &mut failures);
     if paths.config_dir != paths.root_dir {
-        remove_prefixed_entries(
-            &paths.config_dir,
-            &[".neon-stage-", ".neon-swap-"],
-            &mut failures,
-        );
+        remove_prefixed_entries(&paths.config_dir, &mut failures);
     }
     if !failures.is_empty() {
         return Err(format!(
@@ -1355,6 +1617,12 @@ fn run_uninstall(
         && e.kind() != std::io::ErrorKind::NotFound
     {
         failures.push(format!("{}: {e}", paths.config_dir.display()));
+    }
+    if !failures.is_empty() {
+        return Err(format!(
+            "Failed to remove some files; fix and rerun uninstall:\n  {}",
+            failures.join("\n  ")
+        ));
     }
     if purge_user {
         ui::phase_done("Files", "removed managed and user files");
@@ -1383,36 +1651,41 @@ fn run_uninstall(
     drop(guard);
     remove_path(&paths.root_dir.join(".neon-manager"), &mut failures);
     #[cfg(unix)]
-    if receipt.is_some() {
+    {
         let manager = paths.root_dir.join("neon");
-        if manager.is_file() {
+        if receipt.is_some() && manager.is_file() {
             remove_path(&manager, &mut failures);
             if !manager.exists() {
                 ui::phase_done("Binary", &format!("removed {}", manager.display()));
             }
+        } else if receipt.is_none() && manager.is_file() {
+            ui::phase_info(
+                "Binary",
+                &format!(
+                    "manager binary kept at {} (no ownership receipt; remove it manually)",
+                    manager.display()
+                ),
+            );
         }
     }
 
     if touch_host_integration {
         #[cfg(unix)]
-        if let Ok(exe) = std::env::current_exe() {
+        {
             let expected = platform::env_absolute_path("HOME")
                 .map(|home| home.join(".local").join("bin").join("neon"));
-            let same_bin = expected.as_ref().is_some_and(|expected| {
-                exe == *expected
-                    || (exe.file_name().is_some_and(|n| n == "neon")
-                        && matches!(
-                            (exe.canonicalize(), expected.canonicalize()),
-                            (Ok(a), Ok(b)) if a == b
-                        ))
-            });
-            if same_bin {
-                remove_path(&exe, &mut failures);
-                if !exe.exists() {
-                    ui::phase_done("Binary", &format!("removed {}", exe.display()));
+            if let Some(manager) = &expected
+                && std::fs::symlink_metadata(manager).is_ok_and(|meta| !meta.is_dir())
+            {
+                remove_path(manager, &mut failures);
+                if !manager.exists() {
+                    ui::phase_done("Binary", &format!("removed {}", manager.display()));
                 }
-            } else if exe.exists()
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && exe.exists()
                 && !exe.starts_with(&paths.root_dir)
+                && expected.as_ref() != Some(&exe)
                 && exe.file_name().is_some_and(|name| name == "neon")
             {
                 ui::phase_info(
@@ -1469,11 +1742,12 @@ mod tests {
         std::fs::create_dir_all(config.join("cache/neon_cache")).unwrap();
         std::fs::create_dir_all(root.join("snapshots/snap-1")).unwrap();
         std::fs::create_dir_all(root.join(".neon-stage-123")).unwrap();
-        std::fs::create_dir_all(root.join(".neon-swap-456")).unwrap();
+        std::fs::create_dir_all(root.join(".neon-swap-123-456-0")).unwrap();
         std::fs::write(config.join("mpv.conf"), "vo=gpu-next").unwrap();
         std::fs::write(config.join("input.conf"), "q quit").unwrap();
         std::fs::write(config.join("installed-versions.json"), "{}").unwrap();
         std::fs::write(root.join(".neon-release"), "archive").unwrap();
+        std::fs::write(root.join("install.log"), "log").unwrap();
         std::fs::write(config.join("neon.toml"), "schema_version = 1").unwrap();
         std::fs::write(config.join("user.conf"), "# user").unwrap();
         std::fs::write(config.join("user-input.conf"), "# input").unwrap();
@@ -1483,6 +1757,54 @@ mod tests {
         std::fs::write(config.join("scripts/neon_ui/main.lua"), "-- ui").unwrap();
         std::fs::write(config.join("scripts/user_custom.lua"), "-- keep").unwrap();
         std::fs::write(config.join("shaders/user_custom.glsl"), "// keep").unwrap();
+    }
+
+    fn native_plugin_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 8192];
+        #[cfg(target_os = "windows")]
+        {
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+            bytes[128..132].copy_from_slice(b"PE\0\0");
+            let machine: u16 = if cfg!(target_arch = "aarch64") {
+                0xaa64
+            } else {
+                0x8664
+            };
+            bytes[132..134].copy_from_slice(&machine.to_le_bytes());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            let cpu: u32 = if cfg!(target_arch = "aarch64") {
+                0x0100_000c
+            } else {
+                0x0100_0007
+            };
+            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            bytes[4] = 2;
+            bytes[5] = 1;
+            let machine: u16 = if cfg!(target_arch = "aarch64") {
+                183
+            } else {
+                62
+            };
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn font_fixture() -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[..4].copy_from_slice(b"\0\x01\0\0");
+        bytes[4..6].copy_from_slice(&1u16.to_be_bytes());
+        bytes[20..24].copy_from_slice(&28u32.to_be_bytes());
+        bytes[24..28].copy_from_slice(&4u32.to_be_bytes());
+        bytes
     }
 
     fn plan_paths() -> InstallPaths {
@@ -1593,6 +1915,7 @@ mod tests {
             paths.config_dir.join("cache"),
             paths.root_dir.join("snapshots"),
             paths.root_dir.join(".neon-release"),
+            paths.root_dir.join("install.log"),
             paths.root_dir.join(".neon-stage-123"),
             paths.root_dir.join(".neon-swap-456"),
             paths.root_dir.join(".neon-manager"),
@@ -1671,8 +1994,7 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(plugin_only.join("ui")).unwrap();
-        let mut elf = vec![0x7f, b'E', b'L', b'F'];
-        elf.resize(8192, 0);
+        let elf = native_plugin_bytes();
         std::fs::write(plugin_only.join(paths.plugin_filename), &elf).unwrap();
         std::fs::write(zero.join(paths.plugin_filename), b"").unwrap();
         std::fs::write(good.join(paths.plugin_filename), &elf).unwrap();
@@ -1850,18 +2172,26 @@ mod tests {
         let paths = InstallPaths::resolve(Some(&base.join("install")));
         let bundle = base.join("bundle");
         std::fs::create_dir_all(bundle.join("ui/neon_ui")).unwrap();
-        let mut plugin = vec![0x7f, b'E', b'L', b'F'];
-        plugin.resize(8192, 0);
+        let plugin = native_plugin_bytes();
         std::fs::write(bundle.join(paths.plugin_filename), plugin).unwrap();
         for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
             std::fs::write(bundle.join("ui/neon_ui").join(name), "return {}").unwrap();
         }
-        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
-        for asset in manifest.assets_for_tier(HardwareTier::Lite) {
-            let dest = paths.config_dir.join(&asset.dest);
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::write(dest, "asset").unwrap();
-        }
+        let script = paths.config_dir.join("scripts/modernz.lua");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "asset").unwrap();
+        let font = paths.config_dir.join("fonts/Test.ttf");
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        std::fs::write(&font, font_fixture()).unwrap();
+        let manifest = Manifest::from_json_str(&format!(
+            r#"{{"schema_version":1,"assets":[
+                {{"id":"script","kind":"script","repo":"example/script","version":"v1","url":"https://example.com/modernz.lua","dest":"scripts/modernz.lua","tiers":["lite"],"sha256":"{}"}},
+                {{"id":"font","kind":"font","repo":"example/font","version":"v1","url":"https://example.com/font.zip","archive_member":"Test.ttf","dest":"fonts/Test.ttf","tiers":["lite"],"sha256":"{}"}}
+            ]}}"#,
+            provision::digest(&script).unwrap(),
+            "0".repeat(64)
+        ))
+        .unwrap();
         let custom = paths.config_dir.join("scripts/custom.lua");
         std::fs::write(&custom, "return {}").unwrap();
         let opts = InstallOpts {
@@ -1874,18 +2204,55 @@ mod tests {
             skip_calibrate: true,
             no_header: true,
         };
-        cmd_install(&paths, &opts).unwrap();
+        cmd_install_with_manifest(&paths, &opts, &manifest).unwrap();
         let receipt = atomic::load_ownership(&paths.config_dir).unwrap().unwrap();
         for asset in manifest.assets_for_tier(HardwareTier::Lite) {
             assert!(receipt.config_files.contains(&asset.dest));
         }
-        assert!(cmd_install(&paths, &opts).is_err());
+        assert!(cmd_install_with_manifest(&paths, &opts, &manifest).is_err());
         run_uninstall(&paths, false, None, false).unwrap();
         assert!(custom.is_file());
         for asset in manifest.assets_for_tier(HardwareTier::Lite) {
             assert!(!paths.config_dir.join(&asset.dest).exists());
         }
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn offline_install_rejects_wrong_preseeded_assets_without_adopting_them() {
+        let base = std::env::temp_dir().join(format!("neon-offline-wrong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base.join("install")));
+        let bundle = base.join("bundle");
+        std::fs::create_dir_all(bundle.join("ui/neon_ui")).unwrap();
+        std::fs::write(bundle.join(paths.plugin_filename), native_plugin_bytes()).unwrap();
+        for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
+            std::fs::write(bundle.join("ui/neon_ui").join(name), "return {}").unwrap();
+        }
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        for asset in manifest.assets_for_tier(HardwareTier::Lite) {
+            let dest = paths.config_dir.join(&asset.dest);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, "wrong content").unwrap();
+        }
+        let opts = InstallOpts {
+            tier: Some(CliTier::Lite),
+            preset: None,
+            channel: None,
+            bundle_dir: Some(bundle),
+            offline: true,
+            skip_binaries: true,
+            skip_calibrate: true,
+            no_header: true,
+        };
+        let result = cmd_install(&paths, &opts);
+        let receipt = atomic::load_ownership(&paths.config_dir).unwrap();
+        let kept = std::fs::read_to_string(paths.config_dir.join("scripts/modernz.lua"))
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(result.is_err());
+        assert!(receipt.is_none());
+        assert_eq!(kept, "wrong content");
     }
 
     #[test]
@@ -1897,9 +2264,9 @@ mod tests {
         let mut cfg = NeonConfig::default();
         cfg.hardware.tier = TierSetting::Lite;
         cfg.hardware.calibrated_tier = HardwareTier::Lite;
-        let missing = missing_offline_requirements(&paths, &cfg, false);
-        assert!(!missing.is_empty(), "fresh offline install must list gaps");
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        let missing = missing_offline_requirements(&paths, &cfg, false, &manifest);
+        assert!(!missing.is_empty(), "fresh offline install must list gaps");
         for asset in manifest.assets_for_tier(HardwareTier::Lite) {
             let dest = paths.config_dir.join(&asset.dest);
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
@@ -1911,7 +2278,101 @@ mod tests {
         }
         #[cfg(not(target_os = "windows"))]
         std::fs::write(paths.root_dir.join("mpv"), "mpv").unwrap();
-        assert!(missing_offline_requirements(&paths, &cfg, false).is_empty());
+        let missing = missing_offline_requirements(&paths, &cfg, false, &manifest);
+        assert!(
+            missing.iter().any(|item| item == "scripts/modernz.lua"),
+            "wrong pre-seeded content must not count as ready: {missing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phantom_install_commands_refuse_without_creating_config() {
+        let base = std::env::temp_dir().join(format!("neon-phantom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        assert!(cmd_update(&paths, true, None, true, false, true).is_err());
+        assert!(cmd_apply(&paths).is_err());
+        assert!(cmd_preset(&paths, CliPreset::Default).is_err());
+        assert!(cmd_register(&paths).is_err());
+        assert!(!paths.neon_toml_path().exists());
+        assert!(!paths.config_dir.join("mpv.conf").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wrong_architecture_plugin_is_rejected() {
+        let base = std::env::temp_dir().join(format!("neon-wrong-arch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let good = base.join("good");
+        std::fs::write(&good, native_plugin_bytes()).unwrap();
+        assert!(native_binary_ok(&good));
+        let mut wrong = native_plugin_bytes();
+        #[cfg(target_os = "windows")]
+        wrong[132..134].copy_from_slice(&0xaa64u16.to_le_bytes());
+        #[cfg(target_os = "macos")]
+        wrong[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        wrong[18..20].copy_from_slice(&183u16.to_le_bytes());
+        if cfg!(target_arch = "aarch64") {
+            #[cfg(target_os = "windows")]
+            wrong[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+            #[cfg(target_os = "macos")]
+            wrong[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            wrong[18..20].copy_from_slice(&62u16.to_le_bytes());
+        }
+        let bad = base.join("bad");
+        std::fs::write(&bad, wrong).unwrap();
+        assert!(!native_binary_ok(&bad));
+        let text = base.join("text");
+        std::fs::write(&text, vec![b'x'; 8192]).unwrap();
+        assert!(!native_binary_ok(&text));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn up_to_date_requires_every_receipt_file() {
+        let base = std::env::temp_dir().join(format!("neon-complete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        seed_install(&paths.root_dir, &paths.config_dir);
+        std::fs::write(paths.plugin_dest(), native_plugin_bytes()).unwrap();
+        for name in ["pages.lua", "renderer.lua", "widgets.lua"] {
+            std::fs::write(paths.config_dir.join("scripts/neon_ui").join(name), "-- ui").unwrap();
+        }
+        std::fs::write(
+            atomic::ownership_path(&paths.config_dir),
+            r#"{"schema_version":1,"config_files":["mpv.conf","input.conf","scripts/modernz.lua"],"runtime_files":[]}"#,
+        )
+        .unwrap();
+        assert!(!install_files_complete(&paths));
+        std::fs::write(paths.config_dir.join("scripts/modernz.lua"), "-- modernz").unwrap();
+        assert!(install_files_complete(&paths));
+        std::fs::write(paths.config_dir.join("input.conf"), "").unwrap();
+        assert!(!install_files_complete(&paths));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_refuses_linked_snapshot_directory() {
+        let base =
+            std::env::temp_dir().join(format!("neon-uninstall-snaplink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base.join("install")));
+        seed_install(&paths.root_dir, &paths.config_dir);
+        let outside = base.join("external");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        std::fs::remove_dir_all(paths.root_dir.join("snapshots")).unwrap();
+        std::os::unix::fs::symlink(&outside, paths.root_dir.join("snapshots")).unwrap();
+        let result = run_uninstall(&paths, false, None, false);
+        assert!(result.is_err());
+        assert!(outside.join("keep.txt").is_file());
+        assert!(paths.config_dir.join("mpv.conf").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 

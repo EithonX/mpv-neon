@@ -41,7 +41,9 @@ pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
 }
 
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
-    if expected_hex.trim().len() != 64 {
+    if expected_hex.trim().len() != 64
+        || !expected_hex.trim().bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err("Missing or malformed SHA-256".into());
     }
     let mut hasher = Sha256::new();
@@ -363,6 +365,10 @@ pub fn download_bytes_labeled(
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
+    if total.is_some_and(|len| len > DEFAULT_MAX_EXTRACT_BYTES) {
+        ui::clear_live();
+        return Err("Download exceeds size limit".into());
+    }
 
     let mut reader = resp.body_mut().as_reader();
     let mut buf = Vec::with_capacity(total.unwrap_or(0).min(16 * 1024 * 1024) as usize);
@@ -400,6 +406,13 @@ pub fn download_bytes_labeled(
     }
     if phase.is_some() && label.is_some() {
         ui::clear_live();
+    }
+    if total.is_some_and(|len| len != buf.len() as u64) {
+        return Err(format!(
+            "Download from {url} was truncated ({} of {} bytes)",
+            buf.len(),
+            total.unwrap_or_default()
+        ));
     }
     Ok(buf)
 }
@@ -732,13 +745,35 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn scan_beta_tags(releases_json: &str) -> (Option<String>, Option<String>, usize) {
-    let Ok(list) = serde_json::from_str::<serde_json::Value>(releases_json) else {
-        return (None, None, 0);
+fn release_version_key(tag: &str) -> (u64, u64, u64, u64, String) {
+    let core = tag.trim_start_matches('v');
+    let (version, prerelease) = match core.split_once('-') {
+        Some((version, prerelease)) => (version, prerelease),
+        None => (core, ""),
     };
-    let Some(items) = list.as_array() else {
-        return (None, None, 0);
-    };
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    let beta = prerelease
+        .strip_prefix("beta.")
+        .and_then(|num| num.parse::<u64>().ok())
+        .unwrap_or(0);
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        beta,
+        tag.to_string(),
+    )
+}
+
+fn scan_beta_tags(releases_json: &str) -> Result<(Option<String>, Option<String>, usize), String> {
+    let list: serde_json::Value = serde_json::from_str(releases_json)
+        .map_err(|e| format!("GitHub releases response is not valid JSON: {e}"))?;
+    let items = list
+        .as_array()
+        .ok_or("GitHub releases response is not a release list")?;
+    let mut beta: Option<String> = None;
     let mut fallback: Option<String> = None;
     for rel in items {
         let draft = rel
@@ -758,33 +793,43 @@ fn scan_beta_tags(releases_json: &str) -> (Option<String>, Option<String>, usize
         if !is_safe_release_tag(tag) {
             continue;
         }
-        if tag.contains("-beta.") {
-            return (Some(tag.to_string()), fallback, items.len());
-        }
-        if fallback.is_none() {
-            fallback = Some(tag.to_string());
+        let slot = if tag.contains("-beta.") {
+            &mut beta
+        } else {
+            &mut fallback
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|current| release_version_key(tag) > release_version_key(current))
+        {
+            *slot = Some(tag.to_string());
         }
     }
-    (None, fallback, items.len())
+    Ok((beta, fallback, items.len()))
 }
 
 fn resolve_latest_beta_tag() -> Result<String, String> {
+    let mut beta: Option<String> = None;
     let mut fallback: Option<String> = None;
     for page in 1..=10 {
         let raw = download_bytes(&format!("{NEON_RELEASES_API}&page={page}"))?;
         let text = String::from_utf8_lossy(&raw);
-        let (beta, page_fallback, count) = scan_beta_tags(&text);
-        if let Some(tag) = beta {
-            return Ok(tag);
-        }
-        if fallback.is_none() {
-            fallback = page_fallback;
+        let (page_beta, page_fallback, count) = scan_beta_tags(&text)?;
+        for (slot, found) in [(&mut beta, page_beta), (&mut fallback, page_fallback)] {
+            if let Some(tag) = found
+                && slot
+                    .as_ref()
+                    .is_none_or(|current| release_version_key(&tag) > release_version_key(current))
+            {
+                *slot = Some(tag);
+            }
         }
         if count < 100 {
             break;
         }
     }
-    fallback.ok_or_else(|| "No published beta prerelease found on GitHub".to_string())
+    beta.or(fallback)
+        .ok_or_else(|| "No published beta prerelease found on GitHub".to_string())
 }
 
 pub struct ReleaseRef {
@@ -864,6 +909,11 @@ pub fn fetch_and_stage_neon_release(
         unpack_tar(&archive_bytes, dest_dir).map_err(|e| format!("Invalid tar.gz: {e}"))?;
     }
     let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
+    if !crate::native_binary_ok(&dest_dir.join(bin)) {
+        return Err(format!(
+            "Release archive contains a {bin} that is not a native binary for this platform; refusing to update"
+        ));
+    }
     versions.record("neon", expected_hash.clone(), &dest_dir.join(bin))?;
     let _ = std::fs::remove_file(&archive_path);
     ui::clear_live();
@@ -1167,15 +1217,52 @@ mod tests {
             {"tag_name": "v0.1.0-beta.2", "draft": false, "prerelease": true},
             {"tag_name": "v0.1.0-beta.1", "draft": false, "prerelease": true}
         ]"#;
-        assert_eq!(scan_beta_tags(json).0.as_deref(), Some("v0.1.0-beta.2"));
+        assert_eq!(
+            scan_beta_tags(json).unwrap().0.as_deref(),
+            Some("v0.1.0-beta.2")
+        );
 
         let unsafe_tag = r#"[{"tag_name": "../evil", "draft": false, "prerelease": true}]"#;
-        assert_eq!(scan_beta_tags(unsafe_tag), (None, None, 1));
+        assert_eq!(scan_beta_tags(unsafe_tag).unwrap(), (None, None, 1));
 
         let page_one = r#"[{"tag_name": "v0.2.0-rc.1", "draft": false, "prerelease": true}]"#;
         let page_two = r#"[{"tag_name": "v0.1.0-beta.9", "draft": false, "prerelease": true}]"#;
-        assert_eq!(scan_beta_tags(page_one).1.as_deref(), Some("v0.2.0-rc.1"));
-        assert_eq!(scan_beta_tags(page_two).0.as_deref(), Some("v0.1.0-beta.9"));
+        assert_eq!(
+            scan_beta_tags(page_one).unwrap().1.as_deref(),
+            Some("v0.2.0-rc.1")
+        );
+        assert_eq!(
+            scan_beta_tags(page_two).unwrap().0.as_deref(),
+            Some("v0.1.0-beta.9")
+        );
+
+        let hotfix_first = r#"[
+            {"tag_name": "v0.1.0-beta.9", "draft": false, "prerelease": true},
+            {"tag_name": "v0.2.0-beta.1", "draft": false, "prerelease": true},
+            {"tag_name": "v0.2.0-beta.10", "draft": false, "prerelease": true},
+            {"tag_name": "v0.2.0-beta.2", "draft": false, "prerelease": true}
+        ]"#;
+        assert_eq!(
+            scan_beta_tags(hotfix_first).unwrap().0.as_deref(),
+            Some("v0.2.0-beta.10")
+        );
+        assert!(scan_beta_tags("{broken").is_err());
+        assert!(scan_beta_tags(r#"{"message": "rate limited"}"#).is_err());
+        assert_eq!(scan_beta_tags("[]").unwrap(), (None, None, 0));
+    }
+
+    #[test]
+    fn sha256sums_rejects_duplicates_and_malformed_entries() {
+        let hash = "a".repeat(64);
+        let good = format!("{hash}  neon-x.tar.gz\n{}  other.tar.gz\n", "b".repeat(64));
+        assert_eq!(parse_sha256sums(&good, "neon-x.tar.gz"), Some(hash.clone()));
+        let duplicate = format!("{hash}  neon-x.tar.gz\n{hash}  neon-x.tar.gz\n");
+        assert_eq!(parse_sha256sums(&duplicate, "neon-x.tar.gz"), None);
+        let malformed = format!("{}  neon-x.tar.gz\n", "z".repeat(64));
+        assert_eq!(parse_sha256sums(&malformed, "neon-x.tar.gz"), None);
+        let crlf = format!("{} *neon-x.tar.gz\r\n", hash.to_uppercase());
+        assert_eq!(parse_sha256sums(&crlf, "neon-x.tar.gz"), Some(hash));
+        assert!(verify_sha256(b"x", &"z".repeat(64)).is_err());
     }
 
     #[test]

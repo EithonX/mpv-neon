@@ -9,6 +9,18 @@ die() {
 if [[ -z "${HOME:-}" ]]; then
     die "HOME is not set; cannot choose an install directory"
 fi
+case "$HOME" in
+    /*) ;;
+    *) die "HOME must be an absolute path: $HOME" ;;
+esac
+case "${XDG_CONFIG_HOME:-}" in
+    /*) ;;
+    *) XDG_CONFIG_HOME="" ;;
+esac
+case "${XDG_CACHE_HOME:-}" in
+    /*) ;;
+    *) XDG_CACHE_HOME="" ;;
+esac
 if ! command -v curl >/dev/null 2>&1; then
     die "curl is required but was not found on PATH"
 fi
@@ -31,10 +43,15 @@ while [[ $# -gt 0 ]]; do
         --channel)
             [[ $# -ge 2 ]] || die "--channel requires a value (stable or beta)"
             CHANNEL="$2"; CHANNEL_EXPLICIT=1; shift 2 ;;
+        --channel=*) CHANNEL="${1#--channel=}"; CHANNEL_EXPLICIT=1; shift ;;
         --dir)
             [[ $# -ge 2 ]] || die "--dir requires a directory value"
             INSTALL_DIR="$2"; shift 2 ;;
+        --dir=*) INSTALL_DIR="${1#--dir=}"; shift ;;
         --no-path) NO_PATH=1; shift ;;
+        -h|--help)
+            printf 'Usage: install.sh [--beta] [--channel stable|beta] [--dir /absolute/path] [--no-path]\n'
+            exit 0 ;;
         *) die "unknown option: $1 (expected --beta, --channel, --dir, or --no-path)" ;;
     esac
 done
@@ -59,8 +76,12 @@ LOCK_HELD=0
 TMP_DIR=""
 MANAGER_STAGE=""
 PATH_SUMMARY=""
+DOWNLOADING=0
 
 cleanup() {
+    if [[ "$DOWNLOADING" -eq 1 && "${IS_TTY:-0}" -eq 1 ]]; then
+        printf '\r\033[2K' >&2
+    fi
     if [[ -n "$TMP_DIR" ]]; then
         rm -rf "$TMP_DIR"
     fi
@@ -139,70 +160,121 @@ try:
     items = json.load(sys.stdin)
 except Exception:
     sys.exit(2)
+if not isinstance(items, list):
+    sys.exit(2)
+def key(tag):
+    core = tag[1:] if tag.startswith("v") else tag
+    version, _, prerelease = core.partition("-")
+    parts = []
+    for part in version.split("."):
+        parts.append(int(part) if part.isdigit() else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    beta = 0
+    if prerelease.startswith("beta.") and prerelease[5:].isdigit():
+        beta = int(prerelease[5:])
+    return (parts[0], parts[1], parts[2], beta, tag)
+beta = ""
 fallback = ""
 for rel in items:
-    if rel.get("draft") or not rel.get("prerelease"):
+    if not isinstance(rel, dict) or rel.get("draft") or not rel.get("prerelease"):
         continue
     tag = rel.get("tag_name") or ""
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", tag):
         continue
     if "-beta." in tag:
-        print("beta:" + tag)
-        sys.exit(0)
-    if not fallback:
+        if not beta or key(tag) > key(beta):
+            beta = tag
+    elif not fallback or key(tag) > key(fallback):
         fallback = tag
+if beta:
+    print("beta:" + beta)
 if fallback:
     print("fallback:" + fallback)
 '
     else
         tr '{' '\n' | awk '
+            function version_key(tag,    core, n, parts, pre, beta) {
+                core = tag
+                sub(/^v/, "", core)
+                pre = ""
+                if (match(core, /-/)) {
+                    pre = substr(core, RSTART + 1)
+                    core = substr(core, 1, RSTART - 1)
+                }
+                n = split(core, parts, ".")
+                beta = 0
+                if (pre ~ /^beta\.[0-9]+$/) {
+                    beta = substr(pre, 6) + 0
+                }
+                return sprintf("%010d.%010d.%010d.%010d.%s", parts[1] + 0, parts[2] + 0, parts[3] + 0, beta, tag)
+            }
             /"draft"[[:space:]]*:[[:space:]]*false/ && /"prerelease"[[:space:]]*:[[:space:]]*true/ {
                 if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[A-Za-z0-9._-]+"/)) {
                     tag = substr($0, RSTART, RLENGTH)
                     sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag)
                     sub(/"$/, "", tag)
                     if (tag ~ /-beta\./) {
-                        print "beta:" tag
-                        found = 1
-                        exit 0
-                    }
-                    if (fallback == "") {
+                        if (beta == "" || version_key(tag) > version_key(beta)) beta = tag
+                    } else if (fallback == "" || version_key(tag) > version_key(fallback)) {
                         fallback = tag
                     }
                 }
             }
             END {
-                if (!found && fallback != "") {
-                    print "fallback:" fallback
-                }
+                if (beta != "") print "beta:" beta
+                if (fallback != "") print "fallback:" fallback
             }
         '
     fi
 }
 
+tag_key() {
+    local core="${1#v}" version prerelease beta=0 major=0 minor=0 patch=0
+    version="${core%%-*}"
+    if [[ "$core" == *-* ]]; then
+        prerelease="${core#*-}"
+        if [[ "$prerelease" =~ ^beta\.([0-9]+)$ ]]; then
+            beta="${BASH_REMATCH[1]}"
+        fi
+    fi
+    IFS=. read -r major minor patch <<< "$version"
+    printf '%010d.%010d.%010d.%010d.%s' "${major:-0}" "${minor:-0}" "${patch:-0}" "$beta" "$1"
+}
+
+tag_is_newer() {
+    if [[ -z "$2" ]]; then
+        return 0
+    fi
+    [[ "$(tag_key "$1")" > "$(tag_key "$2")" ]]
+}
+
 resolve_beta_tag() {
-    local page api_json tag fallback=""
+    local page api_json parsed line beta="" fallback=""
     for page in 1 2 3; do
         api_json="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}")" \
             || die "could not query GitHub releases for ${REPO} (network or rate limit)"
-        tag="$(printf '%s' "$api_json" | beta_tag_from_json)" \
+        parsed="$(printf '%s' "$api_json" | beta_tag_from_json)" \
             || die "could not parse the GitHub releases response for ${REPO}"
-        case "$tag" in
-            beta:*)
-                printf '%s' "${tag#beta:}"
-                return
-                ;;
-            fallback:*)
-                if [[ -z "$fallback" ]]; then
-                    fallback="${tag#fallback:}"
-                fi
-                ;;
-        esac
+        while IFS= read -r line; do
+            case "$line" in
+                beta:*)
+                    if tag_is_newer "${line#beta:}" "$beta"; then beta="${line#beta:}"; fi
+                    ;;
+                fallback:*)
+                    if tag_is_newer "${line#fallback:}" "$fallback"; then fallback="${line#fallback:}"; fi
+                    ;;
+            esac
+        done <<< "$parsed"
         if [[ "$api_json" == "[]" ]]; then
             break
         fi
     done
-    printf '%s' "$fallback"
+    if [[ -n "$beta" ]]; then
+        printf '%s' "$beta"
+    else
+        printf '%s' "$fallback"
+    fi
 }
 
 download() {
@@ -220,7 +292,7 @@ if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.
         "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
     fi
     ensure_unix_path
-    if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY"; fi
+    if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi
     exit 0
 fi
 
@@ -236,7 +308,7 @@ fi
 
 TMP_DIR="$(mktemp -d)" || die "could not create a temporary directory"
 
-if [[ "$IS_TTY" -eq 1 ]]; then printf 'Downloading Neon...'; fi
+if [[ "$IS_TTY" -eq 1 ]]; then printf 'Downloading Neon...' >&2; DOWNLOADING=1; fi
 download "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
 download "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 [[ -s "${TMP_DIR}/${ARCHIVE}" ]] || { die "downloaded ${ARCHIVE} is empty"; }
@@ -262,18 +334,29 @@ fi
 BUNDLE_DIR="${TMP_DIR}/bundle"
 mkdir -p "$INSTALL_DIR" || die "cannot create install directory $INSTALL_DIR"
 mkdir -p "$BUNDLE_DIR"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
-if [[ ! -s "${BUNDLE_DIR}/neon" || ! -s "${BUNDLE_DIR}/${PLUGIN}" || ! -s "${BUNDLE_DIR}/ui/neon_ui/main.lua" ]]; then
-    die "incomplete release archive: missing or empty neon, ${PLUGIN}, or ui/neon_ui/main.lua"
+while IFS= read -r entry; do
+    case "$entry" in
+        /*|../*|*/../*|*/..)
+            die "unsafe path in release archive: $entry" ;;
+    esac
+done < <(tar -tzf "${TMP_DIR}/${ARCHIVE}") || die "could not list ${ARCHIVE}"
+if tar -tvzf "${TMP_DIR}/${ARCHIVE}" | grep -q '^[lh]'; then
+    die "release archive contains a link entry; refusing to extract"
 fi
+tar --no-same-owner -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
+for required in neon "$PLUGIN" manifest.json ui/neon_ui/main.lua ui/neon_ui/pages.lua ui/neon_ui/renderer.lua ui/neon_ui/widgets.lua; do
+    if [[ ! -s "${BUNDLE_DIR}/${required}" ]]; then
+        die "incomplete release archive: missing or empty ${required}"
+    fi
+done
 mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
 [[ ! -d "$BIN_DIR/neon" ]] || die "a directory already exists at $BIN_DIR/neon"
 MANAGER_STAGE="$(mktemp -d "$BIN_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in $BIN_DIR"
 install -m 0755 "${BUNDLE_DIR}/neon" "${MANAGER_STAGE}/neon" || die "could not stage neon in $BIN_DIR"
 export NEON_RELEASE_SUMMARY="${ARCHIVE} (sha256 ${ACTUAL:0:12})"
-if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K'; fi
+if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K' >&2; DOWNLOADING=0; fi
 "${MANAGER_STAGE}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" \
     || die "setup failed; the existing CLI and PATH were not changed"
 mv -f "${MANAGER_STAGE}/neon" "${BIN_DIR}/neon" || die "setup completed, but Neon could not be placed on PATH; re-run the installer"
 ensure_unix_path
-if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY"; fi
+if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi

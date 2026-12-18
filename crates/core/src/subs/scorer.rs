@@ -648,6 +648,14 @@ pub fn select_subtitles(
         let best_signs = best_first(
             featured
                 .iter()
+                .filter(|(t, f)| {
+                    let lang = canonical_lang(&t.lang);
+                    matches!(lang.as_str(), "" | "und" | "zxx")
+                        || ctx
+                            .preferred_langs
+                            .iter()
+                            .any(|pref| track_language_matches(t, f, pref))
+                })
                 .map(|(t, f)| (t.id, score_signs_primary(t, f, &ctx))),
         );
 
@@ -1129,6 +1137,65 @@ mod tests {
             &SessionSubLearner::default(),
             &["en".into()]
         ));
+    }
+
+    #[test]
+    fn dual_signs_primary_must_match_slang_when_language_is_known() {
+        let audio = AudioTrack {
+            id: 1,
+            lang: "ja".to_string(),
+            title: "Japanese".to_string(),
+            selected: true,
+        };
+        let dialogue = SubTrack {
+            id: 2,
+            lang: "es".to_string(),
+            title: "Spanish Full Dialogue".to_string(),
+            codec: "ass".to_string(),
+            ..Default::default()
+        };
+        let french_signs = SubTrack {
+            id: 1,
+            lang: "fr".to_string(),
+            title: "Signs & Songs".to_string(),
+            codec: "ass".to_string(),
+            forced: true,
+            ..Default::default()
+        };
+        let learner = SessionSubLearner::default();
+        let sel = select_subtitles(
+            SubtitleMode::Dual,
+            Some(&audio),
+            &[french_signs, dialogue.clone()],
+            None,
+            None,
+            &learner,
+            &["es".to_string()],
+        );
+        assert_eq!(sel.mode, SubtitleMode::Primary);
+        assert_eq!(sel.primary_sid, Some(2));
+        assert_eq!(sel.secondary_sid, None);
+
+        let english_signs = SubTrack {
+            id: 1,
+            lang: "en".to_string(),
+            title: "Signs & Songs".to_string(),
+            codec: "ass".to_string(),
+            forced: true,
+            ..Default::default()
+        };
+        let sel = select_subtitles(
+            SubtitleMode::Dual,
+            Some(&audio),
+            &[english_signs, dialogue],
+            None,
+            None,
+            &learner,
+            &["es".to_string(), "en".to_string()],
+        );
+        assert_eq!(sel.mode, SubtitleMode::Dual);
+        assert_eq!(sel.primary_sid, Some(1));
+        assert_eq!(sel.secondary_sid, Some(2));
     }
 
     #[test]

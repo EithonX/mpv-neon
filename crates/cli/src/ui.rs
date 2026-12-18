@@ -93,21 +93,25 @@ fn console_terminal_width() -> Option<usize> {
 }
 
 pub fn terminal_width() -> Option<usize> {
-    if let Some(width) = parse_columns(std::env::var("COLUMNS").ok().as_deref()) {
+    #[cfg(unix)]
+    if let Some(width) = ioctl_terminal_width() {
         return Some(width);
     }
-    #[cfg(unix)]
-    {
-        ioctl_terminal_width()
-    }
     #[cfg(target_os = "windows")]
-    {
-        console_terminal_width()
+    if let Some(width) = console_terminal_width() {
+        return Some(width);
     }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        None
-    }
+    parse_columns(std::env::var("COLUMNS").ok().as_deref())
+}
+
+pub(crate) fn sanitize_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\n' => '\n',
+            ch if ch.is_control() => '\u{fffd}',
+            ch => ch,
+        })
+        .collect()
 }
 
 fn char_width(ch: char) -> usize {
@@ -170,11 +174,28 @@ pub fn print_text(text: &str) {
 }
 
 pub fn error_line(text: &str) {
-    write_best_effort_to(&mut io::stderr().lock(), &format!("{text}\n"));
+    write_best_effort_to(
+        &mut io::stderr().lock(),
+        &format!("{}\n", sanitize_text(text)),
+    );
 }
 
 fn emit_line(line: &str) {
-    print_text(&format!("{line}\n"));
+    let clean = sanitize_text(line);
+    if io::stderr().is_terminal()
+        && let Some(width) = terminal_width()
+    {
+        for part in clean.lines() {
+            for wrapped in wrap_text(part, width.max(1)) {
+                write_best_effort_to(&mut io::stderr().lock(), &format!("{wrapped}\n"));
+            }
+        }
+        if clean.is_empty() {
+            write_best_effort_to(&mut io::stderr().lock(), "\n");
+        }
+    } else {
+        write_best_effort_to(&mut io::stderr().lock(), &format!("{clean}\n"));
+    }
 }
 
 use std::path::Path;
@@ -194,7 +215,7 @@ fn interactive_terminal_mode(
         return false;
     }
     if windows {
-        return vt_enabled;
+        return vt_enabled && term != Some("dumb");
     }
     term.is_some_and(|term| term != "dumb")
 }
@@ -210,7 +231,9 @@ fn interactive_terminal() -> bool {
             cfg!(windows),
             io::stderr().is_terminal() && io::stdout().is_terminal(),
             std::env::var_os("NO_COLOR").is_some()
-                || std::env::var("CLICOLOR").is_ok_and(|value| value == "0"),
+                || (std::env::var("CLICOLOR").is_ok_and(|value| value == "0")
+                    && !std::env::var("CLICOLOR_FORCE")
+                        .is_ok_and(|value| !value.is_empty() && value != "0")),
             std::env::var("TERM").ok().as_deref(),
             vt_enabled,
         ) && terminal_width().is_none_or(|width| width >= 24)
@@ -351,17 +374,37 @@ fn unicode_glyphs_supported() -> bool {
 }
 
 fn prompt_intro(title: &str) {
-    write_best_effort_to(
-        &mut io::stderr().lock(),
-        &intro_text(title, color_output_enabled(), unicode_glyphs_supported()),
+    let width = terminal_width().unwrap_or(80).saturating_sub(3).max(1);
+    let lines = wrap_text(title, width);
+    let mut out = intro_text(
+        &lines[0],
+        color_output_enabled(),
+        unicode_glyphs_supported(),
     );
+    for line in &lines[1..] {
+        out.push_str(&format!(
+            "{}  {line}\n",
+            frame_rail(color_output_enabled(), unicode_glyphs_supported())
+        ));
+    }
+    write_best_effort_to(&mut io::stderr().lock(), &out);
 }
 
 fn prompt_outro(message: &str) {
-    write_best_effort_to(
-        &mut io::stderr().lock(),
-        &outro_text(message, color_output_enabled(), unicode_glyphs_supported()),
+    let width = terminal_width().unwrap_or(80).saturating_sub(3).max(1);
+    let lines = wrap_text(message, width);
+    let mut out = outro_text(
+        &lines[0],
+        color_output_enabled(),
+        unicode_glyphs_supported(),
     );
+    for line in &lines[1..] {
+        out.push_str(&format!(
+            "{}  {line}\n",
+            frame_rail(color_output_enabled(), unicode_glyphs_supported())
+        ));
+    }
+    write_best_effort_to(&mut io::stderr().lock(), &out);
 }
 
 fn prompt_outro_cancel(message: &str) {
@@ -528,47 +571,46 @@ fn block_lines(step: &Step, failed: bool) -> Vec<String> {
     lines
 }
 
-fn draw_block(step: &mut Step, failed: bool) {
-    let lines = block_lines(step, failed);
+fn draw_block_bytes(drawn: usize, lines: &[String]) -> String {
     let mut out = String::new();
-    if step.drawn > 1 {
-        out.push_str(&format!("\x1b[{}A", step.drawn - 1));
+    if drawn > 0 {
+        out.push_str(&format!("\x1b[{drawn}A"));
     }
-    let total = lines.len().max(step.drawn);
+    let total = lines.len().max(drawn);
     for index in 0..total {
         out.push_str("\r\x1b[2K");
         if let Some(line) = lines.get(index) {
             out.push_str(line);
         }
-        if index + 1 < total {
-            out.push('\n');
-        }
+        out.push('\n');
     }
     if total > lines.len() {
         out.push_str(&format!("\x1b[{}A", total - lines.len()));
     }
+    out
+}
+
+fn clear_block_bytes(drawn: usize) -> String {
+    if drawn == 0 {
+        return String::new();
+    }
+    let mut out = format!("\x1b[{drawn}A");
+    for _ in 0..drawn {
+        out.push_str("\r\x1b[2K\n");
+    }
+    out.push_str(&format!("\x1b[{drawn}A\r"));
+    out
+}
+
+fn draw_block(step: &mut Step, failed: bool) {
+    let lines = block_lines(step, failed);
+    let out = draw_block_bytes(step.drawn, &lines);
     step.drawn = lines.len();
     write_best_effort_to(&mut io::stderr().lock(), &out);
 }
 
 fn clear_block(step: &mut Step) {
-    if step.drawn == 0 {
-        return;
-    }
-    let mut out = String::new();
-    if step.drawn > 1 {
-        out.push_str(&format!("\x1b[{}A", step.drawn - 1));
-    }
-    for index in 0..step.drawn {
-        out.push_str("\r\x1b[2K");
-        if index + 1 < step.drawn {
-            out.push('\n');
-        }
-    }
-    if step.drawn > 1 {
-        out.push_str(&format!("\x1b[{}A", step.drawn - 1));
-    }
-    out.push('\r');
+    let out = clear_block_bytes(step.drawn);
     step.drawn = 0;
     write_best_effort_to(&mut io::stderr().lock(), &out);
 }
@@ -619,16 +661,18 @@ fn take_step() -> Option<Step> {
 
 pub fn header(title: &str) {
     SESSION.store(true, Ordering::Relaxed);
+    let title = sanitize_text(title);
     if interactive_terminal() {
-        prompt_intro(title);
+        prompt_intro(&title);
     } else {
-        emit_line(title);
+        emit_line(&title);
     }
 }
 
 pub fn subtitle(detail: &str) {
+    let detail = sanitize_text(detail);
     if interactive_terminal() {
-        for line in wrap_text(detail, terminal_width().unwrap_or(80).saturating_sub(6)) {
+        for line in wrap_text(&detail, terminal_width().unwrap_or(80).saturating_sub(6)) {
             write_best_effort_to(
                 &mut io::stderr().lock(),
                 &format!("\x1b[90m{}  {line}\x1b[0m\n", rail_glyph()),
@@ -639,7 +683,7 @@ pub fn subtitle(detail: &str) {
             &format!("\x1b[90m{}\x1b[0m\n", rail_glyph()),
         );
     } else {
-        emit_line(detail);
+        emit_line(&detail);
     }
 }
 
@@ -661,6 +705,10 @@ pub fn bootstrap_summaries() {
 }
 
 pub fn status_live(phase: &str, detail: &str) {
+    let phase_owned = sanitize_text(phase);
+    let detail_owned = sanitize_text(detail);
+    let phase = phase_owned.as_str();
+    let detail = detail_owned.as_str();
     if !interactive_terminal() {
         let mut guard = STEP
             .lock()
@@ -712,6 +760,8 @@ pub fn status_live(phase: &str, detail: &str) {
 }
 
 pub fn detail(text: &str) {
+    let text_owned = sanitize_text(text);
+    let text = text_owned.as_str();
     if let Ok(mut guard) = STEP.lock()
         && let Some(step) = guard.as_mut()
     {
@@ -725,6 +775,10 @@ pub fn detail(text: &str) {
 pub fn clear_live() {}
 
 fn collapse(phase: &str, summary: &str, kind: &str) {
+    let phase_owned = sanitize_text(phase);
+    let summary_owned = sanitize_text(summary);
+    let phase = phase_owned.as_str();
+    let summary = summary_owned.as_str();
     let step = take_step();
     let elapsed = step
         .as_ref()
@@ -759,17 +813,32 @@ pub fn phase_info(phase: &str, summary: &str) {
 }
 
 pub fn phase_warn(phase: &str, summary: &str) {
+    let phase_owned = sanitize_text(phase);
+    let summary_owned = sanitize_text(summary);
+    let phase = phase_owned.as_str();
+    let summary = summary_owned.as_str();
     let active_matches = STEP
         .lock()
         .is_ok_and(|guard| guard.as_ref().is_some_and(|step| step.title == phase));
     if active_matches || !interactive_terminal() {
         collapse(phase, summary, "warn");
     } else {
+        let mut guard = STEP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(step) = guard.as_mut() {
+            clear_block(step);
+        }
         log_warning(&wrap_summary(phase, summary));
+        if let Some(step) = guard.as_mut() {
+            draw_block(step, false);
+        }
     }
 }
 
 pub fn outro(msg: &str) {
+    let msg_owned = sanitize_text(msg);
+    let msg = msg_owned.as_str();
     if let Some(mut step) = take_step()
         && interactive_terminal()
     {
@@ -784,6 +853,8 @@ pub fn outro(msg: &str) {
 }
 
 pub fn fail_session(error: &str, log_path: &Path) -> bool {
+    let error_owned = sanitize_text(error);
+    let error = error_owned.as_str();
     if !SESSION.load(Ordering::Relaxed) {
         return false;
     }
@@ -801,7 +872,6 @@ pub fn fail_session(error: &str, log_path: &Path) -> bool {
     if interactive_terminal() {
         if let Some(mut step) = step {
             draw_block(&mut step, true);
-            write_best_effort_to(&mut io::stderr().lock(), "\n");
             for line in wrap_text(error, terminal_width().unwrap_or(80).saturating_sub(6)) {
                 write_best_effort_to(
                     &mut io::stderr().lock(),
@@ -935,7 +1005,7 @@ mod tests {
     #[test]
     fn interactive_terminal_windows_matrix() {
         assert!(interactive_terminal_mode(true, true, false, None, true));
-        assert!(interactive_terminal_mode(
+        assert!(!interactive_terminal_mode(
             true,
             true,
             false,
@@ -978,6 +1048,28 @@ mod tests {
             Some("xterm"),
             true
         ));
+    }
+
+    #[test]
+    fn block_redraw_leaves_cursor_below_block() {
+        let lines = vec!["title".to_string(), "detail".to_string()];
+        assert_eq!(
+            draw_block_bytes(0, &lines),
+            "\r\x1b[2Ktitle\n\r\x1b[2Kdetail\n"
+        );
+        assert_eq!(
+            draw_block_bytes(2, &lines[..1]),
+            "\x1b[2A\r\x1b[2Ktitle\n\r\x1b[2K\n\x1b[1A"
+        );
+        assert_eq!(
+            clear_block_bytes(2),
+            "\x1b[2A\r\x1b[2K\n\r\x1b[2K\n\x1b[2A\r"
+        );
+        assert_eq!(clear_block_bytes(0), "");
+        assert_eq!(
+            sanitize_text("a\x1b[31mb\tc\nd"),
+            "a\u{fffd}[31mb\u{fffd}c\nd"
+        );
     }
 
     #[test]

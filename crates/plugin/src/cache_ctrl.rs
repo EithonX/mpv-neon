@@ -10,6 +10,30 @@ const CACHE_PROPERTIES: &[&str] = &[
     "cache-secs",
 ];
 
+#[derive(Debug, Default)]
+pub struct CacheReadjustState {
+    attempts: u8,
+    done: bool,
+}
+
+impl CacheReadjustState {
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+        self.done = false;
+    }
+
+    pub fn due(&self, elapsed_secs: f64) -> bool {
+        !self.done && elapsed_secs >= 30.0 + f64::from(self.attempts) * 30.0
+    }
+
+    pub fn record(&mut self, succeeded: bool) {
+        self.attempts = self.attempts.saturating_add(1);
+        if succeeded || self.attempts >= 5 {
+            self.done = true;
+        }
+    }
+}
+
 pub fn is_network_path(path: &str) -> bool {
     let clean = path.strip_prefix("ytdl://").unwrap_or(path);
     clean.starts_with("http://") || clean.starts_with("https://")
@@ -99,6 +123,30 @@ mod tests {
         );
         assert_eq!(media_bytes_per_sec(Some(f64::NAN), None), None);
         assert_eq!(media_bytes_per_sec(None, Some(128_000.0)), Some(16_000.0));
+    }
+
+    #[test]
+    fn readjust_retries_bounded_until_success() {
+        let mut state = CacheReadjustState::default();
+        assert!(!state.due(29.0));
+        assert!(state.due(30.0));
+        state.record(false);
+        assert!(!state.due(30.0));
+        assert!(!state.due(59.0));
+        assert!(state.due(60.0));
+        state.record(true);
+        assert!(!state.due(90.0));
+        assert!(!state.due(3600.0));
+
+        let mut exhausted = CacheReadjustState::default();
+        for elapsed in [30.0, 60.0, 90.0, 120.0, 150.0] {
+            assert!(exhausted.due(elapsed), "{elapsed}");
+            exhausted.record(false);
+        }
+        assert!(!exhausted.due(180.0));
+        assert!(!exhausted.due(3600.0));
+        exhausted.reset();
+        assert!(exhausted.due(30.0));
     }
 
     #[test]

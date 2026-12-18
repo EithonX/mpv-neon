@@ -30,18 +30,28 @@ function M.render_hud(state, osd_w, osd_h)
         })
     elseif state.hud_visible then
         local shader_txt = "none"
-        if state.shaders and #state.shaders > 0 then
-            shader_txt = table.concat(state.shaders, "+")
+        if type(state.shaders) == "table" and #state.shaders > 0 then
+            local names = {}
+            for _, name in ipairs(state.shaders) do
+                if type(name) == "string" or type(name) == "number" then
+                    names[#names + 1] = tostring(name)
+                end
+            end
+            if #names > 0 then shader_txt = table.concat(names, "+") end
         end
-        local bpp_txt = state.effective_bpp and string.format("BPP %.2f", state.effective_bpp) or "BPP n/a"
+        local bpp = type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp
+            and state.effective_bpp or nil
+        local bpp_txt = bpp and string.format("BPP %.2f", bpp) or "BPP n/a"
+        local drops = type(state.drops) == "number" and state.drops == state.drops
+            and math.floor(state.drops) or 0
         local text = string.format(
             "%s | %s | %s | %s | %d drops | %s",
-            state.hwdec or "sw",
-            state.resolution or "0x0",
+            tostring(state.hwdec or "sw"),
+            tostring(state.resolution or "0x0"),
             shader_txt,
             bpp_txt,
-            state.drops or 0,
-            state.power or "AC"
+            drops,
+            tostring(state.power or "AC")
         )
         local max_text_w = math.max(80, osd_w - 56)
         while R.estimate_width(text, font) > max_text_w and #text > 8 do
@@ -135,7 +145,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     end
     local scale = R.scale_for(osd_h)
     local show_history = not (telemetry and telemetry.hub_history == false)
-    local all = (show_history and entries) or {}
+    local all = (show_history and type(entries) == "table" and entries) or {}
 
     local pad = R.scaled(30, scale)
     local row_h = R.scaled(64, scale)
@@ -217,8 +227,8 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
             x = x + R.scaled(14, scale), y = ry - R.scaled(4, scale),
             w = w - R.scaled(28, scale), h = row_h - R.scaled(4, scale),
             action = function()
-                if type(e) ~= "table" or not e.path then return end
-                if type(e.time_pos) == "number" and e.time_pos > 5 then
+                if type(e) ~= "table" or type(e.path) ~= "string" or e.path == "" then return end
+                if type(e.time_pos) == "number" and e.time_pos == e.time_pos and e.time_pos > 5 then
                     mp.command_native({
                         name = "loadfile",
                         url = e.path,
@@ -284,7 +294,7 @@ end
 function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry)
     local scale = R.scale_for(osd_h)
     local w = math.min(R.scaled(740, scale), math.max(160, osd_w - R.scaled(32, scale)))
-    local results = (search_state and search_state.results) or {}
+    local results = (search_state and type(search_state.results) == "table" and search_state.results) or {}
     local row_h = R.scaled(46, scale)
     local max_rows = math.max(1, math.min(10, math.floor((osd_h * 0.62) / row_h)))
     local rows = math.min(max_rows, #results)
@@ -338,7 +348,7 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
         local sel = math.max(1, math.min(selected_idx or 1, #results))
         local start_idx = math.max(1, math.min(sel - math.floor(rows / 2), #results - rows + 1))
         for i = start_idx, start_idx + rows - 1 do
-            local r = results[i]
+            local r = type(results[i]) == "table" and results[i] or {}
             local ry = y + input_h + R.scaled(20, scale) + ((i - start_idx) * row_h)
             local is_sel = (i == sel)
             if is_sel then
@@ -349,13 +359,16 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
                 lines[#lines + 1] = R.draw_round_rect(x + R.scaled(12, scale), ry + R.scaled(5, scale),
                     R.scaled(3, scale), row_h - R.scaled(20, scale), 1, accent, "00", accent, 0)
             end
-            lines[#lines + 1] = R.draw_text(x + R.scaled(28, scale), ry + R.scaled(8, scale),
-                r.timestamp_str or "00:00", {
+            local snippet_x = x + R.scaled(118, scale)
+            local ts_x = x + R.scaled(28, scale)
+            lines[#lines + 1] = R.draw_text(ts_x, ry + R.scaled(8, scale),
+                R.fit_text(r.timestamp_str or "00:00", R.scaled(13, scale),
+                    snippet_x - ts_x - R.scaled(8, scale)), {
                     font = R.FONT_MONO,
                     size = R.scaled(13, scale),
                     color = R.TOKENS.muted,
+                    clip = { ts_x, ry, snippet_x - R.scaled(8, scale), ry + row_h },
                 })
-            local snippet_x = x + R.scaled(118, scale)
             local snippet_right = x + w - R.scaled(32, scale)
             lines[#lines + 1] = R.draw_text(snippet_x, ry + R.scaled(7, scale),
                 R.fit_text(r.snippet, R.scaled(15, scale), snippet_right - snippet_x), {
@@ -367,7 +380,7 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
             hit_rows[i] = {
                 x = x + R.scaled(10, scale), y = ry - R.scaled(3, scale),
                 w = w - R.scaled(20, scale), h = row_h - R.scaled(4, scale),
-                start_sec = r.start_sec or 0,
+                start_sec = type(r.start_sec) == "number" and r.start_sec == r.start_sec and r.start_sec or 0,
             }
         end
     end

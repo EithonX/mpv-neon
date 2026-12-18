@@ -36,10 +36,11 @@ impl HistoryState {
     }
 
     pub fn persist(&mut self, config_dir: Option<&Path>) {
-        let Some(media) = self.current.take() else {
+        let Some(media) = &self.current else {
             return;
         };
-        if !self.save {
+        if !self.save || media.path.is_empty() || media.duration <= 0.0 {
+            self.current = None;
             return;
         }
         let Some(dir) = config_dir else {
@@ -48,10 +49,8 @@ impl HistoryState {
         if !dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == dir) {
             return;
         }
-        if media.path.is_empty() || media.duration <= 0.0 {
-            return;
-        }
         let saved_pos = resume_pos(media.time_pos, media.duration);
+        let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
         let Some(_history_lock) = HistoryLock::acquire(dir) else {
             return;
         };
@@ -66,7 +65,6 @@ impl HistoryState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return,
         };
-        let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
         let updated = append_capped_history(&existing, &line, 200);
         let tmp_path = dir.join(format!("neon-history.jsonl.{}.tmp", std::process::id()));
         let write_ok = std::fs::File::create(&tmp_path)
@@ -78,7 +76,9 @@ impl HistoryState {
             .is_ok();
         if !write_ok || std::fs::rename(&tmp_path, &history_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
+            return;
         }
+        self.current = None;
     }
 
     pub fn entries(config_dir: Option<&Path>) -> Vec<HistoryEntry> {
@@ -125,8 +125,10 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     file.take(max_bytes).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     if skip_first_line {
-        let idx = text.find('\n')?;
-        Some(text[idx + 1..].to_string())
+        match text.find('\n') {
+            Some(idx) => Some(text[idx + 1..].to_string()),
+            None => Some(String::new()),
+        }
     } else {
         Some(text.into_owned())
     }
@@ -201,6 +203,45 @@ mod tests {
         assert!(HistoryLock::acquire_with(&dir, 1).is_none());
         drop(first);
         assert!(HistoryLock::acquire_with(&dir, 1).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_keeps_entry_after_transient_lock_failure() {
+        let dir = std::env::temp_dir().join(format!("neon-history-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = HistoryState::new(true);
+        state.track(TrackedMedia {
+            path: "/movies/a.mkv".to_string(),
+            title: "A".to_string(),
+            time_pos: 50.0,
+            duration: 100.0,
+        });
+        let held = HistoryLock::acquire_with(&dir, 1).expect("held lock");
+        state.persist(Some(&dir));
+        assert!(state.current.is_some());
+        drop(held);
+        state.persist(Some(&dir));
+        assert!(state.current.is_none());
+        let text = std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap();
+        assert_eq!(parse_watch_history(&text, 10).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_utf8_no_newline_tail_is_empty_not_failure() {
+        let dir = std::env::temp_dir().join(format!("neon-plugin-tail2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hist.jsonl");
+        std::fs::write(&p, "x".repeat(5000)).unwrap();
+        assert_eq!(read_tail_utf8(&p, 1024).as_deref(), Some(""));
+        std::fs::write(&p, "{\"path\":\"/a.mkv\"}").unwrap();
+        assert_eq!(
+            read_tail_utf8(&p, 1024).as_deref(),
+            Some("{\"path\":\"/a.mkv\"}")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

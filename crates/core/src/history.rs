@@ -55,7 +55,7 @@ pub fn append_capped_history(existing: &str, new_line: &str, max_lines: usize) -
     let mut seen = HashSet::new();
     lines.retain(|line| match history_line_path(line) {
         Some(path) => seen.insert(path),
-        None => true,
+        None => false,
     });
     lines.reverse();
     let start = lines.len().saturating_sub(max_lines);
@@ -164,6 +164,29 @@ not valid json
         assert_eq!(parsed[0].path, "/movies/a.mkv");
         assert_eq!(parsed[0].time_pos, 90.0);
         assert_eq!(parsed[1].path, "/movies/b.mkv");
+    }
+
+    #[test]
+    fn append_drops_corrupt_lines_and_handles_no_newline_tail() {
+        let existing =
+            "not json\n{\"path\":\"/a.mkv\",\"time_pos\":1}\n{\"path\":\"/truncated.mkv\"";
+        let out = append_capped_history(
+            existing,
+            &serialize_history_line("/b.mkv", "B", 2.0, 100.0),
+            200,
+        );
+        assert!(!out.contains("not json"), "{out}");
+        assert!(!out.contains("truncated"), "{out}");
+        let parsed = parse_watch_history(&out, 10);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, "/b.mkv");
+        assert_eq!(parsed[1].path, "/a.mkv");
+        let kept = append_capped_history(
+            "{\"path\":\"/a.mkv\",\"time_pos\":1}",
+            &serialize_history_line("/b.mkv", "B", 2.0, 100.0),
+            200,
+        );
+        assert_eq!(parse_watch_history(&kept, 10).len(), 2);
     }
 
     #[test]

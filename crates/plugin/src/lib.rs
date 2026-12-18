@@ -56,7 +56,7 @@ struct PluginRuntime {
     file_loaded_at: Option<Instant>,
     pending_resize_at: Option<Instant>,
     last_osd_dims: (i64, i64),
-    cache_readjusted: bool,
+    cache_readjust: cache_ctrl::CacheReadjustState,
     gen_id: u64,
     search: SubSearchState,
 
@@ -153,7 +153,7 @@ impl PluginRuntime {
             file_loaded_at: None,
             pending_resize_at: None,
             last_osd_dims,
-            cache_readjusted: false,
+            cache_readjust: cache_ctrl::CacheReadjustState::default(),
             gen_id: 0,
             search: SubSearchState::default(),
             manual_deband: None,
@@ -183,7 +183,7 @@ impl PluginRuntime {
         self.search.invalidate();
         self.manual_deband = None;
         self.ab_bypass = false;
-        self.cache_readjusted = false;
+        self.cache_readjust.reset();
         self.file_loaded_at = Some(Instant::now());
         self.pending_resize_at = None;
         self.last_osd_dims = (
@@ -731,32 +731,28 @@ impl PluginRuntime {
         }
 
         // Media bitrate, not network read throughput, determines cache duration.
-        if !self.cache_readjusted
-            && self.active_cache.active
-            && self
-                .file_loaded_at
-                .is_some_and(|t| t.elapsed().as_secs() >= 30)
+        if self.active_cache.active
+            && let Some(elapsed) = self.file_loaded_at.map(|t| t.elapsed().as_secs_f64())
+            && self.cache_readjust.due(elapsed)
         {
-            if let Some(rate) = cache_ctrl::media_bytes_per_sec(
+            let updated = cache_ctrl::media_bytes_per_sec(
                 mpv.get_property_f64("video-bitrate"),
                 mpv.get_property_f64("audio-bitrate"),
-            ) {
-                self.cache_readjusted = true;
-                if let Some(updated) = cache::readjust_upward(
+            )
+            .and_then(|rate| {
+                cache::readjust_upward(
                     &self.active_cache,
                     rate,
                     self.system_ram_mib,
                     self.cfg.cache.ram_override_mib,
-                ) {
-                    self.apply_cache_decision(mpv, updated);
-                    self.publish_telemetry(mpv);
-                }
-            } else if self
-                .file_loaded_at
-                .is_some_and(|t| t.elapsed().as_secs() >= 90)
-            {
-                self.cache_readjusted = true;
+                )
+            });
+            let succeeded = updated.is_some();
+            if let Some(updated) = updated {
+                self.apply_cache_decision(mpv, updated);
+                self.publish_telemetry(mpv);
             }
+            self.cache_readjust.record(succeeded);
         }
     }
 

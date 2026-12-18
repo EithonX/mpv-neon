@@ -79,14 +79,31 @@ function M.utf8_chars(str)
     while i <= len do
         local b = s:byte(i)
         local step = 1
-        if b >= 0xF0 then
-            step = 4
-        elseif b >= 0xE0 then
-            step = 3
-        elseif b >= 0xC0 then
+        if b >= 0xC2 and b <= 0xDF then
             step = 2
+        elseif b >= 0xE0 and b <= 0xEF then
+            step = 3
+        elseif b >= 0xF0 and b <= 0xF4 then
+            step = 4
         end
-        chars[#chars + 1] = s:sub(i, math.min(i + step - 1, len))
+        if step > 1 then
+            local valid = i + step - 1 <= len
+            local code = b % (2 ^ (8 - step))
+            for j = i + 1, i + step - 1 do
+                local cb = s:byte(j)
+                if not cb or cb < 0x80 or cb > 0xBF then
+                    valid = false
+                    break
+                end
+                code = code * 64 + (cb - 0x80)
+            end
+            local floor = ({ [2] = 0x80, [3] = 0x800, [4] = 0x10000 })[step]
+            if not valid or code < floor or code > 0x10FFFF
+                or (code >= 0xD800 and code <= 0xDFFF) then
+                step = 1
+            end
+        end
+        chars[#chars + 1] = s:sub(i, i + step - 1)
         i = i + step
     end
     return chars
@@ -126,9 +143,21 @@ end
 
 local function char_units(c)
     if #c > 1 or c:match("[MW@%%]") then return 1 end
+    if c == "m" then return 0.9 end
+    if c:match("[w&QO]") then return 0.8 end
     if c:match("[ilI%.,:;!|']") then return 0.35 end
-    if c:match("[%u]") then return 0.75 end
+    if c:match("[%u]") then return 0.76 end
+    if c:match("[%d]") then return 0.63 end
     return 0.6
+end
+
+local function starts_rtl(str)
+    for _, c in ipairs(M.utf8_chars(str)) do
+        local b = c:byte(1)
+        if b >= 0xD6 and b <= 0xDB then return true end
+        if c:match("[%a]") then return false end
+    end
+    return false
 end
 
 function M.estimate_width(str, font_size)
@@ -169,7 +198,28 @@ function M.fit_text(str, font_size, width, from_end)
     if from_end then
         return "…" .. table.concat(chars, "", #chars - count + 1)
     end
+    if starts_rtl(str) then
+        return "…" .. table.concat(chars, "", 1, count)
+    end
     return table.concat(chars, "", 1, count) .. "…"
+end
+
+function M.marquee_fit(str, font_size, width, offset)
+    local chars = M.utf8_chars(str)
+    local ring = {}
+    for i = 1, #chars do ring[#ring + 1] = chars[i] end
+    for _ = 1, 6 do ring[#ring + 1] = " " end
+    local n = #ring
+    local start_idx = (math.floor(offset or 0) % n) + 1
+    local out, used = {}, 0
+    for k = 0, n - 1 do
+        local c = ring[((start_idx + k - 1) % n) + 1]
+        local w = char_units(c) * font_size
+        if used + w > width then break end
+        used = used + w
+        out[#out + 1] = c
+    end
+    return table.concat(out)
 end
 
 function M.draw_round_rect(x, y, w, h, r, fill_hex, alpha_hex, border_hex, border_px)
@@ -263,19 +313,28 @@ function M.render_panel(panel, accent_hex, marquee_offset)
     local font_title = M.scaled(15, scale)
 
     lines[#lines + 1] = M.draw_round_rect(x, y + 4, w, h, 8, M.TOKENS.shadow, "66", M.TOKENS.shadow, 0)
-    lines[#lines + 1] = M.draw_round_rect(x, y, w, h, 8, M.TOKENS.panel, "10", M.TOKENS.border, 1)
+    lines[#lines + 1] = M.draw_round_rect(x, y, w, h, 8, M.TOKENS.panel, "00", M.TOKENS.border, 1)
 
     local items = panel.items or {}
     if panel.title then
-        lines[#lines + 1] = M.draw_text(x + pad + M.scaled(8, scale), y + pad + M.scaled(2, scale), panel.title, {
+        local count_txt = nil
+        if #items > (panel.max_rows or 10) then
+            count_txt = string.format("%d/%d", panel.selected or 1, #items)
+        end
+        local count_w = count_txt and (M.estimate_width(count_txt, font_value) + M.scaled(12, scale)) or 0
+        local title_x = x + pad + M.scaled(8, scale)
+        local title_w = math.max(0, x + w - pad - M.scaled(8, scale) - count_w - title_x)
+        lines[#lines + 1] = M.draw_text(title_x, y + pad + M.scaled(2, scale),
+            M.fit_text(panel.title, font_title, title_w), {
             font = M.FONT_UI,
             size = font_title,
             color = M.TOKENS.muted,
             bold = true,
+            clip = { title_x, y, title_x + title_w, y + pad + header_h },
         })
-        if #items > (panel.max_rows or 10) then
+        if count_txt then
             lines[#lines + 1] = M.draw_text(x + w - pad - M.scaled(8, scale), y + pad + M.scaled(4, scale),
-                string.format("%d/%d", panel.selected or 1, #items), {
+                count_txt, {
                     font = M.FONT_MONO,
                     size = font_value,
                     color = M.TOKENS.muted,
@@ -331,10 +390,10 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             item._label_width = avail
             local label = item.label or ""
             if is_selected and M.estimate_width(label, font_item) > avail then
-                local max_chars = math.max(1, math.floor(avail / (font_item * 0.6)))
-                label = M.marquee_slice(label, max_chars, marquee_offset)
+                label = M.marquee_fit(label, font_item, avail, marquee_offset)
+            else
+                label = M.fit_text(label, font_item, avail)
             end
-            label = M.fit_text(label, font_item, avail)
             if avail > 0 then
                 lines[#lines + 1] = M.draw_text(label_x, ry + math.floor((rh - font_item) / 2), label, {
                     font = M.FONT_UI,
@@ -369,6 +428,7 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 if value ~= "" then
                     lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), value, {
                         font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
+                        clip = { value_x - value_w, ry, value_x, ry + rh },
                     })
                 end
             elseif value ~= "" then
@@ -378,6 +438,16 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 })
             end
         end
+    end
+
+    if #items > max_rows then
+        local track_y = y + pad + header_h
+        local track_h = max_rows * row_h
+        local thumb_h = math.max(M.scaled(18, scale), math.floor(track_h * max_rows / #items))
+        local span = math.max(1, #items - max_rows)
+        local thumb_y = track_y + math.floor((track_h - thumb_h) * math.min(1, math.max(0, (start_idx - 1) / span)))
+        lines[#lines + 1] = M.draw_round_rect(x + w - M.scaled(5, scale), thumb_y,
+            M.scaled(3, scale), thumb_h, 1, M.TOKENS.muted, "80", M.TOKENS.muted, 0)
     end
 
     return table.concat(lines, "\n")

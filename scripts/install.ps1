@@ -81,22 +81,44 @@ function Add-UserPathEntry {
 }
 
 $Repo = "EithonX/mpv-neon"
-# Windows ARM64 uses x86_64 emulation until native aarch64-pc-windows-msvc releases are published.
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "neon-$Target.zip"
+function Get-ReleaseVersionKey {
+    param([string]$Tag)
+    $Core = $Tag.TrimStart("v")
+    $Version = $Core
+    $Beta = 0
+    if ($Core -match "^(.+)-beta\.(\d+)$") {
+        $Version = $Matches[1]
+        $Beta = [int]$Matches[2]
+    } elseif ($Core.Contains("-")) {
+        $Version = $Core.Split("-")[0]
+    }
+    $Parts = @($Version.Split(".") | ForEach-Object { if ($_ -match "^\d+$") { [int]$_ } else { 0 } })
+    while ($Parts.Count -lt 3) { $Parts += 0 }
+    return ("{0:D10}.{1:D10}.{2:D10}.{3:D10}.{4}" -f $Parts[0], $Parts[1], $Parts[2], $Beta, $Tag)
+}
+
 function Resolve-BetaTag {
     param([string]$RepoName)
     $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "neon-installer" }
+    $Beta = $null
     $Fallback = $null
     foreach ($Page in 1..3) {
         $Releases = Invoke-RestMethod -TimeoutSec 60 -Uri "https://api.github.com/repos/$RepoName/releases?per_page=100&page=$Page" -Headers $Headers
         if (@($Releases).Count -eq 0) { break }
         $Pre = @($Releases | Where-Object { (-not $_.draft) -and $_.prerelease -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
-        $Beta = $Pre | Where-Object { $_.tag_name -like '*-beta.*' } | Select-Object -First 1
-        if ($Beta) { return $Beta.tag_name }
-        $First = $Pre | Select-Object -First 1
-        if ($First -and -not $Fallback) { $Fallback = $First.tag_name }
+        foreach ($Release in $Pre) {
+            if ($Release.tag_name -like "*-beta.*") {
+                if (-not $Beta -or (Get-ReleaseVersionKey $Release.tag_name) -gt (Get-ReleaseVersionKey $Beta)) {
+                    $Beta = $Release.tag_name
+                }
+            } elseif (-not $Fallback -or (Get-ReleaseVersionKey $Release.tag_name) -gt (Get-ReleaseVersionKey $Fallback)) {
+                $Fallback = $Release.tag_name
+            }
+        }
     }
+    if ($Beta) { return $Beta }
     if ($Fallback) { return $Fallback }
     throw "No published beta prerelease found for $RepoName."
 }
@@ -105,9 +127,11 @@ function Resolve-BetaTag {
 if ($env:NEON_CHANNEL -and $env:NEON_CHANNEL -notin @("stable", "beta") -and -not $PSBoundParameters.ContainsKey("Channel")) {
     throw "Invalid NEON_CHANNEL '$env:NEON_CHANNEL' (expected stable or beta)."
 }
-if ([string]::IsNullOrWhiteSpace($Dir) -or -not [System.IO.Path]::IsPathRooted($Dir)) {
+if ([string]::IsNullOrWhiteSpace($Dir) -or -not [System.IO.Path]::IsPathRooted($Dir) -or [System.IO.Path]::GetPathRoot($Dir).Length -lt 3) {
     throw "Install directory must be an absolute path (got '$Dir'); set NEON_DIR or pass -Dir."
 }
+$Dir = $Dir.TrimEnd('\')
+if ($Dir -match '^[A-Za-z]:$') { $Dir = "$Dir\" }
 
 
 $InstallMutex = New-Object System.Threading.Mutex($false, "Local\NeonInstall")
@@ -123,11 +147,12 @@ if (-not $MutexHeld) {
 
 $Tmp = $null
 $StagedExe = $null
+$Downloading = $false
 Remove-Item Env:NEON_PATH_SUMMARY -ErrorAction SilentlyContinue
 try {
     $ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
     $ExePath = Join-Path $Dir "neon.exe"
-    if ((Test-Path -LiteralPath $ExePath) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml")) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf"))) {
+    if ((Test-Path -LiteralPath $ExePath -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml") -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf") -PathType Leaf)) {
         if ($ChannelExplicit) {
             & $ExePath --dir $Dir update --channel $Channel
         } else {
@@ -154,7 +179,7 @@ try {
 
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
-    if ($InteractiveTerminal) { Write-Host "Downloading Neon..." -NoNewline }
+    if ($InteractiveTerminal) { Write-Host "Downloading Neon..." -NoNewline; $Downloading = $true }
     Get-ReleaseFile -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Get-ReleaseFile -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
@@ -171,7 +196,7 @@ try {
 
     if ((Get-Item $ArchivePath).Length -eq 0) { throw "Downloaded $Archive is empty; refusing to install." }
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
-    foreach ($Required in @("neon.exe", "neon.dll", "ui\neon_ui\main.lua")) {
+    foreach ($Required in @("neon.exe", "neon.dll", "manifest.json", "ui\neon_ui\main.lua", "ui\neon_ui\pages.lua", "ui\neon_ui\renderer.lua", "ui\neon_ui\widgets.lua")) {
         $RequiredPath = Join-Path $BundleDir $Required
         if (-not (Test-Path -LiteralPath $RequiredPath) -or (Get-Item -LiteralPath $RequiredPath).Length -eq 0) {
             throw "Incomplete release archive: missing or empty $Required; refusing to install."
@@ -185,7 +210,7 @@ try {
     $StagedExe = Join-Path $Dir (".neon-install-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
-    if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
+    if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline; $Downloading = $false }
     & $StagedExe --dir $Dir install --channel $Channel --bundle-dir $BundleDir
     if ($LASTEXITCODE -ne 0) { throw "Neon setup failed ($LASTEXITCODE). The existing CLI and PATH were not changed." }
     Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force
@@ -194,6 +219,7 @@ try {
         if ($env:NEON_PATH_SUMMARY) { Write-Host "PATH  $env:NEON_PATH_SUMMARY" }
     }
 } finally {
+    if ($Downloading) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
     if ($StagedExe) { Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue }
     if ($Tmp) { Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue }
     $InstallMutex.ReleaseMutex()

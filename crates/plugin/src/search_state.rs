@@ -49,6 +49,7 @@ impl SubSearchState {
                 .pending_since
                 .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(60))
         {
+            self.generation = self.generation.wrapping_add(1);
             Some(self.take_pending())
         } else {
             None
@@ -72,6 +73,18 @@ mod tests {
             Some("second")
         );
         assert_eq!(s.expire(t0 + Duration::from_secs(61)), None);
+    }
+
+    #[test]
+    fn expire_bumps_generation_so_late_result_is_ignored() {
+        let t0 = Instant::now();
+        let mut s = SubSearchState::default();
+        assert!(s.begin("q".to_string(), t0));
+        let generation = s.generation();
+        assert_eq!(s.expire(t0 + Duration::from_secs(60)).as_deref(), Some("q"));
+        assert_ne!(s.generation(), generation);
+        assert!(s.begin("q2".to_string(), t0 + Duration::from_secs(61)));
+        assert_eq!(s.expire(t0 + Duration::from_secs(90)), None);
     }
 
     #[test]

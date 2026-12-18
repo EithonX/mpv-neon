@@ -66,8 +66,12 @@ fn path_manager() -> Option<(PathBuf, PathBuf)> {
 fn manager_destination(root: &Path) -> PathBuf {
     if let Some((_, manager)) = path_manager()
         && !manager.is_symlink()
-        && let (Ok(current), Ok(expected)) = (std::env::current_exe(), manager.canonicalize())
-        && current == expected
+        && manager.is_file()
+        && (crate::platform::is_registered_install(root)
+            || matches!(
+                (std::env::current_exe(), manager.canonicalize()),
+                (Ok(current), Ok(expected)) if current == expected
+            ))
     {
         return manager;
     }
@@ -91,11 +95,18 @@ pub fn ownership_path(config_dir: &Path) -> PathBuf {
 
 pub fn load_ownership(config_dir: &Path) -> Result<Option<OwnershipReceipt>, String> {
     let path = ownership_path(config_dir);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
+    if meta.is_symlink() || !meta.is_file() || meta.len() > 1_048_576 {
+        return Err(format!(
+            "ownership receipt {} is not a regular file within the size limit; refusing to guess which files Neon owns",
+            path.display()
+        ));
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let receipt: OwnershipReceipt = serde_json::from_str(&raw).map_err(|e| {
         format!(
             "ownership receipt {} is corrupt ({e}); refusing to guess which files Neon owns",
@@ -109,16 +120,25 @@ pub fn load_ownership(config_dir: &Path) -> Result<Option<OwnershipReceipt>, Str
             receipt.schema_version
         ));
     }
-    if receipt.config_files.iter().any(|rel| {
-        !is_safe_relative_path(rel)
-            || !(TOP_LEVEL_FILES.contains(&rel.as_str())
-                || rel
-                    .split_once('/')
-                    .is_some_and(|(top, rest)| SHARED_SUBDIRS.contains(&top) && !rest.is_empty()))
-    }) || receipt
-        .runtime_files
+    let mut seen = BTreeSet::new();
+    let duplicate = receipt
+        .config_files
         .iter()
-        .any(|rel| !TOOLS.contains(&rel.as_str()))
+        .chain(&receipt.runtime_files)
+        .any(|rel| !seen.insert(rel.to_ascii_lowercase()));
+    if duplicate
+        || receipt.config_files.len() + receipt.runtime_files.len() > 4096
+        || receipt.config_files.iter().any(|rel| {
+            !is_safe_relative_path(rel)
+                || !(TOP_LEVEL_FILES.contains(&rel.as_str())
+                    || rel.split_once('/').is_some_and(|(top, rest)| {
+                        SHARED_SUBDIRS.contains(&top) && !rest.is_empty()
+                    }))
+        })
+        || receipt
+            .runtime_files
+            .iter()
+            .any(|rel| !TOOLS.contains(&rel.as_str()))
     {
         return Err(format!(
             "Ownership receipt {} contains invalid managed paths; no files were changed",
@@ -203,6 +223,13 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
         file.write_all(data)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o7777;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        }
         file.sync_all()
             .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
         Ok(())
@@ -210,6 +237,14 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            &tmp,
+            fs::Permissions::from_mode(meta.permissions().mode() & 0o7777),
+        );
     }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -267,17 +302,22 @@ fn validate_journal(
     let invalid = || {
         "Invalid transaction journal; no files were changed. Keep the journal and backups for recovery".to_string()
     };
-    if !matches!(journal.phase.as_str(), "applying" | "committed")
-        || journal.id.is_empty()
+    if !matches!(
+        journal.phase.as_str(),
+        "applying" | "committed" | "recovered"
+    ) || journal.id.is_empty()
+        || journal.id.len() > 64
         || !journal
             .id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || journal.entries.len() > 4096
         || journal.entries.len() != journal.scratch_dirs.len()
     {
         return Err(invalid());
     }
     let home_manager = path_manager();
+    let mut destinations = BTreeSet::new();
     for (index, (entry, scratch)) in journal
         .entries
         .iter()
@@ -285,6 +325,9 @@ fn validate_journal(
         .enumerate()
     {
         let dst = &entry.dst;
+        if !destinations.insert(dst.clone()) {
+            return Err(invalid());
+        }
         let is_root_file = dst.parent() == Some(root)
             && dst
                 .file_name()
@@ -306,10 +349,43 @@ fn validate_journal(
         }
         validate_destination_ancestors(scope, dst)?;
         validate_destination_ancestors(scope, &entry.backup)?;
-        for file in [dst, &entry.backup] {
+        let new_path = scratch.join("new");
+        let discarded = scratch.join("discarded");
+        for file in [dst, &entry.backup, &new_path, &discarded] {
             if fs::symlink_metadata(file).is_ok_and(|meta| meta.is_dir()) {
                 return Err(invalid());
             }
+        }
+        let dst_exists = fs::symlink_metadata(dst).is_ok();
+        let backup_exists = fs::symlink_metadata(&entry.backup).is_ok();
+        let new_exists = fs::symlink_metadata(&new_path).is_ok();
+        let discarded_exists = fs::symlink_metadata(&discarded).is_ok();
+        let inconsistent = match journal.phase.as_str() {
+            "committed" => {
+                (entry.installed_new && !dst_exists)
+                    || (!entry.installed_new && entry.had_existing && dst_exists && backup_exists)
+            }
+            "recovered" => {
+                (backup_exists && !dst_exists)
+                    || (!entry.had_existing
+                        && entry.installed_new
+                        && dst_exists
+                        && !new_exists
+                        && !discarded_exists)
+            }
+            _ => {
+                entry.had_existing
+                    && !backup_exists
+                    && !discarded_exists
+                    && if entry.installed_new {
+                        !new_exists
+                    } else {
+                        !dst_exists
+                    }
+            }
+        };
+        if inconsistent {
+            return Err(invalid());
         }
     }
     Ok(())
@@ -318,54 +394,61 @@ fn validate_journal(
 pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> {
     let config = crate::platform::InstallPaths::resolve(Some(root_dir)).config_dir;
     let journal_path = root_dir.join(JOURNAL_FILE);
-    if !journal_path.is_file() {
-        return Ok(false);
+    let meta = match fs::symlink_metadata(&journal_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("read journal {}: {e}", journal_path.display())),
+    };
+    if meta.is_symlink() || !meta.is_file() || meta.len() > 4_194_304 {
+        return Err(format!(
+            "Invalid transaction journal {}; no files were changed",
+            journal_path.display()
+        ));
     }
     let raw = fs::read_to_string(&journal_path)
         .map_err(|e| format!("read journal {}: {e}", journal_path.display()))?;
-    let journal: TransactionJournal = serde_json::from_str(&raw)
+    let mut journal: TransactionJournal = serde_json::from_str(&raw)
         .map_err(|e| format!("parse journal {}: {e}", journal_path.display()))?;
 
     validate_journal(root_dir, &config, &journal)?;
     if journal.phase == "applying" {
         let mut failures = Vec::new();
-        for entry in journal.entries.iter().rev() {
-            if entry.had_existing {
-                if entry.backup.exists() {
-                    if entry.dst.exists() {
-                        let rm = if entry.dst.is_dir() {
-                            fs::remove_dir_all(&entry.dst)
-                        } else {
-                            fs::remove_file(&entry.dst)
-                        };
-                        if let Err(e) = rm {
-                            failures.push(format!("remove {}: {e}", entry.dst.display()));
-                            continue;
-                        }
-                    }
-                    if let Some(parent) = entry.dst.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = fs::rename(&entry.backup, &entry.dst) {
+        for (entry, scratch) in journal.entries.iter().zip(&journal.scratch_dirs).rev() {
+            let discarded = scratch.join("discarded");
+            if fs::symlink_metadata(&entry.backup).is_ok() {
+                if fs::symlink_metadata(&entry.dst).is_ok() {
+                    if fs::symlink_metadata(&discarded).is_ok() {
                         failures.push(format!(
-                            "restore {} -> {}: {e}",
-                            entry.backup.display(),
-                            entry.dst.display()
+                            "both {} and {} exist",
+                            entry.dst.display(),
+                            discarded.display()
                         ));
-                    } else if let Some(parent) = entry.dst.parent() {
-                        sync_dir(parent);
+                        continue;
+                    }
+                    if let Err(e) = fs::rename(&entry.dst, &discarded) {
+                        failures.push(format!("set aside {}: {e}", entry.dst.display()));
+                        continue;
                     }
                 }
-            } else if entry.installed_new
-                && !entry.backup.with_file_name("new").exists()
-                && entry.dst.exists()
+                if let Some(parent) = entry.dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = fs::rename(&entry.backup, &entry.dst) {
+                    failures.push(format!(
+                        "restore {} -> {}: {e}",
+                        entry.backup.display(),
+                        entry.dst.display()
+                    ));
+                } else if let Some(parent) = entry.dst.parent() {
+                    sync_dir(parent);
+                }
+            } else if !entry.had_existing
+                && entry.installed_new
+                && !scratch.join("new").exists()
+                && fs::symlink_metadata(&entry.dst).is_ok()
+                && fs::symlink_metadata(&discarded).is_err()
             {
-                let rm = if entry.dst.is_dir() {
-                    fs::remove_dir_all(&entry.dst)
-                } else {
-                    fs::remove_file(&entry.dst)
-                };
-                if let Err(e) = rm {
+                if let Err(e) = fs::rename(&entry.dst, &discarded) {
                     failures.push(format!("cleanup {}: {e}", entry.dst.display()));
                 } else if let Some(parent) = entry.dst.parent() {
                     sync_dir(parent);
@@ -378,6 +461,11 @@ pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> 
                 failures.join(", ")
             ));
         }
+        journal.phase = "recovered".to_string();
+        let bytes = serde_json::to_vec_pretty(&journal)
+            .map_err(|e| format!("serialize recovered transaction: {e}"))?;
+        write_atomic(&journal_path, &bytes)
+            .map_err(|e| format!("Could not finish recovery; backups kept: {e}"))?;
     }
 
     for dir in &journal.scratch_dirs {
@@ -429,24 +517,54 @@ fn stamp() -> u128 {
 }
 
 pub fn staging(root: &Path) -> Result<PathBuf, String> {
-    let path = root.join(format!(".neon-stage-{}", stamp()));
+    let path = root.join(format!(".neon-stage-{}-{}", stamp(), std::process::id()));
     fs::create_dir(&path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
     Ok(path)
 }
 
+fn all_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_orphan_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix(".neon-stage-") {
+        return all_digits(rest);
+    }
+    if let Some(rest) = name.strip_prefix(".neon-swap-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        return parts.len() == 3 && parts.iter().all(|part| all_digits(part));
+    }
+    false
+}
+
+fn is_snapshot_name(name: &str) -> bool {
+    name.strip_prefix("snap-").is_some_and(|rest| {
+        let parts: Vec<&str> = rest.split('-').collect();
+        parts.len() == 2 && parts.iter().all(|part| all_digits(part))
+    })
+}
+
 pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String> {
     let mut parents = vec![root.to_path_buf(), config.to_path_buf()];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-        && !parents.iter().any(|p| p == parent)
+    for sub in SHARED_SUBDIRS {
+        parents.push(config.join(sub));
+    }
+    if let Some((_, manager)) = path_manager()
+        && let Some(parent) = manager.parent()
     {
         parents.push(parent.to_path_buf());
     }
+    parents.sort();
+    parents.dedup();
     let mut failures = Vec::new();
     for dir in parents {
+        if dir != root && dir != config && dir.is_symlink() {
+            continue;
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => continue,
             Err(e) => {
                 failures.push(format!("read {}: {e}", dir.display()));
                 continue;
@@ -457,9 +575,10 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String>
             let orphan = p
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with(".neon-swap-") || s.starts_with(".neon-stage-"));
+                .is_some_and(is_orphan_name);
             if orphan
                 && !p.is_symlink()
+                && p.is_dir()
                 && let Err(e) = fs::remove_dir_all(&p)
                 && e.kind() != io::ErrorKind::NotFound
             {
@@ -468,22 +587,35 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String>
         }
     }
     let snaps_dir = root.join("snapshots");
-    if let Ok(entries) = fs::read_dir(&snaps_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let incomplete = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with("snap-"))
-                && !complete(&p);
-            if incomplete
-                && !p.is_symlink()
-                && let Err(e) = fs::remove_dir_all(&p)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                failures.push(format!("remove {}: {e}", p.display()));
+    match fs::symlink_metadata(&snaps_dir) {
+        Ok(meta) if meta.is_symlink() || !meta.is_dir() => {
+            failures.push(format!(
+                "refusing redirected snapshots directory: {}",
+                snaps_dir.display()
+            ));
+        }
+        Ok(_) => {
+            if let Ok(entries) = fs::read_dir(&snaps_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let incomplete = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(is_snapshot_name)
+                        && !complete(&p);
+                    if incomplete
+                        && !p.is_symlink()
+                        && p.is_dir()
+                        && let Err(e) = fs::remove_dir_all(&p)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        failures.push(format!("remove {}: {e}", p.display()));
+                    }
+                }
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => failures.push(format!("read {}: {e}", snaps_dir.display())),
     }
     if failures.is_empty() {
         Ok(())
@@ -529,12 +661,28 @@ fn collect_relative_files(
 }
 
 pub(crate) fn is_safe_relative_path(rel: &str) -> bool {
-    let p = Path::new(rel);
-    if p.is_absolute() || rel.is_empty() {
+    if rel.is_empty() || rel.len() > 512 || rel.contains('\\') || rel.chars().any(char::is_control)
+    {
         return false;
     }
-    p.components()
-        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut parts = Vec::new();
+    for component in p.components() {
+        let std::path::Component::Normal(part) = component else {
+            return false;
+        };
+        let Some(part) = part.to_str() else {
+            return false;
+        };
+        if part.ends_with(['.', ' ']) {
+            return false;
+        }
+        parts.push(part);
+    }
+    !parts.is_empty() && parts.join("/") == rel
 }
 
 pub(crate) fn validate_destination_ancestors(root: &Path, target: &Path) -> Result<(), String> {
@@ -572,6 +720,14 @@ pub(crate) fn validate_destination_ancestors(root: &Path, target: &Path) -> Resu
 
 pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, String> {
     let snaps_dir = root_dir.join("snapshots");
+    if let Ok(meta) = fs::symlink_metadata(&snaps_dir)
+        && (meta.is_symlink() || !meta.is_dir())
+    {
+        return Err(format!(
+            "Refusing redirected snapshots directory: {}",
+            snaps_dir.display()
+        ));
+    }
     fs::create_dir_all(&snaps_dir).map_err(|e| format!("create snapshots dir: {e}"))?;
 
     let snap_dir = snaps_dir.join(format!("snap-{}-{}", stamp(), std::process::id()));
@@ -586,6 +742,14 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
         }
     }
     let installed_manager = manager_destination(root_dir);
+    if let Ok(meta) = fs::symlink_metadata(&installed_manager)
+        && (meta.is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "Expected a manager file, found something else: {}",
+            installed_manager.display()
+        ));
+    }
     let manager_src = if installed_manager.is_file() {
         installed_manager
     } else {
@@ -599,8 +763,19 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
                 continue;
             }
             let src = config_dir.join(rel);
-            if src.is_file() {
-                copy_file_synced(&src, &snap_dir.join(rel))?;
+            validate_destination_ancestors(config_dir, &src)?;
+            match fs::symlink_metadata(&src) {
+                Ok(meta) if meta.is_file() => {
+                    copy_file_synced(&src, &snap_dir.join(rel))?;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "Expected a managed file, found something else: {}",
+                        src.display()
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("stat {}: {e}", src.display())),
             }
         }
         let receipt_src = ownership_path(config_dir);
@@ -614,8 +789,18 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     }
 
     let neon_toml = config_dir.join("neon.toml");
-    if neon_toml.is_file() {
-        copy_file_synced(&neon_toml, &snap_dir.join("neon.toml"))?;
+    match fs::symlink_metadata(&neon_toml) {
+        Ok(meta) if meta.is_file() => {
+            copy_file_synced(&neon_toml, &snap_dir.join("neon.toml"))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "Expected a config file, found something else: {}",
+                neon_toml.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat {}: {e}", neon_toml.display())),
     }
 
     let inventory_bytes = inventory(&snap_dir)?;
@@ -668,11 +853,8 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
             let is_top_managed = TOP_LEVEL_FILES.contains(&old_rel.as_str()) && restore;
             if is_staged_group || is_top_managed {
                 plan.push((None, config.join(old_rel)));
-            } else {
-                // Keep ownership record for managed files outside the directories touched by this stage.
-                if config.join(old_rel).is_file() {
-                    new_config_files.insert(old_rel.clone());
-                }
+            } else if config.join(old_rel).is_file() {
+                new_config_files.insert(old_rel.clone());
             }
         }
     }
@@ -727,7 +909,7 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
     if manager.is_file() {
         let target = manager_destination(root);
         let root_manager = root.join(manager_filename());
-        if root_manager != target && root_manager.is_file() {
+        if root_manager != target {
             plan.push((Some(manager.clone()), root_manager));
         }
         plan.push((Some(manager), target));
@@ -751,6 +933,8 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         }
     }
 
+    let mut seen_destinations = BTreeSet::new();
+    plan.retain(|(_, dst)| seen_destinations.insert(dst.clone()));
     let home_manager = path_manager();
     for (_, target) in &plan {
         validate_destination_ancestors(destination_root(root, target, &home_manager), target)?;
@@ -786,6 +970,13 @@ pub fn prune_empty_dirs(dir: &Path, stop_at: &Path) {
 }
 
 fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Result<(), String> {
+    let mut destinations = BTreeSet::new();
+    if plan
+        .iter()
+        .any(|(_, dst)| !destinations.insert(dst.clone()))
+    {
+        return Err("Transaction plan contains a duplicate destination".into());
+    }
     fs::create_dir_all(root_dir).map_err(|e| format!("mkdir {}: {e}", root_dir.display()))?;
     let id = format!("{}-{}", stamp(), std::process::id());
     let mut entries = Vec::with_capacity(plan.len());
@@ -841,9 +1032,21 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
         entries: entries.clone(),
         scratch_dirs: scratch.clone(),
     };
-    let journal_bytes = serde_json::to_vec_pretty(&journal)
-        .map_err(|e| format!("serialize transaction journal: {e}"))?;
-    write_atomic(&journal_path, &journal_bytes)?;
+    let journal_bytes = match serde_json::to_vec_pretty(&journal) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            for dir in &scratch {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(format!("serialize transaction journal: {e}"));
+        }
+    };
+    if let Err(err) = write_atomic(&journal_path, &journal_bytes) {
+        for dir in &scratch {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(err);
+    }
 
     let mut undo: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut created_only: Vec<PathBuf> = Vec::new();
@@ -973,13 +1176,17 @@ fn verify_snapshot(dir: &Path) -> Result<(), String> {
 fn complete(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.starts_with("snap-"))
+        .is_some_and(is_snapshot_name)
         && !path.is_symlink()
+        && !path.join("complete").is_symlink()
         && path.join("complete").is_file()
 }
 
 pub fn list_snapshots(root_dir: &Path) -> Vec<PathBuf> {
     let snaps_dir = root_dir.join("snapshots");
+    if snaps_dir.is_symlink() {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(snaps_dir) else {
         return Vec::new();
     };
@@ -1026,6 +1233,14 @@ pub fn rollback(
 }
 
 fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(snaps_dir)
+        && (meta.is_symlink() || !meta.is_dir())
+    {
+        return Err(format!(
+            "refusing redirected snapshots directory: {}",
+            snaps_dir.display()
+        ));
+    }
     let entries = match fs::read_dir(snaps_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1041,8 +1256,9 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
         } else if path
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.starts_with("snap-"))
+            .is_some_and(is_snapshot_name)
             && !path.is_symlink()
+            && path.is_dir()
             && !protected.contains(&path)
         {
             fs::remove_dir_all(&path)
@@ -1116,6 +1332,25 @@ mod tests {
         assert_eq!(fs::read_to_string(b).unwrap(), "old");
         assert!(!dir.join(JOURNAL_FILE).exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("neon-write-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("rc");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1329,17 +1564,17 @@ mod tests {
         let base = std::env::temp_dir().join(format!("neon-orphans-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let cfg = base.join("config");
-        fs::create_dir_all(base.join(".neon-stage-1")).unwrap();
-        fs::create_dir_all(cfg.join(".neon-swap-2")).unwrap();
-        fs::create_dir_all(base.join("snapshots/snap-incomplete")).unwrap();
-        fs::create_dir_all(base.join("snapshots/snap-complete")).unwrap();
-        fs::write(base.join("snapshots/snap-complete/complete"), "[]").unwrap();
+        fs::create_dir_all(base.join(".neon-stage-123")).unwrap();
+        fs::create_dir_all(cfg.join(".neon-swap-123-456-0")).unwrap();
+        fs::create_dir_all(base.join("snapshots/snap-123-456")).unwrap();
+        fs::create_dir_all(base.join("snapshots/snap-123-457")).unwrap();
+        fs::write(base.join("snapshots/snap-123-457/complete"), "[]").unwrap();
         fs::create_dir_all(base.join("user-dir")).unwrap();
         cleanup_removable_swaps(&base, &cfg).unwrap();
-        assert!(!base.join(".neon-stage-1").exists());
-        assert!(!cfg.join(".neon-swap-2").exists());
-        assert!(!base.join("snapshots/snap-incomplete").exists());
-        assert!(base.join("snapshots/snap-complete").is_dir());
+        assert!(!base.join(".neon-stage-123").exists());
+        assert!(!cfg.join(".neon-swap-123-456-0").exists());
+        assert!(!base.join("snapshots/snap-123-456").exists());
+        assert!(base.join("snapshots/snap-123-457").is_dir());
         assert!(base.join("user-dir").is_dir());
         let not_a_dir = base.join("file");
         fs::write(&not_a_dir, "x").unwrap();
@@ -1446,5 +1681,245 @@ mod tests {
         assert!(!base.join(JOURNAL_FILE).exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn journal_case(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("neon-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let config = crate::platform::InstallPaths::resolve(Some(&base)).config_dir;
+        fs::create_dir_all(&config).unwrap();
+        let dst = config.join("mpv.conf");
+        (base, config, dst)
+    }
+
+    fn write_journal(root: &Path, journal: &TransactionJournal) {
+        write_atomic(
+            &root.join(JOURNAL_FILE),
+            &serde_json::to_vec_pretty(journal).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_duplicate_destinations_without_deleting() {
+        let (base, config, dst) = journal_case("journal-duplicate");
+        fs::write(&dst, "keep").unwrap();
+        let scratch = [config.join(".neon-swap-7-0"), config.join(".neon-swap-7-1")];
+        for dir in &scratch {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(scratch[1].join("old"), "old").unwrap();
+        write_journal(
+            &base,
+            &TransactionJournal {
+                id: "7".into(),
+                phase: "applying".into(),
+                entries: vec![
+                    JournalEntry {
+                        dst: dst.clone(),
+                        backup: scratch[0].join("old"),
+                        had_existing: false,
+                        installed_new: true,
+                    },
+                    JournalEntry {
+                        dst: dst.clone(),
+                        backup: scratch[1].join("old"),
+                        had_existing: true,
+                        installed_new: true,
+                    },
+                ],
+                scratch_dirs: scratch.to_vec(),
+            },
+        );
+        let result = recover_interrupted_transaction(&base);
+        let kept = fs::read_to_string(&dst).unwrap();
+        let journal_kept = base.join(JOURNAL_FILE).is_file();
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.is_err());
+        assert_eq!(kept, "keep");
+        assert!(journal_kept);
+    }
+
+    #[test]
+    fn recovery_keeps_journal_when_backup_is_missing() {
+        let (base, config, dst) = journal_case("journal-missing-backup");
+        fs::write(&dst, "half-applied").unwrap();
+        let scratch = config.join(".neon-swap-8-0");
+        fs::create_dir_all(&scratch).unwrap();
+        write_journal(
+            &base,
+            &TransactionJournal {
+                id: "8".into(),
+                phase: "applying".into(),
+                entries: vec![JournalEntry {
+                    dst: dst.clone(),
+                    backup: scratch.join("old"),
+                    had_existing: true,
+                    installed_new: true,
+                }],
+                scratch_dirs: vec![scratch],
+            },
+        );
+        let result = recover_interrupted_transaction(&base);
+        let kept = fs::read_to_string(&dst).unwrap();
+        let journal_kept = base.join(JOURNAL_FILE).is_file();
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.is_err());
+        assert_eq!(kept, "half-applied");
+        assert!(journal_kept);
+    }
+
+    #[test]
+    fn recovery_restores_backup_created_after_plan() {
+        let (base, config, dst) = journal_case("journal-late-backup");
+        fs::write(&dst, "new").unwrap();
+        let scratch = config.join(".neon-swap-9-0");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("old"), "user-created").unwrap();
+        write_journal(
+            &base,
+            &TransactionJournal {
+                id: "9".into(),
+                phase: "applying".into(),
+                entries: vec![JournalEntry {
+                    dst: dst.clone(),
+                    backup: scratch.join("old"),
+                    had_existing: false,
+                    installed_new: true,
+                }],
+                scratch_dirs: vec![scratch],
+            },
+        );
+        let result = recover_interrupted_transaction(&base);
+        let restored = fs::read_to_string(&dst).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.unwrap());
+        assert_eq!(restored, "user-created");
+    }
+
+    #[test]
+    fn committed_recovery_keeps_backup_when_destination_is_missing() {
+        let (base, config, dst) = journal_case("journal-committed-missing");
+        let scratch = config.join(".neon-swap-10-0");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("old"), "only-copy").unwrap();
+        write_journal(
+            &base,
+            &TransactionJournal {
+                id: "10".into(),
+                phase: "committed".into(),
+                entries: vec![JournalEntry {
+                    dst,
+                    backup: scratch.join("old"),
+                    had_existing: true,
+                    installed_new: true,
+                }],
+                scratch_dirs: vec![scratch.clone()],
+            },
+        );
+        let result = recover_interrupted_transaction(&base);
+        let backup_kept = scratch.join("old").is_file();
+        let journal_kept = base.join(JOURNAL_FILE).is_file();
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.is_err());
+        assert!(backup_kept);
+        assert!(journal_kept);
+    }
+
+    #[test]
+    fn receipt_rejects_noncanonical_duplicate_and_linked_paths() {
+        let base =
+            std::env::temp_dir().join(format!("neon-receipt-hostile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        for body in [
+            r#"{"schema_version":1,"config_files":["scripts/modernz.lua","scripts/./modernz.lua"],"runtime_files":[]}"#,
+            r#"{"schema_version":1,"config_files":["scripts\\modernz.lua"],"runtime_files":[]}"#,
+            r#"{"schema_version":1,"config_files":["scripts/modernz.lua "],"runtime_files":[]}"#,
+            r#"{"schema_version":1,"config_files":["scripts/Modernz.lua","scripts/modernz.lua"],"runtime_files":[]}"#,
+        ] {
+            fs::write(ownership_path(&cfg), body).unwrap();
+            assert!(load_ownership(&cfg).is_err(), "{body}");
+        }
+        fs::write(ownership_path(&cfg), vec![b' '; 1_048_577]).unwrap();
+        assert!(load_ownership(&cfg).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_rejects_broken_symlink_instead_of_falling_back() {
+        let base = std::env::temp_dir().join(format!("neon-receipt-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        std::os::unix::fs::symlink(base.join("missing.json"), ownership_path(&cfg)).unwrap();
+        let result = load_ownership(&cfg);
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn orphan_cleanup_preserves_user_prefixed_directories() {
+        let base = std::env::temp_dir().join(format!("neon-orphan-user-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        for dir in [
+            base.join(".neon-stage-important"),
+            cfg.join(".neon-swap-keep"),
+            cfg.join("scripts/.neon-swap-123-456-0"),
+            base.join("snapshots/snap-backup"),
+            base.join("snapshots/snap-123-456"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        cleanup_removable_swaps(&base, &cfg).unwrap();
+        assert!(base.join(".neon-stage-important").is_dir());
+        assert!(cfg.join(".neon-swap-keep").is_dir());
+        assert!(!cfg.join("scripts/.neon-swap-123-456-0").exists());
+        assert!(base.join("snapshots/snap-backup").is_dir());
+        assert!(!base.join("snapshots/snap-123-456").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_refuses_redirected_snapshots_directory() {
+        let base = std::env::temp_dir().join(format!("neon-snapshot-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        let external = base.join("external");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(external.join("snap-123-456")).unwrap();
+        fs::write(cfg.join("mpv.conf"), "old").unwrap();
+        std::os::unix::fs::symlink(&external, base.join("snapshots")).unwrap();
+        let result = create_snapshot(&base, &cfg);
+        let external_kept = external.join("snap-123-456").is_dir();
+        let cleanup = cleanup_removable_swaps(&base, &cfg);
+        let external_kept_after = external.join("snap-123-456").is_dir();
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.is_err());
+        assert!(external_kept);
+        assert!(cleanup.is_err());
+        assert!(external_kept_after);
+    }
+
+    #[test]
+    fn snapshot_refuses_directory_in_place_of_receipt_file() {
+        let base =
+            std::env::temp_dir().join(format!("neon-snapshot-dir-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(cfg.join("scripts/modernz.lua")).unwrap();
+        fs::write(
+            ownership_path(&cfg),
+            r#"{"schema_version":1,"config_files":["scripts/modernz.lua"],"runtime_files":[]}"#,
+        )
+        .unwrap();
+        let result = create_snapshot(&base, &cfg);
+        let _ = fs::remove_dir_all(&base);
+        assert!(result.is_err());
     }
 }

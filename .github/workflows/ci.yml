@@ -108,7 +108,9 @@ jobs:
       - run: cargo build --locked --release -p neon-plugin
       - name: Verify PE exports
         shell: pwsh
-        run: python scripts/verify_pe_exports.py target/release/neon.dll
+        run: |
+          python scripts/verify_pe_exports.py target/release/neon.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos:
     name: macOS (arm64 + x86_64)

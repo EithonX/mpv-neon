@@ -14,7 +14,7 @@ local function check(name, cond, detail)
     if not cond then failures[#failures + 1] = name .. (detail and (" :: " .. tostring(detail)) or "") end
 end
 
-local handlers, keys, events, observers, overlays = {}, {}, {}, {}, {}
+local handlers, keys, events, observers, overlays, key_opts = {}, {}, {}, {}, {}, {}
 local props = {
     volume = 85, speed = 1.0, ["clipboard/text"] = "",
     ["track-list"] = {}, ["chapter-list"] = {}, playlist = {},
@@ -32,7 +32,7 @@ package.loaded["mp"] = {
     register_event = function(n, f) events[n] = f end,
     add_key_binding = function() end,
     observe_property = function(n, _, f) observers[n] = f end,
-    add_forced_key_binding = function(k, n, f) keys[n] = f end,
+    add_forced_key_binding = function(k, n, f, o) keys[n] = f key_opts[n] = o end,
     remove_key_binding = function(n) keys[n] = nil end,
     get_osd_size = function() return osd_w, osd_h end,
     get_property_bool = function(k) if k == "idle-active" then return idle end return false end,
@@ -60,8 +60,12 @@ package.loaded["mp"] = {
 package.loaded["mp.utils"] = { parse_json = function() return mock_json end }
 local function advance(dt)
     now = now + dt
-    local due = {}
-    for _, t in ipairs(timers) do if not t.dead and t.at <= now then t.dead = true due[#due + 1] = t end end
+    local due, live = {}, {}
+    for _, t in ipairs(timers) do
+        if not t.dead and t.at <= now then t.dead = true due[#due + 1] = t
+        elseif not t.dead then live[#live + 1] = t end
+    end
+    timers = live
     for _, t in ipairs(due) do t.f() end
 end
 
@@ -443,8 +447,8 @@ set_tracks(5,5,false)
 props["chapter-list"]={} for i=1,20 do props["chapter-list"][i]={title="Ch "..i,time=i*30} end
 props.playlist={} for i=1,20 do props.playlist[i]={filename="/tmp/"..i..".mkv",current=i==1} end
 local fuzz_ops=0
-for iter=1,4000 do
-    local r=math.random(1,14)
+for iter=1,30000 do
+    local r=math.random(1,18)
     local ok,err=pcall(function()
         if r==1 then mouse_x,mouse_y=math.random(0,osd_w),math.random(0,osd_h) handlers["neon-menu-open-here"]()
         elseif r==2 and keys["neon-menu-down"] then keys["neon-menu-down"]()
@@ -459,16 +463,29 @@ for iter=1,4000 do
         elseif r==11 and keys["neon-search-unicode"] then keys["neon-search-unicode"]({event="press",key_text="x"})
         elseif r==12 then set_osd(sizes[math.random(#sizes)][1],sizes[math.random(#sizes)][2]) observers["osd-dimensions"]("x",nil)
         elseif r==13 then advance(math.random()*0.3)
-        elseif r==14 and keys["neon-menu-esc"] then keys["neon-menu-esc"]() end
+        elseif r==14 and keys["neon-menu-esc"] then keys["neon-menu-esc"]()
+        elseif r==15 and keys["neon-menu-typeahead"] then keys["neon-menu-typeahead"]({event="press",key_text=string.char(math.random(97,122))})
+        elseif r==16 and keys["neon-menu-end"] then keys["neon-menu-end"]()
+        elseif r==17 and keys["neon-search-down"] then keys["neon-search-down"]()
+        elseif r==18 then advance(math.random()*0.05) end
     end)
     fuzz_ops=fuzz_ops+1
     if not ok then check("fuzz iter "..iter, false, err) break end
+    if keys["neon-menu-esc"] and keys["neon-search-esc"] then
+        check("fuzz menu/search exclusive iter "..iter,false) break
+    end
+    if periodic > 1 then check("fuzz periodic bound iter "..iter,false,periodic) break end
     if keys["neon-menu-esc"] and rendered[#rendered] then
         local p=rendered[#rendered]
         if not valid_selection(p) then check("fuzz selection valid iter "..iter,false,p.selected) break end
+        if not on_screen(p) then check("fuzz panel on-screen iter "..iter,false,p.x..","..p.y.." "..p.w.."x"..p.h.." osd "..osd_w.."x"..osd_h) break end
+        if p.scroll < 1 or p.scroll > math.max(1,#p.items-p.max_rows+1) then
+            check("fuzz scroll range iter "..iter,false,p.scroll) break
+        end
     end
+    if iter % 500 == 0 then rendered = {} end
 end
-check("fuzz ops ran", fuzz_ops==4000, fuzz_ops)
+check("fuzz ops ran", fuzz_ops==30000, fuzz_ops)
 close_all() advance(2)
 check("timers cleaned after fuzz", periodic==0, periodic)
 
@@ -530,6 +547,185 @@ check("parent wheel keeps child selection intact", ps2[2] and ps2[2].selected==c
 check("parent wheel updates parent selection into view", ps2[1] and ps2[1].selected>=ps2[1].scroll, ps2[1] and (ps2[1].selected.."/"..ps2[1].scroll))
 close_all()
 Pages.build_page=orig_build
+
+set_osd(1920,1080)
+check("utf8 truncated sequence consumes one byte", #R.utf8_chars("\240abc")==4, #R.utf8_chars("\240abc"))
+check("utf8 surrogate bytes split singly", #R.utf8_chars("\237\160\128x")==4, #R.utf8_chars("\237\160\128x"))
+check("utf8 valid emoji one char", #R.utf8_chars("\240\159\142\172")==1)
+check("width estimate covers wide m", R.estimate_width(string.rep("m",10),17)>=145,
+    R.estimate_width(string.rep("m",10),17))
+local fitted_m=R.fit_text(string.rep("m",20),17,100)
+check("fit m stays in width", R.estimate_width(fitted_m,17)<=100, fitted_m)
+local fitted_rtl=R.fit_text(string.rep("العربية ",10),17,100)
+check("rtl ellipsis on truncation side", fitted_rtl:sub(1,3)=="…", fitted_rtl)
+check("marquee_fit exists", R.marquee_fit~=nil)
+if R.marquee_fit then
+    local jp=string.rep("字幕タイトル",6)
+    local m0=R.marquee_fit(jp,17,100,0)
+    local m3=R.marquee_fit(jp,17,100,3)
+    check("marquee cjk fits width", R.estimate_width(m0,17)<=100, m0)
+    check("marquee cjk scrolls", m0~=m3, m0.." / "..m3)
+    check("marquee no ellipsis", not m0:find("…",1,true), m0)
+end
+local many_items={} for i=1,20 do many_items[i]={label="Row "..i,action=function() end} end
+local long_title=string.rep("VeryLongPanelTitle",6)
+local title_ass=R.render_panel({x=12,y=12,w=296,h=220,title=long_title,items=many_items,
+    selected=1,max_rows=5,scroll=1,scale=.75,row_h=33,pad=8,header_h=30},"#FF8232",0)
+check("panel title fitted", not title_ass:find(long_title,1,true))
+check("panel fill opaque over cascade", title_ass:find("\\1c&H141212&\\1a&H00&",1,true)~=nil)
+check("scroll thumb shown on overflow", title_ass:find("\\1a&H80&",1,true)~=nil)
+local search_long_ts=Widgets.render_search_overlay("x",{status="ready",results={
+    {timestamp_str=string.rep("9",40),snippet="hit",start_sec=1}}},1,640,360,state)
+check("search timestamp fitted", not search_long_ts:find(string.rep("9",40),1,true))
+check("hud hostile telemetry no error", pcall(Widgets.render_hud,
+    {hud_visible=true,shaders="x",drops="x",effective_bpp="x",hwdec=42},640,360))
+check("search malformed results no error", pcall(Widgets.render_search_overlay,
+    "x",{status="ready",results={42,"x",{}}},1,640,360,state))
+check("hub malformed entries no error", pcall(Widgets.render_idle_hub,42,1,640,360,state))
+local _,bad_hits=Widgets.render_search_overlay("x",{status="ready",results={
+    {timestamp_str="00:01",snippet="x",start_sec={}}}},1,640,360,state)
+check("search malformed start_sec sanitized", bad_hits[1] and bad_hits[1].start_sec==0)
+check("tools hostile cache no error", pcall(Pages.build_page,"tools",
+    {cache={active=true,forward_mib="x",bitrate_mbps="y"}}))
+props["chapter-list"]={{title="Nan",time=0/0}}
+check("chapter nan time no error", pcall(Pages.build_page,"chapters",state))
+props["chapter-list"]={}
+
+stub() props.volume=50
+p=open_stub(200,200)
+mouse_x,mouse_y=row_xy(p,4)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() keys["neon-menu-down"]() end)
+check("keyboard clears competing hover", top().hovered==nil or top().hovered==top().selected,
+    tostring(top().hovered).."/"..top().selected)
+close_all()
+p=open_stub(200,200)
+act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() end)
+local slider_panel=top()
+local _,slider_y=row_xy(slider_panel,5) mouse_x,mouse_y=slider_panel.x+30,slider_y
+act(function() keys["neon-menu-click"]({event="down"}) end)
+check("slider label click does not set volume", props.volume==50, props.volume)
+act(function() keys["neon-menu-click"]({event="up"}) end)
+close_all()
+check("menu right repeatable binding", key_opts["neon-menu-right"] and key_opts["neon-menu-right"].repeatable==true)
+check("menu left repeatable binding", key_opts["neon-menu-left"] and key_opts["neon-menu-left"].repeatable==true)
+p=open_stub(200,200)
+act(function() keys["neon-menu-right"]({event="repeat"}) end)
+check("repeat right does not open submenu", #panels()==1, #panels())
+act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() end)
+act(function() keys["neon-menu-right"]({event="repeat"}) end)
+check("repeat right steps slider", props.volume==55, props.volume)
+close_all() props.volume=85
+p=open_stub(200,200)
+act(function() keys["neon-menu-down"]() end)
+check("menu space binding exists", keys["neon-menu-space"]~=nil)
+if keys["neon-menu-space"] then act(function() keys["neon-menu-space"]() end) end
+check("menu space activates", (ran.beta or 0)>=1, ran.beta)
+close_all()
+p=open_stub(200,200)
+mouse_x,mouse_y=row_xy(p,3)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() keys["neon-menu-wheel-down"]() end)
+act(function() advance(0.3) end)
+check("wheel cancels hover intent", #panels()==1, #panels())
+close_all()
+p=open_stub(200,200)
+mouse_x,mouse_y=row_xy(p,3) mouse_x=mouse_x+30
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() advance(0.2) end)
+check("hover opens child for corridor case", #panels()==2, #panels())
+local parent_p2,child_p2=panels()[1],panels()[2]
+mouse_x,mouse_y=row_xy(parent_p2,4)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+local _,beta_y=row_xy(parent_p2,4)
+mouse_x,mouse_y=parent_p2.x+parent_p2.w+2,beta_y
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() advance(0.3) end)
+check("corridor cancels pending close", #panels()==2 and top().id=="child", #panels())
+close_all()
+Pages.build_page=function() return {title="Dup",width=300,items={
+    {label="Dup",action=function() end},{label="Dup",action=function() end},
+    {label="Other",action=function() end}}} end
+mouse_x,mouse_y=200,200
+act(function() handlers["neon-menu-open-here"]() keys["neon-menu-down"]() end)
+mock_json={idle_hub=true,accent_color="#FF8232"}
+act(function() observers["user-data/neon/state"]("x","{}") end) mock_json=nil
+check("rebuild keeps duplicate occurrence", top().selected==2, top().selected)
+close_all()
+Pages.build_page=function() local it={} for i=1,10 do it[i]={label="Item "..i,action=function() end} end
+    return {title="T",width=300,items=it} end
+mouse_x,mouse_y=200,200
+act(function() handlers["neon-menu-open-standalone"]("root") end)
+local rest_panel=top()
+close_all()
+mouse_x,mouse_y=row_xy(rest_panel,2)
+act(function() handlers["neon-menu-open-standalone"]("root") end)
+mouse_x=mouse_x+2
+act(function() keys["neon-menu-move"]({event="press"}) end)
+check("standalone open resting cursor ignored", top().selected==1, top().selected)
+mouse_x=mouse_x+10
+act(function() keys["neon-menu-move"]({event="press"}) end)
+check("standalone open real move hovers", top().selected==2, top().selected)
+close_all() Pages.build_page=orig_build
+mouse_x,mouse_y=700,270
+handlers["neon-sub-search-toggle"]()
+mock_json={query="",status="ready",results={{start_sec=10,snippet="one"},{start_sec=20,snippet="two"}}}
+observers["user-data/neon/search_results"]("x","{}") mock_json=nil
+mouse_x=mouse_x+2
+keys["neon-search-move"]({event="press"})
+commands={}
+keys["neon-search-enter"]()
+check("search open resting cursor ignored", commands[1] and commands[1][2]=="10",
+    commands[1] and commands[1][2])
+close_all()
+set_tracks(300,300,false)
+props["chapter-list"]={} for i=1,300 do props["chapter-list"][i]={title="Chapter "..i,time=i*30} end
+props.playlist={} for i=1,300 do props.playlist[i]={filename="/tmp/"..i..".mkv",title="Dup",current=i==1} end
+for _,id in ipairs({"audio","sub_primary","chapters","playlist"}) do
+    local page=Pages.build_page(id,state)
+    check("hundreds page "..id, #page.items>=300, #page.items)
+end
+mouse_x,mouse_y=200,200
+act(function() handlers["neon-menu-open-standalone"]("chapters") keys["neon-menu-end"]() end)
+check("hundreds end reachable", top().selected==300, top().selected)
+check("hundreds panel on-screen", on_screen(top()))
+close_all()
+set_tracks(1,1,false) props["chapter-list"]={} props.playlist={}
+props.volume=80 props["volume-max"]=200
+mouse_x,mouse_y=200,200
+act(function() handlers["neon-menu-open-standalone"]("audio") end)
+check("volume-max observer exists", observers["volume-max"]~=nil)
+props["volume-max"]=100
+if observers["volume-max"] then act(function() observers["volume-max"]("volume-max",100) end) end
+local slider_item
+for _,it in ipairs(top().items) do if it.kind=="slider" then slider_item=it end end
+check("volume-max change while open rebuilds", slider_item and slider_item.slider_value==0.8,
+    slider_item and slider_item.slider_value)
+props.volume=30
+if observers["volume"] then act(function() observers["volume"]("volume",30) end) end
+slider_item=nil
+for _,it in ipairs(top().items) do if it.kind=="slider" then slider_item=it end end
+check("external volume while open rebuilds", slider_item and slider_item.value=="30%",
+    slider_item and slider_item.value)
+close_all() props["volume-max"]=nil props.volume=85
+handlers["neon-potplayer-rclick"]()
+act(function() handlers["neon-menu-open-standalone"]("root") end)
+advance(0.3)
+check("stale rclick timer does not close menu", keys["neon-menu-esc"]~=nil)
+close_all()
+commands={}
+mouse_x,mouse_y=1500,900
+handlers["neon-primary-click"]()
+act(function() handlers["neon-menu-open-standalone"]("root") end)
+close_all()
+advance(0.3)
+local paused=false
+for _,c in ipairs(commands) do if c[1]=="cycle" and c[2]=="pause" then paused=true end end
+check("stale pause timer after menu cycle", not paused)
+idle=true observers["idle-active"]("idle-active",true)
+check("hub space binding exists", keys["neon-hub-space"]~=nil)
+idle=false observers["idle-active"]("idle-active",false)
+advance(1)
 
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

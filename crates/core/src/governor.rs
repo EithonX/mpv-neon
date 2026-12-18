@@ -37,6 +37,8 @@ pub struct Governor {
     last_seek_at: f64,
     last_sample_drops: Option<u64>,
     prev_delta: u64,
+    grace_rebaseline: bool,
+    last_step_down_at: Option<f64>,
 }
 
 impl Governor {
@@ -55,6 +57,8 @@ impl Governor {
             last_seek_at: -10.0,
             last_sample_drops: None,
             prev_delta: 0,
+            grace_rebaseline: true,
+            last_step_down_at: None,
         }
     }
 
@@ -79,12 +83,15 @@ impl Governor {
         self.last_sample_drops = Some(current_drops);
         self.prev_delta = 0;
         self.drop_ceiling = None;
+        self.grace_rebaseline = true;
+        self.last_step_down_at = None;
     }
 
     pub fn on_seek(&mut self, now_secs: f64, current_drops: u64) {
         self.last_seek_at = now_secs;
         self.last_sample_drops = Some(current_drops);
         self.prev_delta = 0;
+        self.grace_rebaseline = true;
     }
 
     pub fn on_power_update(
@@ -144,6 +151,19 @@ impl Governor {
             return GovernorAction::None;
         }
 
+        if self.grace_rebaseline {
+            self.grace_rebaseline = false;
+            self.last_sample_drops = Some(total_drops);
+            self.prev_delta = 0;
+            return GovernorAction::None;
+        }
+
+        if self.last_step_down_at.is_some_and(|t| now_secs - t < 10.0) {
+            self.last_sample_drops = Some(total_drops);
+            self.prev_delta = 0;
+            return GovernorAction::None;
+        }
+
         let delta = match self.last_sample_drops {
             Some(prev) => total_drops.saturating_sub(prev),
             None => 0,
@@ -161,6 +181,7 @@ impl Governor {
                 let before = self.current_tier();
                 self.drop_ceiling = Some(next_ceiling);
                 self.prev_delta = 0;
+                self.last_step_down_at = Some(now_secs);
                 let after = self.current_tier();
                 if after < before {
                     return GovernorAction::StepDown {
@@ -212,7 +233,8 @@ mod tests {
         gov.on_file_loaded(0.0, 0);
 
         assert_eq!(gov.on_sample(4.0, false, false, 2), GovernorAction::None);
-        let act = gov.on_sample(6.0, false, false, 4);
+        assert_eq!(gov.on_sample(6.0, false, false, 4), GovernorAction::None);
+        let act = gov.on_sample(8.0, false, false, 6);
         assert!(matches!(
             act,
             GovernorAction::StepDown {
@@ -222,8 +244,8 @@ mod tests {
         ));
 
         // Zero drops later must never auto-step back up on the same file.
-        for t in [8.0, 10.0, 12.0, 14.0] {
-            assert_eq!(gov.on_sample(t, false, false, 4), GovernorAction::None);
+        for t in [10.0, 12.0, 14.0, 16.0] {
+            assert_eq!(gov.on_sample(t, false, false, 6), GovernorAction::None);
             assert_eq!(gov.current_tier(), HardwareTier::Balanced);
         }
 
@@ -262,8 +284,9 @@ mod tests {
         let mut gov = Governor::new(HardwareTier::High, true, true);
         gov.on_file_loaded(0.0, 0);
         assert_eq!(gov.on_sample(4.0, false, false, 2), GovernorAction::None);
+        assert_eq!(gov.on_sample(6.0, false, false, 4), GovernorAction::None);
         assert!(matches!(
-            gov.on_sample(6.0, false, false, 4),
+            gov.on_sample(8.0, false, false, 6),
             GovernorAction::StepDown {
                 new_tier: HardwareTier::Balanced,
                 ..
@@ -294,6 +317,7 @@ mod tests {
         assert_eq!(gov.current_tier(), HardwareTier::Lite);
         assert_eq!(gov.on_sample(4.0, false, false, 2), GovernorAction::None);
         assert_eq!(gov.on_sample(6.0, false, false, 4), GovernorAction::None);
+        assert_eq!(gov.on_sample(8.0, false, false, 6), GovernorAction::None);
         assert_eq!(gov.current_tier(), HardwareTier::Lite);
         assert!(matches!(
             gov.on_power_update(PowerSource::Ac, true),
@@ -316,6 +340,54 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn first_sample_after_grace_rebaselines_instead_of_counting_grace_drops() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(0.0, 0);
+        assert_eq!(gov.on_sample(2.0, false, false, 10), GovernorAction::None);
+        assert_eq!(gov.on_sample(4.0, false, false, 14), GovernorAction::None);
+        assert_eq!(gov.current_tier(), HardwareTier::High);
+        assert_eq!(gov.on_sample(6.0, false, false, 16), GovernorAction::None);
+        assert!(matches!(
+            gov.on_sample(8.0, false, false, 18),
+            GovernorAction::StepDown {
+                new_tier: HardwareTier::Balanced,
+                ..
+            }
+        ));
+        gov.on_seek(20.0, 18);
+        assert_eq!(gov.on_sample(21.0, false, false, 28), GovernorAction::None);
+        assert_eq!(gov.on_sample(23.0, false, false, 32), GovernorAction::None);
+        assert_eq!(gov.current_tier(), HardwareTier::Balanced);
+    }
+
+    #[test]
+    fn step_down_cooldown_blocks_immediate_second_step() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(0.0, 0);
+        assert_eq!(gov.on_sample(4.0, false, false, 0), GovernorAction::None);
+        assert_eq!(gov.on_sample(6.0, false, false, 2), GovernorAction::None);
+        assert!(matches!(
+            gov.on_sample(8.0, false, false, 4),
+            GovernorAction::StepDown {
+                new_tier: HardwareTier::Balanced,
+                ..
+            }
+        ));
+        for (t, drops) in [(10.0, 14), (12.0, 24), (14.0, 34), (16.0, 44)] {
+            assert_eq!(gov.on_sample(t, false, false, drops), GovernorAction::None);
+            assert_eq!(gov.current_tier(), HardwareTier::Balanced);
+        }
+        assert_eq!(gov.on_sample(18.0, false, false, 46), GovernorAction::None);
+        assert!(matches!(
+            gov.on_sample(20.0, false, false, 48),
+            GovernorAction::StepDown {
+                new_tier: HardwareTier::Lite,
+                ..
+            }
+        ));
     }
 
     #[test]

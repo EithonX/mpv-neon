@@ -4,7 +4,7 @@ local R = require "renderer"
 local M = {}
 
 local function format_time(sec)
-    if not sec or sec < 0 then
+    if type(sec) ~= "number" or sec ~= sec or sec < 0 or sec == math.huge then
         return "00:00"
     end
     local total = math.floor(sec)
@@ -204,7 +204,9 @@ local function build_audio(state)
         action = function() mp.commandv("cycle", "mute") end,
     }
     local volume = mp.get_property_number("volume", 70)
-    local volume_max = math.max(1, mp.get_property_number("volume-max", 200))
+    if volume ~= volume then volume = 0 end
+    local volume_max = mp.get_property_number("volume-max", 200)
+    if volume_max ~= volume_max or volume_max < 1 then volume_max = 200 end
     items[#items + 1] = {
         kind = "slider",
         label = "Volume",
@@ -362,7 +364,7 @@ end
 
 local function build_video(state)
     local deband = mp.get_property_bool("deband", false)
-    local bpp_str = (state and state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
+    local bpp_str = (state and type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
     return {
         title = "Video",
@@ -507,8 +509,12 @@ end
 local function build_tools(state)
     local hud = (state and state.hud_visible) or false
     local cache_val = "idle"
-    if state and state.cache and state.cache.active then
-        cache_val = string.format("RAM %d MiB (%.1f Mbps)", state.cache.forward_mib or 0, state.cache.bitrate_mbps or 0)
+    if state and type(state.cache) == "table" and state.cache.active then
+        local mib = type(state.cache.forward_mib) == "number" and state.cache.forward_mib == state.cache.forward_mib
+            and math.floor(state.cache.forward_mib) or 0
+        local mbps = type(state.cache.bitrate_mbps) == "number" and state.cache.bitrate_mbps == state.cache.bitrate_mbps
+            and state.cache.bitrate_mbps or 0
+        cache_val = string.format("RAM %d MiB (%.1f Mbps)", mib, mbps)
     end
     return {
         title = "Tools",
