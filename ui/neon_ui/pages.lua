@@ -57,6 +57,7 @@ local function build_root(state)
             { label = "Window", submenu = "window" },
             { label = "Tools", submenu = "tools" },
             { kind = "separator" },
+            { label = "Lock controls", action = function() mp.commandv("script-message", "neon-lock-controls") end },
             { label = "Quit", action = function() mp.commandv("quit") end },
         },
     }
@@ -237,6 +238,7 @@ local function build_sub_tracks(is_secondary)
     local tracks = mp.get_property_native("track-list") or {}
     local prop = is_secondary and "secondary-sid" or "sid"
     local cur = mp.get_property_number(prop, 0)
+    local other = mp.get_property_number(is_secondary and "sid" or "secondary-sid", 0)
     items[#items + 1] = {
         label = "None",
         pill = (cur == 0) and "ON" or nil,
@@ -250,13 +252,32 @@ local function build_sub_tracks(is_secondary)
             if t.lang and t.lang ~= "" then parts[#parts + 1] = "[" .. t.lang .. "]" end
             local label = (#parts > 0) and table.concat(parts, " ") or ("Subtitle " .. t.id)
             local active = (t.id == cur)
+            local occupied = t.id == other
             items[#items + 1] = {
                 label = label,
+                disabled = occupied,
+                value = occupied and (is_secondary and "Primary" or "Secondary") or nil,
                 pill = active and "ON" or nil,
                 pill_active = active,
                 action = function()
+                    if occupied then return end
                     mp.set_property_number(prop, t.id)
                     mp.set_property_bool(is_secondary and "secondary-sub-visibility" or "sub-visibility", true)
+                end,
+            }
+        end
+    end
+    if is_secondary and cur > 0 then
+        items[#items + 1] = { kind = "separator" }
+        local delay = mp.get_property_number("secondary-sub-delay", 0)
+        for _, step in ipairs({-0.1, 0, 0.1}) do
+            items[#items + 1] = {
+                label = step == 0 and "Reset timing" or string.format("Delay %+.1f s", step),
+                value = step == 0 and string.format("%+.1f s", delay) or nil,
+                keep_open = true,
+                action = function()
+                    if step == 0 then mp.set_property_number("secondary-sub-delay", 0)
+                    else mp.commandv("add", "secondary-sub-delay", tostring(step)) end
                 end,
             }
         end
@@ -284,10 +305,9 @@ local function build_subtitles(state)
             },
             {
                 label = "Mode: Dual",
-                value = (state and state.dual_available == false) and "n/a" or nil,
+                value = (state and state.dual_available == false) and "Waiting" or nil,
                 pill = (mode == "dual") and "ON" or nil,
                 pill_active = (mode == "dual"),
-                disabled = (state and state.dual_available == false) or false,
                 keep_open = true,
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "dual") end,
             },

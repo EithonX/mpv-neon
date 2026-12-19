@@ -1,0 +1,51 @@
+schema_version = 1
+
+[hardware]
+tier = "auto"
+calibrated_tier = "balanced"
+battery_guard = true
+drop_governor = true
+
+[video]
+shader_mode = "auto"
+deband_mode = "auto"
+smooth_pans = false
+icc_auto = false
+
+[audio]
+acoustics = "reference"
+alang = [
+    "en",
+    "ja",
+]
+default_volume = 70
+
+[subtitles]
+slang = ["en"]
+smart_subs = true
+default_mode = "primary"
+secondary_position = "bottom"
+font = "Inter Medium"
+font_size = 40
+
+[cache]
+enabled = true
+network_only = true
+ram_override_mib = 0
+
+[skip]
+enabled = true
+aniskip = true
+auto_skip = false
+
+[ui]
+accent_color = "#FF8232"
+idle_hub = true
+hub_history = true
+render_hud = false
+
+[input]
+preset = "default"
+
+[updates]
+channel = "stable"

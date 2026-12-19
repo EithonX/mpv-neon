@@ -39,7 +39,11 @@ impl HistoryState {
         let Some(media) = &self.current else {
             return;
         };
-        if !self.save || media.path.is_empty() || media.duration <= 0.0 {
+        if !self.save
+            || media.path.contains("://")
+            || media.path.is_empty()
+            || media.duration <= 0.0
+        {
             self.current = None;
             return;
         }
@@ -94,10 +98,7 @@ impl HistoryState {
             .map(|s| {
                 parse_watch_history(&s, 50)
                     .into_iter()
-                    .filter(|item| {
-                        crate::cache_ctrl::is_network_path(&item.path)
-                            || Path::new(&item.path).is_file()
-                    })
+                    .filter(|item| !item.path.contains("://") && Path::new(&item.path).is_file())
                     .take(5)
                     .collect::<Vec<_>>()
             })

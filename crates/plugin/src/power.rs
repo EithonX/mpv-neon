@@ -22,7 +22,7 @@ pub fn probe_power_source() -> PowerSource {
 pub fn probe_total_ram_mib() -> u64 {
     #[cfg(target_os = "windows")]
     {
-        win_total_ram_mib()
+        win_memory_mib().0
     }
     #[cfg(target_os = "linux")]
     {
@@ -74,7 +74,7 @@ fn win_power_source() -> PowerSource {
 }
 
 #[cfg(target_os = "windows")]
-fn win_total_ram_mib() -> u64 {
+fn win_memory_mib() -> (u64, Option<u64>) {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -105,9 +105,34 @@ fn win_total_ram_mib() -> u64 {
     // SAFETY: mem is a fully initialized repr(C) MEMORYSTATUSEX with dw_length set, as Win32 requires.
     let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
     if ok != 0 && mem.ull_total_phys > 0 {
-        mem.ull_total_phys / (1024 * 1024)
+        (mem.ull_total_phys >> 20, Some(mem.ull_avail_phys >> 20))
     } else {
-        8192
+        (8192, None)
+    }
+}
+
+pub fn available_mib() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        win_memory_mib().1
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()?
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("MemAvailable:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+                    .map(|kb| kb / 1024)
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
     }
 }
 

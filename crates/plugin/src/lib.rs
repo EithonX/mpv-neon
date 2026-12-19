@@ -95,7 +95,7 @@ impl PluginRuntime {
                     .filter(|s| !s.is_empty())
             })
             .map(PathBuf::from);
-        let (cfg, config_error) = match config_dir.as_deref() {
+        let (mut cfg, config_error) = match config_dir.as_deref() {
             Some(dir) => load_config_dir(dir),
             None => (NeonConfig::default(), None),
         };
@@ -103,8 +103,14 @@ impl PluginRuntime {
             eprintln!("neon: {err}; using default settings");
         }
 
+        let private = std::env::var("NEON_PRIVATE").as_deref() == Ok("1") || config_error.is_some();
+        if private {
+            cfg.skip.aniskip = false;
+            cfg.ui.hub_history = false;
+        }
         let prefs = config_dir
             .as_deref()
+            .filter(|_| !private)
             .map_or_else(PrefsStore::in_memory, PrefsStore::load);
         if let Some(vol) = prefs.volume()
             && mpv
@@ -135,7 +141,20 @@ impl PluginRuntime {
             let _ = mpv.set_property_string("video-sync", "audio");
         }
         let system_ram_mib = power::probe_total_ram_mib();
-        let save_watch_history = mpv.get_property_flag("save-watch-history").unwrap_or(true);
+        let opted_out = config_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("user.conf")).ok())
+            .is_some_and(|s| {
+                s.lines().any(|line| {
+                    let key = line.split('#').next().unwrap_or("").trim();
+                    key == "no-save-watch-history"
+                        || key.split_once('=').is_some_and(|(k, v)| {
+                            k.trim() == "save-watch-history"
+                                && matches!(v.trim().trim_matches('"'), "no" | "false" | "0")
+                        })
+                })
+            });
+        let save_watch_history = !private && cfg.ui.hub_history && !opted_out;
         let worker = BackgroundWorker::spawn(mpv.waker());
         let now = Instant::now();
 
@@ -181,8 +200,8 @@ impl PluginRuntime {
 
         rt.refresh_history(mpv);
         rt.publish_telemetry(mpv);
-        if let Some(err) = &rt.config_error {
-            mpv.show_text(&format!("Neon config error, using defaults: {err}"), 6000);
+        if rt.config_error.is_some() {
+            mpv.show_text("Settings unavailable. Using defaults.", 3000);
         }
         rt
     }
@@ -216,7 +235,10 @@ impl PluginRuntime {
         let has_forced_title = mpv
             .get_property_string("force-media-title")
             .is_some_and(|s| !s.trim().is_empty());
-        if !has_forced_title {
+        if !has_forced_title
+            && self.config_error.is_none()
+            && std::env::var("NEON_PRIVATE").as_deref() != Ok("1")
+        {
             if is_net {
                 self.epochs.next_request();
                 self.worker.send(WorkerTask::ResolveHttpTitle {
@@ -242,9 +264,6 @@ impl PluginRuntime {
     }
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
-        self.history.save = mpv
-            .get_property_flag("save-watch-history")
-            .unwrap_or(self.history.save);
         self.persist_current_history();
         mpv.restore_initial_properties(&[
             "glsl-shaders",
@@ -306,6 +325,19 @@ impl PluginRuntime {
             cache_ctrl::apply_decision(mpv, &self.cfg.cache, self.system_ram_mib, decision);
     }
 
+    fn subtitles_unchanged(&self, mpv: &MpvHandle) -> bool {
+        self.sub_write.is_some_and(|w| {
+            !w.failed
+                && w.ids
+                    == [
+                        mpv.get_property_i64("sid"),
+                        mpv.get_property_i64("secondary-sid"),
+                    ]
+                && mpv.get_property_flag("sub-visibility") == Some(w.ids[0].is_some())
+                && mpv.get_property_flag("secondary-sub-visibility") == Some(w.ids[1].is_some())
+        })
+    }
+
     fn refresh_dual_available(&mut self, mpv: &MpvHandle) {
         self.dual_available =
             subs_ctrl::refresh_dual_available(mpv, &self.sub_learner, &self.cfg.subtitles.slang);
@@ -330,7 +362,7 @@ impl PluginRuntime {
         let chapters = quality_ctrl::parse_chapters(mpv);
         self.skip
             .set_intervals(detect_chapter_skips(&chapters, duration));
-        if self.skip.is_empty()
+        if self.skip.missing_theme()
             && self.cfg.skip.aniskip
             && self
                 .active_plan
@@ -357,7 +389,14 @@ impl PluginRuntime {
                     .get_property_string("filename")
                     .or_else(|| mpv.get_property_string("media-title"))
                     .unwrap_or_default();
-                if let Some(parsed) = parse_anime_episode(&candidate) {
+                let basename = candidate
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default();
+                if let Some(parsed) = parse_anime_episode(basename) {
                     self.epochs.next_request();
                     self.worker.send(WorkerTask::LookupAniSkip {
                         gen_id: self.gen_id,
@@ -398,13 +437,7 @@ impl PluginRuntime {
             }
             "neon-sub-mode-cycle" => {
                 self.sub_mode = match self.sub_mode {
-                    SubtitleMode::Primary => {
-                        if self.dual_available {
-                            SubtitleMode::Dual
-                        } else {
-                            SubtitleMode::Off
-                        }
-                    }
+                    SubtitleMode::Primary => SubtitleMode::Dual,
                     SubtitleMode::Dual => SubtitleMode::Off,
                     SubtitleMode::Off => SubtitleMode::Primary,
                 };
@@ -447,9 +480,23 @@ impl PluginRuntime {
                     Some("headphones") => Some(AcousticsMode::Headphones),
                     _ => None,
                 } {
+                    if mode == self.acoustics_mode {
+                        return;
+                    }
+                    if let Some(filter) = acoustics::lavfi_filter(mode) {
+                        if mpv
+                            .get_property_string("audio-out-params/format")
+                            .is_some_and(|s| s.starts_with("spdif"))
+                            || mpv.command(&["af", "add", &format!("@neon:{filter}")]) < 0
+                        {
+                            mpv.show_text("Audio profile unavailable", 1200);
+                            return;
+                        }
+                    } else if mpv.command(&["af", "remove", "@neon"]) < 0 {
+                        mpv.show_text("Could not remove audio profile", 1200);
+                        return;
+                    }
                     self.acoustics_mode = mode;
-                    let af = acoustics::lavfi_filter(self.acoustics_mode).unwrap_or("");
-                    let _ = mpv.set_property_string("af", af);
                     mpv.show_text(
                         &format!("Acoustics: {}", acoustics::label(self.acoustics_mode)),
                         1200,
@@ -477,17 +524,8 @@ impl PluginRuntime {
                 );
                 self.publish_telemetry(mpv);
             }
-            "neon-skip-accept" => {
-                let pos = mpv.get_property_f64("time-pos").unwrap_or(0.0);
-                if let Some(interval) = self.skip.active_at(pos) {
-                    let _ = mpv.command(&[
-                        "seek",
-                        &format!("{:.3}", interval.end_secs),
-                        "absolute+exact",
-                    ]);
-                    mpv.show_text(&interval.label, 1200);
-                }
-            }
+            "neon-skip-accept" => self.skip.accept(mpv),
+            "neon-skip-undo" => self.skip.undo(mpv),
             "neon-ab-bypass" => {
                 let on = args.get(1).is_some_and(|v| v == "on");
                 if on && !self.ab_bypass {
@@ -622,7 +660,12 @@ impl PluginRuntime {
                     self.history.retitle(title);
                 }
                 WorkerResult::AniSkip { gen_id, intervals } if gen_id == self.gen_id => {
-                    self.skip.adopt_if_empty(intervals);
+                    self.skip.merge(
+                        intervals,
+                        mpv.get_property_f64("duration").unwrap_or_default(),
+                        &quality_ctrl::parse_chapters(mpv),
+                        mpv.get_property_f64("time-pos").unwrap_or_default(),
+                    );
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
                     if gen_id == self.search.generation() =>
@@ -709,7 +752,9 @@ impl PluginRuntime {
         if self.last_gov_sample.elapsed().as_secs_f64() >= 2.0 {
             self.last_gov_sample = Instant::now();
             self.update_tracked_media(mpv);
-            let paused = mpv.get_property_flag("pause").unwrap_or(false);
+            let paused = ["pause", "paused-for-cache", "seeking"]
+                .iter()
+                .any(|p| mpv.get_property_flag(p) == Some(true));
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
             let drops = mpv.frame_drops();
             if let GovernorAction::StepDown { toast, .. } =
@@ -724,6 +769,16 @@ impl PluginRuntime {
 
         if self.last_power_poll.elapsed().as_secs_f64() >= 10.0 {
             self.last_power_poll = Instant::now();
+            if self.active_cache.active {
+                let mut budget = self.active_cache.clone();
+                cache_ctrl::budget(&mut budget, power::available_mib());
+                if budget.forward_mib + budget.back_mib + 16
+                    < self.active_cache.forward_mib + self.active_cache.back_mib
+                {
+                    self.apply_cache_decision(mpv, budget);
+                    self.publish_telemetry(mpv);
+                }
+            }
             let src = power::probe_power_source();
             match self.governor.on_power_update(src, self.smooth_pans) {
                 GovernorAction::BatteryMode {
@@ -811,7 +866,8 @@ impl PluginRuntime {
     }
 
     fn refresh_history(&self, mpv: &MpvHandle) {
-        let entries = HistoryState::entries(self.config_dir.as_deref());
+        let entries =
+            HistoryState::entries(self.config_dir.as_deref().filter(|_| self.history.save));
         publish(mpv, "user-data/neon/history", &entries);
     }
 
@@ -971,7 +1027,10 @@ impl PluginRuntime {
             hwdec,
             resolution,
             cache: self.active_cache.clone(),
-            config_error: self.config_error.clone(),
+            config_error: self
+                .config_error
+                .as_ref()
+                .map(|_| "Invalid settings".to_string()),
             property_failures: mpv.property_failures(),
             last_property_failure: mpv.last_property_failure(),
             worker_drops: self.worker.dropped(),
@@ -1012,7 +1071,7 @@ impl PluginRuntime {
 
 fn load_config_dir(dir: &Path) -> (NeonConfig, Option<String>) {
     match std::fs::read_to_string(dir.join("neon.toml")) {
-        Ok(text) => match NeonConfig::from_toml_str(&text) {
+        Ok(text) => match NeonConfig::from_install(&text, dir) {
             Ok(cfg) => (cfg, None),
             Err(e) => (NeonConfig::default(), Some(e.to_string())),
         },
@@ -1071,6 +1130,17 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(3, "aid", MPV_FORMAT_INT64);
     mpv.observe_property(4, "idle-active", MPV_FORMAT_FLAG);
     mpv.observe_property(5, "osd-width", MPV_FORMAT_INT64);
+    for (idx, name) in [
+        "secondary-sid",
+        "sub-visibility",
+        "secondary-sub-visibility",
+    ]
+    .iter()
+    .enumerate()
+    {
+        mpv.observe_property(8 + idx as u64, name, mpv_abi::MPV_FORMAT_NONE);
+    }
+    mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
     let mut rt = PluginRuntime::new(&mpv);
@@ -1112,6 +1182,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 }
                 "sid" => {
                     rt.search.invalidate();
+                    rt.publish_telemetry(&mpv);
                     if rt.subs_ready_for_file
                         && rt.file_loaded_at.is_some()
                         && let Some(sid) = mpv.get_property_i64("sid")
@@ -1123,10 +1194,32 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         }
                     }
                 }
+                "secondary-sid" | "sub-visibility" | "secondary-sub-visibility"
+                    if rt.subs_ready_for_file =>
+                {
+                    rt.publish_telemetry(&mpv)
+                }
+                "track-list" if rt.subs_ready_for_file && rt.file_loaded_at.is_some() => {
+                    let old = rt.dual_available;
+                    rt.refresh_dual_available(&mpv);
+                    if rt.cfg.subtitles.smart_subs
+                        && rt.sub_mode == SubtitleMode::Dual
+                        && rt.dual_available
+                        && rt.subtitles_unchanged(&mpv)
+                        && rt.sub_write.is_some_and(|w| w.ids[1].is_none())
+                        && !old
+                    {
+                        rt.apply_smart_subtitles(&mpv);
+                    }
+                    if old != rt.dual_available {
+                        rt.publish_telemetry(&mpv);
+                    }
+                }
                 "aid" => {
                     if rt.subs_ready_for_file
                         && rt.file_loaded_at.is_some()
                         && rt.cfg.subtitles.smart_subs
+                        && rt.subtitles_unchanged(&mpv)
                     {
                         rt.apply_smart_subtitles(&mpv);
                         rt.publish_telemetry(&mpv);

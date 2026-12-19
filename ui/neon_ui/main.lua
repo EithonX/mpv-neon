@@ -14,6 +14,7 @@ local history_entries = {}
 local search_state = nil
 
 local panels = {}
+local locked, unlock_timer, old_visibility = false, nil, nil
 local menu_open = false
 local search_open = false
 local hub_keys_bound = false
@@ -246,7 +247,7 @@ render_widgets = function()
                     hub_hits = hits
                 end
             end
-        elseif skip_state and skip_state.active then
+        elseif skip_state and skip_state.active and not locked then
             local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
             if txt ~= "" then
                 parts[#parts + 1] = txt
@@ -1144,7 +1145,7 @@ end)
 
 for _, prop in ipairs({
     "volume", "volume-max", "mute", "speed", "aid", "sid", "secondary-sid",
-    "pause", "chapter", "playlist-pos", "loop-file", "loop-playlist",
+    "pause", "secondary-sub-delay", "chapter", "playlist-pos", "loop-file", "loop-playlist",
     "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
@@ -1183,9 +1184,164 @@ local function reset_file_ui()
     render_widgets()
 end
 
-mp.register_event("end-file", reset_file_ui)
-mp.register_event("start-file", reset_file_ui)
+
+local guarded = {"MBTN_LEFT","MBTN_LEFT_DBL","MBTN_RIGHT","MBTN_RIGHT_DBL","MBTN_MID",
+    "WHEEL_UP","WHEEL_DOWN","WHEEL_LEFT","WHEEL_RIGHT","SPACE","LEFT","RIGHT","UP","DOWN",
+    "PGUP","PGDWN","ENTER","TAB","q","Q","f","m","s","a","v","j","J","[","]","BS","x","c","z","b","l","h","L","Ctrl+f","Ctrl+l","Ctrl+i",
+    "Ctrl+LEFT","Ctrl+RIGHT","Alt+LEFT","Alt+RIGHT","Shift+LEFT","Shift+RIGHT","Ctrl+z"}
+
+local function cancel_unlock()
+    if unlock_timer then unlock_timer:kill() end
+    unlock_timer = nil
+end
+
+local function release_lock()
+    if not locked then return end
+    locked = false
+    render_widgets()
+    cancel_unlock()
+    for i in ipairs(guarded) do mp.remove_key_binding("neon-guard-" .. i) end
+    mp.remove_key_binding("neon-release-lock")
+    if mp.get_property("user-data/osc/visibility") == "never" then
+        mp.commandv("script-message", "osc-visibility", old_visibility, "no-osd")
+    end
+    mp.osd_message("Unlocked", 850)
+end
+
+mp.register_script_message("neon-lock-controls", function()
+    if locked then return release_lock() end
+    if mp.get_property_bool("idle-active") then return end
+    close_search()
+    close_menu()
+    locked = true
+    render_widgets()
+    old_visibility = mp.get_property("user-data/osc/visibility", "auto")
+    mp.commandv("script-message", "osc-visibility", "never", "no-osd")
+    local function hint() mp.osd_message("Locked   ·   Hold Esc", 1400) end
+    for i, key in ipairs(guarded) do
+        mp.add_forced_key_binding(key, "neon-guard-" .. i, hint)
+    end
+    mp.add_forced_key_binding("ESC", "neon-release-lock", function(e)
+        if e.canceled or e.event == "up" then cancel_unlock()
+        elseif e.event == "down" then
+            cancel_unlock()
+            unlock_timer = mp.add_timeout(0.75, release_lock)
+        end
+    end, {complex=true})
+    hint()
+end)
+mp.observe_property("focused", "bool", function(_, focused)
+    if not focused then cancel_unlock() end
+end)
+
+local stream
+local delays = {2, 6, 15}
+local function entry()
+    if mp.get_property_number("playlist-count") == 1 then
+        return mp.get_property_native("playlist/0/id")
+    end
+end
+
+local function clear_stream()
+    if not stream then return end
+    local s = stream
+    stream = nil
+    if s.timer then s.timer:kill() end
+    if s.watch then s.watch:kill() end
+    if s.idle and mp.get_property("idle") == "yes" then mp.set_property("idle", s.idle) end
+end
+
+local function interrupted(s)
+    if s.timer or s.loading or not s.pos or s.pos + 12 >= s.duration then return end
+    if s.watch then s.watch:kill() s.watch = nil end
+    s.attempt = s.attempt + 1
+    local delay = delays[s.attempt]
+    if not delay then
+        mp.osd_message("Stream interrupted   ·   Ctrl+Shift+R to retry", 4500)
+        return
+    end
+    mp.osd_message("Reconnecting  " .. s.attempt .. "/" .. #delays, 1600)
+    s.timer = mp.add_timeout(delay, function()
+        s.timer = nil
+        if stream ~= s then return end
+        if entry() ~= s.id then return clear_stream() end
+        if not s.ended and not mp.get_property_bool("eof-reached") then
+            return clear_stream()
+        end
+        s.loading = true
+        mp.commandv("playlist-play-index", "0")
+    end)
+end
+
+local function monitor(s)
+    s.watch = mp.add_periodic_timer(0.5, function()
+        if entry() ~= s.id then return clear_stream() end
+        if mp.get_property_bool("eof-reached") then return interrupted(s) end
+        if mp.get_property_bool("seeking") then return end
+        local pos = mp.get_property_number("time-pos")
+        if not pos or pos < 0 or pos > s.duration then return end
+        if s.resume and pos < s.resume - 3 then return end
+        if s.resume and pos > s.resume + 20 then s.attempt, s.resume = 0, nil end
+        s.pos = pos
+        s.paused = mp.get_property_bool("pause")
+        s.speed = mp.get_property_number("speed", 1)
+    end)
+end
+
+mp.register_script_message("neon-retry", function()
+    local s = stream
+    if s and s.attempt > #delays and entry() == s.id then
+        s.attempt = 0
+        interrupted(s)
+    end
+end)
+
+mp.register_event("end-file", function(e)
+    reset_file_ui()
+    local s = stream
+    if s and e and s.loading and not s.started and e.reason == "stop" then return end
+    release_lock()
+    if s and e and (e.reason == "error" or e.reason == "eof")
+        and s.pos and s.pos + 12 < s.duration and entry() == s.id then
+        s.loading, s.ended = false, true
+        interrupted(s)
+    else
+        clear_stream()
+    end
+end)
+mp.register_event("start-file", function(e)
+    reset_file_ui()
+    if stream and stream.loading and e and e.playlist_entry_id == stream.id then
+        stream.started = true
+    else
+        clear_stream()
+    end
+end)
 mp.register_event("file-loaded", function()
     close_search()
     close_menu()
+    local id = entry()
+    local duration = mp.get_property_number("duration", 0)
+    local path = mp.get_property("path", ""):lower():match("^[^?#]*")
+    if not id or duration <= 12 or duration == math.huge or not mp.get_property_bool("seekable")
+        or not path:match("^https?://") or not (path:match("%.mkv$") or path:match("%.mp4$"))
+        or mp.get_property("end", "none") ~= "none" then return clear_stream() end
+    if stream and stream.loading and stream.id == id and math.abs(stream.duration - duration) < 1 then
+        local s = stream
+        s.loading, s.started, s.ended = false, false, false
+        s.resume = s.pos
+        mp.commandv("seek", tostring(s.pos), "absolute+exact")
+        mp.set_property_number("speed", s.speed)
+        mp.set_property_bool("pause", s.paused)
+    else
+        clear_stream()
+        stream = {id=id, duration=duration, attempt=0}
+        local idle = mp.get_property("idle", "no")
+        if idle ~= "yes" then
+            stream.idle = idle
+            mp.set_property("idle", "yes")
+        end
+    end
+    monitor(stream)
 end)
+mp.register_event("shutdown", clear_stream)

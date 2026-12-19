@@ -18,7 +18,12 @@ const KNOWN_SCRIPT_OPTS: &[&str] = &[
     "pause_indicator_lite.conf",
     "console.conf",
 ];
-const TOP_LEVEL_FILES: &[&str] = &["mpv.conf", "input.conf", "installed-versions.json"];
+const TOP_LEVEL_FILES: &[&str] = &[
+    "mpv.conf",
+    "input.conf",
+    "installed-versions.json",
+    "neon-calibration.json",
+];
 const OWNERSHIP_FILE: &str = ".neon-ownership.json";
 const JOURNAL_FILE: &str = ".neon-tx.json";
 pub(crate) const PATH_MANAGER_MARKER: &str = ".neon-manager-owner";

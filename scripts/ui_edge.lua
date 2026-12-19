@@ -802,6 +802,59 @@ check("hub space binding exists", keys["neon-hub-space"]~=nil)
 idle=false observers["idle-active"]("idle-active",false)
 advance(1)
 
+do
+    idle=false
+    handlers["neon-lock-controls"]()
+    check("guard blocks clicks", keys["neon-guard-1"] ~= nil)
+    keys["neon-release-lock"]({event="down"})
+    advance(0.3)
+    keys["neon-release-lock"]({event="up"})
+    advance(1)
+    check("short escape keeps guard",keys["neon-release-lock"]~=nil)
+    keys["neon-release-lock"]({event="down"})
+    advance(1)
+    check("long escape releases guard",keys["neon-guard-1"]==nil and keys["neon-release-lock"]==nil)
+    local mp=package.loaded.mp
+    local tick
+    mp.add_periodic_timer=function(_, cb) tick=cb return {kill=function() tick=nil end} end
+    mp.get_property_bool=function(k) return props[k]==true end
+    props["playlist-count"],props["playlist/0/id"]=1,14
+    props.path,props.duration,props.seekable="https://example.invalid/video.MKV?sig=secret",7200,true
+    props.speed,props["time-pos"],props.idle=1.25,230,"no"
+    local function start()
+        events["start-file"]({playlist_entry_id=14})
+        events["file-loaded"]()
+        tick()
+    end
+    local function count(name)
+        local n=0
+        for _,c in ipairs(commands) do if c[1]==name then n=n+1 end end
+        return n
+    end
+    local before=count("playlist-play-index")
+    start()
+    events["end-file"]({reason="error"})
+    advance(2.1)
+    check("retry by index",count("playlist-play-index")==before+1)
+    start()
+    check("exact checkpoint",commands[#commands][1]=="seek" and commands[#commands][2]=="230")
+    for _,dt in ipairs({7,16,40}) do
+        events["end-file"]({reason="error"})
+        advance(dt)
+        events["start-file"]({playlist_entry_id=14})
+    end
+    check("retry bounded",count("playlist-play-index")==before+3)
+    start()
+    events["end-file"]({reason="error"})
+    props["playlist/0/id"]=15
+    advance(4)
+    check("replacement cancels retry",count("playlist-play-index")==before+3 and props.idle=="no")
+    props["playlist/0/id"],props["time-pos"]=14,7199
+    start()
+    events["end-file"]({reason="eof"})
+    advance(4)
+    check("natural eof",count("playlist-play-index")==before+3 and props.idle=="no")
+end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

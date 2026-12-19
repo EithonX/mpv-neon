@@ -5,6 +5,7 @@ mod hardware;
 mod platform;
 mod proc;
 mod provision;
+mod settings;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -86,6 +87,8 @@ enum Commands {
         #[arg(long, hide = true)]
         no_header: bool,
     },
+    /// Check the selected release channel without installing anything.
+    Check,
     /// Update Neon binary, plugin, UI, assets, and recompile configs.
     Update {
         #[arg(long, value_enum)]
@@ -98,7 +101,20 @@ enum Commands {
         no_header: bool,
     },
     /// Launch Neon in GUI mode with optional files or URLs.
-    Open { paths: Vec<String> },
+    Open {
+        #[arg(long)]
+        private: bool,
+        #[arg(long)]
+        safe: bool,
+        paths: Vec<String>,
+    },
+    /// Inspect, edit and transfer preferences.
+    Config {
+        #[command(subcommand)]
+        action: settings::Action,
+    },
+    #[command(hide = true)]
+    CompileBundle { stage: PathBuf },
     /// Roll back to a previous snapshot.
     Rollback {
         /// Optional snapshot directory name.
@@ -131,6 +147,22 @@ enum Commands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Commands::CompileBundle { stage } = &cli.command {
+        let result = std::fs::read_to_string(stage.join("target-settings.toml"))
+            .map_err(|e| e.to_string())
+            .and_then(|s| NeonConfig::from_install(&s, stage).map_err(|e| e.to_string()))
+            .and_then(|cfg| compile_into_dir(&cfg, stage));
+        return match result {
+            Ok(()) => {
+                println!("neon-compiled-v1");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let explicit_dir = cli.dir.is_some();
     let paths = InstallPaths::resolve(cli.dir.as_deref());
     if let Some(error) = &paths.resolve_error {
@@ -141,8 +173,13 @@ fn main() -> ExitCode {
     if let Commands::Doctor { markdown, json } = &cli.command {
         return cmd_doctor(&paths, *markdown, *json);
     }
-    if let Commands::Open { paths: media_paths } = &cli.command {
-        return match cmd_open(&paths, explicit_dir, media_paths) {
+    if let Commands::Open {
+        paths: media_paths,
+        private,
+        safe,
+    } = &cli.command
+    {
+        return match cmd_open(&paths, explicit_dir, media_paths, *private, *safe) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 ui::error_line(&format!("error: {e}"));
@@ -212,13 +249,15 @@ fn main() -> ExitCode {
                 no_header,
             },
         ),
+        Commands::Check => check_update(&paths),
         Commands::Update {
             channel,
             offline,
             force,
             no_header,
         } => cmd_update(&paths, explicit_dir, channel, offline, force, no_header),
-        Commands::Open { .. } => unreachable!(),
+        Commands::Config { action } => settings::run(&paths, action),
+        Commands::Open { .. } | Commands::CompileBundle { .. } => unreachable!(),
         Commands::Rollback { snapshot } => cmd_rollback(&paths, snapshot.as_deref()),
         Commands::Calibrate => match cmd_calibrate(&paths) {
             Ok(code) => return code,
@@ -266,7 +305,8 @@ fn load_existing_config(paths: &InstallPaths) -> Result<NeonConfig, String> {
     if toml_path.is_file() {
         let raw = std::fs::read_to_string(&toml_path)
             .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
-        NeonConfig::from_toml_str(&raw).map_err(|e| format!("parse {}: {e}", toml_path.display()))
+        NeonConfig::from_install(&raw, &paths.config_dir)
+            .map_err(|e| format!("parse {}: {e}", toml_path.display()))
     } else if toml_path.exists() {
         Err(format!(
             "{} exists but is not a file; refusing to replace it",
@@ -288,7 +328,7 @@ fn load_or_default_config(
     if toml_path.is_file() {
         let raw = std::fs::read_to_string(&toml_path)
             .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
-        let cfg = NeonConfig::from_toml_str(&raw)
+        let cfg = NeonConfig::from_install(&raw, &paths.config_dir)
             .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
         Ok((cfg, false))
     } else if toml_path.exists() {
@@ -514,6 +554,8 @@ fn cmd_open(
     paths: &InstallPaths,
     explicit_dir: bool,
     media_paths: &[String],
+    private: bool,
+    safe: bool,
 ) -> Result<(), String> {
     let mut cmd = Command::new(&paths.mpv_bin);
     cmd.stdin(Stdio::null())
@@ -530,6 +572,25 @@ fn cmd_open(
     }
     #[cfg(target_os = "windows")]
     let _ = explicit_dir;
+    if safe {
+        cmd.args([
+            "--no-config",
+            "--load-scripts=no",
+            "--no-osc",
+            "--no-resume-playback",
+        ]);
+    }
+    if private || safe {
+        cmd.args([
+            "--save-watch-history=no",
+            "--save-position-on-quit=no",
+            "--resume-playback=no",
+            "--autocreate-playlist=no",
+            "--cache-on-disk=no",
+            "--ytdl=no",
+        ]);
+        cmd.env("NEON_PRIVATE", "1");
+    }
     if !media_paths.is_empty() {
         cmd.arg("--");
         cmd.args(media_paths);
@@ -698,6 +759,53 @@ fn missing_offline_requirements(
     missing
 }
 
+fn setup(cfg: &mut NeonConfig) -> Result<Vec<&'static str>, String> {
+    fn ask(prompt: &str, choices: &[&str]) -> Result<String, String> {
+        use std::io::Write;
+        loop {
+            print!("  {prompt}  ");
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
+            let mut reply = String::new();
+            if std::io::stdin()
+                .read_line(&mut reply)
+                .map_err(|e| e.to_string())?
+                == 0
+            {
+                return Err("Setup cancelled".into());
+            }
+            let key = reply.trim().to_ascii_lowercase();
+            if key == "q" {
+                return Err("Setup cancelled".into());
+            }
+            if key.is_empty() || choices.contains(&key.as_str()) {
+                return Ok(key);
+            }
+        }
+    }
+    ui::phase_info(
+        "Playback",
+        "Original audio · smart subtitles · local history",
+    );
+    ui::phase_info(
+        "Chapters",
+        "Missing timings may send titles and episode numbers to Jikan and AniSkip",
+    );
+    let mut keys = Vec::new();
+    if ask("Enter  Install     A  Customize     Q  Cancel", &["a"])? == "a" {
+        cfg.skip.aniskip = ask("Look up missing chapters? [Y/n]", &["y", "n"])? != "n";
+        cfg.ui.hub_history = ask("Remember local files? [Y/n]", &["y", "n"])? != "n";
+        keys.push("ui.hub_history");
+        if ask("Pair signs with available captions? [y/N]", &["y", "n"])? == "y" {
+            cfg.subtitles.default_mode = neon_core::config::SubtitleMode::Dual;
+            keys.push("subtitles.default_mode");
+        }
+    } else {
+        cfg.skip.aniskip = true;
+    }
+    keys.push("skip.aniskip");
+    Ok(keys)
+}
+
 fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
     let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST)
         .map_err(|e| format!("parse embedded manifest: {e}"))?;
@@ -744,6 +852,17 @@ fn cmd_install_with_manifest(
         ));
     }
     ui::bootstrap_summaries();
+    let mut profile_keys = Vec::new();
+    if created_new
+        && !opts.offline
+        && !opts.no_header
+        && ui::is_tty()
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os("NEON_NONINTERACTIVE").is_none()
+    {
+        profile_keys = setup(&mut cfg)?;
+    }
 
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
@@ -765,7 +884,20 @@ fn cmd_install_with_manifest(
     stage_bundled_plugin_and_ui(paths, opts.bundle_dir.as_deref(), &staging)?;
     ui::phase_done("Plugin", &format!("{} + neon_ui", paths.plugin_filename));
     if created_new || opts.tier.is_some() || opts.preset.is_some() || opts.channel.is_some() {
-        stage_config(&cfg, &staging)?;
+        let mut keys = profile_keys;
+        if opts.tier.is_some() {
+            keys.push("hardware.tier");
+        }
+        if opts.preset.is_some() {
+            keys.push("input.preset");
+        }
+        if opts.channel.is_some() {
+            keys.push("updates.channel");
+        }
+        settings::stage(paths, &staging, &cfg, &keys)?;
+        if created_new {
+            settings::save_machine(&staging, &cfg)?;
+        }
     }
 
     let explicit_fixed_tier = opts.tier.is_some_and(|t| !matches!(t, CliTier::Auto));
@@ -891,14 +1023,6 @@ impl Drop for Cleanup {
     }
 }
 
-fn stage_config(cfg: &NeonConfig, stage: &Path) -> Result<(), String> {
-    let raw = cfg
-        .to_toml_string()
-        .map_err(|e| format!("serialize config: {e}"))?;
-    std::fs::write(stage.join("neon.toml"), raw)
-        .map_err(|e| format!("write {}: {e}", stage.join("neon.toml").display()))
-}
-
 fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result<(), String> {
     ensure_user_conf(&paths.config_dir)?;
     let overrides = paths.config_dir.join("user-input.conf");
@@ -918,6 +1042,67 @@ fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result
     compile_into_dir(cfg, stage)
 }
 
+fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
+    let manager = stage.join("manager");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&manager, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let source = if stage.join("neon.toml").is_file() {
+        stage.join("neon.toml")
+    } else {
+        paths.neon_toml_path()
+    };
+    std::fs::copy(source, stage.join("target-settings.toml")).map_err(|e| e.to_string())?;
+    for name in ["user-input.conf", "neon-calibration.json"] {
+        let file = paths.config_dir.join(name);
+        if file.try_exists().map_err(|e| e.to_string())? {
+            if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+                return Err(format!("Invalid {name}"));
+            }
+            std::fs::copy(file, stage.join(name)).map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(windows)]
+    let manager = {
+        let exe = stage.join("target-compiler.exe");
+        std::fs::copy(manager, &exe).map_err(|e| e.to_string())?;
+        exe
+    };
+    let mut command = Command::new(&manager);
+    command.arg("compile-bundle").arg(stage);
+    let output = proc::run_output_timeout(&mut command, std::time::Duration::from_secs(30))
+        .map_err(|e| format!("Target compiler failed: {e}"))?;
+    if !output.status.success()
+        || output.stdout.trim_ascii() != b"neon-compiled-v1"
+        || !["mpv.conf", "input.conf"]
+            .iter()
+            .all(|f| nonempty_file(&stage.join(f)))
+    {
+        return Err(
+            "Target compiler incompatible or settings rejected. Installation unchanged.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn check_update(paths: &InstallPaths) -> Result<(), String> {
+    let cfg = load_existing_config(paths)?;
+    let release = provision::resolve_release(cfg.updates.channel)?;
+    let versions = provision::Versions::load(paths, false);
+    if versions.source("neon") == Some(release.expected_hash.as_str()) {
+        println!("Current release installed.");
+    } else {
+        println!(
+            "Different release available on {:?}. Run neon update to install.",
+            cfg.updates.channel
+        );
+    }
+    Ok(())
+}
+
 fn cmd_update(
     paths: &InstallPaths,
     explicit_dir: bool,
@@ -926,13 +1111,9 @@ fn cmd_update(
     force: bool,
     no_header: bool,
 ) -> Result<(), String> {
-    let restore_toml = !paths.neon_toml_path().is_file()
-        && atomic::has_install_marker(&paths.root_dir, &paths.config_dir);
-    let mut cfg = if restore_toml {
-        NeonConfig::default()
-    } else {
-        load_existing_config(paths)?
-    };
+    let original = settings::read(&paths.neon_toml_path())?;
+    let mut cfg =
+        NeonConfig::from_install(&original, &paths.config_dir).map_err(|e| e.to_string())?;
     if offline && !install_files_complete(paths) {
         return Err(
             "Offline update needs a complete Neon installation; run neon install or neon update online first"
@@ -972,6 +1153,7 @@ fn cmd_update(
             && install_files_complete(paths)
         {
             ui::phase_done("Release", &format!("{ch_label} (up to date)"));
+            apply_config_transaction(paths, &cfg, false)?;
             ui::outro("Already up to date.");
             return Ok(());
         }
@@ -1026,9 +1208,16 @@ fn cmd_update(
             .map_err(|e| format!("rename {}: {e}", release.join(bin).display()))?;
     }
     ui::status_live("Config", "compiling and snapshotting...");
-    compile_stage(&cfg, paths, &staging)?;
-    if channel.is_some() || restore_toml {
-        stage_config(&cfg, &staging)?;
+    if channel.is_some() {
+        settings::stage(paths, &staging, &cfg, &["updates.channel"])?;
+    }
+    if offline {
+        compile_stage(&cfg, paths, &staging)?;
+    } else {
+        target_compile(paths, &staging)?;
+    }
+    if settings::read(&paths.neon_toml_path())? != original {
+        return Err("Settings changed during update. Retry.".into());
     }
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
@@ -1086,7 +1275,7 @@ fn validate_existing_config(paths: &InstallPaths) -> Result<(), String> {
     if toml_path.is_file() {
         let raw = std::fs::read_to_string(&toml_path)
             .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
-        NeonConfig::from_toml_str(&raw)
+        NeonConfig::from_install(&raw, &paths.config_dir)
             .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
     }
     Ok(())
@@ -1201,7 +1390,16 @@ fn apply_config_transaction(
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     if write_toml {
-        stage_config(cfg, &staging)?;
+        let src = std::fs::read_to_string(paths.neon_toml_path()).map_err(|e| e.to_string())?;
+        if neon_core::config::sparse::SparseConfig::from_toml_str(&src)
+            .map_err(|e| e.to_string())?
+            .schema_version
+            == 2
+        {
+            settings::save_machine(&staging, cfg)?;
+        } else {
+            settings::stage(paths, &staging, cfg, &["hardware.calibrated_tier"])?;
+        }
     }
     compile_stage(cfg, paths, &staging)?;
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)
@@ -1226,7 +1424,13 @@ fn cmd_preset(paths: &InstallPaths, name: CliPreset) -> Result<(), String> {
         CliPreset::Default => InputPreset::Default,
         CliPreset::Potplayer => InputPreset::Potplayer,
     };
-    apply_config_transaction(paths, &cfg, true)?;
+    settings::run(
+        paths,
+        settings::Action::Set {
+            key: "input.preset".into(),
+            value: serde_json::to_string(&cfg.input.preset).map_err(|e| e.to_string())?,
+        },
+    )?;
     let label = match cfg.input.preset {
         InputPreset::Default => "default",
         InputPreset::Potplayer => "potplayer",

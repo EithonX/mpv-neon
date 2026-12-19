@@ -187,8 +187,29 @@ impl Default for NeonConfig {
 
 impl NeonConfig {
     pub fn from_toml_str(src: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(src)?;
+        let cfg: Self = toml::from_str(src.trim_start_matches('\u{feff}'))?;
+        if cfg.schema_version == 2 {
+            return Ok(sparse::resolve_sparse(
+                &sparse::SparseConfig::from_toml_str(src)?,
+                &Self::default(),
+            )?
+            .effective);
+        }
         cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_install(src: &str, dir: &std::path::Path) -> Result<Self, ConfigError> {
+        let mut cfg = Self::from_toml_str(src)?;
+        if sparse::SparseConfig::from_toml_str(src)?.schema_version == 2 {
+            let path = dir.join("neon-calibration.json");
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() < 256)
+                && let Ok(data) = std::fs::read(path)
+                && let Ok(tier) = serde_json::from_slice(&data)
+            {
+                cfg.hardware.calibrated_tier = tier;
+            }
+        }
         Ok(cfg)
     }
 
@@ -345,7 +366,7 @@ impl Default for SkipConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            aniskip: true,
+            aniskip: false,
             auto_skip: false,
         }
     }

@@ -247,7 +247,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             });
             None
         }
-        Ok(raw) => match NeonConfig::from_toml_str(&raw) {
+        Ok(raw) => match NeonConfig::from_install(&raw, &paths.config_dir) {
             Ok(c) => {
                 checks.push(CheckItem {
                     component: "neon.toml".to_string(),

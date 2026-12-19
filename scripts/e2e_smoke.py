@@ -41,6 +41,9 @@ end)
 mp.register_event("file-loaded", function()
     mp.add_timeout(0.15, function() dump_state("loaded") end)
     mp.add_timeout(0.25, function()
+        mp.commandv("script-message", "neon-lock-controls")
+        mp.commandv("script-message", "neon-lock-controls")
+        mp.commandv("script-message", "neon-set-sub-mode", "dual")
         mp.commandv("script-message", "neon-deband-toggle")
         mp.commandv("script-message", "neon-set-acoustics", "night")
         mp.add_timeout(0.10, function() dump_state("after_msg") end)
@@ -164,11 +167,11 @@ def generate_synthetic_clips(work_dir: Path) -> list[tuple[Path, str]]:
         "-i", str(meta),
         "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map", "3:s",
         "-map_metadata", "4",
-        "-metadata:s:a:0", "language=jpn",
+        "-metadata:s:a:0", "language=eng",
         "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Signs & Songs",
-        "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=Full Dialogue",
+        "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English Dubtitles [CC]",
         "-c:v", "libx264", "-preset", "ultrafast",
-        "-c:a", "aac", "-c:s", "srt",
+        "-c:a", "aac", "-c:s:0", "ass", "-c:s:1", "srt",
         str(clip_dual),
     ])
     if res.returncode != 0:
@@ -286,6 +289,11 @@ def smoke() -> int:
                 if state.get("content_kind") != "anime":
                     print(f"error: expected content_kind='anime' on {clip.name}, got {state}", file=sys.stderr)
                     return 1
+                if not any(s["subtitles"]["observed_ids"] == [1, 2] and
+                           s["subtitles"]["visible"] == [True, True] and
+                           s["subtitles"]["status"] == "applied" for s in loaded):
+                    print(f"Dual track selection failed: {state['subtitles']}", file=sys.stderr)
+                    return 1
                 if state.get("dual_available") is not True:
                     print(f"error: expected dual_available=True on {clip.name}, got {state}", file=sys.stderr)
                     return 1
@@ -298,11 +306,11 @@ def smoke() -> int:
                 if bpp is None or bpp <= 0.0:
                     print(f"error: expected positive effective_bpp on {clip.name}, got {initial_state}", file=sys.stderr)
                     return 1
-                if initial_state.get("deband") is not True:
-                    print(f"error: expected deband=True on {clip.name}, got {initial_state}", file=sys.stderr)
+                if initial_state.get("deband") is not False:
+                    print(f"error: expected deband=False on {clip.name}, got {initial_state}", file=sys.stderr)
                     return 1
                 after_msgs = [s for s in snaps if s.get("acoustics") == "night"]
-                if not after_msgs or after_msgs[-1].get("deband") is not False:
+                if not after_msgs or after_msgs[-1].get("deband") is not True:
                     print(f"error: expected neon-deband-toggle and neon-set-acoustics night to update telemetry on {clip.name}, got {snaps}", file=sys.stderr)
                     return 1
 

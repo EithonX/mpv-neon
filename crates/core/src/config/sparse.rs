@@ -1347,3 +1347,18 @@ fn insert_reset_and_reapply() {
         );
     }
 }
+
+pub fn portable(raw: &str) -> Result<String, ConfigError> {
+    let mut value: toml::Value = toml::from_str(raw.trim_start_matches('\u{feff}'))?;
+    SparseConfig::from_toml_str(raw)?;
+    if let Some(hw) = value
+        .get_mut("hardware")
+        .and_then(toml::Value::as_table_mut)
+    {
+        hw.remove("calibrated_tier");
+    }
+    value["schema_version"] = toml::Value::Integer(2);
+    let out = toml::to_string_pretty(&value)?;
+    NeonConfig::from_toml_str(&out)?;
+    Ok(out)
+}

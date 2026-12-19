@@ -63,6 +63,9 @@ Ctrl+Alt+RIGHT no-osd add sub-delay 0.100; show-text \"Subtitle Delay: ${sub-del
 Ctrl+Alt+BS no-osd set audio-delay 0; no-osd set sub-delay 0; show-text \"Audio/Sub Delay Reset\" 1500
 
 Tab script-message neon-skip-accept
+Ctrl+z script-message neon-skip-undo
+Ctrl+Shift+l script-message neon-lock-controls
+Ctrl+Shift+r script-message neon-retry
 Ctrl+f script-message neon-sub-search-toggle
 b script-message neon-deband-toggle
 \\ script-binding neon-ab-compare-hold

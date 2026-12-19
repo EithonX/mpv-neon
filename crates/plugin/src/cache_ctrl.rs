@@ -82,6 +82,18 @@ pub fn compute_and_apply(
     apply_decision(mpv, cfg, system_ram_mib, decision)
 }
 
+pub fn budget(decision: &mut CacheDecision, available: Option<u64>) {
+    if let Some(free) = available {
+        let cap = (free / 5).max(24);
+        decision.forward_mib = decision.forward_mib.min(cap * 4 / 5);
+        decision.back_mib = decision.back_mib.min(cap - decision.forward_mib);
+        if decision.bitrate_mbps > 0.0 {
+            let seconds = decision.forward_mib as f64 * 8.388608 / decision.bitrate_mbps;
+            decision.cache_secs = decision.cache_secs.min((seconds.floor() as u64).max(1));
+        }
+    }
+}
+
 pub fn apply_decision(
     mpv: &MpvHandle,
     cfg: &CacheConfig,
@@ -97,6 +109,7 @@ pub fn apply_decision(
         let ceilings = cache::ram_ceilings(ram);
         decision.forward_mib = decision.forward_mib.min(ceilings.max_forward_mib);
         decision.back_mib = decision.back_mib.min(ceilings.max_back_mib);
+        budget(&mut decision, crate::power::available_mib());
         let fwd_bytes = decision.forward_mib * 1024 * 1024;
         let back_bytes = decision.back_mib * 1024 * 1024;
         let _ = mpv.set_property_string("demuxer-max-bytes", &fwd_bytes.to_string());
@@ -115,6 +128,20 @@ mod tests {
     use super::*;
     use crate::mpv_abi::test_support::MockMpv;
 
+    #[test]
+    fn low_memory_preserves_forward_priority() {
+        let mut d = CacheDecision {
+            active: true,
+            forward_mib: 160,
+            back_mib: 80,
+            cache_secs: 90,
+            bitrate_mbps: 40.,
+        };
+        budget(&mut d, Some(500));
+        assert_eq!((d.forward_mib, d.back_mib), (80, 20));
+        budget(&mut d, None);
+        assert_eq!(d.forward_mib, 80);
+    }
     #[test]
     fn cache_rate_uses_media_bits_per_second_and_ignores_missing_values() {
         assert_eq!(
@@ -170,12 +197,12 @@ mod tests {
                 bitrate_mbps: 40.0,
             },
         );
-        assert_eq!(applied.forward_mib, 160);
-        assert_eq!(applied.back_mib, 80);
+        assert!((1..=160).contains(&applied.forward_mib));
+        assert!(applied.back_mib <= 80);
         assert_eq!(mock.prop("cache-on-disk").as_deref(), Some("no"));
         assert_eq!(
             mock.prop("demuxer-max-bytes"),
-            Some((160u64 * 1024 * 1024).to_string())
+            Some((applied.forward_mib * 1024 * 1024).to_string())
         );
 
         restore_cache_properties(mock.handle());

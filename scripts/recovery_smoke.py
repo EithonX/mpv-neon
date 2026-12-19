@@ -1,0 +1,96 @@
+"""Interrupt a local MKV response and verify playback resumes inside the same mpv process."""
+import os
+import re
+import subprocess
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from e2e_smoke import BAD_OUTPUT_MARKERS, locate_binaries, seed_install
+
+PROBE = """
+local mp = require "mp"
+local loaded, checkpoint, resumed = 0, 0, false
+mp.register_event("file-loaded",function()
+    loaded = loaded + 1
+    print("LOAD",loaded,mp.get_property("seekable"),mp.get_property("duration"))
+end)
+mp.add_periodic_timer(0.2,function()
+    local pos=mp.get_property_number("time-pos",0)
+    if loaded==1 and pos>0 then checkpoint=pos end
+    if loaded==2 and pos>0 and not resumed then
+        if checkpoint < 1 or math.abs(pos-checkpoint)>1 then
+            print("Incorrect seek",checkpoint,pos)
+            mp.commandv("quit","2")
+        end
+        resumed=true
+    end
+    if loaded==2 and resumed and pos>5 then
+        print("RECOVERED")
+        mp.commandv("quit")
+    end
+end)
+mp.add_timeout(18,function() mp.commandv("quit", "1") end)
+"""
+
+
+def main():
+    cli, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory(prefix="neon-stream-") as td:
+        root = Path(td)
+        cfg = root / "cfg"
+        seed_install(cfg, plugin)
+        subprocess.run([cli, "--dir", cfg, "apply"], check=True)
+        clip = root / "stream.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=320x180:rate=24:duration=30",
+                        "-c:v", "libx264", "-g", "24", "-preset", "ultrafast", clip],
+                       check=True, timeout=30)
+        data = clip.read_bytes()
+        starts = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                match = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
+                start = int(match[1]) if match else 0
+                if start == 0:
+                    starts.append(start)
+                self.send_response(206 if match else 200)
+                if match:
+                    self.send_header("Content-Range", f"bytes {start}-{len(data)-1}/{len(data)}")
+                self.send_header("Content-Length", str(len(data) - start))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", "video/x-matroska")
+                self.end_headers()
+                cut = len(data) // 8 if len(starts) == 1 else len(data)
+                try:
+                    self.wfile.write(data[start:cut])
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+
+        helper = root / "probe.lua"
+        helper.write_text(PROBE, encoding="utf-8")
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                run = subprocess.run(["mpv", f"--config-dir={cfg}", f"--script={helper}",
+                                      "--vo=null", "--ao=null", "--hwdec=no", "--ytdl=no",
+                                      "--stream-lavf-o=reconnect=0", "--cache-pause=no",
+                                      f"http://127.0.0.1:{server.server_port}/stream.mkv?sig=fixture"],
+                                     env={**os.environ, "NEON_PRIVATE": "1"}, timeout=25,
+                                     capture_output=True, text=True)
+            finally:
+                server.shutdown()
+        output = run.stdout + run.stderr
+        if run.returncode or "RECOVERED" not in output or any(m in output for m in BAD_OUTPUT_MARKERS):
+            raise RuntimeError(output[-3000:])
+        if (cfg / "neon-history.jsonl").exists() or (cfg / "neon-state.json").exists():
+            raise RuntimeError("Private session wrote persistent data")
+        print("Single-process recovery and private history passed")
+
+
+if __name__ == "__main__":
+    main()

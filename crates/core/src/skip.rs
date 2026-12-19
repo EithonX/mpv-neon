@@ -13,65 +13,52 @@ pub struct SkipInterval {
     pub end_secs: f64,
 }
 
-pub fn detect_chapter_skips(chapters: &[Chapter], duration_secs: f64) -> Vec<SkipInterval> {
-    let mut intervals = Vec::new();
-    for (idx, chap) in chapters.iter().enumerate() {
-        let Some(label) = classify_skip_chapter(&chap.title) else {
-            continue;
-        };
-        let end_secs = chapters
-            .get(idx + 1)
-            .map_or(duration_secs, |next| next.start_secs);
-        let span = end_secs - chap.start_secs;
-        if chap.start_secs >= 0.0
-            && end_secs <= duration_secs
-            && duration_secs.is_finite()
-            && (15.0..=210.0).contains(&span)
-        {
-            intervals.push(SkipInterval {
-                label: label.to_string(),
-                start_secs: chap.start_secs,
-                end_secs,
-            });
-        }
-    }
-    intervals
-}
-
-fn classify_skip_chapter(title: &str) -> Option<&'static str> {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let low = trimmed.to_ascii_lowercase();
-    if low == "op"
-        || low == "opening"
-        || low.starts_with("opening ")
-        || low.contains("opening theme")
-        || low == "intro"
-        || low.starts_with("intro ")
-        || trimmed.contains("オープニング")
+pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInterval> {
+    if !duration.is_finite()
+        || duration <= 0.
+        || chapters
+            .iter()
+            .any(|c| !c.start_secs.is_finite() || c.start_secs < 0. || c.start_secs > duration)
+        || chapters
+            .windows(2)
+            .any(|p| p[1].start_secs <= p[0].start_secs)
     {
-        return Some("Skip Opening");
+        return vec![];
     }
-    if low == "ed"
-        || low == "ending"
-        || low.starts_with("ending ")
-        || low.contains("ending theme")
-        || low == "outro"
-        || low == "credits"
-        || low == "end credits"
-        || trimmed.contains("エンディング")
-    {
-        return Some("Skip Ending");
-    }
-    if low == "recap" || low.starts_with("recap ") || trimmed.contains("前回") {
-        return Some("Skip Recap");
-    }
-    if low == "preview" || low.starts_with("next episode") || trimmed.contains("次回予告") {
-        return Some("Skip Preview");
-    }
-    None
+    chapters
+        .windows(2)
+        .filter_map(|pair| {
+            let start = pair[0].start_secs;
+            let end = pair[1].start_secs;
+            let name = pair[0].title.trim().to_lowercase();
+            let name = name.trim_start_matches(':').trim();
+            let (label, min, max) = match name {
+                "op" | "op1" | "op2" | "opening" | "opening theme" | "opening credits"
+                | "オープニング"
+                    if start < duration / 3. =>
+                {
+                    ("Skip Opening", 15., 150.)
+                }
+                "ed" | "ed1" | "ed2" | "ending" | "ending theme" | "end credits"
+                | "エンディング"
+                    if start > duration * 0.66 =>
+                {
+                    ("Skip Ending", 15., 150.)
+                }
+                "recap" | "previously on" | "前回のあらすじ" => ("Skip Recap", 8., 180.),
+                n if n.starts_with("previously on ") && start == 0. => ("Skip Recap", 8., 180.),
+                "preview" | "next episode preview" | "次回予告" if start > duration * 0.66 => {
+                    ("Skip Preview", 5., 90.)
+                }
+                _ => return None,
+            };
+            (min..=max).contains(&(end - start)).then(|| SkipInterval {
+                label: label.into(),
+                start_secs: start,
+                end_secs: end,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,8 +419,8 @@ pub fn parse_aniskip_response(json_str: &str) -> Vec<SkipInterval> {
         })
         .filter_map(|r| {
             let label = match r.skip_type.as_str() {
-                "op" | "mixed-op" => "Skip Opening",
-                "ed" | "mixed-ed" => "Skip Ending",
+                "op" => "Skip Opening",
+                "ed" => "Skip Ending",
                 "recap" => "Skip Recap",
                 _ => return None,
             };
@@ -497,10 +484,10 @@ mod tests {
             },
         ];
         let skips = detect_chapter_skips(&chapters, 1440.0);
-        assert_eq!(skips.len(), 3);
+        assert_eq!(skips.len(), 2);
         assert_eq!(skips[0].label, "Skip Opening");
         assert_eq!(skips[1].label, "Skip Ending");
-        assert_eq!(skips[2].label, "Skip Preview");
+        assert!(active_skip_at(&skips, 1420.).is_none());
         assert_eq!(
             active_skip_at(&skips, 100.0).map(|s| s.label.as_str()),
             Some("Skip Opening")

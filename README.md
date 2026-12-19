@@ -38,9 +38,10 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 | :--- | :--- |
 | `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then calibrate and register |
 | `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
-| `neon open [paths...]` | Launch Neon in GUI mode with optional files or URLs |
+| `neon check` | Compare the selected channel with the installed release without installing it |
+| `neon open [--private] [--safe] [paths...]` | Start the player. Private suppresses Neon history, preferences, chapter lookups and title requests. Safe also bypasses scripts and user configuration |
 | `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
-| `neon calibrate` | Run the 60-frame mpv benchmark per available tier and update `calibrated_tier` in `neon.toml` |
+| `neon calibrate` | Run the 60-frame mpv benchmark per available tier and save the machine tier |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
@@ -74,15 +75,36 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 | `Ctrl+i` | Toggle the Render Telemetry HUD |
 | `Ctrl+l` | Cycle Smart Subtitle mode (Primary, Dual, Off) |
 | `Ctrl+Shift+C` | Export lossless A-B loop clip via `ffmpeg` |
+| `Ctrl+Z` | Undo a skip within five seconds |
+| `Ctrl+Shift+L` | Lock common playback controls. Hold Esc for 750 ms or use the shortcut again to release |
+| `Ctrl+Shift+R` | Retry an interrupted direct stream after automatic attempts run out |
 
 ## Configuration and Overrides
+
+New installs use schema 2. Absent settings follow the release. Explicit values stay pinned even if they currently match a default. Machine calibration lives in `neon-calibration.json`. For an existing installation, preview `neon config migrate` first. Only an exact match to the bundled legacy template, after accounting for calibration, qualifies for automatic removal of default values. Other documents keep their values. Applying a migration rewrites formatting and snapshots the original.
+
+```sh
+neon config migrate --apply
+neon config set subtitles.default_mode dual
+neon config explain subtitles.default_mode
+neon config reset subtitles.default_mode
+neon config export preferences.toml
+neon config import preferences.toml
+```
+
+Import previews the replacement. Add `--apply` to confirm. Run `neon config reference` for available keys, `neon config show` for effective settings or `neon config edit` to open the file. Set `EDITOR` to an executable path to choose an editor.
+
+Interactive setup offers chapter lookup through Jikan and AniSkip. Choose Customize to disable it. Set `NEON_NONINTERACTIVE=1` for unattended setup. Unattended fresh installs leave lookup off. Local playback history excludes URLs. Private mode does not isolate third-party scripts or conceal playback from a media host.
+
+Single seekable HTTP(S) MKV and MP4 files with a known duration can retry after a premature ending. Three attempts use the same playlist entry after 2, 6 and 15 seconds. A new playlist entry cancels recovery. Expired links need a fresh URL. The cache stays in RAM.
+
 
 `mpv.conf` and `input.conf` are generated deterministically from `neon.toml`. Put personal overrides in:
 
 - `user.conf` (included before conditional profiles in `mpv.conf`)
 - `user-input.conf` (appended to the end of `input.conf`)
 
-Both files, along with `neon.toml`, `watch-history`, and `neon-state.json`, are preserved across updates and rollbacks (up to 3 snapshots retained).
+Both override files are preserved across updates and rollbacks. Rollback also restores the saved settings from the selected snapshot.
 
 The directories `scripts`, `script-opts`, `shaders` and `fonts` belong to Neon. Back up any additions before an online update. Close mpv and its helpers first. A rollback restores the CLI, plugin, managed config, version records and Windows runtime files from a completed snapshot. Keep the installation in the same location. Older snapshots without an inventory cannot be selected.
 

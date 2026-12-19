@@ -27,11 +27,26 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
         fps,
     };
 
+    let dimensions = mpv.get_property_json("osd-dimensions");
+    let axis = |size: &str, lo: &str, hi: &str| -> u32 {
+        let Some(d) = dimensions.as_ref() else {
+            return 0;
+        };
+        let measure = || {
+            d[size]
+                .as_i64()?
+                .checked_sub(d[lo].as_i64()?)?
+                .checked_sub(d[hi].as_i64()?)
+        };
+        measure()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_default()
+    };
     let metrics = VideoMetrics {
         video_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/w").unwrap_or(0)),
         video_h: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/h").unwrap_or(0)),
-        display_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("osd-width").unwrap_or(0)),
-        display_h: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("osd-height").unwrap_or(0)),
+        display_w: axis("w", "ml", "mr"),
+        display_h: axis("h", "mt", "mb"),
         fps,
         file_size_bytes: neon_core::nonneg_i64_to_u64(
             mpv.get_property_i64("file-size").unwrap_or(0),

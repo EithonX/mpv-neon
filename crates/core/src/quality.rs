@@ -145,10 +145,11 @@ pub(crate) fn is_ten_bit(pixel_format: &str) -> bool {
 
 pub(crate) fn is_chroma_subsampled(pixel_format: &str) -> bool {
     let p = pixel_format.to_ascii_lowercase();
-    if p.is_empty() {
-        return true;
-    }
-    !(p.contains("444") || p.contains("rgb") || p.contains("bgr") || p.contains("gray"))
+    [
+        "420", "422", "nv12", "nv21", "p010", "p016", "p210", "yuyv", "uyvy",
+    ]
+    .iter()
+    .any(|token| p.contains(token))
 }
 
 pub(crate) fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
@@ -180,28 +181,6 @@ pub(crate) fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     (effective.is_finite() && effective > 0.0).then_some(effective)
 }
 
-pub(crate) fn decide_deband(
-    mode: DebandMode,
-    manual_override: Option<bool>,
-    kind: ContentKind,
-    effective_bpp: Option<f64>,
-) -> bool {
-    if let Some(m) = manual_override {
-        return m;
-    }
-    match mode {
-        DebandMode::On => true,
-        DebandMode::Off => false,
-        DebandMode::Auto => match effective_bpp {
-            Some(bpp) => match kind {
-                ContentKind::Anime => bpp < 0.095,
-                ContentKind::Cinema | ContentKind::Series | ContentKind::Unknown => bpp < 0.055,
-            },
-            None => false,
-        },
-    }
-}
-
 pub fn build_quality_plan<F>(
     tier: HardwareTier,
     shader_mode: ShaderMode,
@@ -221,14 +200,12 @@ where
     };
 
     let effective_bpp = compute_effective_bpp(metrics);
-    let deband = decide_deband(deband_mode, manual_deband, content_kind, effective_bpp);
+    let deband =
+        manual_deband.unwrap_or(deband_mode == DebandMode::On && shader_mode != ShaderMode::Purist);
 
-    let upscaling = metrics.video_w > 0
-        && metrics.video_h > 0
-        && metrics.display_w > 0
-        && metrics.display_h > 0
-        && f64::from(metrics.display_w) > f64::from(metrics.video_w) * 1.05
-        && f64::from(metrics.display_h) > f64::from(metrics.video_h) * 1.05;
+    let enlarged = |out: u32, src: u32| src > 0 && u64::from(out) * 10 > u64::from(src) * 13;
+    let upscaling = enlarged(metrics.display_w, metrics.video_w)
+        && enlarged(metrics.display_h, metrics.video_h);
 
     let downscaling = metrics.video_w > 0
         && metrics.video_h > 0
@@ -259,11 +236,7 @@ where
                 );
             }
             if upscaling && content_kind == ContentKind::Anime {
-                let candidate = if effective_bpp.is_some_and(|b| b < 0.075) {
-                    "~~/shaders/ArtCNN_C4F16_DN.glsl"
-                } else {
-                    "~~/shaders/ArtCNN_C4F16.glsl"
-                };
+                let candidate = "~~/shaders/ArtCNN_C4F16.glsl";
                 push_if_present(&mut shaders, candidate, &shader_exists);
             }
         }
@@ -345,6 +318,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(classify_content(&signals), ContentKind::Cinema);
+    }
+
+    #[test]
+    fn strict_threshold_and_unknown_chroma() {
+        for (w, h, expected) in [
+            (130, 130, false),
+            (131, 130, false),
+            (131, 131, true),
+            (0, 0, false),
+        ] {
+            let metrics = VideoMetrics {
+                video_w: 100,
+                video_h: 100,
+                display_w: w,
+                display_h: h,
+                ..Default::default()
+            };
+            let plan = build_quality_plan(
+                HardwareTier::High,
+                ShaderMode::Anime,
+                DebandMode::Auto,
+                None,
+                &MediaSignals::default(),
+                &metrics,
+                |_| true,
+            );
+            assert_eq!(plan.upscaling, expected);
+            assert!(!plan.shaders.iter().any(|s| s.contains("CfL")));
+        }
     }
 
     #[test]
@@ -481,7 +483,7 @@ mod tests {
         assert_eq!(remux_plan.content_kind, ContentKind::Cinema);
         assert!(!remux_plan.deband);
 
-        // 1.2 GB 2h 1080p H.264 heavily compressed web-dl (~1.3 Mbps) -> low BPP, deband on.
+        // 1.2 GB 2h 1080p H.264 heavily compressed web-dl (~1.3 Mbps) -> low BPP alone cannot establish banding.
         let low_webdl = VideoMetrics {
             file_size_bytes: 1_200_000_000,
             ..remux
@@ -495,7 +497,7 @@ mod tests {
             &low_webdl,
             |_| true,
         );
-        assert!(webdl_plan.deband);
+        assert!(!webdl_plan.deband);
     }
 
     #[test]
@@ -536,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn anime_upscaling_uses_denoise_variant_when_bpp_low() {
+    fn low_bitrate_preserves_texture() {
         let signals = MediaSignals {
             audio_langs: vec!["ja".to_string()],
             sub_codecs: vec!["ass".to_string()],
@@ -569,7 +571,7 @@ mod tests {
         assert!(plan.upscaling);
         assert!(
             plan.shaders
-                .contains(&"~~/shaders/ArtCNN_C4F16_DN.glsl".to_string())
+                .contains(&"~~/shaders/ArtCNN_C4F16.glsl".to_string())
         );
     }
 

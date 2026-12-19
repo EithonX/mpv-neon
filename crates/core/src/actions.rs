@@ -23,6 +23,30 @@ pub struct ActionDescriptor {
 
 pub const BASE_ACTIONS: &[ActionDescriptor] = &[
     ActionDescriptor {
+        id: "ui.lock_controls",
+        script_message: "neon-lock-controls",
+        category: ActionCategory::Ui,
+        label_key: "action.ui.lock_controls",
+        default_label: "Lock Controls",
+        default_binding: Some("Ctrl+Shift+l"),
+    },
+    ActionDescriptor {
+        id: "playback.retry",
+        script_message: "neon-retry",
+        category: ActionCategory::Playback,
+        label_key: "action.playback.retry",
+        default_label: "Retry Stream",
+        default_binding: Some("Ctrl+Shift+r"),
+    },
+    ActionDescriptor {
+        id: "playback.skip_undo",
+        script_message: "neon-skip-undo",
+        category: ActionCategory::Playback,
+        label_key: "action.playback.skip_undo",
+        default_label: "Undo Skip",
+        default_binding: Some("Ctrl+z"),
+    },
+    ActionDescriptor {
         id: "ui.primary_click",
         script_message: "neon-primary-click",
         category: ActionCategory::Ui,

@@ -1,0 +1,560 @@
+[
+  {
+    "id": "C01",
+    "source_id": "410569",
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Intro"
+      ],
+      [
+        177010,
+        "OP"
+      ],
+      [
+        266933,
+        "Part A"
+      ],
+      [
+        784867,
+        "Part B"
+      ],
+      [
+        1339880,
+        "ED"
+      ],
+      [
+        1429845,
+        "Part C"
+      ],
+      [
+        1449907,
+        "Preview"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        177010,
+        266933
+      ],
+      [
+        "ending",
+        1339880,
+        1429845
+      ]
+    ]
+  },
+  {
+    "id": "C02",
+    "source_id": "387104",
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        33,
+        "Intro"
+      ],
+      [
+        248140,
+        "OP"
+      ],
+      [
+        335940,
+        "Part A"
+      ],
+      [
+        702890,
+        "Eyecatch"
+      ],
+      [
+        706810,
+        "Part B"
+      ],
+      [
+        1340770,
+        "ED"
+      ],
+      [
+        1414850,
+        "Preview"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        248140,
+        335940
+      ],
+      [
+        "ending",
+        1340770,
+        1414850
+      ]
+    ]
+  },
+  {
+    "id": "C03",
+    "source_id": "1079199",
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Cold Open"
+      ],
+      [
+        166040,
+        "Opening"
+      ],
+      [
+        256005,
+        "Part A"
+      ],
+      [
+        616032,
+        "Part B"
+      ],
+      [
+        1324990,
+        "Ending"
+      ],
+      [
+        1414996,
+        "Get Ready for the Next Episode"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        166040,
+        256005
+      ],
+      [
+        "ending",
+        1324990,
+        1414996
+      ]
+    ]
+  },
+  {
+    "id": "C04",
+    "source_id": "1281265",
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        33,
+        "Intro / en:Part A"
+      ],
+      [
+        106000,
+        "OP"
+      ],
+      [
+        195970,
+        "Title"
+      ],
+      [
+        200970,
+        "Part B"
+      ],
+      [
+        599000,
+        "Eyecatch"
+      ],
+      [
+        604000,
+        "Part C"
+      ],
+      [
+        1324930,
+        "ED"
+      ],
+      [
+        1414980,
+        "Preview"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        106000,
+        195970
+      ],
+      [
+        "ending",
+        1324930,
+        1414980
+      ]
+    ]
+  },
+  {
+    "id": "C05",
+    "source_id": "1345266",
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Logos"
+      ],
+      [
+        10490,
+        "Cold open"
+      ],
+      [
+        68590,
+        "OP"
+      ],
+      [
+        158680,
+        "Title"
+      ],
+      [
+        167190,
+        "Part A"
+      ],
+      [
+        502690,
+        "Eyecatch"
+      ],
+      [
+        510200,
+        "Part B"
+      ],
+      [
+        1335730,
+        "ED"
+      ],
+      [
+        1425820,
+        "Preview"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        68590,
+        158680
+      ],
+      [
+        "ending",
+        1335730,
+        1425820
+      ]
+    ]
+  },
+  {
+    "id": "C06",
+    "source_id": "1071265",
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Opening"
+      ],
+      [
+        197655,
+        "Recap"
+      ],
+      [
+        248957,
+        "Part 1"
+      ],
+      [
+        819693,
+        "Part 2"
+      ],
+      [
+        1379711,
+        "Preview"
+      ]
+    ],
+    "expected": [
+      [
+        "recap",
+        197655,
+        248957
+      ]
+    ]
+  },
+  {
+    "id": "C07",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Operation"
+      ],
+      [
+        90000,
+        "Education"
+      ],
+      [
+        150000,
+        "Opening Arguments"
+      ],
+      [
+        200000,
+        "Act One"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "C08",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Intro"
+      ],
+      [
+        90000,
+        "Part A"
+      ],
+      [
+        1220000,
+        "Credits"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "C09",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Previously on North Harbor"
+      ],
+      [
+        38000,
+        "Cold Open"
+      ],
+      [
+        105000,
+        "Opening Credits"
+      ],
+      [
+        150000,
+        "Act One"
+      ],
+      [
+        1370000,
+        "End Credits"
+      ],
+      [
+        1430000,
+        "Post-credits scene"
+      ]
+    ],
+    "expected": [
+      [
+        "recap",
+        0,
+        38000
+      ],
+      [
+        "opening",
+        105000,
+        150000
+      ],
+      [
+        "ending",
+        1370000,
+        1430000
+      ]
+    ],
+    "series": "North Harbor"
+  },
+  {
+    "id": "C10",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Chapter 01"
+      ],
+      [
+        46000,
+        "Chapter 02"
+      ],
+      [
+        1300000,
+        "Chapter 03"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "C11",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "OP"
+      ],
+      [
+        0,
+        "Prologue"
+      ],
+      [
+        90000,
+        "Part A"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "C12",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "OP"
+      ],
+      [
+        3000,
+        "Title"
+      ],
+      [
+        95000,
+        "Part A"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "C13",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "OP"
+      ],
+      [
+        90000,
+        "Part A"
+      ],
+      [
+        1350000,
+        "ED"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        0,
+        90000
+      ]
+    ]
+  },
+  {
+    "id": "C14",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "アバン"
+      ],
+      [
+        70000,
+        "オープニング"
+      ],
+      [
+        160000,
+        "本編"
+      ],
+      [
+        1300000,
+        "エンディング"
+      ],
+      [
+        1390000,
+        "次回予告"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        70000,
+        160000
+      ],
+      [
+        "ending",
+        1300000,
+        1390000
+      ]
+    ]
+  },
+  {
+    "id": "C15",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Opening / Part A"
+      ],
+      [
+        90000,
+        "Part B"
+      ],
+      [
+        1300000,
+        "ED+Cast"
+      ],
+      [
+        1400000,
+        "Part C"
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "C16",
+    "source_id": null,
+    "duration_ms": 1460000,
+    "chapters": [
+      [
+        0,
+        "Teaser"
+      ],
+      [
+        90000,
+        "OP1"
+      ],
+      [
+        180000,
+        "Part A"
+      ],
+      [
+        250000,
+        "OP2"
+      ],
+      [
+        340000,
+        "Part B"
+      ]
+    ],
+    "expected": [
+      [
+        "opening",
+        90000,
+        180000
+      ],
+      [
+        "opening",
+        250000,
+        340000
+      ]
+    ]
+  }
+]

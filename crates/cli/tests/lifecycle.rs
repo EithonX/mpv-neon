@@ -470,3 +470,77 @@ fn n00_characterizes_u07_apply_uses_running_manager_compiler() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn migrate_edit_export_import_and_reject_invalid_edits() {
+    let home = std::env::temp_dir().join(format!("neon-settings-{}", std::process::id()));
+    let root = home.join("config/mpv");
+    let file = root.join("neon.toml");
+    let export = home.join("transfer.toml");
+    let _ = fs::remove_dir_all(&home);
+    seed_complete_install(&root);
+    let original = include_str!("../src/bfabf07.toml");
+    fs::write(&file, original).unwrap();
+    let run = |args: &[&str]| {
+        let result = run_neon(
+            std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+            &home,
+            args,
+        );
+        assert!(
+            result.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    run(&["config", "migrate"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    run(&["config", "migrate", "--apply"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "schema_version = 2\n");
+    assert!(root.join("neon-calibration.json").is_file());
+    run(&["config", "set", "subtitles.default_mode", "dual"]);
+    run(&["config", "explain", "subtitles.default_mode"]);
+    run(&["config", "export", export.to_str().unwrap()]);
+    run(&["config", "reset", "subtitles.default_mode"]);
+    let reset = fs::read_to_string(&file).unwrap();
+    assert!(!reset.contains("dual"));
+    run(&["config", "import", export.to_str().unwrap()]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), reset);
+    run(&["config", "import", export.to_str().unwrap(), "--apply"]);
+    let updated = fs::read_to_string(&file).unwrap();
+    assert!(updated.contains("dual"));
+    assert!(
+        !run_neon(
+            std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+            &home,
+            &["config", "set", "subtitles.default_mode", "invalid"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), updated);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn compiler_handoff_rejects_future_settings_before_output() {
+    let home = std::env::temp_dir().join(format!("neon-handoff-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+    let run = || {
+        run_neon(
+            std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+            &home,
+            &["compile-bundle", home.to_str().unwrap()],
+        )
+    };
+    fs::write(home.join("target-settings.toml"), "schema_version = 99").unwrap();
+    assert!(!run().status.success());
+    assert!(!home.join("mpv.conf").exists());
+    fs::write(home.join("target-settings.toml"), "schema_version = 2").unwrap();
+    let result = run();
+    assert!(result.status.success());
+    assert_eq!(result.stdout.trim_ascii(), b"neon-compiled-v1");
+    assert!(home.join("input.conf").is_file());
+    fs::remove_dir_all(home).unwrap();
+}

@@ -16,18 +16,21 @@ pub enum SkipAction {
 #[derive(Default)]
 pub struct SkipState {
     intervals: Vec<SkipInterval>,
+    undo: Option<(std::time::Instant, f64)>,
     last_key: Option<String>,
     auto_skipped_keys: HashSet<String>,
 }
 
 impl SkipState {
     pub fn reset_for_file(&mut self) {
+        self.undo = None;
         self.intervals.clear();
         self.last_key = None;
         self.auto_skipped_keys.clear();
     }
 
     pub fn reset_after_file(&mut self) {
+        self.undo = None;
         self.intervals.clear();
         self.last_key = None;
     }
@@ -36,14 +39,74 @@ impl SkipState {
         self.intervals = intervals;
     }
 
-    pub fn adopt_if_empty(&mut self, intervals: Vec<SkipInterval>) {
-        if self.intervals.is_empty() {
-            self.intervals = intervals;
+    pub fn missing_theme(&self) -> bool {
+        ["Skip Opening", "Skip Ending"]
+            .iter()
+            .any(|label| !self.intervals.iter().any(|s| s.label == *label))
+    }
+
+    pub fn merge(
+        &mut self,
+        items: Vec<SkipInterval>,
+        duration: f64,
+        chapters: &[neon_core::skip::Chapter],
+        pos: f64,
+    ) {
+        if !duration.is_finite() || duration <= 0. {
+            return;
+        }
+        for x in items {
+            if !x.start_secs.is_finite()
+                || !x.end_secs.is_finite()
+                || x.start_secs <= pos
+                || x.end_secs >= duration
+                || !(15.0..=150.).contains(&(x.end_secs - x.start_secs))
+            {
+                continue;
+            }
+            if !matches!(x.label.as_str(), "Skip Opening" | "Skip Ending")
+                || (x.label == "Skip Opening" && x.start_secs > duration / 3.)
+                || (x.label == "Skip Ending" && x.start_secs < duration * 0.66)
+            {
+                continue;
+            }
+            if self.intervals.iter().any(|s| {
+                s.label == x.label || s.start_secs < x.end_secs && s.end_secs > x.start_secs
+            }) {
+                continue;
+            }
+            if chapters.iter().any(|c| {
+                c.start_secs >= x.start_secs
+                    && c.start_secs < x.end_secs
+                    && !c.title.trim().is_empty()
+            }) {
+                continue;
+            }
+            self.intervals.push(x);
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.intervals.is_empty()
+    pub fn accept(&mut self, mpv: &MpvHandle) {
+        if let Some(pos) = mpv.get_property_f64("time-pos")
+            && let Some(interval) = self.active_at(pos)
+        {
+            self.jump(mpv, pos, interval.end_secs);
+        }
+    }
+
+    fn jump(&mut self, mpv: &MpvHandle, pos: f64, end: f64) {
+        if mpv.command(&["seek", &format!("{end:.3}"), "absolute+exact"]) >= 0 {
+            self.undo = Some((std::time::Instant::now(), pos));
+            mpv.show_text("Skipped   Ctrl+Z to undo", 1700);
+        }
+    }
+
+    pub fn undo(&mut self, mpv: &MpvHandle) {
+        if let Some((when, pos)) = self.undo.take()
+            && when.elapsed().as_secs_f64() <= 5.
+        {
+            let _ = mpv.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]);
+        }
     }
 
     pub fn active_at(&self, pos: f64) -> Option<SkipInterval> {
@@ -83,10 +146,7 @@ impl SkipState {
         }
         let pos = mpv.get_property_f64("time-pos").unwrap_or(0.0);
         match self.poll(pos, auto_skip) {
-            SkipAction::Seek { label, end_secs } => {
-                let _ = mpv.command(&["seek", &format!("{end_secs:.3}"), "absolute+exact"]);
-                mpv.show_text(&format!("Skipped: {label}"), 1400);
-            }
+            SkipAction::Seek { end_secs, .. } => self.jump(mpv, pos, end_secs),
             SkipAction::Show { label, end_secs } => publish(
                 mpv,
                 "user-data/neon/skip",

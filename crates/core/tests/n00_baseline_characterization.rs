@@ -229,7 +229,7 @@ fn n00_characterizes_u01_materialized_default_shadowing() {
 }
 
 #[test]
-fn n00_characterizes_p02_neural_luma_claimed_at_1_2x() {
+fn p02_rejects_neural_luma_at_1_2x() {
     // P02: Given 1280x720 source displayed at 1536x864 (1.2x), target must reject neural luma.
     // Baseline divergence: current quality.rs checks > 1.05x and attaches ArtCNN at 1.2x.
     let signals = MediaSignals {
@@ -261,19 +261,12 @@ fn n00_characterizes_p02_neural_luma_claimed_at_1_2x() {
         &metrics,
         |_| true,
     );
-    assert!(plan.upscaling);
-    assert!(
-        plan.shaders.iter().any(|s| s.contains("ArtCNN")),
-        "N00 baseline divergence (P02): ArtCNN is loaded at 1.2x (1280x720 -> 1536x864)"
-    );
+    assert!(!plan.upscaling);
+    assert!(!plan.shaders.iter().any(|s| s.contains("ArtCNN")));
 }
 
 #[test]
-fn n00_characterizes_410569_intro_false_positive() {
-    // Observation 410569: Intro (0.0) -> OP (177.010) -> Part A (266.933) -> Part B (784.867)
-    // -> ED (1339.880) -> Part C (1429.845) -> Preview (1449.907).
-    // Target (X33/X34): Offer opening only at 177.010..266.933, never for Intro 0..177.010.
-    // Baseline divergence: detect_chapter_skips classifies plain "Intro" as "Skip Opening".
+fn protects_cold_open_and_part_c() {
     let chapters = vec![
         Chapter {
             title: "Intro".to_string(),
@@ -305,24 +298,22 @@ fn n00_characterizes_410569_intro_false_positive() {
         },
     ];
     let skips = detect_chapter_skips(&chapters, 1470.0);
-    assert!(
-        skips
-            .iter()
-            .any(|s| s.label == "Skip Opening" && s.start_secs == 0.0),
-        "N00 baseline divergence (410569): plain Intro [0..177.01] is falsely classified as Skip Opening"
-    );
+    assert_eq!(skips.len(), 2);
+    assert_eq!(skips[0].start_secs, 177.010);
+    assert_eq!(skips[1].end_secs, 1429.845);
 }
 
 #[test]
-fn n00_characterizes_queue_network_and_privacy_compiler_defaults() {
-    // Baseline characterization for 60 GB interrupted queue & privacy defaults:
-    // compiler currently emits autocreate-playlist=same, keep-open=always,
-    // save-watch-history=yes, and force-seekable=yes unconditionally.
+fn single_open_does_not_force_seekability_or_raw_history() {
     let compiled =
         neon_core::config::compiler::compile_all(&NeonConfig::default(), TargetOs::Linux, None)
             .unwrap();
-    assert!(compiled.mpv_conf.contains("autocreate-playlist=same\n"));
-    assert!(compiled.mpv_conf.contains("keep-open=always\n"));
-    assert!(compiled.mpv_conf.contains("save-watch-history=yes\n"));
-    assert!(compiled.mpv_conf.contains("force-seekable=yes\n"));
+    for flag in [
+        "autocreate-playlist=no",
+        "keep-open=yes",
+        "save-watch-history=no",
+    ] {
+        assert!(compiled.mpv_conf.contains(flag));
+    }
+    assert!(!compiled.mpv_conf.contains("force-seekable=yes"));
 }

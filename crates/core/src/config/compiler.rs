@@ -90,16 +90,16 @@ pub(crate) fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
 
     out.push('\n');
     out.push_str("load-context-menu=no\n");
-    out.push_str("autocreate-playlist=same\n");
-    out.push_str("save-watch-history=yes\n");
+    out.push_str("autocreate-playlist=no\n");
+    out.push_str("save-watch-history=no\n");
     out.push_str("watch-history-path=~~/watch-history\n");
     out.push_str("save-position-on-quit=no\n");
     out.push_str("border=yes\n");
     out.push_str("osc=no\n");
     out.push_str("osd-bar=no\n");
-    out.push_str("keep-open=always\n");
+    out.push_str("keep-open=yes\n");
     out.push_str("reset-on-next-file=pause\n");
-    out.push_str("force-seekable=yes\n");
+    out.push_str("cache-pause=yes\n");
     out.push_str("hr-seek=yes\n");
     out.push_str("hidpi-window-scale=yes\n");
     out.push_str(
@@ -124,7 +124,7 @@ pub(crate) fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
         out.push_str(&format!("alang={}\n", cfg.audio.alang.join(",")));
     }
     if let Some(af) = acoustics::lavfi_filter(cfg.audio.acoustics) {
-        out.push_str(&format!("af={af}\n"));
+        out.push_str(&format!("af-add=@neon:{af}\n"));
     }
 
     out.push('\n');
