@@ -296,3 +296,15 @@ fn terminal_interrupt_reaps_child_process_tree() {
     assert_eq!(status.code(), Some(130));
     assert!(!still_running);
 }
+
+#[test]
+fn empty_result_on_clean_exit_preserves_existing_configuration() {
+    let f = Fixture::new("empty-result");
+    f.shaders();
+    f.mpv_result(": > \"$out\"");
+    let before = f.config();
+    let result = f.run("calibrate");
+    assert_eq!(f.config(), before);
+    assert_eq!(result.status.code(), Some(130));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cancelled"));
+}

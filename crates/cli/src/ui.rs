@@ -780,11 +780,15 @@ fn collapse(phase: &str, summary: &str, kind: &str) {
     let phase = phase_owned.as_str();
     let summary = summary_owned.as_str();
     let step = take_step();
-    let elapsed = step
-        .as_ref()
-        .filter(|step| step.title == phase)
-        .map(|step| step.started.elapsed().as_secs_f64())
-        .filter(|secs| *secs >= 10.0);
+    let has_duration = summary.contains(" in ") && summary.ends_with("s)");
+    let elapsed = (!has_duration)
+        .then(|| {
+            step.as_ref()
+                .filter(|step| step.title == phase)
+                .map(|step| step.started.elapsed().as_secs_f64())
+                .filter(|secs| *secs >= 10.0)
+        })
+        .flatten();
     let summary = match elapsed {
         Some(secs) => format!("{summary}  ({secs:.1}s)"),
         None => summary.to_string(),

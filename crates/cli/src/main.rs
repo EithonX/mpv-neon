@@ -834,7 +834,11 @@ fn cmd_install_with_manifest(
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
 
-    if !opts.offline && !opts.skip_calibrate && !explicit_fixed_tier {
+    if cfg.hardware.tier == TierSetting::Auto
+        && !opts.offline
+        && !opts.skip_calibrate
+        && !explicit_fixed_tier
+    {
         match apply_calibration(paths, &hw) {
             Ok(CalibrationApply::Terminated) => {
                 return Err(

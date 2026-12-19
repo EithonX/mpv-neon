@@ -18,8 +18,8 @@ const MIN_BENCH_SAMPLES: u64 = 20;
 const MAX_BENCH_SAMPLES: u64 = BENCH_LAST_SAMPLE_FRAME - BENCH_WARMUP_FRAMES;
 const SOURCE_WIDTH: u64 = 1280;
 const SOURCE_HEIGHT: u64 = 720;
-const BENCH_WIDTH: u64 = 1920;
-const BENCH_HEIGHT: u64 = 1080;
+const MIN_BENCH_WIDTH: u64 = 1280;
+const MIN_BENCH_HEIGHT: u64 = 720;
 const HIGH_MAX_MS: f64 = 18.0;
 const BALANCED_MAX_MS: f64 = 26.0;
 const HIGH_PROBE_MAX_MS: f64 = 14.0;
@@ -77,7 +77,7 @@ struct InterruptGuard;
 
 #[cfg(windows)]
 extern "system" fn interrupt(event: u32) -> i32 {
-    if event == 0 || event == 1 {
+    if event == 0 || event == 1 || event == 2 {
         CANCELLED.store(true, Ordering::Relaxed);
         1
     } else {
@@ -166,9 +166,7 @@ pub fn run_calibration(
     let sample_path = temp_dir.join("pattern_720p.mkv");
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    ui::subtitle(
-        "GPU test: up to 60 seconds in one bordered 1920x1080 window, uncapped. The desktop may stutter.",
-    );
+    ui::subtitle("GPU test: up to 60 seconds in one bordered 1920x1080 window.");
     ui::subtitle(
         "Click the test window, then press Esc to cancel, or press Ctrl+C here. Closing the window also cancels and leaves settings unchanged.",
     );
@@ -315,10 +313,10 @@ fn format_summary_detail(
     shader_failed: bool,
 ) -> String {
     let window_note = window_mismatch.map(|(w, h)| {
-        if window_unstable && w == BENCH_WIDTH && h == BENCH_HEIGHT {
+        if window_unstable && w >= MIN_BENCH_WIDTH && h >= MIN_BENCH_HEIGHT {
             "benchmark window resized during test".to_string()
         } else {
-            format!("benchmark window {w}x{h}, need {BENCH_WIDTH}x{BENCH_HEIGHT}")
+            format!("benchmark window {w}x{h}, need at least {MIN_BENCH_WIDTH}x{MIN_BENCH_HEIGHT}")
         }
     });
     if !used_live_benchmark {
@@ -574,7 +572,7 @@ local done = false
 local overlay = mp.create_osd_overlay("ass-events")
 
 local function show_overlay(label)
-    overlay.data = "{\\an5\\fs36\\bord2}Neon calibration: " .. label .. "\\N{\\fs24}GPU benchmark running, desktop may stutter. Esc cancels."
+    overlay.data = "{\\an5\\fs36\\bord2}Neon calibration: " .. label .. "\\N{\\fs24}GPU benchmark running. Esc cancels."
     overlay:update()
 end
 
@@ -657,19 +655,25 @@ mp.register_event("log-message", function(event)
         or string.find(text, "glsl", 1, true)
         or string.find(text, "libplacebo", 1, true)
         or string.find(text, "hook", 1, true) then
-        if current then tier_error = 1 else pending_error = 1 end
+        if current and #current.shaders > 0 then
+            tier_error = 1
+        elseif not current then
+            pending_error = 1
+        end
     end
 end)
 
-mp.observe_property("estimated-frame-number", "number", function(_, frame)
-    if done or not current or not frame or frame == last_frame then return end
+mp.add_periodic_timer(0.02, function()
+    if done or not current then return end
+    local frame = mp.get_property_number("estimated-frame-number")
+    if not frame or frame == last_frame then return end
     last_frame = frame
     frame_count = frame_count + 1
     if frame_count == warmup then
         baseline_drops = mp.get_property_number("frame-drop-count", 0)
         win_w = mp.get_property_number("osd-width", 0)
         win_h = mp.get_property_number("osd-height", 0)
-        if win_w ~= 1920 or win_h ~= 1080 then
+        if win_w < 1280 or win_h < 720 then
             write_lines(string.format("window %d %d %d", win_w, win_h, window_stable))
             return
         end
@@ -771,8 +775,6 @@ fn build_mpv_benchmark_args(
         OsString::from("--hidpi-window-scale=no"),
         OsString::from("--window-scale=1.0"),
         OsString::from("--geometry=1920x1080"),
-        OsString::from("--untimed=yes"),
-        OsString::from("--video-sync=desync"),
         OsString::from("--pause=no"),
         OsString::from("--input-default-bindings=no"),
         OsString::from("--terminal=no"),
@@ -788,14 +790,8 @@ fn build_mpv_benchmark_args(
     if os != TargetOs::Windows {
         args.push(OsString::from("--focus-on=never"));
     }
-    match os {
-        TargetOs::Windows => {
-            args.push(OsString::from("--d3d11-sync-interval=0"));
-            args.push(OsString::from("--d3d11-output-format=rgb10_a2"));
-        }
-        TargetOs::Linux | TargetOs::MacOs => {
-            args.push(OsString::from("--vulkan-swap-mode=immediate"));
-        }
+    if os == TargetOs::Windows {
+        args.push(OsString::from("--d3d11-output-format=rgb10_a2"));
     }
     args.push(sample.as_os_str().to_os_string());
     args
@@ -850,7 +846,7 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
             "1" => true,
             _ => return Err(BenchReject::Invalid),
         };
-        if width != BENCH_WIDTH || height != BENCH_HEIGHT || !stable {
+        if width < MIN_BENCH_WIDTH || height < MIN_BENCH_HEIGHT || !stable {
             return Err(BenchReject::Window(width, height, stable));
         }
         let source_width = parts[9].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
@@ -982,10 +978,10 @@ fn benchmark_mpv(
     };
     match raw.trim() {
         "aborted" => return Err(BenchReject::Aborted),
-        "started" if child_outcome == ChildOutcome::Success => {
+        "" | "started" if child_outcome == ChildOutcome::Success => {
             return Err(BenchReject::Aborted);
         }
-        "started" => {
+        "" | "started" => {
             return Err(BenchReject::Incomplete(
                 "benchmark stopped before it finished".to_string(),
             ));
@@ -1038,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_uncapped_runtime_benchmark_args_per_platform() {
+    fn builds_paced_runtime_benchmark_args_per_platform() {
         let sample = Path::new("/tmp/pattern_720p.mkv");
         let cache = Path::new("/tmp/shader-cache");
         let script = Path::new("/tmp/bench.lua");
@@ -1064,12 +1060,9 @@ mod tests {
             "--osc=no",
             "--force-window=yes",
             "--window-scale=1.0",
-            "--untimed=yes",
-            "--video-sync=desync",
             "--pause=no",
             "--input-default-bindings=no",
             "--terminal=no",
-            "--vulkan-swap-mode=immediate",
             "--focus-on=never",
             "--hidpi-window-scale=no",
             "--geometry=1920x1080",
@@ -1083,8 +1076,11 @@ mod tests {
         }
         for forbidden in [
             "--hwdec=no",
+            "--untimed=yes",
+            "--video-sync=desync",
             "--video-sync=display-desync",
             "--d3d11-sync-interval=0",
+            "--vulkan-swap-mode=immediate",
             "--opengl-swapinterval=0",
             "--gpu-api=opengl",
         ] {
@@ -1112,7 +1108,8 @@ mod tests {
         assert!(windows.contains(&"--gpu-api=d3d11".to_string()));
         assert!(windows.contains(&"--gpu-context=d3d11".to_string()));
         assert!(windows.contains(&"--hwdec=d3d11va,vulkan,auto-safe".to_string()));
-        assert!(windows.contains(&"--d3d11-sync-interval=0".to_string()));
+        assert!(!windows.contains(&"--d3d11-sync-interval=0".to_string()));
+        assert!(!windows.contains(&"--untimed=yes".to_string()));
         assert!(windows.contains(&"--d3d11-output-format=rgb10_a2".to_string()));
         assert!(!windows.contains(&"--focus-on=never".to_string()));
 
@@ -1121,7 +1118,7 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         assert!(macos.contains(&"--hwdec=videotoolbox,auto-safe".to_string()));
-        assert!(macos.contains(&"--vulkan-swap-mode=immediate".to_string()));
+        assert!(!macos.contains(&"--vulkan-swap-mode=immediate".to_string()));
     }
 
     #[test]
@@ -1143,6 +1140,8 @@ mod tests {
         assert!(lua.contains("set_property_native(\"glsl-shaders\""));
         assert!(lua.contains("enable_messages(\"error\")"));
         assert!(lua.contains("log-message"));
+        assert!(lua.contains("add_periodic_timer(0.02"));
+        assert!(!lua.contains("observe_property(\"estimated-frame-number\""));
         assert!(lua.contains("frame == last_frame"));
         assert!(lua.contains("frame_count > warmup"));
         assert!(lua.contains("window_stable = 1\n    tier_error"));
@@ -1195,9 +1194,16 @@ mod tests {
             Err(BenchReject::Aborted)
         );
         assert_eq!(
-            parse_benchmark_result("window 1280 720 1\n", "vulkan"),
-            Err(BenchReject::Window(1280, 720, true))
+            parse_benchmark_result("window 800 600 1\n", "vulkan"),
+            Err(BenchReject::Window(800, 600, true))
         );
+        let clamped = parse_benchmark_result(
+            "balanced 16.500000 1 40 1920 1009 gpu-next d3d11 1 1280 720 9 0\nlite 4.000000 0 40 1920 1009 gpu-next d3d11 1 1280 720 3 0\n",
+            "d3d11",
+        )
+        .unwrap();
+        assert!(clamped.balanced.is_some());
+        assert!(clamped.lite.is_some());
         assert_eq!(
             parse_benchmark_result(
                 "balanced 12.0 0 40 1920 1080 gpu-next vulkan 0 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
