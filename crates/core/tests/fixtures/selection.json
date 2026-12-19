@@ -1,0 +1,1666 @@
+[
+  {
+    "id": "S01",
+    "story": "Default dub signs",
+    "mode": "primary",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S02",
+    "story": "Actual dub words beat translation",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 2,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 3,
+        "title": "English Dubtitles",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": 3
+    }
+  },
+  {
+    "id": "S03",
+    "story": "CC fallback",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      },
+      {
+        "id": 3,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S04",
+    "story": "No automatic generic dialogue",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S05",
+    "story": "Translation alone on dub",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": null,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S06",
+    "story": "Only captions remain",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English Dubtitles",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S07",
+    "story": "Japanese speech ignores Dual pairing",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "jpn",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S08",
+    "story": "Japanese and no translation",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "jpn",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": null,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S09",
+    "story": "User wants Spanish first",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "es",
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      },
+      {
+        "id": 4,
+        "title": "Diálogo completo",
+        "lang": "spa",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 4,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S10",
+    "story": "Off clears everything",
+    "mode": "off",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": null,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S11",
+    "story": "No subtitles",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [],
+    "options": {},
+    "expected": {
+      "primary": null,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S12",
+    "story": "Matched Hindi audio",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "hin",
+      "title": ""
+    },
+    "slang": [
+      "hi"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs",
+        "lang": "hin",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "CC",
+        "lang": "hi",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S13",
+    "story": "Regional alias",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "en-US",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs",
+        "lang": "en-US",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Dubtitle",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S14",
+    "story": "Wrong-language full track cannot sneak in",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "spa",
+        "codec": "subrip",
+        "default": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S15",
+    "story": "Commentary is never a fallback",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Staff Commentary CC",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S16",
+    "story": "Commentary audio abstains",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": "Cast Commentary"
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": null,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S17",
+    "story": "Unknown speech uses full track",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "und",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S18",
+    "story": "Bitmap cannot serve as automatic second",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English SDH",
+        "lang": "eng",
+        "codec": "hdmv_pgs_subtitle"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S19",
+    "story": "Bitmap signs can be primary",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Forced",
+        "lang": "eng",
+        "codec": "hdmv_pgs_subtitle",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S20",
+    "story": "Same track never fills both slots",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English Dubtitles including Signs",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S21",
+    "story": "Combined translation is not sparse",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English [Dialogue & Signs]",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S22",
+    "story": "Combined translation for Japanese speech",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "ja",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English [Dialogue & Signs]",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S23",
+    "story": "Explicit combined script beats duplicate layout",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      },
+      {
+        "id": 3,
+        "title": "Dubtitles with Signs and Songs",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 3,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S24",
+    "story": "Unflagged role from metadata 807097",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "CC@FUNI",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Signs@EMBER",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": 1
+    }
+  },
+  {
+    "id": "S25",
+    "story": "Compact role from metadata 1169838",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "S&S@DiabloTripleA",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Dialogue@NovaWorks",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S26",
+    "story": "Metadata 1298852 with no known dub variant",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs (CR)",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Subtitles (CR)",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 3,
+        "title": "Signs (AMZN)",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 4,
+        "title": "Full Dubtitles (AMZN)",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 5,
+        "title": "SDH Dubtitles (AMZN)",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 3,
+      "secondary": 4
+    }
+  },
+  {
+    "id": "S27",
+    "story": "Accessible dub choice",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Dubtitle",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 3,
+        "title": "Dubtitle | SDH",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {
+      "prefer_accessibility": true
+    },
+    "expected": {
+      "primary": 1,
+      "secondary": 3
+    }
+  },
+  {
+    "id": "S28",
+    "story": "Nyaa 2185308 English subset",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English (Full Subtitle)",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 2,
+        "title": "English (Signs) [Generated]",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 3,
+        "title": "English (CC)",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": 3
+    }
+  },
+  {
+    "id": "S29",
+    "story": "Nyaa 2185285 role mix with modeled codecs",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "English [Forced]",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 3,
+        "title": "English [SDH]",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 4,
+        "title": "English [Dubtitle]",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": 4
+    }
+  },
+  {
+    "id": "S30",
+    "story": "Hearing flag is fallback evidence",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English",
+        "lang": "eng",
+        "codec": "ass",
+        "hearing_impaired": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S31",
+    "story": "Forced full is contradictory",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English Dubtitles",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S32",
+    "story": "Negated signs",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Full subtitles without signs",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S33",
+    "story": "Dub signs are not dubbed speech",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs for English Dub",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S34",
+    "story": "Do not read credit tokens as captions",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Official retail",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 3,
+        "title": "English",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S35",
+    "story": "Bare und track cannot prove language",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "CC",
+        "lang": "und",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S36",
+    "story": "Missing language with clear title",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English (Signs)",
+        "lang": "und",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "English (CC)",
+        "lang": "und",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S37",
+    "story": "No English forced track for Spanish dub",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "es",
+      "title": ""
+    },
+    "slang": [
+      "es"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Spanish CC",
+        "lang": "spa",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S38",
+    "story": "Missing codec never qualifies secondary",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "CC",
+        "lang": "eng",
+        "codec": ""
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S39",
+    "story": "Manual-only legacy fallback enabled",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Full Dialogue",
+        "lang": "eng",
+        "codec": "ass",
+        "default": true
+      }
+    ],
+    "options": {
+      "allow_translation_second": true
+    },
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S40",
+    "story": "Strict wording rejects generic CC",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "English [CC]",
+        "lang": "eng",
+        "codec": "subrip"
+      }
+    ],
+    "options": {
+      "dubtitles_only": true
+    },
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S41",
+    "story": "Known wrong dub version",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": "Disney English Dub"
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Streamline Dubtitles",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S42",
+    "story": "A generic visible translation for unknown role",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "ja",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "English",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S43",
+    "story": "Combined SDH and plain signs in Primary",
+    "mode": "primary",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "Dubtitles with Signs",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S44",
+    "story": "Lettercase and separator normalization",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "ENG(SiGnS)",
+        "lang": "eng",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "English[cc]",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S45",
+    "story": "Sidecar evidence without filename pollution",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "eng",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs & Songs",
+        "lang": "eng",
+        "codec": "ass",
+        "forced": true
+      },
+      {
+        "id": 2,
+        "title": "",
+        "lang": "eng",
+        "codec": "subrip",
+        "external": true,
+        "suffix": "en.cc.srt"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": 2
+    }
+  },
+  {
+    "id": "S46",
+    "story": "Wrong script must not win",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "jpn",
+      "title": ""
+    },
+    "slang": [
+      "zh-Hans"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Full",
+        "lang": "zh-Hant",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Full",
+        "lang": "zh-Hans",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S47",
+    "story": "Do not treat Hindi language code as hearing evidence",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "hin",
+      "title": ""
+    },
+    "slang": [
+      "hi"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Signs",
+        "lang": "hi",
+        "codec": "ass"
+      },
+      {
+        "id": 2,
+        "title": "Hindi",
+        "lang": "hin",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 1,
+      "secondary": null
+    }
+  },
+  {
+    "id": "S48",
+    "story": "Full track in wrong locale vs proper translation",
+    "mode": "dual",
+    "audio": {
+      "id": 1,
+      "lang": "jpn",
+      "title": ""
+    },
+    "slang": [
+      "en"
+    ],
+    "subs": [
+      {
+        "id": 1,
+        "title": "Full",
+        "lang": "spa",
+        "codec": "ass",
+        "default": true
+      },
+      {
+        "id": 2,
+        "title": "Full",
+        "lang": "eng",
+        "codec": "ass"
+      }
+    ],
+    "options": {},
+    "expected": {
+      "primary": 2,
+      "secondary": null
+    }
+  }
+]

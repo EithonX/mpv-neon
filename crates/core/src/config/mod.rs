@@ -1,5 +1,6 @@
 pub mod compiler;
 pub mod presets;
+pub mod sparse;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -8,6 +9,8 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid or ambiguous settings edit")]
+    InvalidEdit,
     #[error("failed to parse neon.toml: {0}")]
     Parse(#[from] toml::de::Error),
     #[error("failed to serialize neon.toml: {0}")]

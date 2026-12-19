@@ -360,6 +360,18 @@ impl TrackedProperties {
     pub fn restore_value(&self, name: &str) -> Option<String> {
         self.initial.get(name).cloned().flatten()
     }
+
+    /// Returns the saved pre-write value only if the currently observed mpv
+    /// property still matches the last value Neon applied (ownership check).
+    #[allow(dead_code)]
+    pub fn restore_if_still_owned(&self, name: &str, observed: Option<&str>) -> Option<String> {
+        let applied = self.current.get(name)?;
+        if observed == Some(applied.as_str()) {
+            self.initial.get(name).cloned().flatten()
+        } else {
+            None
+        }
+    }
 }
 
 pub struct MpvHandle {
@@ -826,6 +838,9 @@ pub(crate) mod test_support {
             &self.handle
         }
 
+        pub(crate) fn fail_writes(&mut self, rc: c_int) {
+            self.host.fail_rc = rc;
+        }
         pub(crate) fn prop(&self, key: &str) -> Option<String> {
             self.host.props.get(key).cloned()
         }
@@ -994,6 +1009,26 @@ mod tests {
         tracked.note_set("scale", "lanczos");
         assert_eq!(tracked.overridden(), vec!["glsl-shaders"]);
         assert_eq!(tracked.restore_value("deband"), None);
+    }
+
+    #[test]
+    fn tracked_properties_release_ownership_on_external_edit_and_partial_failure() {
+        let mut tracked = TrackedProperties::default();
+        tracked.note_initial("sid", Some("no".to_string()));
+        tracked.note_initial("secondary-sid", Some("no".to_string()));
+        // First write succeeds, second write fails (never noted as applied).
+        tracked.note_set("sid", "2");
+        assert_eq!(
+            tracked.restore_if_still_owned("sid", Some("2")).as_deref(),
+            Some("no")
+        );
+        // External user edit changes sid to 3: Neon releases ownership and refuses restore.
+        assert_eq!(tracked.restore_if_still_owned("sid", Some("3")), None);
+        // Failed secondary-sid write was never applied by Neon.
+        assert_eq!(
+            tracked.restore_if_still_owned("secondary-sid", Some("4")),
+            None
+        );
     }
 
     #[test]

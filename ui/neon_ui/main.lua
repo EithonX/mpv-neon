@@ -1074,8 +1074,34 @@ mp.add_key_binding(nil, "neon-ab-compare-hold", function(ev)
 end, { complex = true })
 
 -- Observe Rust plugin telemetry via user-data/neon/*.
+local function is_stale_telemetry(prev, next_t)
+    if type(prev) ~= "table" or type(next_t) ~= "table" then
+        return false
+    end
+    local pg, ng = tonumber(prev.generation), tonumber(next_t.generation)
+    if pg and ng then
+        if ng < pg then
+            return true
+        end
+        if ng == pg then
+            local pr, nr = tonumber(prev.revision), tonumber(next_t.revision)
+            if pr and nr and nr < pr then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 mp.observe_property("user-data/neon/state", "native", function(_, val)
-    telemetry = parse_json_prop(val)
+    local next_t = parse_json_prop(val)
+    if val ~= nil and val ~= "" and type(next_t) ~= "table" then
+        return
+    end
+    if is_stale_telemetry(telemetry, next_t) then
+        return
+    end
+    telemetry = next_t
     if menu_open then
         rebuild_panels()
         render_menus()

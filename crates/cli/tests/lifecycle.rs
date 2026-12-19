@@ -62,6 +62,7 @@ fn run_neon(exe: &std::path::Path, home: &std::path::Path, args: &[&str]) -> std
         Command::new(exe)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("NO_COLOR", "1")
             .args(args)
             .output()
@@ -112,6 +113,7 @@ fn rollback_restores_manager_used_on_path() {
             Command::new(&bin)
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
                 .env("NO_COLOR", "1")
                 .arg("--dir")
                 .arg(&root)
@@ -155,6 +157,7 @@ fn rollback_from_root_manager_restores_path_manager_for_default_install() {
             Command::new(exe)
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
                 .env("NO_COLOR", "1")
                 .args(args)
                 .output()
@@ -192,6 +195,7 @@ fn uninstall_from_root_manager_removes_path_manager_and_shell_entries() {
             Command::new(exe)
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
                 .env("NO_COLOR", "1")
                 .args(args)
                 .output()
@@ -434,4 +438,35 @@ fn apply_against_installed_dir_preserves_shared_bin_backup() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(backup_kept, "other-install-manager-backup");
+}
+
+#[test]
+fn n00_characterizes_u07_apply_uses_running_manager_compiler() {
+    // U07 characterization: running manager A always compiles input.conf using A's
+    // embedded compiler even when a different binary exists in install_root/neon.
+    // This establishes the baseline before N03 implements verified target handoff.
+    let base = std::env::temp_dir().join(format!("neon-n00-u07-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("mpv");
+    let bin = home.join(".local/bin/neon");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    copy_with_retry(std::path::Path::new(env!("CARGO_BIN_EXE_neon")), &bin);
+    fs::write(root.join("neon"), b"different-staged-manager-bytes").unwrap();
+    seed_complete_install(&root);
+
+    let out = run_neon(&bin, &home, &["--dir", root.to_str().unwrap(), "apply"]);
+    assert!(
+        out.status.success(),
+        "apply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let input_conf = fs::read_to_string(root.join("input.conf")).unwrap();
+    assert!(
+        input_conf.contains("MBTN_LEFT script-message neon-primary-click"),
+        "N00 baseline (U07): running manager A wrote A's compiled bindings"
+    );
+    let _ = fs::remove_dir_all(&base);
 }

@@ -16,12 +16,37 @@ pub fn refresh_dual_available(
     is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, learner, slang)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SubtitleWrite {
+    pub ids: [Option<i64>; 2],
+    pub failed: bool,
+}
+
+impl SubtitleWrite {
+    pub fn status(
+        self,
+        observed: [Option<i64>; 2],
+        visible: [Option<bool>; 2],
+        known: bool,
+    ) -> &'static str {
+        if self.failed {
+            "partial_failure"
+        } else if !known || visible.contains(&None) {
+            "unknown"
+        } else if observed != self.ids || visible != self.ids.map(|id| Some(id.is_some())) {
+            "mismatch"
+        } else {
+            "applied"
+        }
+    }
+}
+
 pub fn apply_smart_subtitles(
     mpv: &MpvHandle,
     sub_mode: SubtitleMode,
     learner: &mut SessionSubLearner,
     slang: &[String],
-) -> bool {
+) -> (bool, SubtitleWrite) {
     let (audio, _, subs) = parse_track_list(mpv);
     let cur_sid = mpv.get_property_i64("sid");
     let cur_sec = mpv.get_property_i64("secondary-sid");
@@ -36,48 +61,39 @@ pub fn apply_smart_subtitles(
         learner,
         slang,
     );
-    learner.record_auto_selection(sel.primary_sid);
 
-    if sub_mode == SubtitleMode::Off {
-        let _ = mpv.set_property_string("sid", "no");
-        let _ = mpv.set_property_string("secondary-sid", "no");
-        let _ = mpv.set_property_string("sub-visibility", "no");
-        let _ = mpv.set_property_string("secondary-sub-visibility", "no");
-        return dual_available;
+    let ids = [sel.primary_sid, sel.secondary_sid];
+    let mut failed = false;
+    let mut set = |name: &str, value: &str| {
+        failed |= mpv.set_property_string(name, value) < 0;
+    };
+    if cur_sec.is_some() && cur_sec == ids[0] {
+        set("secondary-sid", "no");
     }
-
-    match sel.primary_sid {
-        Some(id) => {
-            let _ = mpv.set_property_string("sid", &id.to_string());
-            let _ = mpv.set_property_string("sub-visibility", "yes");
-        }
-        None => {
-            let _ = mpv.set_property_string("sid", "no");
-            let _ = mpv.set_property_string("sub-visibility", "no");
-        }
+    for (id, name, visibility) in [
+        (ids[0], "sid", "sub-visibility"),
+        (ids[1], "secondary-sid", "secondary-sub-visibility"),
+    ] {
+        let value = id.map_or_else(|| "no".into(), |v| v.to_string());
+        set(name, &value);
+        set(visibility, if id.is_some() { "yes" } else { "no" });
     }
-    match sel.secondary_sid {
-        Some(id) => {
-            let _ = mpv.set_property_string("secondary-sid", &id.to_string());
-            let _ = mpv.set_property_string("secondary-sub-visibility", "yes");
-        }
-        None => {
-            let _ = mpv.set_property_string("secondary-sid", "no");
-            let _ = mpv.set_property_string("secondary-sub-visibility", "no");
-        }
+    if !failed {
+        learner.record_auto_selection(sel.primary_sid);
     }
-    dual_available
+    (dual_available, SubtitleWrite { ids, failed })
 }
 
 pub fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Vec<SubTrack>) {
     let Some(val) = mpv.get_property_json("track-list") else {
         return (None, Vec::new(), Vec::new());
     };
-    parse_track_list_value(&val)
+    parse_track_list_value(&val, mpv.get_property_string("path").as_deref())
 }
 
 pub fn parse_track_list_value(
     val: &serde_json::Value,
+    media_path: Option<&str>,
 ) -> (Option<AudioTrack>, Vec<String>, Vec<SubTrack>) {
     let mut selected_audio: Option<AudioTrack> = None;
     let mut audio_langs = Vec::new();
@@ -119,7 +135,14 @@ pub fn parse_track_list_value(
                 });
             }
         } else if kind == "sub" {
+            let sidecar_suffix = item
+                .get("external-filename")
+                .and_then(|v| v.as_str())
+                .zip(media_path)
+                .and_then(|(file, media)| matched_suffix(file, media))
+                .unwrap_or_default();
             subs.push(SubTrack {
+                sidecar_suffix,
                 id,
                 lang,
                 title,
@@ -186,6 +209,64 @@ pub fn subtitle_extract_info(
     Some((None, stream_index, is_bitmap))
 }
 
+fn matched_suffix(file: &str, media: &str) -> Option<String> {
+    use std::path::Path;
+    if media.contains("://") || file.contains("://") {
+        return None;
+    }
+    let (file, media) = (Path::new(file), Path::new(media));
+    if file.parent() != media.parent() {
+        return None;
+    }
+    let suffix = file
+        .file_name()?
+        .to_str()?
+        .strip_prefix(media.file_stem()?.to_str()?)?
+        .strip_prefix('.')?;
+    Some(suffix.to_owned())
+}
+
+#[test]
+fn scoped_sidecars() {
+    assert_eq!(
+        matched_suffix("film.cc.en.cc.srt", "film.cc.mkv").as_deref(),
+        Some("en.cc.srt")
+    );
+    assert_eq!(matched_suffix("film2.en.cc.srt", "film.mkv"), None);
+    assert_eq!(matched_suffix("other/film.en.cc.srt", "film.mkv"), None);
+}
+
+#[test]
+fn observed_mismatch_cannot_become_success() {
+    let write = SubtitleWrite {
+        ids: [Some(3), Some(4)],
+        failed: false,
+    };
+    let visible = [Some(true), Some(true)];
+    assert_eq!(write.status([Some(3), None], visible, true), "mismatch");
+    assert_eq!(write.status(write.ids, visible, false), "unknown");
+    assert_eq!(write.status(write.ids, visible, true), "applied");
+    assert_eq!(
+        SubtitleWrite {
+            failed: true,
+            ..write
+        }
+        .status(write.ids, visible, true),
+        "partial_failure"
+    );
+}
+
+#[test]
+fn sidecar_evidence_reaches_selector() {
+    let list = serde_json::json!([{"id":2,"type":"sub","external":true,"lang":"en","codec":"subrip","external-filename":"film.en.cc.srt"}]);
+    for (media, expected) in [("film.mkv", true), ("other.mkv", false)] {
+        let (_, _, tracks) = parse_track_list_value(&list, Some(media));
+        assert_eq!(
+            neon_core::subs::scorer::extract_track_evidence(&tracks[0]).is_accessible,
+            expected
+        );
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,7 +294,7 @@ mod tests {
             {"type":"sub", "id":1, "lang":"eng", "title":"Signs & Songs", "codec":"ass", "forced":true},
             {"type":"sub", "id":2, "lang":"eng", "title":"Full Dialogue", "codec":"ass"}
         ]);
-        let (audio, langs, subs) = parse_track_list_value(&tracks);
+        let (audio, langs, subs) = parse_track_list_value(&tracks, None);
         assert_eq!(langs, vec!["eng", "jpn"]);
         assert_eq!(audio.as_ref().map(|a| a.id), Some(1));
         assert_eq!(subs.len(), 2);

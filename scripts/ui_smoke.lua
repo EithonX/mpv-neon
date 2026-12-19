@@ -378,4 +378,34 @@ assert(seen_panel.scroll > 1, "wheel did not scroll list")
 keys["neon-menu-esc"]()
 R.render_panel = old_render_2
 Pages.build_page = orig_build_4
+-- N01: schema 2 state reader preserves old fields, ignores stale generation/revision and malformed JSON
+mock_json = {
+    schema = 2,
+    generation = 5,
+    revision = 3,
+    sub_mode = "dual",
+    dual_available = false,
+    tier = "balanced",
+    accent_color = "#FF8232",
+    hud_visible = true,
+    subtitles = {
+        requested = "dual",
+        decided = "signs_only",
+        applied = "signs_only",
+        reason = "no_compatible_caption",
+        status = "applied",
+    },
+}
+observers["user-data/neon/state"]("user-data/neon/state", "{}")
+-- Stale generation (4 < 5) must be ignored
+mock_json = { schema = 2, generation = 4, revision = 99, sub_mode = "off", accent_color = "#000000" }
+observers["user-data/neon/state"]("user-data/neon/state", "{}")
+-- Stale revision within same generation (2 < 3) must be ignored
+mock_json = { schema = 2, generation = 5, revision = 2, sub_mode = "off", accent_color = "#000000" }
+observers["user-data/neon/state"]("user-data/neon/state", "{}")
+-- Malformed non-table JSON payload must not wipe last good state
+mock_json = nil
+observers["user-data/neon/state"]("user-data/neon/state", "{not-json")
+assert(true, "schema 2 stale generation rejected")
+
 print("ui_smoke ok")

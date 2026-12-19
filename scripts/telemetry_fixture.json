@@ -1,4 +1,44 @@
 {
+  "schema": 2,
+  "generation": 1,
+  "seek_epoch": 0,
+  "request_epoch": 2,
+  "revision": 1,
+  "action_id": "subtitles.mode_cycle",
+  "subtitles": {
+    "requested": "dual",
+    "decided": "dual",
+    "applied": "dual",
+    "desired_ids": [1, 2],
+    "observed_ids": [1, 2],
+    "visible": [true, true],
+    "scope": "session",
+    "reason": "matched",
+    "status": "applied"
+  },
+  "picture": {
+    "requested": "auto",
+    "decided": "high",
+    "applied": "high",
+    "image": [1920, 1080],
+    "luma": {
+      "status": "configured",
+      "asset": "Anime4K_Upscale.glsl",
+      "reason": null
+    },
+    "chroma": {
+      "status": "inactive",
+      "asset": null,
+      "reason": "none_configured"
+    },
+    "power": "AC"
+  },
+  "capabilities": {
+    "seekable": true,
+    "dual_subtitles": true,
+    "shaders": true,
+    "hwdec": true
+  },
   "tier": "high",
   "shader_mode": "auto",
   "content_kind": "anime",

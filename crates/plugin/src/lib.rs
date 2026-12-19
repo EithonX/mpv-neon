@@ -13,6 +13,7 @@ mod worker;
 #[cfg(target_os = "windows")]
 pub use crate::mpv_abi::win_symbols::*;
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,8 +37,9 @@ use crate::prefs::PrefsStore;
 use crate::search_state::SubSearchState;
 use crate::skip_state::SkipState;
 use crate::state::{
-    LiveTelemetry, SearchTelemetry, SkipTelemetry, power_label, publish, resolution_label,
-    shader_names,
+    CapabilityFlags, Epochs, FilterEvidence, LiveTelemetry, PictureProtocolState,
+    STATE_SCHEMA_VERSION, SearchTelemetry, SkipTelemetry, StatePublisher, SubtitleProtocolState,
+    power_label, publish, resolution_label, shader_names,
 };
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
@@ -58,6 +60,12 @@ struct PluginRuntime {
     last_osd_dims: (i64, i64),
     cache_readjust: cache_ctrl::CacheReadjustState,
     gen_id: u64,
+    epochs: Epochs,
+    state_publisher: RefCell<StatePublisher>,
+    last_action_id: Option<String>,
+    sub_write: Option<subs_ctrl::SubtitleWrite>,
+    transitions: RefCell<state::TransitionLog>,
+    clock: state::SystemClock,
     search: SubSearchState,
 
     shader_mode: ShaderMode,
@@ -155,6 +163,12 @@ impl PluginRuntime {
             last_osd_dims,
             cache_readjust: cache_ctrl::CacheReadjustState::default(),
             gen_id: 0,
+            epochs: Epochs::default(),
+            state_publisher: RefCell::new(StatePublisher::default()),
+            last_action_id: None,
+            sub_write: None,
+            transitions: Default::default(),
+            clock: Default::default(),
             search: SubSearchState::default(),
             manual_deband: None,
             ab_bypass: false,
@@ -179,7 +193,9 @@ impl PluginRuntime {
 
     fn on_file_loaded(&mut self, mpv: &MpvHandle) {
         self.subs_ready_for_file = false;
-        self.gen_id = self.gen_id.wrapping_add(1);
+        self.gen_id = self.epochs.next_load();
+        self.sub_write = None;
+        self.last_action_id = None;
         self.search.invalidate();
         self.manual_deband = None;
         self.ab_bypass = false;
@@ -202,6 +218,7 @@ impl PluginRuntime {
             .is_some_and(|s| !s.trim().is_empty());
         if !has_forced_title {
             if is_net {
+                self.epochs.next_request();
                 self.worker.send(WorkerTask::ResolveHttpTitle {
                     gen_id: self.gen_id,
                     url: path,
@@ -241,7 +258,9 @@ impl PluginRuntime {
             "force-media-title",
         ]);
         self.file_loaded_at = None;
-        self.gen_id = self.gen_id.wrapping_add(1);
+        self.gen_id = self.epochs.next_load();
+        self.sub_write = None;
+        self.last_action_id = None;
         self.search.invalidate();
         self.active_plan = None;
         self.pending_resize_at = None;
@@ -293,12 +312,14 @@ impl PluginRuntime {
     }
 
     fn apply_smart_subtitles(&mut self, mpv: &MpvHandle) {
-        self.dual_available = subs_ctrl::apply_smart_subtitles(
+        let (dual, write) = subs_ctrl::apply_smart_subtitles(
             mpv,
             self.sub_mode,
             &mut self.sub_learner,
             &self.cfg.subtitles.slang,
         );
+        self.dual_available = dual;
+        self.sub_write = Some(write);
     }
 
     fn init_skip_intervals(&mut self, mpv: &MpvHandle) {
@@ -322,6 +343,7 @@ impl PluginRuntime {
                 mpv.get_property_i64("user-data/neon/episode")
                     .and_then(|v| u32::try_from(v).ok()),
             ) {
+                self.epochs.next_request();
                 self.worker.send(WorkerTask::LookupAniSkip {
                     gen_id: self.gen_id,
                     mal_id: Some(mal_id),
@@ -336,6 +358,7 @@ impl PluginRuntime {
                     .or_else(|| mpv.get_property_string("media-title"))
                     .unwrap_or_default();
                 if let Some(parsed) = parse_anime_episode(&candidate) {
+                    self.epochs.next_request();
                     self.worker.send(WorkerTask::LookupAniSkip {
                         gen_id: self.gen_id,
                         mal_id: None,
@@ -353,6 +376,8 @@ impl PluginRuntime {
         let Some(cmd) = args.first().map(String::as_str) else {
             return;
         };
+        self.last_action_id =
+            neon_core::actions::find_action_by_message(cmd).map(|a| a.id.to_owned());
         match cmd {
             "neon-speed-toggle" => {
                 let cur = mpv.get_property_f64("speed").unwrap_or(1.0);
@@ -492,6 +517,7 @@ impl PluginRuntime {
                             Some(out_dir) => {
                                 let mpv_dir = current_mpv_dir();
                                 mpv.show_text("Exporting lossless A-B clip...", 1500);
+                                self.epochs.next_request();
                                 if !self.worker.send(WorkerTask::ExportAbClip {
                                     media_path: path,
                                     start_secs: start,
@@ -564,6 +590,7 @@ impl PluginRuntime {
                 results: Vec::new(),
             },
         );
+        self.epochs.next_request();
         let queued = self.worker.send(WorkerTask::ExtractSubtitles {
             gen_id: self.search.generation(),
             media_path,
@@ -815,37 +842,171 @@ impl PluginRuntime {
             ),
         };
 
-        publish(
-            mpv,
-            "user-data/neon/state",
-            &LiveTelemetry {
-                tier: self.governor.current_tier().as_str().to_string(),
-                shader_mode: format!("{:?}", self.shader_mode).to_ascii_lowercase(),
-                content_kind,
-                shaders,
-                deband,
-                effective_bpp,
-                drops,
-                power: power_str.to_string(),
-                acoustics: format!("{:?}", self.acoustics_mode).to_ascii_lowercase(),
-                smooth_pans: self.smooth_pans,
-                sub_mode: format!("{:?}", self.sub_mode).to_ascii_lowercase(),
-                dual_available: self.dual_available,
-                idle_hub: self.cfg.ui.idle_hub,
-                hub_history: self.cfg.ui.hub_history,
-                accent_color: self.cfg.ui.accent_color.clone(),
-                hud_visible: self.hud_visible,
-                ab_bypass: self.ab_bypass,
-                hwdec,
-                resolution,
-                cache: self.active_cache.clone(),
-                config_error: self.config_error.clone(),
-                property_failures: mpv.property_failures(),
-                last_property_failure: mpv.last_property_failure(),
-                worker_drops: self.worker.dropped(),
-                overridden_properties: mpv.overridden_properties(),
+        let read_slot = |name: &str| match mpv.get_property_string(name).as_deref() {
+            Some("no") => Some(None),
+            Some(s) => s.parse::<i64>().ok().filter(|id| *id > 0).map(Some),
+            None => None,
+        };
+        let slots = [read_slot("sid"), read_slot("secondary-sid")];
+        let observed = slots.map(Option::flatten);
+        let visible = [
+            mpv.get_property_flag("sub-visibility"),
+            mpv.get_property_flag("secondary-sub-visibility"),
+        ];
+        let desired = self.sub_write.map_or([None, None], |w| w.ids);
+        let layout = |ids: [Option<i64>; 2]| match ids {
+            [Some(_), Some(_)] => "dual",
+            [Some(_), None] => "primary",
+            [None, None] => "off",
+            _ => "secondary_only",
+        };
+        let known = slots.iter().all(Option::is_some);
+        let status = self
+            .sub_write
+            .map_or("unmanaged", |w| w.status(observed, visible, known));
+        let seekable = mpv.get_property_flag("seekable");
+        let requested_sub = format!("{:?}", self.sub_mode).to_ascii_lowercase();
+        let applied_sub = if !known || visible.contains(&None) {
+            "unknown"
+        } else {
+            layout(std::array::from_fn(|i| {
+                observed[i].filter(|_| visible[i] == Some(true))
+            }))
+        };
+        let observed_chain = mpv
+            .get_property_json("glsl-shaders")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+        let filter_status = |asset: &Option<String>| match (asset, &observed_chain) {
+            (None, _) => "inactive",
+            (Some(_), None) => "unknown",
+            (Some(name), Some(chain))
+                if chain
+                    .iter()
+                    .any(|p| p.rsplit(['/', '\\']).next() == Some(name.as_str())) =>
+            {
+                "configured"
+            }
+            _ => "missing",
+        };
+        let luma_asset = shaders
+            .iter()
+            .find(|s| s.starts_with("ArtCNN") || s.starts_with("FSRCNNX"))
+            .cloned();
+        let chroma_asset = shaders.iter().find(|s| s.contains("CfL")).cloned();
+        let tier_str = self.governor.current_tier().as_str().to_string();
+        let shader_mode_str = format!("{:?}", self.shader_mode).to_ascii_lowercase();
+        let mut telemetry = LiveTelemetry {
+            schema: STATE_SCHEMA_VERSION,
+            generation: self.epochs.load,
+            seek_epoch: self.epochs.seek,
+            request_epoch: self.epochs.request,
+            revision: 0,
+            action_id: self.last_action_id.clone(),
+            subtitles: SubtitleProtocolState {
+                requested: requested_sub.clone(),
+                decided: if self.sub_write.is_some() {
+                    layout(desired)
+                } else {
+                    "unmanaged"
+                }
+                .into(),
+                applied: applied_sub.into(),
+                desired_ids: desired,
+                observed_ids: observed,
+                visible: visible.map(|v| v.unwrap_or(false)),
+                scope: "session".into(),
+                reason: match status {
+                    "applied" if desired == [None, None] && self.sub_mode != SubtitleMode::Off => {
+                        "no_eligible_track"
+                    }
+                    "applied" if self.sub_mode == SubtitleMode::Dual && desired[1].is_none() => {
+                        "single_track"
+                    }
+                    "applied" => "matched",
+                    other => other,
+                }
+                .into(),
+                status: status.into(),
             },
-        );
+            picture: PictureProtocolState {
+                requested: shader_mode_str.clone(),
+                decided: tier_str.clone(),
+                applied: "unverified".into(),
+                image: [dw, dh],
+                luma: FilterEvidence {
+                    status: filter_status(&luma_asset).into(),
+                    asset: luma_asset,
+                    reason: None,
+                },
+                chroma: FilterEvidence {
+                    status: filter_status(&chroma_asset).into(),
+                    asset: chroma_asset,
+                    reason: None,
+                },
+                power: power_str.to_string(),
+            },
+            capabilities: CapabilityFlags {
+                seekable,
+                dual_subtitles: self.dual_available,
+                shaders: !shaders.is_empty(),
+                hwdec: hwdec != "sw",
+            },
+            tier: tier_str,
+            shader_mode: shader_mode_str,
+            content_kind,
+            shaders,
+            deband,
+            effective_bpp,
+            drops,
+            power: power_str.to_string(),
+            acoustics: format!("{:?}", self.acoustics_mode).to_ascii_lowercase(),
+            smooth_pans: self.smooth_pans,
+            sub_mode: requested_sub,
+            dual_available: self.dual_available,
+            idle_hub: self.cfg.ui.idle_hub,
+            hub_history: self.cfg.ui.hub_history,
+            accent_color: self.cfg.ui.accent_color.clone(),
+            hud_visible: self.hud_visible,
+            ab_bypass: self.ab_bypass,
+            hwdec,
+            resolution,
+            cache: self.active_cache.clone(),
+            config_error: self.config_error.clone(),
+            property_failures: mpv.property_failures(),
+            last_property_failure: mpv.last_property_failure(),
+            worker_drops: self.worker.dropped(),
+            overridden_properties: mpv.overridden_properties(),
+        };
+        if self
+            .state_publisher
+            .borrow_mut()
+            .send(&mut telemetry, |json| {
+                mpv.set_property_string("user-data/neon/state", json) >= 0
+            })
+            .is_some()
+        {
+            let sub = telemetry.subtitles;
+            let mut log = self.transitions.borrow_mut();
+            if log.entries().back().is_none_or(|last| {
+                last.generation != telemetry.generation
+                    || last.requested != sub.requested
+                    || last.decided != sub.decided
+                    || last.applied != sub.applied
+                    || last.reason != sub.reason
+            }) {
+                log.record(state::TransitionEntry {
+                    rel_ms: state::Clock::now_ms(&self.clock),
+                    generation: telemetry.generation,
+                    revision: telemetry.revision,
+                    action_id: telemetry.action_id,
+                    domain: "subtitles".into(),
+                    requested: sub.requested,
+                    decided: sub.decided,
+                    applied: sub.applied,
+                    reason: sub.reason,
+                });
+            }
+        }
     }
 }
 
@@ -933,6 +1094,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.publish_telemetry(&mpv);
             }
             OwnedMpvEvent::Seek => {
+                rt.epochs.next_seek();
                 let drops = mpv.frame_drops();
                 rt.governor.on_seek(rt.elapsed_secs(), drops);
                 rt.update_tracked_media(&mpv);
@@ -1013,6 +1175,37 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_subtitle_writes_preserve_independent_observations() {
+        let mut mock =
+            mpv_abi::test_support::MockMpv::new(&[("sid", "7"), ("secondary-sid", "no")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        mock.fail_writes(-4);
+        rt.sub_mode = SubtitleMode::Off;
+        rt.apply_smart_subtitles(mock.handle());
+        mock.fail_writes(0);
+        rt.publish_telemetry(mock.handle());
+        let read = |mock: &mpv_abi::test_support::MockMpv| {
+            serde_json::from_str::<serde_json::Value>(&mock.prop("user-data/neon/state").unwrap())
+                .unwrap()
+        };
+        let failed = read(&mock);
+        assert_eq!(failed["subtitles"]["observed_ids"][0], 7);
+        assert_eq!(
+            failed["subtitles"]["desired_ids"],
+            serde_json::json!([null, null])
+        );
+        assert_eq!(failed["subtitles"]["status"], "partial_failure");
+        rt.apply_smart_subtitles(mock.handle());
+        rt.publish_telemetry(mock.handle());
+        let fresh = read(&mock);
+        assert_eq!(fresh["subtitles"]["status"], "unknown");
+        assert_eq!(
+            fresh["subtitles"]["observed_ids"],
+            serde_json::json!([null, null])
+        );
+    }
 
     #[test]
     fn config_typo_surfaces_error_instead_of_silent_defaults() {
