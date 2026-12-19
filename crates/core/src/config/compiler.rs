@@ -138,7 +138,7 @@ pub(crate) fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     out.push_str("sub-pos=100\n");
     out.push_str("secondary-sid=no\n");
     let secondary_pos = match cfg.subtitles.secondary_position {
-        SecondarySubPosition::Bottom => 85,
+        SecondarySubPosition::Bottom => 95,
         SecondarySubPosition::Top => 0,
     };
     out.push_str(&format!("secondary-sub-pos={secondary_pos}\n"));
@@ -259,7 +259,7 @@ mod tests {
         for os in [TargetOs::Windows, TargetOs::Linux, TargetOs::MacOs] {
             let conf = compile_mpv_conf(&cfg, os);
             assert!(conf.contains("vo=gpu-next"));
-            assert!(conf.contains("secondary-sub-pos=85\n"));
+            assert!(conf.contains("secondary-sub-pos=95\n"));
             assert!(conf.contains("target-colorspace-hint=auto"));
             assert!(conf.contains("hdr-compute-peak=auto"));
             assert!(!conf.contains("hdr-compute-peak=no"));
