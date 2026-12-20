@@ -1,0 +1,149 @@
+local mp = require "mp"
+local utils = require "mp.utils"
+local source = assert(mp.find_config_file("scripts/.thumbfast-upstream.inc"))
+local enabled = os.getenv("NEON_ONLINE_PREVIEWS") == "1" and os.getenv("NEON_PRIVATE") ~= "1"
+    and os.getenv("NEON_OFFLINE") ~= "1" and os.getenv("NEON_METERED") ~= "1"
+
+local observe = mp.observe_property
+mp.observe_property = function(key, kind, fn)
+    if key ~= "demuxer-via-network" then return observe(key,kind,fn) end
+    local function update()
+        local url = mp.get_property("path",""):lower():match("^https?://") ~= nil
+        fn(key, url or mp.get_property_bool(key,false))
+    end
+    observe(key,kind,update)
+    observe("path","string",update)
+end
+local register, upstream = mp.register_script_message, {}
+mp.register_script_message = function(name, fn)
+    if name == "thumb" or name == "clear" then upstream[name] = fn
+    else register(name, fn) end
+end
+dofile(source)
+mp.observe_property = observe
+mp.register_script_message = register
+if not upstream.thumb or not upstream.clear then return end
+
+local width, height, overlay = 256, 144, 61
+local serial, active, remote, failed = 0, false, false, false
+local job, pending, image, path
+local function clear()
+    serial = serial + 1
+    if pending then pending:kill() pending = nil end
+    if job then
+        job.timeout:kill()
+        mp.abort_async_command(job.id)
+        job = nil
+    end
+    if image then
+        mp.commandv("overlay-remove", overlay)
+        os.remove(image)
+        image = nil
+    end
+end
+
+local function eligible()
+    if not enabled or failed or not remote or path ~= mp.get_property("path") or not mp.get_property_bool("seekable")
+        or mp.get_property_bool("seeking") or mp.get_property_bool("paused-for-cache")
+        or mp.get_property_bool("user-data/neon/retrying") or mp.get_property_number("duration",0) <= 0
+        or mp.get_property_native("user-data/neon/pressure") ~= "Stable"
+        or mp.get_property_number("demuxer-cache-duration",0) < 8 * mp.get_property_number("speed",1)
+        or not mp.get_property("stream-open-filename",""):match("^neonbuf://")
+        or not path:match("^https?://[%w%.:%-_%[%]/~%%]+$") then return false end
+    local disk = utils.parse_json(mp.get_property_native("user-data/neon/disk",""))
+    return type(disk) == "table" and disk.metered == false and not disk.slow and not disk.failed
+        and not disk.ram_only and disk.ahead and disk.ahead >= 1048576
+end
+
+local function announce(enabled)
+    mp.commandv("script-message-to","modernz","thumbfast-info",
+        utils.format_json({width=width,height=height,available=true,disabled=not enabled}))
+end
+local function refresh()
+    if not remote then return end
+    local ok = not not eligible()
+    if ok ~= active then
+        active = ok
+        if not ok then clear() end
+        announce(ok)
+    end
+end
+register("thumbfast-info",function(raw)
+    if not remote then return end
+    local info = utils.parse_json(raw)
+    if info and info.disabled ~= not active then announce(active) end
+end)
+
+local function paint(data, x, y)
+    local ok, name = pcall(os.tmpname)
+    if not ok or not name then return false end
+    if package.config:sub(1,1) == "\\" and name:sub(1,1) == "\\" then
+        local dir = os.getenv("TEMP")
+        if not dir then return false end
+        name = dir .. name
+    end
+    local f = io.open(name,"wb")
+    if not f then os.remove(name) return false end
+    local written = f:write(data)
+    if not f:close() or not written then os.remove(name) return false end
+    image = name
+    local shown = mp.commandv("overlay-add",overlay,x,y,name,0,"bgra",width,height,width*4)
+    if shown then os.remove(name) end
+    return shown
+end
+
+local function capture(token, sec, x, y)
+    pending = nil
+    if token ~= serial or not eligible() then return end
+    local filter = "scale=256:144:force_original_aspect_ratio=decrease,pad=256:144:(ow-iw)/2:(oh-ih)/2"
+    local args = {os.getenv("NEON_PREVIEW_FFMPEG") or "ffmpeg","-nostdin","-loglevel","error",
+        "-protocol_whitelist","pipe,http,https,tcp,tls","-threads","1","-filter_threads","1",
+        "-f","concat","-safe","0","-i","pipe:0","-an","-sn","-dn","-vf",filter,
+        "-frames:v","1","-threads","1","-pix_fmt","bgra","-f","rawvideo","pipe:1"}
+    local size = width*height*4
+    local request = {name="subprocess",args=args,playback_only=true,capture_stdout=true,
+        capture_stderr=true,capture_size=size+4096,
+        stdin_data=string.format("ffconcat version 1.0\nfile '%s'\noption format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm\ninpoint %.3f\n",path,sec)}
+    local work = {}
+    job = work
+    work.id = mp.command_native_async(request,function(ok,result)
+        if job ~= work or serial ~= token then return end
+        work.timeout:kill()
+        job = nil
+        if not eligible() then return end
+        if not ok or not result or result.status ~= 0 or #(result.stdout or "") ~= size
+            or not paint(result.stdout,x,y) then failed=true refresh() end
+    end)
+    work.timeout = mp.add_timeout(3,function()
+        if job == work then failed=true refresh() end
+    end)
+end
+
+local last
+register("thumb", function(seconds,x,y,...)
+    if not remote then return upstream.thumb(seconds,x,y,...) end
+    local sec = tonumber(seconds)
+    x,y=tonumber(x),tonumber(y)
+    if not active or not sec or not x or not y or sec < 0 or sec >= mp.get_property_number("duration",0) then return end
+    local key = math.floor(sec*4)..":"..x..":"..y
+    if key == last and (pending or job or image) then return end
+    clear()
+    last = key
+    local token = serial
+    pending = mp.add_timeout(0.15,function() capture(token,sec,x,y) end)
+end)
+register("clear",function(...)
+    if remote then clear() else upstream.clear(...) end
+end)
+mp.register_event("file-loaded",function()
+    clear()
+    active,failed=false,false
+    path = mp.get_property("path","")
+    remote = path:match("^https?://") ~= nil
+    if remote then announce(false) refresh() end
+end)
+mp.register_event("shutdown",clear)
+mp.register_event("end-file",function() clear() active,remote=false,false end)
+for _,key in ipairs({"user-data/neon/disk","user-data/neon/pressure","paused-for-cache","seeking","speed"}) do
+    mp.observe_property(key,"native",refresh)
+end

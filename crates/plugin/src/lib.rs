@@ -47,6 +47,7 @@ use crate::state::{
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
 struct PluginRuntime {
+    workload: Option<neon_core::workload::Workload>,
     config_dir: Option<PathBuf>,
     volume_initialized: bool,
     history: HistoryState,
@@ -171,7 +172,14 @@ impl PluginRuntime {
         let worker = BackgroundWorker::spawn(mpv.waker());
         let now = Instant::now();
 
+        let workload = config_dir
+            .as_deref()
+            .and_then(neon_core::workload::Workload::load)
+            .filter(|w| {
+                cfg.hardware.tier == neon_core::config::TierSetting::Auto && w.cinema == base_tier
+            });
         let rt = Self {
+            workload,
             config_dir,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
@@ -353,6 +361,30 @@ impl PluginRuntime {
     }
 
     fn apply_quality_plan(&mut self, mpv: &MpvHandle) {
+        let limit = self
+            .workload
+            .as_ref()
+            .filter(|_| self.shader_mode == ShaderMode::Auto)
+            .and_then(|w| {
+                let dimension = |key| {
+                    neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default())
+                };
+                let fps = mpv
+                    .get_property_f64("container-fps")
+                    .filter(|n| *n > 0.)
+                    .or_else(|| mpv.get_property_f64("estimated-vf-fps"))?;
+                w.limit(
+                    [dimension("video-params/w"), dimension("video-params/h")],
+                    quality_ctrl::image_size(mpv),
+                    fps * mpv.get_property_f64("speed").unwrap_or(1.),
+                    &mpv.get_property_string("gpu-api")?,
+                )
+            });
+        self.governor.set_workload(limit);
+        let _ = mpv.set_property_string(
+            "user-data/neon/workload",
+            limit.map_or("", |tier| tier.as_str()),
+        );
         self.active_plan = Some(quality_ctrl::build_and_apply(
             mpv,
             self.config_dir.as_deref(),
@@ -1388,6 +1420,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         return -1;
     }
 
+    mpv.observe_property(14, "speed", MPV_FORMAT_DOUBLE);
     mpv.observe_property(1, "volume", MPV_FORMAT_DOUBLE);
     mpv.observe_property(2, "sid", MPV_FORMAT_INT64);
     mpv.observe_property(3, "aid", MPV_FORMAT_INT64);
@@ -1472,6 +1505,10 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.update_tracked_media(&mpv);
             }
             OwnedMpvEvent::PropertyChange(name) => match name.as_str() {
+                "speed" if rt.workload.is_some() && rt.file_loaded_at.is_some() => {
+                    rt.apply_quality_plan(&mpv);
+                    rt.publish_telemetry(&mpv);
+                }
                 "paused-for-cache"
                     if rt.active_cache.active
                         && rt.played.is_some()

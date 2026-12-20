@@ -70,15 +70,23 @@ function M.ass_escape(str)
     return s
 end
 
--- Iterates UTF-8 codepoints without splitting multi-byte characters.
+local function extender(code)
+    return code >= 0x300 and code <= 0x36f or code >= 0x900 and code <= 0x903
+        or code >= 0x93a and code <= 0x94f or code >= 0x951 and code <= 0x957
+        or code >= 0x981 and code <= 0x983 or code == 0x9bc or code >= 0x9be and code <= 0x9cd
+        or code == 0x9d7 or code == 0x200d or code == 0x200c or code == 0xfe0f
+        or code >= 0x1f3fb and code <= 0x1f3ff
+end
+
 function M.utf8_chars(str)
     local chars = {}
     local s = tostring(str or "")
     local i = 1
     local len = #s
+    local join = false
     while i <= len do
         local b = s:byte(i)
-        local step = 1
+        local step, code = 1,b
         if b >= 0xC2 and b <= 0xDF then
             step = 2
         elseif b >= 0xE0 and b <= 0xEF then
@@ -88,7 +96,7 @@ function M.utf8_chars(str)
         end
         if step > 1 then
             local valid = i + step - 1 <= len
-            local code = b % (2 ^ (8 - step))
+            code = b % (2 ^ (8 - step))
             for j = i + 1, i + step - 1 do
                 local cb = s:byte(j)
                 if not cb or cb < 0x80 or cb > 0xBF then
@@ -103,7 +111,13 @@ function M.utf8_chars(str)
                 step = 1
             end
         end
-        chars[#chars + 1] = s:sub(i, i + step - 1)
+        local part = s:sub(i, i + step - 1)
+        if #chars > 0 and (join or extender(code)) and #chars[#chars]<64 then
+            chars[#chars] = chars[#chars] .. part
+        else
+            chars[#chars + 1] = part
+        end
+        join = code == 0x94d or code == 0x9cd or code == 0x200d
         i = i + step
     end
     return chars

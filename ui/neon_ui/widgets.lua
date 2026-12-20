@@ -84,7 +84,7 @@ function M.render_skip_pill(skip, osd_w, osd_h, telemetry)
         return "", nil
     end
     local scale = R.scale_for(osd_h)
-    local label = tostring(skip.label or "Skip")
+    local label = T(tostring(skip.label or "Skip"))
     local max_label_w = math.max(60, osd_w - R.scaled(150, scale))
     while R.estimate_width(label, R.scaled(15, scale)) > max_label_w and #label > 4 do
         label = R.utf8_truncate(label, #R.utf8_chars(label) - 4)
@@ -363,9 +363,9 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
 
     local hit_rows = {}
     if #results == 0 then
-        local status = (search_state and search_state.status) or "Type to search dialogue"
-        if status == "played" then status = query == "" and "Search lines already played" or "No match in played lines" end
-        if status == "ready" then status = "No matching lines" end
+        local status = (search_state and search_state.status) or T("Type to search dialogue")
+        if status == "played" then status = query == "" and T("Search lines already played") or T("No match in played lines") end
+        if status == "ready" then status = T("No matching lines") end
         lines[#lines + 1] = R.draw_text(x + R.scaled(32, scale), y + input_h + R.scaled(24, scale),
             R.fit_text(status, R.scaled(15, scale), w - R.scaled(64, scale)), {
             font = R.FONT_UI,

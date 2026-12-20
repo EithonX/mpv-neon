@@ -311,7 +311,7 @@ pub fn known_managed_files(config_dir: &Path) -> Vec<String> {
     for name in KNOWN_SCRIPT_OPTS {
         known.insert(format!("script-opts/{name}"));
     }
-    for name in ["neon.dll", "libneon.so", "libneon.dylib"] {
+    for name in ["neon.dll", "libneon.so", "libneon.dylib", "thumbfast.lua"] {
         known.insert(format!("scripts/{name}"));
     }
     if let Ok(manifest) =

@@ -132,6 +132,7 @@ pub enum CalibrationOutcome {
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
+    pub profile: Option<neon_core::workload::Workload>,
     pub chosen_tier: HardwareTier,
     pub used_live_benchmark: bool,
     pub summary_detail: String,
@@ -156,6 +157,7 @@ pub fn run_calibration(
     let high_shaders = tier_benchmark_shaders(&paths.config_dir, HardwareTier::High);
     if balanced_shaders.is_none() && high_shaders.is_none() {
         return Ok(CalibrationOutcome::Completed(CalibrationResult {
+            profile: None,
             chosen_tier: heuristic,
             used_live_benchmark: false,
             summary_detail: format!("heuristic for {} (benchmark shaders missing)", hw.gpu_name),
@@ -180,6 +182,7 @@ pub fn run_calibration(
         _ => {
             ui::clear_live();
             return Ok(CalibrationOutcome::Completed(CalibrationResult {
+                profile: None,
                 chosen_tier: heuristic,
                 used_live_benchmark: false,
                 summary_detail: format!("heuristic for {} (sample generation failed)", hw.gpu_name),
@@ -259,6 +262,15 @@ pub fn run_calibration(
         outcome.shader_failed,
     );
     Ok(CalibrationOutcome::Completed(CalibrationResult {
+        profile: outcome.geometry.zip(outcome.fast).map(|((w, h), fast)| {
+            neon_core::workload::Workload {
+                cinema: chosen_tier,
+                fast: fast.min(chosen_tier),
+                width: u32::try_from(w).unwrap_or_default(),
+                height: u32::try_from(h).unwrap_or_default(),
+                api: gpu_api(TargetOs::current()).into(),
+            }
+        }),
         chosen_tier,
         used_live_benchmark,
         summary_detail,
@@ -357,6 +369,8 @@ struct SessionOutcome {
     balanced: Option<BenchmarkSample>,
     high: Option<BenchmarkSample>,
     lite: Option<BenchmarkSample>,
+    geometry: Option<(u64, u64)>,
+    fast: Option<HardwareTier>,
     window_mismatch: Option<(u64, u64)>,
     window_unstable: bool,
     shader_failed: bool,
@@ -559,6 +573,8 @@ elseif high_shaders then
     tiers[#tiers + 1] = { name = "high", label = "High", shaders = high_shaders }
 end
 tiers[#tiers + 1] = { name = "lite", label = "Lite", shaders = {} }
+local fast = false
+local began = 0
 local tier_idx = 0
 local current = nil
 local samples = {}
@@ -615,6 +631,9 @@ local function finish_tier()
     local p95 = samples[math.ceil(#samples * 0.95)] or 0
     local drops = mp.get_property_number("frame-drop-count", 0)
     if baseline_drops then drops = math.max(0, drops - baseline_drops) end
+    if fast and (mp.get_time()-began > (last_sample-warmup)/54 or math.abs(mp.get_property_number("speed",0)-2.5)>0.001) then
+        drops = drops + 10
+    end
     results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f",
         current.name, med, drops, #samples, win_w, win_h,
         mp.get_property("current-vo", ""), mp.get_property("gpu-api", ""), window_stable,
@@ -631,6 +650,13 @@ end
 start_tier = function()
     tier_idx = tier_idx + 1
     current = tiers[tier_idx]
+    if not current and not fast then
+        fast = true
+        results[#results+1] = "fast"
+        tier_idx = 1
+        current = tiers[1]
+        mp.set_property_number("speed",2.5)
+    end
     if not current then
         write_all()
         return
@@ -645,7 +671,7 @@ start_tier = function()
     tier_error = pending_error
     pending_error = 0
     max_passes = 0
-    show_overlay(current.label)
+    show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps"))
     if #current.shaders == 0 then
         mp.set_property("glsl-shaders", "")
     else
@@ -677,13 +703,14 @@ mp.register_event("log-message", function(event)
     end
 end)
 
-mp.add_periodic_timer(0.02, function()
+mp.add_periodic_timer(0.008, function()
     if done or not current then return end
     local frame = mp.get_property_number("estimated-frame-number")
     if not frame or frame == last_frame then return end
     last_frame = frame
     frame_count = frame_count + 1
     if frame_count == warmup then
+        began = mp.get_time()
         baseline_drops = mp.get_property_number("frame-drop-count", 0)
         win_w, win_h = image_size()
         if win_w <= 1664 or win_h <= 936 then
@@ -811,6 +838,26 @@ fn build_mpv_benchmark_args(
 }
 
 fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchReject> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut runs = normalized.split("\nfast\n");
+    let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api)?;
+    if let Some(raw_fast) = runs.next() {
+        let fast = parse_run(raw_fast, expected_api)?;
+        if runs.next().is_some() || fast.geometry != normal.geometry {
+            return Err(BenchReject::Invalid);
+        }
+        let fits = |s: BenchmarkSample| s.p95_ms < 14. && s.ms_per_frame < 11. && s.drops == 0;
+        normal.fast = Some(if fast.high.is_some_and(fits) {
+            HardwareTier::High
+        } else if fast.balanced.is_some_and(fits) {
+            HardwareTier::Balanced
+        } else {
+            HardwareTier::Lite
+        });
+    }
+    Ok(normal)
+}
+fn parse_run(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchReject> {
     let mut outcome = SessionOutcome::default();
     let mut passes: [Option<u64>; 3] = [None, None, None];
     let mut last_rank: Option<usize> = None;
@@ -924,6 +971,7 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
             outcome.shader_failed = true;
         }
     }
+    outcome.geometry = geometry;
     Ok(outcome)
 }
 
@@ -1174,7 +1222,7 @@ mod tests {
         assert!(lua.contains("set_property_native(\"glsl-shaders\""));
         assert!(lua.contains("enable_messages(\"error\")"));
         assert!(lua.contains("log-message"));
-        assert!(lua.contains("add_periodic_timer(0.02"));
+        assert!(lua.contains("add_periodic_timer(0.008"));
         assert!(!lua.contains("observe_property(\"estimated-frame-number\""));
         assert!(lua.contains("frame == last_frame"));
         assert!(lua.contains("frame_count > warmup"));
@@ -1446,5 +1494,22 @@ mod tests {
         );
         assert_eq!(outcome, ChildOutcome::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    #[test]
+    fn rates_are_independent_and_incomplete_runs_rejected() {
+        let run = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 9\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4";
+        let parse = |fast: &str| parse_benchmark_result(&format!("{run}\nfast\n{fast}"), "vulkan");
+        assert_eq!(parse(run).unwrap().fast, Some(HardwareTier::Balanced));
+        assert_eq!(
+            parse(&run.replace("9 0 9", "9 0 15")).unwrap().fast,
+            Some(HardwareTier::Lite)
+        );
+        assert!(parse("").is_err());
+        assert!(parse(&run.replace("1920", "1919")).is_err());
     }
 }

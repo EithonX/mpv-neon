@@ -969,8 +969,8 @@ function M.buffer_summary()
     local seconds = reading("demuxer-cache-duration")
     local speed = reading("speed")
     if not seconds or not speed or speed == 0 then return "–" end
-    if mp.get_property_bool("paused-for-cache") then return "Buffering" end
-    return string.format("%.1f s ahead", seconds / speed)
+    if mp.get_property_bool("paused-for-cache") then return T("Buffering") end
+    return string.format(T("%.1f s ahead"), seconds / speed)
 end
 
 local function detail(label, value)
@@ -993,17 +993,17 @@ local function audio_signal()
     local out = mp.get_property("audio-out-params/format")
     local encoded = out and out:lower():match("^spdif")
     return {title=T("Audio signal"), width=420, items={
-        detail("Input", format_path("audio-params")),
-        detail("Output", format_path("audio-out-params")),
-        detail("Format", encoded and "Passthrough" or out),
-        detail("Driver", mp.get_property("current-ao")),
+        detail(T("Input"), format_path("audio-params")),
+        detail(T("Output"), format_path("audio-out-params")),
+        detail(T("Format"), encoded and "Passthrough" or out),
+        detail(T("Driver"), mp.get_property("current-ao")),
         detail(T("Mode"), mp.get_property_bool("audio-exclusive") and T("Exclusive requested") or T("Default")),
         detail(T("Volume"), mp.get_property_bool("mute") and T("Muted") or string.format("%g%%",mp.get_property_number("volume",100))),
         detail(T("Sync"), mp.get_property("video-sync")),
-        detail("Filters", type(filters)=="table" and tostring(#filters)),
+        detail(T("Filters"), type(filters)=="table" and tostring(#filters)),
         detail(T("Speed"), string.format("%g×", mp.get_property_number("speed",1))),
-        detail("Audio delay", signed_ms("audio-delay")),
-        detail("A/V sync", signed_ms("avsync")),
+        detail(T("Audio delay"), signed_ms("audio-delay")),
+        detail(T("A/V sync"), signed_ms("avsync")),
     }}
 end
 
@@ -1034,16 +1034,17 @@ local function video_signal()
     end
     return {title=T("Video signal"),width=480,items={
         detail(T("Playback"),mp.get_property_native("user-data/neon/pressure")),
-        detail("Decoder",decoder=="no" and "Software" or decoder),
-        detail("Pixel format",mp.get_property("video-params/hw-pixelformat") or mp.get_property("video-params/pixelformat")),
-        detail("Transfer",mp.get_property("video-params/gamma")),
-        detail("Primaries",mp.get_property("video-params/primaries")),
-        detail("Output",mp.get_property("current-vo")),
-        detail("Frame budget",fps and fps>0 and speed and speed>0 and string.format("%.2f ms",1000/(fps*speed))),
-        detail("Render passes",cost),
-        detail("Decoder drops",reading("decoder-frame-drop-count")),
-        detail("Output drops",reading("frame-drop-count")),
-        detail("Configured",type(list)=="table" and (#names>0 and table.concat(names," + ") or T("None"))),
+        detail(T("Workload limit"),(mp.get_property_native("user-data/neon/workload") or ""):match("%S+")),
+        detail(T("Decoder"),decoder=="no" and "Software" or decoder),
+        detail(T("Pixel format"),mp.get_property("video-params/hw-pixelformat") or mp.get_property("video-params/pixelformat")),
+        detail(T("Transfer"),mp.get_property("video-params/gamma")),
+        detail(T("Primaries"),mp.get_property("video-params/primaries")),
+        detail(T("Output"),mp.get_property("current-vo")),
+        detail(T("Frame budget"),fps and fps>0 and speed and speed>0 and string.format("%.2f ms",1000/(fps*speed))),
+        detail(T("Render passes"),cost),
+        detail(T("Decoder drops"),reading("decoder-frame-drop-count")),
+        detail(T("Output drops"),reading("frame-drop-count")),
+        detail(T("Configured"),type(list)=="table" and (#names>0 and table.concat(names," + ") or T("None"))),
     }}
 end
 
@@ -1082,15 +1083,15 @@ local function buffer_page(state)
         title = T("Buffer"), width = 370,
         items = {
             row(T("Playback"), M.buffer_summary()),
-            row("Receiving", rate and string.format("%.1f Mb/s", rate * 8 / 1000000)),
-            row("Estimated demand", cache.active and speed and media and media > 0
+            row(T("Receiving"), rate and string.format("%.1f Mb/s", rate * 8 / 1000000)),
+            row(T("Estimated demand"), cache.active and speed and media and media > 0
                 and string.format("%.1f Mb/s", media * speed)),
             { kind = "separator" },
-            row("Forward limit", forward and string.format("%.0f MiB", forward / 1048576)),
-            row("Rewind limit", back and string.format("%.0f MiB", back / 1048576)),
-            row("Buffered data", buffered and string.format("%.1f MiB",buffered/1048576)),
-            row("Rebuffer target", wait and string.format("%.1f s",wait)),
-            row("At current rate", rate and rate>0 and media and media>0 and speed and speed>0 and string.format("%.2f× demand",rate*8/1000000/media/speed)),
+            row(T("Forward limit"), forward and string.format("%.0f MiB", forward / 1048576)),
+            row(T("Rewind limit"), back and string.format("%.0f MiB", back / 1048576)),
+            row(T("Buffered data"), buffered and string.format("%.1f MiB",buffered/1048576)),
+            row(T("Rebuffer target"), wait and string.format("%.1f s",wait)),
+            row(T("At current rate"), rate and rate>0 and media and media>0 and speed and speed>0 and string.format("%.2f× demand",rate*8/1000000/media/speed)),
         },
     }
     if disk then

@@ -203,7 +203,7 @@
       "repo": "po5/thumbfast",
       "version": "330d25ff55c749046051370a2afe5cd045e8f9fe",
       "url": "https://raw.githubusercontent.com/po5/thumbfast/330d25ff55c749046051370a2afe5cd045e8f9fe/thumbfast.lua",
-      "dest": "scripts/thumbfast.lua",
+      "dest": "scripts/.thumbfast-upstream.inc",
       "tiers": [
         "lite",
         "balanced",

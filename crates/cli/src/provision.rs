@@ -505,6 +505,10 @@ impl Versions {
                 self.record(&format!("scripts/neon_ui/{name}"), source.clone(), &path)?;
             }
         }
+        let adapter = "scripts/thumbfast.lua";
+        if stage.join(adapter).is_file() {
+            self.record(adapter, source.clone(), &stage.join(adapter))?;
+        }
         let key = format!("scripts/{plugin}");
         self.record(&key, source, &stage.join(&key))
     }

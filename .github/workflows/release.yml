@@ -154,7 +154,8 @@ jobs:
           python3 scripts/install_edge.py
           python3 scripts/release_check.py --test
           python3 scripts/locale_check.py
-          NEON_LANGUAGE=es lua5.2 scripts/locale_smoke.lua
+          for lang in es bn-BD hi_IN; do NEON_LANGUAGE="$lang" lua5.2 scripts/locale_smoke.lua; done
+          lua5.2 scripts/preview_smoke.lua
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace

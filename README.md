@@ -40,7 +40,7 @@ Run `neon check` to check the active channel and `neon update` to install. For i
 
 Use `neon doctor --share` for an issue report. It prints a local JSON summary with check names, outcomes, platform and basic hardware information. It sends nothing. Review ordinary doctor output before sharing it because it includes paths and diagnostic text.
 
-Set `NEON_LANGUAGE=es` for Spanish menu and idle-screen labels. English remains the fallback. This choice is independent of audio and subtitle languages.
+Set `NEON_LANGUAGE` to `es` (Spanish), `bn` (Bengali) or `hi` (Hindi) for translated menus, skip prompts and signal labels. English remains the fallback. This choice is independent of audio and subtitle languages.
 
 ## Commands
 
@@ -51,7 +51,7 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 | `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then register desktop launchers |
 | `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
 | `neon check` | Compare the selected channel with the installed release without installing it |
-| `neon open [--private] [--safe] [--disk-buffer] [paths...]` | Start the player. Private suppresses Neon history, preferences, chapter lookups and title requests. Safe also bypasses scripts and user configuration |
+| `neon open [--private] [--safe] [--disk-buffer] [--online-previews] [paths...]` | Start the player. Private suppresses Neon history, preferences, chapter lookups and title requests. Safe also bypasses scripts and user configuration |
 | `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
 | `neon calibrate` | Run the 60-frame mpv benchmark per available tier and save the machine tier |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
@@ -147,6 +147,8 @@ During a reconnect, **Tools** offers **Retry now** and **Cancel reconnect**. For
 **Tools > Buffer** shows playable seconds at the current speed, incoming throughput, estimated demand, packet data and cache limits. Memory pressure reduces the RAM allowance. Growth requires three consecutive checks with enough headroom. Repeated stalls can raise mpv's rebuffer target to 4, 8 and 12 seconds of playback, capped by the estimated cache window. The target returns to normal after 90 seconds without a stall. Explicit command-line cache limits disable automatic sizing.
 
 ### Large direct files
+Run `neon open --online-previews "https://example.org/movie.mkv"` for repeatable public links. This enables the disk reader and lets FFmpeg fetch a frame after a 150 ms hover while playback is healthy. Signed links and private sessions are excluded.
+
 
 Try `neon open --disk-buffer "https://example.org/movie.mkv"` for one session. Use `neon config set cache.disk_buffer true` to keep it enabled or `neon config reset cache.disk_buffer` to return to RAM caching.
 
@@ -192,7 +194,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 
 ## Calibration and cache testing
 
-The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. The 24 fps benchmark excludes High at 32 ms p95 and Balanced at 36 ms p95. The HUD reports configured shader files. A configured file alone cannot confirm GPU execution.
+The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. The 24 fps benchmark excludes High at 32 ms p95 and Balanced at 36 ms p95. A second pass targets 60 fps by playing the same sample at 2.5×. Schema 2 saves both tiers. Auto uses the active picture dimensions and playback rate to limit shader work. The HUD reports configured shader files. A configured file alone cannot confirm GPU execution.
 
 Run `python3 scripts/disk_smoke.py` after building the workspace to exercise the shipping plugin against a local HTTP server. It checks MKV and MP4 playback, seeking, a changed ETag, competing players and bypass modes.
 

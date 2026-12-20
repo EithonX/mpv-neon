@@ -1,0 +1,77 @@
+local calls, observers, events, timers, jobs, painted = {}, {}, {}, {}, {}, {}
+local props = {path="https://cdn.example/movie.mkv", seekable=true, duration=200, speed=1,
+    ["user-data/neon/pressure"]="Stable", ["stream-open-filename"]="neonbuf://ticket",
+    ["demuxer-cache-duration"]=18, ["user-data/neon/disk"]={metered=false,ahead=2097152}}
+local function read(k,d) if props[k]~=nil then return props[k] end return d end
+local mp = {
+    find_config_file=function() return "fixture" end,
+    register_event=function(k,f) events[k]=f end,
+    register_script_message=function(k,f) calls[k]=f end,
+    observe_property=function(k,_,f) observers[k]=f end,
+    get_property=read,get_property_bool=read,get_property_native=read,get_property_number=read,
+    add_timeout=function(_,fn)
+        local t={run=fn,kill=function(self) self.dead=true end}
+        timers[#timers+1]=t
+        return t
+    end,
+    command_native_async=function(request,cb)
+        assert(not table.concat(request.args," "):find("cdn.example",1,true))
+        assert(request.stdin_data:find(props.path,1,true))
+        jobs[#jobs+1]={cb=cb}
+        return #jobs
+    end,
+    abort_async_command=function(id) jobs[id].cancelled=true end,
+    commandv=function(name,_,x,_,file)
+        if name=="overlay-add" then
+            local f=assert(io.open(file,"rb"))
+            assert(#f:read("*a")==256*144*4)
+            f:close()
+            painted[#painted+1]=x
+        end
+        return true
+    end
+}
+package.loaded.mp=mp
+package.loaded["mp.utils"]={parse_json=function(v) return v end,format_json=function(v) return v end}
+local original_env,original_dofile=os.getenv,dofile
+os.getenv=function(k) if k=="NEON_ONLINE_PREVIEWS" then return "1" end end
+local delegated=false
+dofile=function(file)
+    assert(file=="fixture")
+    mp.register_script_message("thumb",function() delegated=true end)
+    mp.register_script_message("clear",function() end)
+end
+original_dofile("crates/cli/src/thumbfast.lua")
+dofile,os.getenv=original_dofile,original_env
+events["file-loaded"]()
+local function hover(x)
+    calls.thumb(x,x,10)
+    timers[#timers].run()
+end
+hover(1)
+hover(2)
+assert(jobs[1].cancelled)
+local frame={status=0,stdout=string.rep("x",256*144*4)}
+jobs[2].cb(true,frame)
+jobs[1].cb(true,frame)
+assert(#painted==1 and painted[1]==2)
+hover(3)
+props["paused-for-cache"]=true
+observers["paused-for-cache"]()
+assert(jobs[3].cancelled)
+jobs[3].cb(true,frame)
+assert(#painted==1)
+props["paused-for-cache"]=false
+for _,url in ipairs({"https://cdn.example/a.mp4?sig=a","https://u:p@cdn.example/a.mkv"}) do
+    events["end-file"]()
+    props.path=url
+    events["file-loaded"]()
+    calls.thumb(31,10,10)
+    assert(#jobs==3 and not delegated)
+end
+events["end-file"]()
+props.path="local.mkv"
+events["file-loaded"]()
+calls.thumb(1,1,1)
+assert(delegated)
+print("Preview isolation passed")

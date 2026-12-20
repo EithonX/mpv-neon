@@ -320,3 +320,27 @@ fn clamped_window_leaves_previous_calibration_untouched() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("1366x768"));
     assert_eq!(before, f.config());
 }
+
+#[test]
+fn schema_two_retains_independent_rates_across_apply_and_interrupted_retest() {
+    let f = Fixture::new("workload-record");
+    f.shaders();
+    let dir = f.0.join("install");
+    let raw = "schema_version = 2\n# keep this comment\n";
+    fs::write(dir.join("neon.toml"), raw).unwrap();
+    let normal = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4";
+    let fast = normal.replace("9 0 7", "9 0 16");
+    f.mpv_result(&format!("printf '{normal}\\nfast\\n{fast}\\n' > \"$out\""));
+    let result = f.run("calibrate");
+    assert!(result.status.success(), "{result:?}");
+    assert!(f.run("apply").status.success());
+    let profile = neon_core::workload::Workload::load(&dir).unwrap();
+    assert_eq!(profile.cinema.as_str(), "balanced");
+    assert_eq!(profile.fast.as_str(), "lite");
+    assert_eq!(f.config(), raw.as_bytes());
+    let record = dir.join("neon-calibration.json");
+    let original = fs::read(&record).unwrap();
+    f.mpv_result("printf 'aborted' > \"$out\"");
+    f.run("calibrate");
+    assert_eq!(fs::read(record).unwrap(), original);
+}

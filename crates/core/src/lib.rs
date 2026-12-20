@@ -47,3 +47,4 @@ mod tests {
         assert_eq!(nonneg_i64_to_u32(i64::MAX), u32::MAX);
     }
 }
+pub mod workload;

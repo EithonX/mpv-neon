@@ -29,6 +29,7 @@ pub enum GovernorAction {
 #[derive(Debug, Clone)]
 pub struct Governor {
     base_tier: HardwareTier,
+    workload: HardwareTier,
     drop_ceiling: Option<HardwareTier>,
     drop_governor_enabled: bool,
     battery_guard_enabled: bool,
@@ -52,6 +53,7 @@ impl Governor {
     ) -> Self {
         Self {
             base_tier,
+            workload: HardwareTier::High,
             drop_ceiling: None,
             drop_governor_enabled,
             battery_guard_enabled,
@@ -68,9 +70,20 @@ impl Governor {
         }
     }
 
+    pub fn set_workload(&mut self, limit: Option<HardwareTier>) {
+        let tier = limit.unwrap_or(HardwareTier::High);
+        if self.workload != tier {
+            self.workload = tier;
+            self.headroom = None;
+            self.prev_delta = 0;
+            self.grace_rebaseline = true;
+        }
+    }
+
     pub fn current_tier(&self) -> HardwareTier {
         let uncapped = self
             .base_tier
+            .min(self.workload)
             .min(self.drop_ceiling.unwrap_or(HardwareTier::High));
         if self.power_source == PowerSource::Battery && self.battery_guard_enabled {
             uncapped.min(HardwareTier::Lite)
@@ -171,7 +184,7 @@ impl Governor {
             HardwareTier::Balanced => HardwareTier::High,
             HardwareTier::High | HardwareTier::Purist => return false,
         };
-        if next > self.base_tier {
+        if next > self.base_tier.min(self.workload) {
             return false;
         }
         self.drop_ceiling = Some(next);
@@ -227,6 +240,7 @@ impl Governor {
         if (self.trial_active && delta > 0) || (repeated && window_drops >= 4) {
             let uncapped = self
                 .base_tier
+                .min(self.workload)
                 .min(self.drop_ceiling.unwrap_or(HardwareTier::High));
             if let Some(next_ceiling) = uncapped.step_down() {
                 let before = self.current_tier();

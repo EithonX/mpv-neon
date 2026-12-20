@@ -111,6 +111,9 @@ enum Commands {
         /// Enable bounded disk read-ahead for compatible direct files.
         #[arg(long, conflicts_with_all = ["safe", "private"])]
         disk_buffer: bool,
+        /// Request isolated hover previews for eligible buffered direct links.
+        #[arg(long, conflicts_with_all = ["safe", "private"])]
+        online_previews: bool,
         paths: Vec<String>,
     },
     /// Inspect, edit and transfer preferences.
@@ -199,6 +202,7 @@ fn main() -> ExitCode {
         private,
         safe,
         disk_buffer,
+        online_previews,
     } = &cli.command
     {
         return match cmd_open(
@@ -207,7 +211,8 @@ fn main() -> ExitCode {
             media_paths,
             *private,
             *safe,
-            *disk_buffer,
+            *disk_buffer || *online_previews,
+            *online_previews,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -600,6 +605,7 @@ fn cmd_open(
     private: bool,
     safe: bool,
     disk_buffer: bool,
+    online_previews: bool,
 ) -> Result<(), String> {
     let mut fallback = false;
     if !safe
@@ -641,6 +647,13 @@ fn cmd_open(
     }
     if fallback {
         cmd.arg("--osd-playing-msg=Safe mode · Check neon.toml");
+    }
+    cmd.env(
+        "NEON_PREVIEW_FFMPEG",
+        provision::resolve_tool(&paths.root_dir, "ffmpeg"),
+    );
+    if online_previews && !safe && !private {
+        cmd.env("NEON_ONLINE_PREVIEWS", "1");
     }
     if disk_buffer && !safe && !private {
         cmd.env("NEON_DISK_BUFFER", "1");
@@ -1074,6 +1087,17 @@ fn cmd_install_with_manifest(
 
     let explicit_fixed_tier = opts.tier.is_some_and(|t| !matches!(t, CliTier::Auto));
 
+    if manifest
+        .assets
+        .iter()
+        .any(|a| a.dest == "scripts/.thumbfast-upstream.inc")
+    {
+        std::fs::write(
+            staging.join("scripts/thumbfast.lua"),
+            include_bytes!("thumbfast.lua"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
     if opts.offline {
         for asset in manifest.assets_for_tier(cfg.effective_tier()) {
             let source = paths.config_dir.join(&asset.dest);
@@ -1496,7 +1520,17 @@ fn apply_calibration(
     }
     let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.chosen_tier;
-    apply_config_transaction(paths, &cfg, true)?;
+    apply_config_transaction(paths, &cfg, true, result.profile.as_ref())?;
+    if let Some(profile) = result.profile {
+        ui::detail(&format!(
+            "24 fps · {}    60 fps · {}    {}×{} · {}",
+            profile.cinema.as_str(),
+            profile.fast.as_str(),
+            profile.width,
+            profile.height,
+            profile.api
+        ));
+    }
 
     ui::phase_done(
         "Calibration",
@@ -1567,6 +1601,7 @@ fn apply_config_transaction(
     paths: &InstallPaths,
     cfg: &NeonConfig,
     write_toml: bool,
+    profile: Option<&neon_core::workload::Workload>,
 ) -> Result<(), String> {
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
@@ -1577,7 +1612,15 @@ fn apply_config_transaction(
             .schema_version
             == 2
         {
-            settings::save_machine(&staging, cfg)?;
+            if let Some(profile) = profile {
+                std::fs::write(
+                    staging.join("neon-calibration.json"),
+                    serde_json::to_vec(profile).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                settings::save_machine(&staging, cfg)?;
+            }
         } else {
             settings::stage(paths, &staging, cfg, &["hardware.calibrated_tier"])?;
         }
@@ -1589,7 +1632,7 @@ fn apply_config_transaction(
 fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
     let cfg = load_existing_config(paths)?;
     ui::header("Neon Apply");
-    apply_config_transaction(paths, &cfg, false)?;
+    apply_config_transaction(paths, &cfg, false, None)?;
     ui::phase_done(
         "Config",
         &format!("applied neon.toml to {}", paths.config_dir.display()),

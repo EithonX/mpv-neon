@@ -20,7 +20,7 @@ def unique(pairs):
 
 
 def build():
-    keys = ROLES.copy()
+    keys = ROLES | {"Skip", "Skip Opening", "Skip Ending", "Skip Recap", "Skip Preview", "Skip to post-credits scene"}
     for file in UI.glob("*.lua"):
         if file != OUT:
             keys.update(re.findall(r'\bT\("([^"]+)"\)', file.read_text(encoding="utf8")))
@@ -40,7 +40,7 @@ def build():
             lines.append(f'        [{json.dumps(key, ensure_ascii=False)}] = {json.dumps(value, ensure_ascii=False)},')
         lines.append("    },")
     lines += ['}', 'local locale = os.getenv("NEON_LANGUAGE") or "en"',
-              'local active = catalogs[locale:lower():match("^%a%a")] or {}',
+              'local active = catalogs[(locale:lower():gsub("[-_].*$",""))] or {}',
               'return function(key) return active[key] or key end', '']
     return "\n".join(lines)
 

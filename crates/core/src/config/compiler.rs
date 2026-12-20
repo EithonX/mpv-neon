@@ -201,6 +201,7 @@ nibble_color={accent}
 seek_handle_color={accent}
 seek_handle_border_color={accent}
 hover_effect_color={accent}
+download_button=no
 playlist_button=yes
 playlist_mbtn_right_command=script-message neon-menu-open-standalone chapters
 playlist_mbtn_left_command=script-message neon-menu-open-standalone playlist

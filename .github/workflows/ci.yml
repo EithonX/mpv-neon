@@ -53,7 +53,8 @@ jobs:
           python3 scripts/hygiene_check.py
           python3 scripts/locale_check.py
           python3 scripts/release_check.py --test
-          NEON_LANGUAGE=es lua5.2 scripts/locale_smoke.lua
+          for lang in es bn-BD hi_IN; do NEON_LANGUAGE="$lang" lua5.2 scripts/locale_smoke.lua; done
+          lua5.2 scripts/preview_smoke.lua
       - name: Rust fmt, clippy, and unit tests
         run: |
           cargo fmt --check
