@@ -2,6 +2,8 @@ mod atomic;
 mod calibrate;
 mod doctor;
 mod hardware;
+mod launch;
+mod notice;
 mod platform;
 mod proc;
 mod provision;
@@ -81,7 +83,7 @@ enum Commands {
         /// Skip downloading Windows runtime binaries (mpv, ffmpeg, yt-dlp, deno).
         #[arg(long)]
         skip_binaries: bool,
-        /// Skip running automatic hardware calibration after install.
+        /// Skip staging higher calibration tiers and any requested install benchmark.
         #[arg(long)]
         skip_calibrate: bool,
         #[arg(long, hide = true)]
@@ -91,7 +93,7 @@ enum Commands {
     Check,
     /// Update Neon binary, plugin, UI, assets, and recompile configs.
     Update {
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "offline")]
         channel: Option<CliChannel>,
         #[arg(long, conflicts_with = "offline")]
         force: bool,
@@ -106,6 +108,9 @@ enum Commands {
         private: bool,
         #[arg(long)]
         safe: bool,
+        /// Enable bounded disk read-ahead for compatible direct files.
+        #[arg(long, conflicts_with_all = ["safe", "private"])]
+        disk_buffer: bool,
         paths: Vec<String>,
     },
     /// Inspect, edit and transfer preferences.
@@ -115,6 +120,8 @@ enum Commands {
     },
     #[command(hide = true)]
     CompileBundle { stage: PathBuf },
+    #[command(hide = true)]
+    ProbeUpdate,
     /// Roll back to a previous snapshot.
     Rollback {
         /// Optional snapshot directory name.
@@ -135,6 +142,9 @@ enum Commands {
         markdown: bool,
         #[arg(long, conflicts_with = "markdown")]
         json: bool,
+        /// Only include safe, structured fields for an issue report.
+        #[arg(long, conflicts_with_all=["markdown","json"])]
+        share: bool,
     },
     #[command(about = "Register Neon with the desktop app launcher and file associations.")]
     Register,
@@ -170,16 +180,35 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    if let Commands::Doctor { markdown, json } = &cli.command {
-        return cmd_doctor(&paths, *markdown, *json);
+    if matches!(cli.command, Commands::ProbeUpdate) {
+        if notice::probe(&paths) == Ok(true) {
+            println!("neon-update-available")
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let Commands::Doctor {
+        markdown,
+        json,
+        share,
+    } = &cli.command
+    {
+        return cmd_doctor(&paths, *markdown, *json, *share);
     }
     if let Commands::Open {
         paths: media_paths,
         private,
         safe,
+        disk_buffer,
     } = &cli.command
     {
-        return match cmd_open(&paths, explicit_dir, media_paths, *private, *safe) {
+        return match cmd_open(
+            &paths,
+            explicit_dir,
+            media_paths,
+            *private,
+            *safe,
+            *disk_buffer,
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 ui::error_line(&format!("error: {e}"));
@@ -257,7 +286,9 @@ fn main() -> ExitCode {
             no_header,
         } => cmd_update(&paths, explicit_dir, channel, offline, force, no_header),
         Commands::Config { action } => settings::run(&paths, action),
-        Commands::Open { .. } | Commands::CompileBundle { .. } => unreachable!(),
+        Commands::ProbeUpdate | Commands::Open { .. } | Commands::CompileBundle { .. } => {
+            unreachable!()
+        }
         Commands::Rollback { snapshot } => cmd_rollback(&paths, snapshot.as_deref()),
         Commands::Calibrate => match cmd_calibrate(&paths) {
             Ok(code) => return code,
@@ -265,7 +296,11 @@ fn main() -> ExitCode {
         },
         Commands::Apply => cmd_apply(&paths),
         Commands::Preset { name } => cmd_preset(&paths, name),
-        Commands::Doctor { markdown, json } => return cmd_doctor(&paths, markdown, json),
+        Commands::Doctor {
+            markdown,
+            json,
+            share,
+        } => return cmd_doctor(&paths, markdown, json, share),
         Commands::Register => cmd_register(&paths),
         Commands::Uninstall { purge_user } => {
             let touch_host = !explicit_dir || platform::is_registered_install(&paths.root_dir);
@@ -370,11 +405,13 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
 
     std::fs::create_dir_all(config_dir.join("script-opts"))
         .map_err(|e| format!("create script-opts: {e}"))?;
-    atomic::write_atomic(&config_dir.join("mpv.conf"), compiled.mpv_conf.as_bytes())
+    let header = launch::stamp(cfg, user_input.as_deref())?;
+    let mpv_conf = format!("{header}\n{}", launch::generated(&compiled.mpv_conf));
+    atomic::write_atomic(&config_dir.join("mpv.conf"), mpv_conf.as_bytes())
         .map_err(|e| format!("write mpv.conf: {e}"))?;
     atomic::write_atomic(
         &config_dir.join("input.conf"),
-        compiled.input_conf.as_bytes(),
+        launch::generated(&compiled.input_conf).as_bytes(),
     )
     .map_err(|e| format!("write input.conf: {e}"))?;
 
@@ -483,7 +520,13 @@ fn bundle_candidate_ok(base: &Path, plugin_filename: &str) -> Option<PathBuf> {
     let ui = [base.join("ui").join("neon_ui"), base.join("neon_ui")]
         .into_iter()
         .find(|dir| dir.is_dir() && !dir.is_symlink())?;
-    for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
+    for name in [
+        "main.lua",
+        "pages.lua",
+        "renderer.lua",
+        "widgets.lua",
+        "neon_i18n.lua",
+    ] {
         let file = ui.join(name);
         if file.is_symlink()
             || !file.is_file()
@@ -556,7 +599,23 @@ fn cmd_open(
     media_paths: &[String],
     private: bool,
     safe: bool,
+    disk_buffer: bool,
 ) -> Result<(), String> {
+    let mut fallback = false;
+    if !safe
+        && (atomic::has_transaction_journal(&paths.root_dir)
+            || atomic::has_install_marker(&paths.root_dir, &paths.config_dir))
+        && let Err(error) = launch::sync(paths)
+    {
+        let local =
+            !media_paths.is_empty() && media_paths.iter().all(|path| Path::new(path).is_file());
+        if !local || !matches!(error, launch::SyncError::InvalidSettings(_)) {
+            return Err(error.into());
+        }
+        eprintln!("{} Opening in safe mode.", String::from(error));
+        fallback = true;
+    }
+    let safe = safe || fallback;
     let mut cmd = Command::new(&paths.mpv_bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -580,7 +639,14 @@ fn cmd_open(
             "--no-resume-playback",
         ]);
     }
+    if fallback {
+        cmd.arg("--osd-playing-msg=Safe mode · Check neon.toml");
+    }
+    if disk_buffer && !safe && !private {
+        cmd.env("NEON_DISK_BUFFER", "1");
+    }
     if private || safe {
+        cmd.env_remove("NEON_DISK_BUFFER");
         cmd.args([
             "--save-watch-history=no",
             "--save-position-on-quit=no",
@@ -591,12 +657,28 @@ fn cmd_open(
         ]);
         cmd.env("NEON_PRIVATE", "1");
     }
+    cmd.env_remove("NEON_UPDATE_AVAILABLE");
+    let notify = !private
+        && !safe
+        && notice::enabled()
+        && atomic::has_install_marker(&paths.root_dir, &paths.config_dir);
+    let state = if notify {
+        notice::cached(paths)
+    } else {
+        Some(false)
+    };
+    if state == Some(true) {
+        cmd.env("NEON_UPDATE_AVAILABLE", "1");
+    }
     if !media_paths.is_empty() {
         cmd.arg("--");
         cmd.args(media_paths);
     }
     cmd.spawn()
         .map_err(|e| format!("Launch mpv ({}): {e}", paths.mpv_bin.display()))?;
+    if state.is_none() && media_paths.is_empty() {
+        notice::schedule(paths)
+    }
     Ok(())
 }
 
@@ -716,9 +798,15 @@ fn install_files_complete(paths: &InstallPaths) -> bool {
         return false;
     };
     native_binary_ok(&paths.plugin_dest())
-        && ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"]
-            .iter()
-            .all(|name| nonempty_file(&paths.config_dir.join("scripts/neon_ui").join(name)))
+        && [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ]
+        .iter()
+        .all(|name| nonempty_file(&paths.config_dir.join("scripts/neon_ui").join(name)))
         && nonempty_file(&paths.config_dir.join("mpv.conf"))
         && nonempty_file(&paths.config_dir.join("input.conf"))
         && receipt
@@ -759,21 +847,45 @@ fn missing_offline_requirements(
     missing
 }
 
-fn setup(cfg: &mut NeonConfig) -> Result<Vec<&'static str>, String> {
-    fn ask(prompt: &str, choices: &[&str]) -> Result<String, String> {
+fn setup(cfg: &mut NeonConfig, preset_locked: bool) -> Result<Vec<&'static str>, String> {
+    ui::phase_info("Playback", "Source audio · smart subtitles");
+    ui::phase_info(
+        "Updates",
+        "Check GitHub on idle launches · install manually",
+    );
+    ui::phase_info("History", "Remember local files on this device");
+    ui::phase_info(
+        "Chapters",
+        "Send title and episode to Jikan and AniSkip for missing timings",
+    );
+    setup_choices(cfg, preset_locked, |prompt| {
         use std::io::Write;
+        print!("  {prompt}  ");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        if std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err("Setup cancelled".into());
+        }
+        Ok(line)
+    })
+}
+
+fn setup_choices(
+    cfg: &mut NeonConfig,
+    preset_locked: bool,
+    mut input: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<&'static str>, String> {
+    fn ask(
+        input: &mut impl FnMut(&str) -> Result<String, String>,
+        prompt: &str,
+        choices: &[&str],
+    ) -> Result<String, String> {
         loop {
-            print!("  {prompt}  ");
-            std::io::stdout().flush().map_err(|e| e.to_string())?;
-            let mut reply = String::new();
-            if std::io::stdin()
-                .read_line(&mut reply)
-                .map_err(|e| e.to_string())?
-                == 0
-            {
-                return Err("Setup cancelled".into());
-            }
-            let key = reply.trim().to_ascii_lowercase();
+            let key = input(prompt)?.trim().to_ascii_lowercase();
             if key == "q" {
                 return Err("Setup cancelled".into());
             }
@@ -782,27 +894,87 @@ fn setup(cfg: &mut NeonConfig) -> Result<Vec<&'static str>, String> {
             }
         }
     }
-    ui::phase_info(
-        "Playback",
-        "Original audio · smart subtitles · local history",
-    );
-    ui::phase_info(
-        "Chapters",
-        "Missing timings may send titles and episode numbers to Jikan and AniSkip",
-    );
-    let mut keys = Vec::new();
-    if ask("Enter  Install     A  Customize     Q  Cancel", &["a"])? == "a" {
-        cfg.skip.aniskip = ask("Look up missing chapters? [Y/n]", &["y", "n"])? != "n";
-        cfg.ui.hub_history = ask("Remember local files? [Y/n]", &["y", "n"])? != "n";
-        keys.push("ui.hub_history");
-        if ask("Pair signs with available captions? [y/N]", &["y", "n"])? == "y" {
-            cfg.subtitles.default_mode = neon_core::config::SubtitleMode::Dual;
+    let mut next = cfg.clone();
+    let mut keys = vec!["skip.aniskip"];
+    let choice = ask(
+        &mut input,
+        "Enter  Install    C  Customize    L  Local chapters    Q  Quit",
+        &["a", "c", "l"],
+    )?;
+    next.skip.aniskip = choice != "l";
+    if matches!(choice.as_str(), "a" | "c") {
+        next.skip.aniskip = ask(&mut input, "Look up missing chapters? [Y/n]", &["y", "n"])? != "n";
+        if ask(&mut input, "Remember local files? [Y/n]", &["y", "n"])? == "n" {
+            next.ui.hub_history = false;
+            keys.push("ui.hub_history");
+        }
+        for (key, langs, prompt) in [
+            (
+                "audio.alang",
+                &mut next.audio.alang,
+                "Audio language [en, ja]",
+            ),
+            (
+                "subtitles.slang",
+                &mut next.subtitles.slang,
+                "Subtitle language [en]",
+            ),
+        ] {
+            loop {
+                let value = input(prompt)?.trim().to_ascii_lowercase();
+                if value == "q" {
+                    return Err("Setup cancelled".into());
+                }
+                if value.is_empty() {
+                    break;
+                }
+                let parts: Vec<_> = value.split(',').map(|s| s.trim().to_owned()).collect();
+                if parts.len() <= 6
+                    && parts.iter().all(|s| {
+                        (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
+                    })
+                {
+                    *langs = parts;
+                    keys.push(key);
+                    break;
+                }
+                ui::phase_warn(
+                    "Language",
+                    "Use two or three letters per language, e.g. en, ja",
+                );
+            }
+        }
+        if ask(
+            &mut input,
+            "Pair signs with available captions? [y/N]",
+            &["y", "n"],
+        )? == "y"
+        {
+            next.subtitles.default_mode = neon_core::config::SubtitleMode::Dual;
             keys.push("subtitles.default_mode");
         }
-    } else {
-        cfg.skip.aniskip = true;
+        if !preset_locked
+            && ask(
+                &mut input,
+                "Controls    Enter  Standard    P  PotPlayer",
+                &["p"],
+            )? == "p"
+        {
+            next.input.preset = InputPreset::Potplayer;
+            keys.push("input.preset");
+        }
+        let review = format!(
+            "Audio {} · Subtitles {} ({:?}) · {:?} controls\n  Chapters {} · History {}\n  Enter  Install    Q  Quit",
+            next.audio.alang.join(", "),
+            next.subtitles.slang.join(", "),
+            next.subtitles.default_mode,
+            next.input.preset,
+            if next.skip.aniskip { "online" } else { "local" },
+            if next.ui.hub_history { "on" } else { "off" }
+        );
+        ask(&mut input, &review, &[])?;
     }
-    keys.push("skip.aniskip");
+    *cfg = next;
     Ok(keys)
 }
 
@@ -861,7 +1033,7 @@ fn cmd_install_with_manifest(
         && std::env::var_os("CI").is_none()
         && std::env::var_os("NEON_NONINTERACTIVE").is_none()
     {
-        profile_keys = setup(&mut cfg)?;
+        profile_keys = setup(&mut cfg, opts.preset.is_some())?;
     }
 
     let staging = atomic::staging(&paths.root_dir)?;
@@ -954,6 +1126,7 @@ fn cmd_install_with_manifest(
             &mut versions,
         )?;
         versions.record_install()?;
+        versions.record_bundle(&staging, paths.plugin_filename)?;
         versions.save(&staging)?;
         ui::phase_done("Assets", &format_assets_summary(provision_tier, &assets));
     }
@@ -970,6 +1143,7 @@ fn cmd_install_with_manifest(
         && !opts.offline
         && !opts.skip_calibrate
         && !explicit_fixed_tier
+        && std::env::var("NEON_CALIBRATE").as_deref() == Ok("1")
     {
         match apply_calibration(paths, &hw) {
             Ok(CalibrationApply::Terminated) => {
@@ -1092,8 +1266,13 @@ fn check_update(paths: &InstallPaths) -> Result<(), String> {
     let cfg = load_existing_config(paths)?;
     let release = provision::resolve_release(cfg.updates.channel)?;
     let versions = provision::Versions::load(paths, false);
-    if versions.source("neon") == Some(release.expected_hash.as_str()) {
+    if versions.source("neon") == Some(release.expected_hash.as_str())
+        && install_files_complete(paths)
+        && versions.intact(paths)
+    {
         println!("Current release installed.");
+    } else if versions.source("neon") == Some(release.expected_hash.as_str()) {
+        println!("Installation needs repair. Run neon update.");
     } else {
         println!(
             "Different release available on {:?}. Run neon update to install.",
@@ -1151,9 +1330,12 @@ fn cmd_update(
         let versions = provision::Versions::load(paths, false);
         if versions.source("neon") == Some(release.expected_hash.as_str())
             && install_files_complete(paths)
+            && versions.intact(paths)
         {
             ui::phase_done("Release", &format!("{ch_label} (up to date)"));
-            apply_config_transaction(paths, &cfg, false)?;
+            if launch::sync_locked(paths)? {
+                ui::phase_done("Config", "applied local edits");
+            }
             ui::outro("Already up to date.");
             return Ok(());
         }
@@ -1202,6 +1384,7 @@ fn cmd_update(
         let assets =
             provision::provision_manifest_assets(&manifest, tier, &staging, paths, &mut versions)?;
         ui::phase_done("Assets", &format_assets_summary(tier, &assets));
+        versions.record_bundle(&staging, paths.plugin_filename)?;
         versions.save(&staging)?;
         let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
         std::fs::rename(release.join(bin), staging.join("manager"))
@@ -1452,9 +1635,11 @@ fn cmd_register(paths: &InstallPaths) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_doctor(paths: &InstallPaths, markdown: bool, json: bool) -> ExitCode {
+fn cmd_doctor(paths: &InstallPaths, markdown: bool, json: bool, share: bool) -> ExitCode {
     let report = doctor::run_doctor(paths);
-    if json {
+    if share {
+        println!("{}", report.share());
+    } else if json {
         if let Ok(s) = serde_json::to_string_pretty(&report) {
             ui::print_text(&format!("{s}\n"));
         }
@@ -1640,10 +1825,16 @@ fn uninstall_plan(
     } else {
         Vec::new()
     };
-    let internal = [".neon-tx.json", "snapshots", ".neon-release", "install.log"]
-        .iter()
-        .map(|rel| paths.root_dir.join(rel))
-        .collect();
+    let internal = [
+        ".neon-tx.json",
+        "snapshots",
+        ".neon-release",
+        "install.log",
+        ".neon-check.json",
+    ]
+    .iter()
+    .map(|rel| paths.root_dir.join(rel))
+    .collect();
     let mut deferred: Vec<PathBuf> = deferred_names
         .iter()
         .map(|rel| paths.config_dir.join(rel))
@@ -1992,6 +2183,39 @@ fn cmd_uninstall(
 mod tests {
     use super::*;
 
+    #[test]
+    fn setup_records_only_intent_and_can_cancel_at_review() {
+        let mut cfg = NeonConfig::default();
+        let keys = setup_choices(&mut cfg, false, |_| Ok(String::new())).unwrap();
+        assert_eq!(keys, ["skip.aniskip"]);
+        assert!(cfg.skip.aniskip);
+        setup_choices(&mut cfg, false, |_| Ok("L".into())).unwrap();
+        assert!(!cfg.skip.aniskip);
+        let before = cfg.clone();
+        let mut cancel = ["c", "y", "n", "fr", "en", "y", "p", "q"].into_iter();
+        assert!(setup_choices(&mut cfg, false, |_| Ok(cancel.next().unwrap().into())).is_err());
+        assert_eq!(cfg, before);
+        let mut advanced = ["c", "n", "n", "../bad", "ja, en", "fr", "y", "p", ""].into_iter();
+        let keys = setup_choices(&mut cfg, false, |_| Ok(advanced.next().unwrap().into())).unwrap();
+        assert_eq!(cfg.audio.alang, ["ja", "en"]);
+        assert_eq!(cfg.subtitles.slang, ["fr"]);
+        assert_eq!(cfg.input.preset, InputPreset::Potplayer);
+        assert!(!cfg.ui.hub_history);
+        assert_eq!(
+            cfg.subtitles.default_mode,
+            neon_core::config::SubtitleMode::Dual
+        );
+        let dir = std::env::temp_dir().join(format!("neon-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = InstallPaths::resolve(Some(&dir));
+        settings::stage(&paths, &dir, &cfg, &keys).unwrap();
+        let raw = std::fs::read_to_string(dir.join("neon.toml")).unwrap();
+        let saved = NeonConfig::from_install(&raw, &dir).unwrap();
+        assert_eq!(saved, cfg);
+        assert!(!raw.contains("hardware"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn seed_install(root: &Path, config: &Path) {
         std::fs::create_dir_all(config.join("scripts/neon_ui")).unwrap();
         std::fs::create_dir_all(config.join("script-opts")).unwrap();
@@ -2247,7 +2471,13 @@ mod tests {
         let good = base.join("good");
         for dir in [&plugin_only, &ui_only, &zero, &good] {
             std::fs::create_dir_all(dir.join("ui/neon_ui")).unwrap();
-            for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
+            for name in [
+                "main.lua",
+                "pages.lua",
+                "renderer.lua",
+                "widgets.lua",
+                "neon_i18n.lua",
+            ] {
                 std::fs::write(dir.join("ui/neon_ui").join(name), "-- ui").unwrap();
             }
         }
@@ -2432,7 +2662,13 @@ mod tests {
         std::fs::create_dir_all(bundle.join("ui/neon_ui")).unwrap();
         let plugin = native_plugin_bytes();
         std::fs::write(bundle.join(paths.plugin_filename), plugin).unwrap();
-        for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
+        for name in [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ] {
             std::fs::write(bundle.join("ui/neon_ui").join(name), "return {}").unwrap();
         }
         let script = paths.config_dir.join("scripts/modernz.lua");
@@ -2484,7 +2720,13 @@ mod tests {
         let bundle = base.join("bundle");
         std::fs::create_dir_all(bundle.join("ui/neon_ui")).unwrap();
         std::fs::write(bundle.join(paths.plugin_filename), native_plugin_bytes()).unwrap();
-        for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
+        for name in [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ] {
             std::fs::write(bundle.join("ui/neon_ui").join(name), "return {}").unwrap();
         }
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
@@ -2598,7 +2840,7 @@ mod tests {
         let paths = InstallPaths::resolve(Some(&base));
         seed_install(&paths.root_dir, &paths.config_dir);
         std::fs::write(paths.plugin_dest(), native_plugin_bytes()).unwrap();
-        for name in ["pages.lua", "renderer.lua", "widgets.lua"] {
+        for name in ["pages.lua", "renderer.lua", "widgets.lua", "neon_i18n.lua"] {
             std::fs::write(paths.config_dir.join("scripts/neon_ui").join(name), "-- ui").unwrap();
         }
         std::fs::write(

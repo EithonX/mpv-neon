@@ -384,7 +384,7 @@ fn windows_shortcut_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn create_windows_shortcut(mpv_path: &str, root_path: &str) -> Result<(), String> {
+fn create_windows_shortcut(mpv_path: &str, root_path: &str, manager: &str) -> Result<(), String> {
     let Some(lnk) = windows_shortcut_path() else {
         return Err("APPDATA is not set or not absolute; Start Menu shortcut not created".into());
     };
@@ -394,9 +394,10 @@ fn create_windows_shortcut(mpv_path: &str, root_path: &str) -> Result<(), String
     let ps = concat!(
         "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NEON_LNK);",
         "$s.TargetPath=$env:NEON_TARGET;",
-        "$s.Arguments='--player-operation-mode=pseudo-gui --idle=yes --force-window=yes';",
+        "$s.Arguments='--dir '+[char]34+$env:NEON_WORKDIR+[char]34+' open';",
+        "$s.WindowStyle=7;",
         "$s.WorkingDirectory=$env:NEON_WORKDIR;",
-        "$s.IconLocation=\"$env:NEON_TARGET,0\";",
+        "$s.IconLocation=\"$env:NEON_ICON,0\";",
         "$s.Description='Neon Media Player';",
         "$s.Save()"
     );
@@ -410,7 +411,8 @@ fn create_windows_shortcut(mpv_path: &str, root_path: &str) -> Result<(), String
             ps,
         ])
         .env("NEON_LNK", &lnk)
-        .env("NEON_TARGET", mpv_path)
+        .env("NEON_TARGET", manager)
+        .env("NEON_ICON", mpv_path)
         .env("NEON_WORKDIR", root_path)
         .output()
         .map_err(|e| format!("Create Start Menu shortcut: {e}"))?;
@@ -483,19 +485,11 @@ fn format_macos_plist(version: &str) -> String {
 
 #[cfg(any(target_os = "macos", test))]
 fn format_macos_launcher(paths: &InstallPaths) -> String {
-    let config_arg = if is_default_root(&paths.config_dir) {
-        String::new()
-    } else {
-        let escaped = paths.config_dir.to_string_lossy().replace('\'', "'\\''");
-        format!(" '--config-dir={escaped}'")
-    };
+    let root = paths.root_dir.to_string_lossy().replace('\'', "'\\''");
     format!(
         concat!(
             "#!/bin/sh\n",
-            "MPV_BIN=\"$(command -v mpv 2>/dev/null || true)\"\n",
-            "if [ -z \"$MPV_BIN\" ] && [ -x /opt/homebrew/bin/mpv ]; then MPV_BIN=/opt/homebrew/bin/mpv; fi\n",
-            "if [ -z \"$MPV_BIN\" ] && [ -x /usr/local/bin/mpv ]; then MPV_BIN=/usr/local/bin/mpv; fi\n",
-            "if [ -z \"$MPV_BIN\" ]; then echo 'mpv not found' >&2; exit 1; fi\n",
+            "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n",
             "count=$#\n",
             "while [ \"$count\" -gt 0 ]; do\n",
             "  arg=$1\n",
@@ -506,9 +500,9 @@ fn format_macos_launcher(paths: &InstallPaths) -> String {
             "    *) set -- \"$@\" \"$arg\" ;;\n",
             "  esac\n",
             "done\n",
-            "exec \"$MPV_BIN\" --player-operation-mode=pseudo-gui --idle=yes --force-window=yes{config_arg} -- \"$@\"\n"
+            "exec \"$HOME/.local/bin/neon\" --dir '{root}' open -- \"$@\"\n"
         ),
-        config_arg = config_arg
+        root = root
     )
 }
 
@@ -548,7 +542,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         let neon_exe = strip_unc_prefix(&paths.root_dir.join("neon.exe"));
         record_registration(&mut failures, write_windows_shims(&paths.root_dir));
 
-        let command = format!(r#""{path}" --player-operation-mode=pseudo-gui -- "%1""#);
+        let command = format!(r#""{neon_exe}" --dir "{root_str}" open -- "%1""#);
         let icon = format!("{path},0");
         let prog_id = r"HKCU\Software\Classes\Neon.Media";
         let app_key = r"HKCU\Software\Classes\Neon.Media\Application";
@@ -700,7 +694,10 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
             ),
         );
 
-        record_registration(&mut failures, create_windows_shortcut(&path, &root_str));
+        record_registration(
+            &mut failures,
+            create_windows_shortcut(&path, &root_str, &neon_exe),
+        );
         registration_result(&failures)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -785,8 +782,9 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<bool, String
             return Ok(false);
         }
         if let Some(target) = windows_shortcut_target()?
-            && normalize_win_path(Path::new(&target))
-                .starts_with(&normalize_win_path(&paths.root_dir))
+            && [paths.mpv_bin.clone(), paths.root_dir.join("neon.exe")]
+                .iter()
+                .any(|exe| normalize_win_path(Path::new(&target)) == normalize_win_path(exe))
             && let Some(lnk) = windows_shortcut_path()
         {
             std::fs::remove_file(&lnk).map_err(|e| format!("remove {}: {e}", lnk.display()))?;
@@ -851,6 +849,8 @@ fn desktop_entry_belongs(content: &str, paths: &InstallPaths) -> bool {
     if content == format_linux_desktop_entry(paths) {
         return true;
     }
+    let old_flag = escape_desktop_exec_arg(&format!("--config-dir={}", paths.config_dir.display()));
+    if content.lines().any(|line|line==format!("Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes {old_flag} -- %U")) && content.lines().any(|line|line=="Name=Neon"){return true}
     is_default_root(&paths.config_dir)
         && content.contains("Name=Neon")
         && content.contains("--player-operation-mode=pseudo-gui")
@@ -859,6 +859,9 @@ fn desktop_entry_belongs(content: &str, paths: &InstallPaths) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn macos_launcher_belongs(content: &str, paths: &InstallPaths) -> bool {
+    if content == format_macos_launcher(paths) {
+        return true;
+    }
     if !content.contains("--player-operation-mode=pseudo-gui") {
         return false;
     }
@@ -1130,26 +1133,27 @@ fn escape_desktop_exec_arg(arg: &str) -> String {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn format_linux_desktop_entry(paths: &InstallPaths) -> String {
-    let config_flag = if is_default_root(&paths.config_dir) {
-        String::new()
-    } else {
-        let arg = format!("--config-dir={}", paths.config_dir.display());
-        format!(" {}", escape_desktop_exec_arg(&arg))
-    };
+    let manager = env_absolute_path("HOME")
+        .map_or_else(|| PathBuf::from("neon"), |h| h.join(".local/bin/neon"));
+    let command = format!(
+        "{} --dir {} open -- %U",
+        escape_desktop_exec_arg(&manager.to_string_lossy()),
+        escape_desktop_exec_arg(&paths.root_dir.to_string_lossy())
+    );
     format!(
         concat!(
             "[Desktop Entry]\n",
             "Name=Neon\n",
             "GenericName=Media Player\n",
             "Comment=Self-tuning mpv media player\n",
-            "Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes{config_flag} -- %U\n",
+            "Exec={command}\n",
             "Icon=mpv\n",
             "Terminal=false\n",
             "Type=Application\n",
             "Categories=AudioVideo;Video;Player;\n",
             "MimeType=video/x-matroska;video/mp4;video/webm;video/x-msvideo;video/quicktime;video/x-m4v;video/mp2t;video/x-flv;video/x-ms-wmv;audio/mpeg;audio/flac;audio/opus;audio/ogg;audio/mp4;audio/wav;audio/x-wav;\n"
         ),
-        config_flag = config_flag
+        command = command
     )
 }
 
@@ -1293,7 +1297,7 @@ mod tests {
         let custom = std::env::temp_dir().join("neon custom%dir");
         let paths = InstallPaths::resolve(Some(&custom));
         let entry = format_linux_desktop_entry(&paths);
-        assert!(entry.contains("--config-dir="));
+        assert!(entry.contains("--dir") && entry.contains("open -- %U"));
         assert!(entry.contains("neon custom%%dir"));
 
         let default_paths = InstallPaths::resolve(None);

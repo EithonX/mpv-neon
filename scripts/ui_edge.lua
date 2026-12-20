@@ -35,7 +35,7 @@ package.loaded["mp"] = {
     add_forced_key_binding = function(k, n, f, o) keys[n] = f key_opts[n] = o end,
     remove_key_binding = function(n) keys[n] = nil end,
     get_osd_size = function() return osd_w, osd_h end,
-    get_property_bool = function(k) if k == "idle-active" then return idle end return false end,
+    get_property_bool = function(k) if k == "idle-active" then return idle end return props[k] or false end,
     get_property_number = function(k, d) return props[k] or d or 0 end,
     get_property_native = function(k) return props[k] end,
     get_property = function(k, d) return props[k] or d or "" end,
@@ -161,6 +161,29 @@ do
     props["audio-device"]="auto"
     choose()
     check("removed device cannot be selected",props["audio-device"]=="auto" and not props.pause)
+    props["current-ao"],props["audio-out-params/format"],props["audio-out-params/samplerate"]="wasapi","float",48000
+    local function request()
+        row("audio_devices","Request exclusive output").action()
+        return picker.submit
+    end
+    request()(1)
+    check("shared by default",not props["audio-exclusive"] and not props.pause)
+    local stale=request()
+    Pages.reset_output()
+    stale(2)
+    check("old request ignored",not props["audio-exclusive"])
+    request()(2)
+    check("exclusive pauses without gain change",props.pause and props["audio-exclusive"] and props.volume==85)
+    props["current-ao"]="null"
+    advance(2)
+    check("busy output rollback",not props["audio-exclusive"] and props.pause)
+    props["current-ao"]="wasapi"
+    request()(2)
+    advance(2)
+    check("accepted request stays paused",props["audio-exclusive"] and props.pause)
+    row("audio_devices","Return to shared output").action()
+    check("manual release",not props["audio-exclusive"])
+    props["current-ao"],props["audio-out-params/format"],props["audio-out-params/samplerate"]=nil,nil,nil
     props.aid,props.pause,props["audio-device"]=nil,nil,nil
 end
 
@@ -913,6 +936,56 @@ do
     keys["neon-search-enter"]()
     check("secondary delay included",commands[#commands][1]=="seek" and tonumber(commands[#commands][2])==5.5)
     check("slot binding removed",keys["neon-search-slot"]==nil)
+    local old_pause, old_pos, old_seeking = props.pause, props["time-pos"], props.seeking
+    props.pause, props["time-pos"], props.seeking = true, 90, false
+    handlers["neon-sub-search-toggle"]()
+    observers["user-data/neon/search_results"]("x","{}")
+    keys["neon-search-sync"]()
+    check("reject distant anchor", props["secondary-sub-delay"]==0.5)
+    props["time-pos"]=5.75
+    keys["neon-search-sync"]()
+    check("align secondary at pause", props["secondary-sub-delay"]==0.75 and not keys["neon-search-sync"])
+    local undo
+    for _,item in ipairs(Pages.build_page("sub_secondary",{}).items) do
+        if item.label=="Undo timing" then undo=item end
+    end
+    if undo then undo.action() end
+    check("undo restores previous delay", undo and props["secondary-sub-delay"]==0.5)
+    props["sub-delay"],props["sub-speed"],props["secondary-sid"]=0.25,1,0
+    local function marks(middle,last,slot)
+        picker=nil
+        slot=slot or "sid"
+        for _,pair in ipairs({{100,1},{300,middle},{500,last}}) do
+            check("mark accepted",Pages.mark_line(slot,props[slot],pair[1],pair[1]+pair[2],true))
+        end
+    end
+    marks(6,3)
+    check("inconsistent anchors preserve delay",not picker and props["sub-delay"]==0.25)
+    marks(2,3)
+    check("preview before applying",picker and props["sub-speed"]==1 and props["sub-delay"]==0.25)
+    picker.submit(1)
+    check("decline drift",props["sub-speed"]==1 and props["sub-delay"]==0.25)
+    marks(2,3)
+    picker.submit(2)
+    check("apply drift",math.abs(props["sub-speed"]-1.005)<1e-6 and props["sub-delay"]==0.5)
+    props["secondary-sid"]=2
+    observers["secondary-sid"]()
+    check("adding CC releases shared speed",props["sub-speed"]==1 and props["sub-delay"]==0.25)
+    marks(2,3,"secondary-sid")
+    check("no global drift on dual",not picker and props["sub-speed"]==1)
+    marks(1,1,"secondary-sid")
+    picker.submit(2)
+    check("apply offset to CC only",props["secondary-sub-delay"]==1 and props["sub-delay"]==0.25)
+    for _,item in ipairs(Pages.build_page("sub_secondary",{}).items) do
+        if item.label=="Undo sync" then item.action() end
+    end
+    check("undo CC offset",props["secondary-sub-delay"]==0.5)
+    marks(1,1)
+    Pages.reset_timing()
+    picker.submit(2)
+    check("stale sync rejected",props["sub-delay"]==0.25)
+    props["sub-delay"],props["sub-speed"]=nil,nil
+    props.pause, props["time-pos"], props.seeking=old_pause,old_pos,old_seeking
     mock_json=nil
     keys["neon-ab-compare-hold"]({event="down"})
     observers.focused("focused",false)
@@ -976,6 +1049,22 @@ do
     props["playlist/0/id"]=15
     advance(4)
     check("replacement cancels retry",count("playlist-play-index")==before+3 and props.idle=="no")
+    props["playlist/0/id"],props["user-data/neon/link"]=14,"up"
+    start()
+    events["end-file"]({reason="error"})
+    for _=1,41 do
+        props["user-data/neon/link"]="down"
+        advance(3)
+    end
+    check("offline does not spend attempts",count("playlist-play-index")==before+3)
+    props["user-data/neon/link"]="up"
+    advance(3)
+    advance(5)
+    check("single wake after two minutes",count("playlist-play-index")==before+4)
+    before=before+1
+    start()
+    events["end-file"]({reason="stop"})
+    props["user-data/neon/link"]=nil
     props["playlist/0/id"],props["time-pos"]=14,7199
     start()
     events["end-file"]({reason="eof"})
@@ -1013,7 +1102,7 @@ do
         check("old picker cannot download",count==#commands)
     end
     props["user-data/neon/catalog"]="{}"
-    mock_json={generation=9101,tracks={},online=true,hint="Series S02E04"}
+    mock_json={generation=9101,tracks={},online=true,stremio=true,gest=true,hint="Series S02E04"}
     local page=Pages.build_page("sub_secondary",{generation=9101})
     local find
     for _,item in ipairs(page.items) do
@@ -1022,10 +1111,12 @@ do
     check("online search offered",find~=nil)
     if find then
         find.action()
+        check("two sources without credentials",#picker.items==2)
+        picker.submit(2)
         check("editable query",picker.default_text=="Series S02E04 | en")
         picker.submit("Series S02E03 | fr")
         local c=commands[#commands]
-        check("corrected query and slot",c[4]=="search" and c[5]=="Series S02E03 | fr" and c[6]=="secondary-sid")
+        check("corrected query and slot",c[4]=="gest" and c[5]=="Series S02E03 | fr" and c[6]=="secondary-sid")
     end
     mock_json=nil
 end

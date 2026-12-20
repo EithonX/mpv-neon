@@ -1,0 +1,316 @@
+use super::storage::{BLOCK, Storage};
+use super::transport::Origin;
+use super::validation::Failure;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+struct State {
+    disk: Option<Storage>,
+    tags: Vec<Option<u64>>,
+    pos: u64,
+    ahead: usize,
+    hot: Option<(u64, Vec<u8>)>,
+    failed: bool,
+    slow: bool,
+    hits: u64,
+    received: u64,
+    sampled: Instant,
+    rate: Option<f64>,
+}
+impl State {
+    fn current(&self) -> u64 {
+        self.pos / BLOCK as u64
+    }
+    fn slot(&self, index: u64) -> usize {
+        (index % self.tags.len() as u64) as usize
+    }
+    fn cached(&self, index: u64) -> bool {
+        self.hot.as_ref().is_some_and(|(i, _)| *i == index)
+            || self.tags[self.slot(index)] == Some(index)
+    }
+    fn retire_disk(&mut self) {
+        self.disk = None;
+        self.tags.fill(None);
+    }
+    fn store(&mut self, block: u64, part: &[u8]) -> bool {
+        let slot = self.slot(block);
+        self.tags[slot] = None;
+        let Some(disk) = self.disk.as_mut() else {
+            return false;
+        };
+        let start = Instant::now();
+        if disk.put(block, part).is_err() {
+            self.retire_disk();
+            return false;
+        }
+        if start.elapsed() > Duration::from_millis(150) {
+            self.slow = true;
+        }
+        self.tags[slot] = Some(block);
+        true
+    }
+    fn next(&self, size: u64) -> Option<u64> {
+        let start = self.current();
+        let count = if self.disk.is_none() {
+            0
+        } else if self.slow {
+            self.ahead.min(2)
+        } else {
+            self.ahead
+        };
+        let end = (start + count as u64 + 1).min(size.div_ceil(BLOCK as u64));
+        (start..end).find(|&i| !self.cached(i))
+    }
+}
+
+pub struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+    stop: AtomicBool,
+    pub size: u64,
+}
+pub struct Prepared {
+    pub shared: Arc<Shared>,
+    origin: Origin,
+}
+
+impl Prepared {
+    pub fn prepare(url: String, stop: &AtomicBool) -> Option<Self> {
+        let mut disk = Storage::open().ok()?;
+        let mut origin = Origin::new(url);
+        let first = origin.read(0, 1, stop).ok()?;
+        let size = origin.size();
+        if size <= BLOCK as u64 || stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut tags = vec![None; disk.slots];
+        disk.put(0, &first).ok()?;
+        tags[0] = Some(0);
+        let state = State {
+            disk: Some(disk),
+            tags,
+            pos: 0,
+            ahead: 0,
+            hot: Some((0, first)),
+            failed: false,
+            slow: false,
+            hits: 0,
+            received: 0,
+            sampled: Instant::now(),
+            rate: None,
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            size,
+        });
+        Some(Self { shared, origin })
+    }
+    pub fn validator(&self) -> Option<&str> {
+        self.origin.validator()
+    }
+    pub fn start(self) -> Option<Arc<Shared>> {
+        let shared = self.shared.clone();
+        std::thread::Builder::new()
+            .name("neon-range".into())
+            .spawn(move || {
+                self.shared.pump(self.origin);
+                self.shared.ready.notify_all();
+            })
+            .ok()?;
+        Some(shared)
+    }
+}
+
+impl Shared {
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    fn pump(&self, mut origin: Origin) {
+        while !self.stopped() {
+            let (index, blocks) = {
+                let Ok(s) = self.state.lock() else { break };
+                let Some(index) = s.next(self.size) else {
+                    let _idle = self.ready.wait_timeout(s, Duration::from_millis(250));
+                    continue;
+                };
+                let remaining = (s.current() + s.ahead as u64 + 1).saturating_sub(index);
+                let blocks = if index == s.current() || s.slow {
+                    1
+                } else {
+                    (index..index + remaining.min(4))
+                        .take_while(|i| !s.cached(*i))
+                        .count()
+                        .max(1)
+                };
+                (index, blocks)
+            };
+            let mut result = origin.read(index, blocks, &self.stop);
+            if matches!(result, Err(Failure::Transport))
+                && !self.stopped()
+                && self
+                    .state
+                    .lock()
+                    .is_ok_and(|s| s.next(self.size) == Some(index))
+            {
+                result = origin.read(index, blocks, &self.stop);
+            }
+            if self.stopped() {
+                break;
+            }
+            let Ok(mut s) = self.state.lock() else { break };
+            if s.next(self.size) != Some(index) {
+                continue;
+            }
+            let Ok(data) = result else {
+                s.failed = true;
+                break;
+            };
+            s.received = s.received.saturating_add(data.len() as u64);
+            for (relative, part) in data.chunks(BLOCK).enumerate() {
+                let block = index + relative as u64;
+                if self.stopped() {
+                    return;
+                }
+                if !s.store(block, part) {
+                    break;
+                }
+            }
+            if index == s.current() && blocks == 1 {
+                s.hot = Some((index, data))
+            }
+            self.ready.notify_all();
+        }
+    }
+    pub fn seek(&self, offset: i64) -> i64 {
+        if offset < 0 || offset as u64 > self.size || self.stopped() {
+            return -1;
+        }
+        let Ok(mut s) = self.state.lock() else {
+            return -1;
+        };
+        s.pos = offset as u64;
+        self.ready.notify_all();
+        offset
+    }
+    pub fn read(&self, out: &mut [u8]) -> i64 {
+        let Ok(mut s) = self.state.lock() else {
+            return -1;
+        };
+        loop {
+            if self.stopped() {
+                return -1;
+            }
+            if s.pos == self.size || out.is_empty() {
+                return 0;
+            }
+            let index = s.current();
+            if s.cached(index) {
+                if !s.hot.as_ref().is_some_and(|(i, _)| *i == index) {
+                    let len = (self.size - index * BLOCK as u64).min(BLOCK as u64) as usize;
+                    let mut data = s.hot.take().map_or_else(Vec::new, |(_, d)| d);
+                    data.resize(len, 0);
+                    let start = Instant::now();
+                    if s.disk
+                        .as_mut()
+                        .is_none_or(|disk| disk.get(index, &mut data).is_err())
+                    {
+                        s.retire_disk();
+                        self.ready.notify_all();
+                        continue;
+                    }
+                    if start.elapsed() > Duration::from_millis(150) {
+                        s.slow = true;
+                    }
+                    s.hot = Some((index, data));
+                    s.hits += 1;
+                }
+                let offset = (s.pos % BLOCK as u64) as usize;
+                let Some((_, data)) = &s.hot else { return -1 };
+                let n = out.len().min(data.len() - offset);
+                out[..n].copy_from_slice(&data[offset..offset + n]);
+                s.pos += n as u64;
+                if s.current() != index {
+                    self.ready.notify_all()
+                }
+                return n as i64;
+            }
+            if s.failed {
+                return -1;
+            }
+            self.ready.notify_all();
+            let Ok((next, _)) = self.ready.wait_timeout(s, Duration::from_millis(100)) else {
+                return -1;
+            };
+            s = next;
+        }
+    }
+    pub fn update(&self, target: usize, constrained: bool) -> Option<String> {
+        let mut s = self.state.try_lock().ok()?;
+        let ahead = target.min(s.tags.len() * 4 / 5);
+        if s.ahead != ahead {
+            s.ahead = ahead;
+            self.ready.notify_all()
+        }
+        let count = (s.current() + 1..s.current() + s.tags.len() as u64)
+            .take_while(|i| s.cached(*i))
+            .count();
+        let end = ((s.current() + 1 + count as u64) * BLOCK as u64).min(self.size);
+        let start = ((s.current() + 1) * BLOCK as u64).min(self.size);
+        let elapsed = s.sampled.elapsed().as_secs_f64();
+        if elapsed >= 0.75 {
+            s.rate = Some(s.received as f64 / elapsed);
+            s.sampled = Instant::now();
+            s.received = 0;
+        }
+        Some(
+            serde_json::json!({
+                "ahead":end-start, "limit":s.tags.len(), "hits":s.hits,
+                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "rate":s.rate
+            })
+            .to_string(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_discards_slots_and_continues_from_hot_block() {
+        let mut s = State {
+            disk: Some(Storage::read_only_fixture()),
+            tags: vec![Some(0), Some(1), Some(2), None],
+            pos: 0,
+            ahead: 3,
+            hot: Some((0, vec![7; BLOCK])),
+            failed: false,
+            slow: false,
+            hits: 0,
+            received: 0,
+            sampled: Instant::now(),
+            rate: None,
+        };
+        let size = 60_000_000_000;
+        assert_eq!(s.next(size), Some(3));
+        assert!(!s.store(3, &[42; 128]));
+        assert!(s.disk.is_none());
+        assert!(!s.failed);
+        assert_eq!(s.next(size), None);
+        s.pos = BLOCK as u64;
+        assert_eq!(s.next(size), Some(1));
+        s.pos = 40 << 30;
+        assert_eq!(s.next(size), Some(40960));
+        s.hot = Some((40960, vec![9; BLOCK]));
+        assert_eq!(s.next(size), None);
+    }
+}

@@ -32,7 +32,7 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         manager.chmod(0o755)
         (bundle / PLUGIN).write_text("plugin")
         (bundle / "manifest.json").write_text("{}")
-        for ui_name in ("main.lua", "pages.lua", "renderer.lua", "widgets.lua"):
+        for ui_name in ("main.lua", "pages.lua", "renderer.lua", "widgets.lua", "neon_i18n.lua"):
             if missing_ui and ui_name == "pages.lua":
                 continue
             (bundle / "ui/neon_ui" / ui_name).write_text("ui")
@@ -56,6 +56,9 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (release / "SHA256SUMS.txt").write_text(f"{'0' * 64 if bad_hash else digest}  {ARCHIVE}\n")
         (release / "releases.json").write_text(json.dumps([
+            {"tag_name": "v9.9.9-alpha.1", "draft": False, "prerelease": True},
+            {"tag_name": "v9.9.9-beta.1-dev", "draft": False, "prerelease": True},
+            {"tag_name": "v9.9.9-beta.2", "draft": True, "prerelease": True},
             {"tag_name": "v0.1.0-beta.9", "draft": False, "prerelease": True},
             {"tag_name": "v0.2.0-beta.1", "draft": False, "prerelease": True},
             {"tag_name": "v0.2.0-beta.10", "draft": False, "prerelease": True},

@@ -39,6 +39,9 @@ pub struct Governor {
     prev_delta: u64,
     grace_rebaseline: bool,
     last_step_down_at: Option<f64>,
+    headroom: Option<(f64, f64)>,
+    trial_used: bool,
+    trial_active: bool,
 }
 
 impl Governor {
@@ -59,6 +62,9 @@ impl Governor {
             prev_delta: 0,
             grace_rebaseline: true,
             last_step_down_at: None,
+            headroom: None,
+            trial_used: false,
+            trial_active: false,
         }
     }
 
@@ -85,9 +91,13 @@ impl Governor {
         self.drop_ceiling = None;
         self.grace_rebaseline = true;
         self.last_step_down_at = None;
+        self.headroom = None;
+        self.trial_used = false;
+        self.trial_active = false;
     }
 
     pub fn on_seek(&mut self, now_secs: f64, current_drops: u64) {
+        self.headroom = None;
         self.last_seek_at = now_secs;
         self.last_sample_drops = Some(current_drops);
         self.prev_delta = 0;
@@ -99,6 +109,9 @@ impl Governor {
         new_source: PowerSource,
         smooth_pans_pref: bool,
     ) -> GovernorAction {
+        if new_source != self.power_source || new_source == PowerSource::Unknown {
+            self.headroom = None;
+        }
         if new_source == PowerSource::Unknown {
             return GovernorAction::None;
         }
@@ -128,6 +141,43 @@ impl Governor {
             }
             _ => GovernorAction::None,
         }
+    }
+
+    pub fn can_recover(&self) -> bool {
+        self.power_source == PowerSource::Ac && self.drop_ceiling.is_some() && !self.trial_used
+    }
+
+    pub fn record_headroom(&mut self, now: f64, stable: bool) {
+        self.headroom = if stable && self.can_recover() {
+            let start = self
+                .headroom
+                .filter(|&(_, last)| (0.0..=3.5).contains(&(now - last)))
+                .map_or(now, |(first, _)| first);
+            Some((start, now))
+        } else {
+            None
+        };
+    }
+
+    pub fn on_paused_seek(&mut self, now: f64) -> bool {
+        let Some((start, last)) = self.headroom.take() else {
+            return false;
+        };
+        if !self.can_recover() || last - start < 90.0 || !(0.0..=3.5).contains(&(now - last)) {
+            return false;
+        }
+        let next = match self.current_tier() {
+            HardwareTier::Lite => HardwareTier::Balanced,
+            HardwareTier::Balanced => HardwareTier::High,
+            HardwareTier::High | HardwareTier::Purist => return false,
+        };
+        if next > self.base_tier {
+            return false;
+        }
+        self.drop_ceiling = Some(next);
+        self.trial_used = true;
+        self.trial_active = true;
+        true
     }
 
     /// Expected to be called every ~2.0 seconds with current mpv frame-drop-count.
@@ -174,7 +224,7 @@ impl Governor {
         let window_drops = self.prev_delta.saturating_add(delta);
         self.prev_delta = delta;
 
-        if repeated && window_drops >= 4 {
+        if (self.trial_active && delta > 0) || (repeated && window_drops >= 4) {
             let uncapped = self
                 .base_tier
                 .min(self.drop_ceiling.unwrap_or(HardwareTier::High));
@@ -183,6 +233,8 @@ impl Governor {
                 if before <= HardwareTier::Lite {
                     return GovernorAction::None;
                 }
+                self.trial_active = false;
+                self.headroom = None;
                 self.drop_ceiling = Some(next_ceiling);
                 self.prev_delta = 0;
                 self.last_step_down_at = Some(now_secs);
@@ -417,5 +469,42 @@ mod tests {
             Governor::new(HardwareTier::High, true, true).power_source(),
             PowerSource::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_recovery_needs_continuous_ac_headroom_and_a_boundary() {
+        let mut g = Governor::new(HardwareTier::High, true, false);
+        g.on_file_loaded(0., 0);
+        g.on_power_update(PowerSource::Battery, false);
+        assert_eq!(g.current_tier(), HardwareTier::High);
+        for (t, drops) in [(4., 0), (6., 2), (8., 4)] {
+            g.on_sample(t, false, false, drops);
+        }
+        assert_eq!(g.current_tier(), HardwareTier::Balanced);
+        for t in 10..=101 {
+            g.record_headroom(f64::from(t), true);
+        }
+        assert!(!g.on_paused_seek(102.));
+        g.on_power_update(PowerSource::Ac, false);
+        for t in 104..=200 {
+            g.record_headroom(f64::from(t), t != 160);
+        }
+        assert!(!g.on_paused_seek(201.));
+        for t in 202..=294 {
+            g.record_headroom(f64::from(t), true);
+        }
+        assert_eq!(g.current_tier(), HardwareTier::Balanced);
+        assert!(g.on_paused_seek(295.));
+        g.on_seek(295., 4);
+        assert_eq!(g.current_tier(), HardwareTier::High);
+        g.on_sample(297., false, false, 5);
+        g.on_sample(299., false, false, 6);
+        assert_eq!(g.current_tier(), HardwareTier::Balanced);
+        assert!(!g.can_recover());
     }
 }

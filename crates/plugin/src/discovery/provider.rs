@@ -2,15 +2,16 @@ use super::clean;
 use super::{Action, Choice, File, Result, SubTrack, parse_anime_episode, role};
 use crate::worker::percent_encode_query;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Write;
 use std::time::{Duration, SystemTime};
 
 const API: &str = "https://api.opensubtitles.com/api/v1";
-const AGENT: &str = concat!("Neon v", env!("CARGO_PKG_VERSION"));
+pub(super) const AGENT: &str = concat!("Neon v", env!("CARGO_PKG_VERSION"));
 const BAD: &str = "Invalid provider response";
 
-fn agent() -> ureq::Agent {
+pub(super) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(5)))
@@ -30,7 +31,7 @@ fn error(e: &ureq::Error) -> &'static str {
         _ => "OpenSubtitles unavailable",
     }
 }
-fn body(mut r: ureq::http::Response<ureq::Body>) -> Result<String> {
+pub(super) fn body(mut r: ureq::http::Response<ureq::Body>) -> Result<String> {
     if !r.status().is_success() {
         return Err(BAD);
     }
@@ -42,13 +43,14 @@ fn body(mut r: ureq::http::Response<ureq::Body>) -> Result<String> {
         .map_err(|_| BAD)?;
     String::from_utf8(b).map_err(|_| BAD)
 }
-struct Query {
+pub(super) struct Query {
+    pub(super) title: String,
     url: String,
-    lang: String,
-    season: Option<u32>,
-    episode: Option<u32>,
+    pub(super) lang: String,
+    pub(super) season: Option<u32>,
+    pub(super) episode: Option<u32>,
 }
-fn query(text: &str) -> Result<Query> {
+pub(super) fn query(text: &str) -> Result<Query> {
     let bad = "Enter a title and language · Title | en";
     let (title, lang) = text.rsplit_once('|').ok_or(bad)?;
     let lang = lang.trim().to_ascii_lowercase();
@@ -76,22 +78,22 @@ fn query(text: &str) -> Result<Query> {
         url += &format!("&episode_number={n}")
     }
     Ok(Query {
+        title: ep.map_or_else(|| title.to_owned(), |e| e.title),
         url,
         lang,
         season,
         episode,
     })
 }
-fn score(release: &str, candidate: &str) -> usize {
+pub(super) fn score(release: &str, candidate: &str) -> usize {
     let split = |c: char| !c.is_alphanumeric();
     let tokens: HashSet<_> = release.split(split).filter(|s| s.len() > 2).collect();
     let parts: HashSet<_> = candidate.split(split).collect();
     tokens.intersection(&parts).count()
 }
-fn choices(q: &Query, release: &str, data: &Value) -> Result<Vec<Choice>> {
+fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec<Choice>> {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
-    let release = release.to_lowercase();
     for item in data["data"].as_array().ok_or(BAD)?.iter().take(100) {
         let a = &item["attributes"];
         let f = &a["feature_details"];
@@ -124,18 +126,7 @@ fn choices(q: &Query, release: &str, data: &Value) -> Result<Vec<Choice>> {
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or(&filename),
             );
-            let suffix = filename
-                .rsplit_once('.')
-                .map_or("", |(s, _)| s)
-                .rsplit_once(['.', '_', '-'])
-                .map_or("", |(_, s)| s)
-                .trim()
-                .to_lowercase();
-            let title = match suffix.as_str() {
-                "sdh" | "cc" | "forced" | "dubtitles" | "dubtitle" | "signs" | "songs" | "full"
-                | "signs and songs" => suffix,
-                _ => String::new(),
-            };
+            let title = super::public::role_hint(&filename, "");
             let track = SubTrack {
                 title,
                 hearing_impaired: a["hearing_impaired"] == true,
@@ -157,8 +148,10 @@ fn choices(q: &Query, release: &str, data: &Value) -> Result<Vec<Choice>> {
                 .as_u64()
                 .map_or(String::new(), |y| format!(" ({y})"));
             let label = format!("{} · {kind} · {detail}{year}", q.lang.to_uppercase());
-            let rank = score(&release, &name.to_lowercase())
-                + usize::from(q.episode.is_some() && f["episode_number"].is_number()) * 100;
+            let rank = (
+                q.episode.is_some() && f["episode_number"].is_number(),
+                context.rank(&q.lang, kind, &name, a["fps"].as_f64()),
+            );
             rows.push((
                 rank,
                 Choice {
@@ -178,7 +171,7 @@ fn choices(q: &Query, release: &str, data: &Value) -> Result<Vec<Choice>> {
     }
     Ok(rows.into_iter().take(40).map(|r| r.1).collect())
 }
-pub(super) fn search(text: &str, release: &str) -> Result<Vec<Choice>> {
+pub(super) fn search(text: &str, release: &super::MatchContext) -> Result<Vec<Choice>> {
     let q = query(text)?;
     let response = agent()
         .get(&q.url)
@@ -205,10 +198,16 @@ fn allowed(link: &str) -> bool {
             .iter()
             .any(|d| authority.host() == *d || authority.host().ends_with(&format!(".{d}")))
 }
-fn store(data: &str, title: String, lang: String) -> Result<File> {
+pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
     let data = data.trim_start_matches('\u{feff}').trim();
     let mut lines = data.lines();
-    if data.contains('\0')
+    if data.len() > 2 * 1024 * 1024
+        || data
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || data
+            .lines()
+            .any(|line| line.len() > 16384 || line.trim().eq_ignore_ascii_case("[events]"))
         || !lines
             .next()
             .is_some_and(|s| s.trim().parse::<u32>().is_ok())
@@ -216,6 +215,11 @@ fn store(data: &str, title: String, lang: String) -> Result<File> {
         || neon_core::subs::search::parse_subtitles(data).is_empty()
     {
         return Err("Invalid SRT download");
+    }
+    let mut digest = Sha256::new();
+    for line in data.lines() {
+        digest.update(line.trim_end().as_bytes());
+        digest.update(b"\n");
     }
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -237,6 +241,8 @@ fn store(data: &str, title: String, lang: String) -> Result<File> {
     let file = File {
         path,
         online: true,
+        content_id: Some(digest.finalize().into()),
+        source: "OpenSubtitles",
         title,
         lang,
     };
@@ -320,11 +326,21 @@ mod tests {
         let data = json!({"data":[item(1,"Signs",2,"Signs.srt"),item(2,"BluRay",3,"Show.srt"),
             item(3,"Signs.BluRay.Group",2,"Show.sdh.srt"),machine,item(1,"Dup",2,"Show.srt"),
             item(5,"DVD",2,"Show.dubtitles.srt"),other]});
-        let rows = choices(&q, "Signs.S01E02.BluRay.Group", &data).unwrap();
+        let rows = choices(
+            &q,
+            &super::super::MatchContext {
+                release: "signs.s01e02.bluray.group".into(),
+                secondary: true,
+                audio: Some("en".into()),
+                fps: None,
+            },
+            &data,
+        )
+        .unwrap();
         assert_eq!(rows.len(), 3);
-        assert!(rows[0].label.contains("SDH"));
-        assert!(rows[1].label.contains("Type unknown"));
-        assert!(rows[2].label.contains("Dub captions"));
+        assert!(rows[0].label.contains("Dub captions"));
+        assert!(rows[1].label.contains("SDH"));
+        assert!(rows[2].label.contains("Type unknown"));
     }
 
     #[test]
@@ -345,6 +361,8 @@ mod tests {
     fn temporary_subtitles_validate_and_expire() {
         for bad in [
             "<html>Access denied</html>",
+            "1\n00:00:00,000 --> 00:00:01,000\nhello\x01",
+            "1\n00:00:00,000 --> 00:00:01,000\nhello\n[Events]",
             "1\nx --> x\ntext",
             "1\n00:00:00,000 --> 00:00:01,000\n\0",
         ] {
@@ -356,6 +374,13 @@ mod tests {
             String::new(),
         )
         .unwrap();
+        let other = store(
+            "1\r\n00:00:00,000 --> 00:00:01,000\r\nCaption",
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(f.content_id, other.content_id);
         let path = f.path.clone();
         assert!(path.is_file());
         drop(f);

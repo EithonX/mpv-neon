@@ -1,0 +1,202 @@
+"""Exercise the shipping C plugin with a disposable HTTP origin."""
+
+import os
+import re
+import threading
+import subprocess
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from e2e_smoke import locate_binaries, BAD_OUTPUT_MARKERS
+
+DRIVER = """
+local mp=require "mp"
+local utils=require "mp.utils"
+local disk=os.getenv("TEST_DISK")=="yes"
+local changed=os.getenv("TEST_CHANGED")=="1"
+local sought=false
+mp.register_event("file-loaded",function()
+    local path=mp.get_property("path")
+    local actual=mp.get_property("stream-open-filename","")
+    print("LOADED",path,actual:sub(1,10),mp.get_property("file-size"),mp.get_property("duration"))
+    assert(path:find("http://127.0.0.1:",1,true))
+    assert((actual:find("neonbuf://",1,true)~=nil)==disk, "reader not as expected")
+    assert(mp.get_property_bool("seekable"))
+    if disk then assert(mp.get_property("cache")=="yes") end
+    if changed then return end
+    mp.commandv("seek","5","absolute+exact")
+    sought=true
+end)
+mp.add_periodic_timer(0.1,function()
+    local state=mp.get_property_native("user-data/neon/disk","")
+    local info=utils.parse_json(state) or {}
+    if changed and info.failed then
+        print("BUFFER_OK",state)
+        mp.commandv("quit")
+    elseif sought and mp.get_property_number("time-pos",0)>5.1 and
+        (not disk or (info.limit and info.limit<=1024 and info.hits>0 and not info.failed)) then
+        print("BUFFER_OK",state)
+        mp.commandv("quit")
+    end
+end)
+mp.add_timeout(9,function() mp.commandv("quit","2") end)
+"""
+MIB = 1 << 20
+
+
+def exercise(root, plugin, clip, mode):
+    data = clip.read_bytes()
+    seen = []
+
+    class Origin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+            start = int(match[1]) if match else 0
+            stop = int(match[2]) + 1 if match and match[2] else len(data)
+            stop = min(stop, len(data))
+            seen.append(
+                (start, stop, self.headers.get("If-Range"), bool(match and match[2]))
+            )
+            self.send_response(206 if match else 200)
+            if match:
+                self.send_header(
+                    "Content-Range", f"bytes {start}-{stop - 1}/{len(data)}"
+                )
+            self.send_header("Content-Length", str(stop - start))
+            if mode != "weak":
+                self.send_header(
+                    "ETag", '"cut2"' if start and mode == "changed" else '"cut1"'
+                )
+            self.end_headers()
+            try:
+                self.wfile.write(data[start:stop])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/{clip.name}"
+        if mode == "signed":
+            url += "?sig=fixture"
+        try:
+            env = dict(
+                os.environ,
+                TMPDIR=str(root),
+                NEON_DISK_BUFFER="0" if mode == "disabled" else "1",
+                NEON_PRIVATE=str(int(mode == "private")),
+                NEON_METERED=str(int(mode == "metered")),
+                NEON_OFFLINE="0",
+                TEST_CHANGED=str(int(mode == "changed")),
+                TEST_DISK="yes" if mode in {"disk", "changed"} else "no",
+            )
+            if mode == "configured":
+                env.pop("NEON_DISK_BUFFER")
+                env["TEST_DISK"] = "yes"
+            result = subprocess.run(
+                [
+                    "mpv",
+                    f"--config-dir={root}",
+                    f"--script={plugin}",
+                    f"--script={root / 'driver.lua'}",
+                    *(
+                        ["--http-header-fields=X-Mode: test"]
+                        if mode == "headers"
+                        else []
+                    ),
+                    "--vo=null",
+                    "--ao=null",
+                    "--hwdec=no",
+                    "--ytdl=no",
+                    "--term-status-msg=",
+                    url,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=14,
+            )
+        finally:
+            server.shutdown()
+    output = result.stdout + result.stderr
+    if (
+        result.returncode
+        or "BUFFER_OK" not in output
+        or any(m in output for m in BAD_OUTPUT_MARKERS)
+    ):
+        raise RuntimeError(f"{seen[:10]} {output[-1800:]}")
+    if mode in {"disk", "configured", "changed"}:
+        assert len(seen) > 1
+        for i, (start, stop, tag, bounded) in enumerate(seen):
+            assert bounded and start % MIB == 0 and stop - start <= 4 * MIB
+            assert tag == ('"cut1"' if i else None)
+    elif mode == "weak":
+        assert seen[0][3] and any(not r[3] for r in seen)
+    else:
+        assert not any(r[3] for r in seen)
+    print(clip.suffix, mode, "passed", len(seen), flush=True)
+
+
+def main():
+    _, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "driver.lua").write_text(DRIVER, encoding="utf8")
+        (root / "neon.toml").write_text("schema_version=2\n", encoding="utf8")
+        clip = root / "film.mkv"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24:duration=14",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "24",
+                clip,
+            ],
+            check=True,
+            timeout=25,
+        )
+        for mode in (
+            "disk",
+            "changed",
+            "private",
+            "signed",
+            "weak",
+            "metered",
+            "headers",
+        ):
+            exercise(root, plugin, clip, mode)
+        if os.name == "posix":
+            import fcntl
+
+            lease = root / f"neon-buffer-{os.geteuid()}" / "neon-buffer-v1.lock"
+            with lease.open("r+b") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                exercise(root, plugin, clip, "busy")
+            assert not list(lease.parent.glob("*.tmp"))
+        movie = clip.with_suffix(".mp4")
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", clip, "-c", "copy", movie],
+            check=True,
+            timeout=15,
+        )
+        (root / "neon.toml").write_text(
+            "schema_version=2\n[cache]\ndisk_buffer=true\n", encoding="utf8"
+        )
+        exercise(root, plugin, movie, "configured")
+        exercise(root, plugin, movie, "disabled")
+
+
+if __name__ == "__main__":
+    main()

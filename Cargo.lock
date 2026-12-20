@@ -544,10 +544,14 @@ dependencies = [
 name = "neon-plugin"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
+ "libc",
  "neon-core",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -197,6 +197,13 @@ pub fn compute_target(
     ]
     .iter()
     .any(|key| {
+        if *key == "cache"
+            && mpv
+                .get_property_string("stream-open-filename")
+                .is_some_and(|s| s.starts_with("neonbuf://"))
+        {
+            return false;
+        }
         ["set-from-commandline", "set-locally"]
             .iter()
             .any(|flag| mpv.get_property_flag(&format!("option-info/{key}/{flag}")) == Some(true))

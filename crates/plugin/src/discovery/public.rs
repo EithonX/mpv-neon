@@ -1,0 +1,543 @@
+use super::{Action, Answer, Choice, File, Result, SubTrack, clean, provider, role};
+use crate::worker::percent_encode_query;
+use neon_core::subs::scorer::LangTag;
+use serde_json::Value;
+use std::collections::HashSet;
+
+const GEST: &str = "https://api.gestdown.info";
+const META: &str = "https://v3-cinemeta.strem.io";
+const ADDON: &str = "https://opensubtitles-v3.strem.io";
+const BAD: &str = "Invalid subtitle response";
+const EMPTY: &str = "No matches · Check the title, episode or language";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Source {
+    Gest,
+    Stremio,
+}
+impl Source {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Gest => "Gestdown",
+            Self::Stremio => "Stremio · OpenSubtitles",
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Search {
+    source: Source,
+    title: String,
+    lang: String,
+    context: super::MatchContext,
+    episode: Option<(u32, u32)>,
+}
+pub(crate) enum Task {
+    Titles(Search),
+    Tracks(Search, String),
+    Fetch {
+        source: Source,
+        url: String,
+        title: String,
+        lang: String,
+    },
+}
+fn gest_language(code: &str) -> Result<&'static str> {
+    match code {
+        "en" => Ok("English"),
+        "es" => Ok("Spanish"),
+        "fr" => Ok("French"),
+        "it" => Ok("Italian"),
+        "de" => Ok("German"),
+        "pt" => Ok("Portuguese"),
+        "nl" => Ok("Dutch"),
+        "tr" => Ok("Turkish"),
+        "pl" => Ok("Polish"),
+        "ro" => Ok("Romanian"),
+        "ru" => Ok("Russian"),
+        "el" => Ok("Greek"),
+        "ar" => Ok("Arabic"),
+        "hu" => Ok("Hungarian"),
+        "sv" => Ok("Swedish"),
+        "fi" => Ok("Finnish"),
+        "da" => Ok("Danish"),
+        "he" => Ok("Hebrew"),
+        "bg" => Ok("Bulgarian"),
+        "hr" => Ok("Croatian"),
+        _ => Err("Language unavailable on Gestdown · Try Stremio"),
+    }
+}
+fn imdb(id: &str) -> bool {
+    id.strip_prefix("tt")
+        .is_some_and(|s| (7..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+}
+fn gest_id(id: &str) -> bool {
+    (12..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+impl Search {
+    fn kind(&self) -> &'static str {
+        if self.episode.is_some() {
+            "series"
+        } else {
+            "movie"
+        }
+    }
+    fn titles_url(&self) -> String {
+        let title = percent_encode_query(&self.title);
+        match self.source {
+            Source::Gest => format!("{GEST}/shows/search/{title}"),
+            Source::Stremio => format!("{META}/catalog/{}/top/search={title}.json", self.kind()),
+        }
+    }
+    fn tracks_url(&self, id: &str) -> Result<String> {
+        match self.source {
+            Source::Gest if gest_id(id) => {
+                let (s, e) = self.episode.ok_or(BAD)?;
+                let language = gest_language(&self.lang)?;
+                Ok(format!("{GEST}/subtitles/get/{id}/{s}/{e}/{language}"))
+            }
+            Source::Stremio if imdb(id) => {
+                let suffix = self
+                    .episode
+                    .map_or_else(String::new, |(s, e)| format!(":{s}:{e}"));
+                Ok(format!(
+                    "{ADDON}/subtitles/{}/{id}{suffix}.json",
+                    self.kind()
+                ))
+            }
+            _ => Err(BAD),
+        }
+    }
+    fn titles(&self, data: &Value) -> Result<Answer> {
+        let gest = self.source == Source::Gest;
+        let rows = data[if gest { "shows" } else { "metas" }]
+            .as_array()
+            .ok_or(BAD)?;
+        let mut seen = HashSet::new();
+        let mut choices = vec![];
+        for r in rows.iter().take(40) {
+            let Some(id) = r["id"].as_str() else { continue };
+            let name = clean(r["name"].as_str().unwrap_or_default());
+            if name.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            let detail = if gest {
+                if !gest_id(id)
+                    || self.episode.is_some_and(|(s, _)| {
+                        r["seasons"].as_array().is_some_and(|seasons| {
+                            !seasons.is_empty() && !seasons.iter().any(|n| *n == s)
+                        })
+                    })
+                {
+                    continue;
+                }
+                r["tvDbId"]
+                    .as_u64()
+                    .map_or_else(|| id.to_owned(), |n| format!("TVDB {n}"))
+            } else {
+                if !imdb(id) || r["type"] != self.kind() {
+                    continue;
+                }
+                let year = clean(r["releaseInfo"].as_str().unwrap_or_default());
+                if year.is_empty() {
+                    id.to_owned()
+                } else {
+                    format!("{year} · {id}")
+                }
+            };
+            let label = format!("{name} · {detail}");
+            choices.push(Choice {
+                label,
+                action: Action::Public(Box::new(Task::Tracks(self.clone(), id.to_owned()))),
+            });
+        }
+        if choices.is_empty() {
+            return Err(EMPTY);
+        }
+        Ok(Answer::Choices(choices))
+    }
+    fn tracks(&self, data: &Value) -> Result<Answer> {
+        let gest = self.source == Source::Gest;
+        let rows = data[if gest {
+            "matchingSubtitles"
+        } else {
+            "subtitles"
+        }]
+        .as_array()
+        .ok_or(BAD)?;
+        let mut seen = HashSet::new();
+        let mut choices = vec![];
+
+        for r in rows.iter().take(1500) {
+            let field = |k: &str| r[k].as_str().unwrap_or_default();
+            let (url, desc, filename, hearing) = if gest {
+                let id = field("subtitleId");
+                if !gest_id(id)
+                    || r["completed"] != true
+                    || !field("language").eq_ignore_ascii_case(gest_language(&self.lang)?)
+                {
+                    continue;
+                }
+                (
+                    format!("{GEST}/subtitles/download/{id}"),
+                    field("version"),
+                    "",
+                    r["hearingImpaired"] == true,
+                )
+            } else {
+                let lang = LangTag::parse(field("lang"));
+                if lang.is_none_or(|l| l.base != self.lang) || !self.matches_episode(r) {
+                    continue;
+                }
+                let url = field("url");
+                if !stremio_file(url) {
+                    continue;
+                }
+                let filename = field("subtitleFileName");
+                let name = field("movieReleaseName");
+                (
+                    url.to_owned(),
+                    if name.is_empty() { filename } else { name },
+                    filename,
+                    r["hearingImpaired"] == true,
+                )
+            };
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let description = clean(desc);
+            let name = if description.is_empty() || description.contains("://") {
+                "Release unknown"
+            } else {
+                &description
+            };
+            let hint = role_hint(filename, if gest { name } else { "" });
+            let track = SubTrack {
+                title: hint,
+                hearing_impaired: hearing,
+                forced: r["foreignPartsOnly"] == true,
+                ..Default::default()
+            };
+            let kind = if track.hearing_impaired && track.forced {
+                "Type unknown"
+            } else {
+                role(&track)
+            };
+            let rate = r["fpsMilli"]
+                .as_u64()
+                .filter(|v| (10000..=120000).contains(v))
+                .and_then(|v| u32::try_from(v).ok());
+            let fps = rate.map_or_else(String::new, |v| {
+                format!(" · {}.{:03} fps", v / 1000, v % 1000)
+            });
+            let label = format!("{} · {kind} · {name}{fps}", self.lang.to_uppercase());
+            let title = format!("{} · {kind}", self.source.name());
+            let task = Task::Fetch {
+                source: self.source,
+                url,
+                title,
+                lang: self.lang.clone(),
+            };
+            choices.push((
+                self.context
+                    .rank(&self.lang, kind, name, rate.map(|v| f64::from(v) / 1000.)),
+                Choice {
+                    label,
+                    action: Action::Public(Box::new(task)),
+                },
+            ));
+        }
+        choices.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        if choices.is_empty() {
+            return Err(EMPTY);
+        }
+        Ok(Answer::Choices(
+            choices.into_iter().take(40).map(|(_, c)| c).collect(),
+        ))
+    }
+    fn matches_episode(&self, row: &Value) -> bool {
+        let (s, e) = self.episode.unwrap_or_default();
+        [("season", s), ("episode", e)]
+            .iter()
+            .all(|(key, n)| row[key].is_null() || row[key] == *n)
+    }
+}
+pub(super) fn role_hint(file: &str, version: &str) -> String {
+    let stem = file.rsplit_once('.').map_or("", |(s, _)| s);
+    let mut words = vec![];
+    let parts = stem
+        .split_once(['.', '_', '-'])
+        .map_or("", |(_, s)| s)
+        .rsplit(['.', '_', '-'])
+        .take(3);
+    for p in parts.chain(version.split_whitespace()) {
+        let term = p
+            .trim_matches(['[', ']', '(', ')', ' '])
+            .to_ascii_lowercase();
+        if matches!(
+            term.as_str(),
+            "sdh"
+                | "cc"
+                | "forced"
+                | "dubtitles"
+                | "dubtitle"
+                | "signs"
+                | "signs and songs"
+                | "full"
+                | "songs"
+                | "dialogue"
+        ) {
+            words.push(term)
+        }
+    }
+    words.join(" ")
+}
+fn stremio_file(url: &str) -> bool {
+    let Some(raw) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((host, path)) = raw.split_once('/') else {
+        return false;
+    };
+    let Some(n) = host
+        .strip_prefix("subs")
+        .and_then(|s| s.strip_suffix(".strem.io"))
+    else {
+        return false;
+    };
+    n.len() <= 2
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && path
+            .strip_prefix("en/download/subencoding-stremio-utf8/src-api/file/")
+            .is_some_and(|id| {
+                !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+            })
+}
+pub(super) fn start(source: Source, text: &str, context: super::MatchContext) -> Result<Task> {
+    let query = provider::query(text)?;
+    if query.episode.is_some() && query.season.is_none() {
+        return Err("Specify the season · Title S01E03 | en");
+    }
+    let episode = query.season.zip(query.episode);
+    if source == Source::Gest {
+        if episode.is_none() {
+            return Err("Gestdown needs an episode · Title S01E03 | en");
+        }
+        gest_language(&query.lang)?;
+    }
+    let title = query.title;
+    if matches!(title.as_str(), "." | "..") {
+        return Err(EMPTY);
+    }
+    let search = Search {
+        source,
+        title,
+        lang: query.lang,
+        context,
+        episode,
+    };
+    if source == Source::Stremio && imdb(&search.title) {
+        let id = search.title.clone();
+        return Ok(Task::Tracks(search, id));
+    }
+    Ok(Task::Titles(search))
+}
+fn fetch(url: &str) -> Result<String> {
+    let response = provider::agent()
+        .get(url)
+        .header("User-Agent", provider::AGENT)
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::StatusCode(404) => EMPTY,
+            ureq::Error::StatusCode(429) => "Rate limited · Try another source",
+            _ => "Source unavailable · Try another source",
+        })?;
+    provider::body(response)
+}
+pub(super) fn run(task: Task) -> Result<Answer> {
+    match task {
+        Task::Titles(q) => {
+            q.titles(&serde_json::from_str(&fetch(&q.titles_url())?).map_err(|_| BAD)?)
+        }
+        Task::Tracks(q, id) => {
+            q.tracks(&serde_json::from_str(&fetch(&q.tracks_url(&id)?)?).map_err(|_| BAD)?)
+        }
+        Task::Fetch {
+            source,
+            url,
+            title,
+            lang,
+        } => {
+            let mut file: File = provider::store(&fetch(&url)?, title, lang)?;
+            file.source = source.name();
+            Ok(Answer::Subtitle(file))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn query(source: Source, text: &str) -> Search {
+        let Task::Titles(q) = start(
+            source,
+            text,
+            super::super::MatchContext {
+                release: "breaking.bad.s01e01.dvdrip.orpheus".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        q
+    }
+    fn rows(answer: Answer) -> Vec<Choice> {
+        let Answer::Choices(rows) = answer else {
+            panic!()
+        };
+        rows
+    }
+    #[test]
+    #[ignore = "contacts Gestdown, Cinemeta and the Stremio subtitle add-on"]
+    fn live_public_lists() {
+        for (source, term) in [
+            (Source::Gest, "Breaking Bad S01E01 | en"),
+            (Source::Stremio, "Frieren S01E01 | en"),
+            (Source::Stremio, "Interstellar | en"),
+        ] {
+            let query = start(source, term, Default::default()).unwrap();
+            let mut shows = rows(run(query).expect("title list"));
+            let Action::Public(task) = shows.remove(0).action else {
+                panic!()
+            };
+            let tracks = rows(run(*task).expect("subtitle list"));
+            assert!(!tracks.is_empty());
+            eprintln!("{} · {term} · {} tracks", source.name(), tracks.len());
+        }
+    }
+
+    #[test]
+    fn direct_id_preserves_season_and_language() {
+        let Task::Tracks(q, id) = start(
+            Source::Stremio,
+            "tt22248376 S01E01 | nl",
+            Default::default(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            q.tracks_url(&id).unwrap(),
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt22248376:1:1.json"
+        );
+        assert_eq!(LangTag::parse("nld").unwrap().base, q.lang);
+    }
+
+    #[test]
+    fn gestdown_requires_episode_and_exact_selected_show() {
+        let q = query(Source::Gest, "Breaking Bad S01E01 | en");
+        assert_eq!(
+            q.titles_url(),
+            "https://api.gestdown.info/shows/search/Breaking%20Bad"
+        );
+        assert_eq!(
+            q.tracks_url("1WLU6zJky4nlJQa5oojv5R").unwrap(),
+            "https://api.gestdown.info/subtitles/get/1WLU6zJky4nlJQa5oojv5R/1/1/English"
+        );
+        assert!(q.tracks_url("../other").is_err());
+        assert!(start(Source::Gest, "Film | en", Default::default()).is_err());
+        let results=q.tracks(&json!({"matchingSubtitles":[
+            {"subtitleId":"3Df15bUM1njyzL2GHv0PaX","completed":true,"language":"English","version":"WEB","downloadUri":"https://untrusted.invalid/"},
+            {"subtitleId":"5pkWMgtuHKfnWq8LTFbTpI","completed":true,"language":"English","version":"DVDRip ORPHEUS","hearingImpaired":true},
+            {"subtitleId":"aaaaaaaaaaaaaaaaaaaaaa","completed":false,"language":"English"},
+            {"subtitleId":"bbbbbbbbbbbbbbbbbbbbbb","completed":true,"language":"French"}
+        ]})).unwrap();
+        let r = rows(results);
+        assert_eq!(r.len(), 2);
+        assert!(r[0].label.contains("CC / SDH") && !r[0].label.contains("Dub"));
+        let Action::Public(t) = &r[1].action else {
+            panic!()
+        };
+        assert!(
+            matches!(t.as_ref(),Task::Fetch{url,..} if url=="https://api.gestdown.info/subtitles/download/3Df15bUM1njyzL2GHv0PaX")
+        );
+    }
+    #[test]
+    fn movie_series_and_unsafe_urls() {
+        let q = query(Source::Stremio, "Interstellar | en");
+        assert_eq!(
+            q.tracks_url("tt0816692").unwrap(),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt0816692.json"
+        );
+        let q = query(Source::Stremio, "Frieren S01E01 | en");
+        assert_eq!(
+            q.tracks_url("tt22248376").unwrap(),
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt22248376:1:1.json"
+        );
+        for bad in [
+            "http://subs5.strem.io/download",
+            "https://subs5.strem.io.evil/en/download/subencoding-stremio-utf8/src-api/file/1",
+            "https://127.0.0.1/file",
+            "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/../token",
+        ] {
+            assert!(!stremio_file(bad));
+        }
+        let mut item = json!({"lang":"eng","url":"https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1958299561","season":1,"episode":1,"subtitleFileName":"Frieren.S01E01.Dubtitles.en.srt","movieReleaseName":"Frieren","fpsMilli":23976});
+        let r = rows(q.tracks(&json!({"subtitles":[item,item]})).unwrap());
+        assert_eq!(r.len(), 1);
+        assert!(r[0].label.contains("Dub captions") && r[0].label.contains("23.976"));
+        item["episode"] = json!(2);
+        assert!(q.tracks(&json!({"subtitles":[item]})).is_err());
+    }
+    #[test]
+    fn replay_captured_providers() {
+        let Some(dir) = std::env::var_os("NEON_PROVIDER_FIXTURES") else {
+            return;
+        };
+        let raw =
+            |name: &str| std::fs::read_to_string(std::path::Path::new(&dir).join(name)).unwrap();
+        let data = |name: &str| serde_json::from_str::<Value>(&raw(name)).unwrap();
+        for (source, term, titles, tracks, download) in [
+            (
+                Source::Gest,
+                "Breaking Bad S01E01 | en",
+                "gestShow",
+                "episodes",
+                "gestfile",
+            ),
+            (
+                Source::Stremio,
+                "Breaking Bad S01E01 | en",
+                "cineShow",
+                "sub",
+                "stremfile",
+            ),
+            (
+                Source::Stremio,
+                "Frieren S01E01 | en",
+                "anime",
+                "frieren",
+                "animefile",
+            ),
+            (
+                Source::Stremio,
+                "Interstellar | en",
+                "intertitles",
+                "inter",
+                "interfile",
+            ),
+        ] {
+            let q = query(source, term);
+            let found = rows(q.titles(&data(titles)).unwrap());
+            let matches = rows(q.tracks(&data(tracks)).unwrap());
+            let file = provider::store(&raw(download), "Test".into(), q.lang).unwrap();
+            assert!(file.path.is_file());
+            println!(
+                "{titles}: {} identities, {} tracks, SRT loaded",
+                found.len(),
+                matches.len()
+            )
+        }
+    }
+}

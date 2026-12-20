@@ -116,11 +116,14 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
                 println!("Already using sparse settings.");
                 return Ok(());
             }
-            let mut baseline = NeonConfig::from_toml_str(include_str!("bfabf07.toml"))
-                .map_err(|e| e.to_string())?;
-            baseline.hardware.calibrated_tier =
-                load_existing_config(paths)?.hardware.calibrated_tier;
-            let generated = baseline.to_toml_string().map_err(|e| e.to_string())?;
+            let tier = load_existing_config(paths)?.hardware.calibrated_tier;
+            let generated = set_toml_leaf(
+                include_str!("bfabf07.toml"),
+                "hardware",
+                "calibrated_tier",
+                &serde_json::to_string(&tier).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
             let updated = if raw == generated {
                 println!(
                     "Matches the generated bfabf07 defaults. Equal values will follow future defaults."

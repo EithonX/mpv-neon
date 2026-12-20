@@ -67,6 +67,15 @@ impl PlaybackPressure {
     }
 }
 
+pub fn has_headroom(mpv: &MpvHandle) -> bool {
+    let fps = pick_fps(
+        mpv.get_property_f64("container-fps"),
+        mpv.get_property_f64("estimated-vf-fps"),
+    );
+    let speed = mpv.get_property_f64("speed").unwrap_or_default();
+    fps > 0. && speed > 0. && render_ms(mpv).is_some_and(|cost| cost * fps * speed < 500.)
+}
+
 fn render_ms(mpv: &MpvHandle) -> Option<f64> {
     let passes = mpv.get_property_json("vo-passes/fresh")?;
     let list = passes.as_array()?;

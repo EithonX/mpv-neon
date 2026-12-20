@@ -1218,6 +1218,9 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
                 }
             }
             if let Some(new_path) = new_opt {
+                if entry.had_existing {
+                    crate::launch::preserve_output(&entry.dst, &entry.backup, new_path)?;
+                }
                 fs::rename(new_path, &entry.dst)
                     .map_err(|e| format!("install {}: {e}", entry.dst.display()))?;
                 if entry.had_existing {

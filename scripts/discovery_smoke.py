@@ -37,6 +37,23 @@ mp.register_event("file-loaded", function()
     wait_for(function()
         local data = read("catalog")
         if not data.generation or data.generation ~= read("state").generation then return end
+        if os.getenv("NEON_TEST_PUBLIC")=="1" then
+            assert(data.episodes and data.online and data.stremio and data.gest and not data.keyed)
+            local opened = false
+            input.select = function(args)
+                assert(#args.items == 2 and args.items[1]:find("Stremio") and args.items[2]:find("Gestdown"))
+                args.submit(2)
+            end
+            input.get = function(args)
+                assert(args.default_text == "Violet Evergarden S01E08 | en", args.default_text)
+                opened=true
+            end
+            row("sub_secondary","Find subtitles").action()
+            assert(opened)
+            print("PUBLIC_OK")
+            mp.commandv("quit")
+            return true
+        end
         assert(data.episodes and not data.online)
         assert(data.tracks["1"].role == "Signs / songs", data.tracks["1"].role)
         mp.commandv("script-message","neon-select-sub","sid","1",tostring(data.generation))
@@ -48,6 +65,8 @@ mp.register_event("file-loaded", function()
             row("sub_secondary","Delay +25 ms").action()
             assert(math.abs(mp.get_property_number("secondary-sub-delay")-0.025)<0.00001)
             assert(mp.get_property_number("sub-delay")==0)
+            row("sub_secondary","Undo timing").action()
+            assert(mp.get_property_number("secondary-sub-delay")==0)
             row("playlist","More episodes").action()
             wait_for(function()
                 local result=read("finder")
@@ -93,15 +112,19 @@ def main():
         for ep in ("S01E09", "S01E10", "S01E12", "S02E11"):
             shutil.copyfile(clip, root / f"Violet Evergarden {ep}.mkv")
         shutil.copyfile(clip, root / "Other S01E11.mkv")
-        result = subprocess.run([
-            "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
-            "--vo=null", "--ao=null", "--pause", "--sub-auto=no", "--term-status-msg=", clip,
-        ], env=dict(os.environ, NEON_PRIVATE="1", NEON_TEST_UI=str(ROOT / "ui/neon_ui"),
-                    CAPTIONS=str(captions), NEON_OPENSUBTITLES_KEY="disabled"),
-            text=True, capture_output=True, timeout=12)
-        out = result.stdout + result.stderr
-        if result.returncode or "DISCOVERY_OK" not in out or any(m in out for m in BAD_OUTPUT_MARKERS):
-            raise RuntimeError(out[-4000:])
+        for public in (True, False):
+            env = dict(os.environ, NEON_PRIVATE=str(int(not public)), NEON_TEST_PUBLIC=str(int(public)),
+                       NEON_TEST_UI=str(ROOT / "ui/neon_ui"), CAPTIONS=str(captions),
+                       NEON_OPENSUBTITLES_KEY="" if public else "disabled", NEON_OFFLINE="0",
+                       NEON_ONLINE_SUBS="1", NEON_GESTDOWN="1", NEON_STREMIO_SUBS="1")
+            result = subprocess.run([
+                "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
+                "--vo=null", "--ao=null", "--pause", "--sub-auto=no", "--term-status-msg=", clip,
+            ], env=env, text=True, capture_output=True, timeout=12)
+            out = result.stdout + result.stderr
+            marker = "PUBLIC_OK" if public else "DISCOVERY_OK"
+            if result.returncode or marker not in out or any(m in out for m in BAD_OUTPUT_MARKERS):
+                raise RuntimeError(out[-4000:])
         print("Discovery OK")
 
 

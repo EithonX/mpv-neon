@@ -268,7 +268,7 @@ impl Default for HardwareConfig {
         Self {
             tier: TierSetting::Auto,
             calibrated_tier: HardwareTier::Balanced,
-            battery_guard: true,
+            battery_guard: false,
             drop_governor: true,
         }
     }
@@ -341,6 +341,7 @@ impl Default for SubtitlesConfig {
 pub struct CacheConfig {
     pub enabled: bool,
     pub network_only: bool,
+    pub disk_buffer: bool,
     pub ram_override_mib: u64,
 }
 
@@ -349,6 +350,7 @@ impl Default for CacheConfig {
         Self {
             enabled: true,
             network_only: true,
+            disk_buffer: false,
             ram_override_mib: 0,
         }
     }

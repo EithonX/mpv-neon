@@ -21,7 +21,13 @@ fn seed_complete_install(root: &std::path::Path) {
     plugin[5] = 1;
     plugin[18..20].copy_from_slice(&62u16.to_le_bytes());
     fs::write(root.join("scripts/libneon.so"), plugin).unwrap();
-    for name in ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"] {
+    for name in [
+        "main.lua",
+        "pages.lua",
+        "renderer.lua",
+        "widgets.lua",
+        "neon_i18n.lua",
+    ] {
         fs::write(root.join("scripts/neon_ui").join(name), "-- ui").unwrap();
     }
 }
@@ -498,6 +504,14 @@ fn migrate_edit_export_import_and_reject_invalid_edits() {
     run(&["config", "migrate", "--apply"]);
     assert_eq!(fs::read_to_string(&file).unwrap(), "schema_version = 2\n");
     assert!(root.join("neon-calibration.json").is_file());
+    run(&["config", "set", "cache.disk_buffer", "true"]);
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("disk_buffer = true")
+    );
+    run(&["config", "reset", "cache.disk_buffer"]);
+    assert!(!fs::read_to_string(&file).unwrap().contains("disk_buffer"));
     run(&["config", "set", "subtitles.default_mode", "dual"]);
     run(&["config", "explain", "subtitles.default_mode"]);
     run(&["config", "export", export.to_str().unwrap()]);
@@ -542,5 +556,94 @@ fn compiler_handoff_rejects_future_settings_before_output() {
     assert!(result.status.success());
     assert_eq!(result.stdout.trim_ascii(), b"neon-compiled-v1");
     assert!(home.join("input.conf").is_file());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn open_refreshes_before_spawning_and_private_ignores_cached_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let home = std::env::temp_dir().join(format!("neon-managed-open-{}", std::process::id()));
+    let root = home.join("media config");
+    seed_complete_install(&root);
+    let bin = home.join("mpv");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+printf '%s\n' "$NEON_UPDATE_AVAILABLE" "$NEON_PRIVATE" "$@" > "$HOME/record.tmp"
+mv "$HOME/record.tmp" "$HOME/record"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    fs::write(
+        root.join("installed-versions.json"),
+        serde_json::json!({"files":{"neon":[a,b]}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".neon-check.json"),
+        serde_json::json!({"installed":a,"candidate":b,"channel":"stable","checked":now})
+            .to_string(),
+    )
+    .unwrap();
+    let launch = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_neon"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .arg("--dir")
+            .arg(&root)
+            .arg("open")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let record = home.join("record");
+        for _ in 0..100 {
+            if let Ok(output) = fs::read_to_string(&record) {
+                fs::remove_file(record).unwrap();
+                return output;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("mpv did not launch")
+    };
+    let raw = "schema_version = 2\n[audio]\nalang = [\"ja\"]\n";
+    fs::write(root.join("neon.toml"), raw).unwrap();
+    let normal = launch(&["--", "--file name.mkv"]);
+    assert!(normal.starts_with("1\n\n") && normal.ends_with("--\n--file name.mkv\n"));
+    assert!(
+        fs::read_to_string(root.join("mpv.conf"))
+            .unwrap()
+            .contains("alang=ja")
+    );
+    let private = launch(&["--private"]);
+    assert!(private.starts_with("\n1\n") && private.contains("--save-watch-history=no"));
+    fs::write(root.join("neon.toml"), "invalid = [").unwrap();
+    assert!(launch(&["--safe"]).contains("--no-config"));
+    let movie = home.join("local.mkv");
+    fs::write(&movie, "fixture").unwrap();
+    let local = launch(&[movie.to_str().unwrap()]);
+    assert!(
+        local.starts_with("\n1\n")
+            && local.contains("--no-config")
+            && local.contains("--save-watch-history=no")
+    );
+    assert!(local.contains("Safe mode"));
+    assert_eq!(
+        fs::read_to_string(root.join("neon.toml")).unwrap(),
+        "invalid = ["
+    );
     fs::remove_dir_all(home).unwrap();
 }

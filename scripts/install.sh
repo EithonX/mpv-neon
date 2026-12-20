@@ -185,80 +185,23 @@ python_usable() {
 }
 
 beta_tag_from_json() {
-    if python_usable; then
-        python3 -c '
+    python3 -c '
 import json, re, sys
-try:
-    items = json.load(sys.stdin)
-except Exception:
-    sys.exit(2)
+items = json.load(sys.stdin)
 if not isinstance(items, list):
     sys.exit(2)
-def key(tag):
-    core = tag[1:] if tag.startswith("v") else tag
-    version, _, prerelease = core.partition("-")
-    parts = []
-    for part in version.split("."):
-        parts.append(int(part) if part.isdigit() else 0)
-    while len(parts) < 3:
-        parts.append(0)
-    beta = 0
-    if prerelease.startswith("beta.") and prerelease[5:].isdigit():
-        beta = int(prerelease[5:])
-    return (parts[0], parts[1], parts[2], beta, tag)
-beta = ""
-fallback = ""
+tags = []
 for rel in items:
-    if not isinstance(rel, dict) or rel.get("draft") or not rel.get("prerelease"):
+    if not isinstance(rel, dict) or rel.get("draft") is not False or rel.get("prerelease") is not True:
         continue
-    tag = rel.get("tag_name") or ""
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", tag):
-        continue
-    if "-beta." in tag:
-        if not beta or key(tag) > key(beta):
-            beta = tag
-    elif not fallback or key(tag) > key(fallback):
-        fallback = tag
-if beta:
-    print("beta:" + beta)
-if fallback:
-    print("fallback:" + fallback)
+    tag = rel.get("tag_name")
+    if isinstance(tag, str) and re.fullmatch(r"^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})-beta\.[1-9][0-9]{0,8}$", tag):
+        tags.append(tag)
+for tag in tags:
+    print("beta:" + tag)
+if len(items) < 100:
+    print("last")
 '
-    else
-        tr '{' '\n' | awk '
-            function version_key(tag,    core, n, parts, pre, beta) {
-                core = tag
-                sub(/^v/, "", core)
-                pre = ""
-                if (match(core, /-/)) {
-                    pre = substr(core, RSTART + 1)
-                    core = substr(core, 1, RSTART - 1)
-                }
-                n = split(core, parts, ".")
-                beta = 0
-                if (pre ~ /^beta\.[0-9]+$/) {
-                    beta = substr(pre, 6) + 0
-                }
-                return sprintf("%010d.%010d.%010d.%010d.%s", parts[1] + 0, parts[2] + 0, parts[3] + 0, beta, tag)
-            }
-            /"draft"[[:space:]]*:[[:space:]]*false/ && /"prerelease"[[:space:]]*:[[:space:]]*true/ {
-                if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[A-Za-z0-9._-]+"/)) {
-                    tag = substr($0, RSTART, RLENGTH)
-                    sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag)
-                    sub(/"$/, "", tag)
-                    if (tag ~ /-beta\./) {
-                        if (beta == "" || version_key(tag) > version_key(beta)) beta = tag
-                    } else if (fallback == "" || version_key(tag) > version_key(fallback)) {
-                        fallback = tag
-                    }
-                }
-            }
-            END {
-                if (beta != "") print "beta:" beta
-                if (fallback != "") print "fallback:" fallback
-            }
-        '
-    fi
 }
 
 tag_key() {
@@ -282,7 +225,8 @@ tag_is_newer() {
 }
 
 resolve_beta_tag() {
-    local page api_json parsed line beta="" fallback=""
+    local page api_json parsed line beta=""
+    python_usable || die "Beta release selection needs Python 3"
     for page in 1 2 3; do
         api_json="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}")" \
             || die "could not query GitHub releases for ${REPO} (network or rate limit)"
@@ -293,20 +237,11 @@ resolve_beta_tag() {
                 beta:*)
                     if tag_is_newer "${line#beta:}" "$beta"; then beta="${line#beta:}"; fi
                     ;;
-                fallback:*)
-                    if tag_is_newer "${line#fallback:}" "$fallback"; then fallback="${line#fallback:}"; fi
-                    ;;
+                last) break 2 ;;
             esac
         done <<< "$parsed"
-        if [[ "$api_json" == "[]" ]]; then
-            break
-        fi
     done
-    if [[ -n "$beta" ]]; then
-        printf '%s' "$beta"
-    else
-        printf '%s' "$fallback"
-    fi
+    printf '%s' "$beta"
 }
 
 download() {
@@ -377,7 +312,7 @@ if grep -q '^[lh]' < <(tar -tvzf "${TMP_DIR}/${ARCHIVE}"); then
     die "release archive contains a link entry; refusing to extract"
 fi
 tar --no-same-owner -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
-for required in neon "$PLUGIN" manifest.json ui/neon_ui/main.lua ui/neon_ui/pages.lua ui/neon_ui/renderer.lua ui/neon_ui/widgets.lua; do
+for required in neon "$PLUGIN" manifest.json ui/neon_ui/main.lua ui/neon_ui/pages.lua ui/neon_ui/renderer.lua ui/neon_ui/widgets.lua ui/neon_ui/neon_i18n.lua; do
     if [[ ! -s "${BUNDLE_DIR}/${required}" ]]; then
         die "incomplete release archive: missing or empty ${required}"
     fi
@@ -386,10 +321,16 @@ mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
 [[ ! -d "$BIN_DIR/neon" ]] || die "a directory already exists at $BIN_DIR/neon"
 MANAGER_STAGE="$(mktemp -d "$BIN_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in $BIN_DIR"
 install -m 0755 "${BUNDLE_DIR}/neon" "${MANAGER_STAGE}/neon" || die "could not stage neon in $BIN_DIR"
+export NEON_BUNDLE_SHA256="$ACTUAL"
 export NEON_RELEASE_SUMMARY="${ARCHIVE} (sha256 ${ACTUAL:0:12})"
 if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K' >&2; DOWNLOADING=0; fi
-"${MANAGER_STAGE}/neon" --dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR" \
-    || die "setup failed; the existing CLI and PATH were not changed"
+install_args=(--dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR")
+if [[ -t 1 && -z "${CI:-}" && -z "${NEON_NONINTERACTIVE:-}" ]] && { exec 3</dev/tty; } 2>/dev/null; then
+    "${MANAGER_STAGE}/neon" "${install_args[@]}" <&3 3<&- || die "setup stopped; the existing CLI and PATH were not changed"
+    exec 3<&-
+else
+    "${MANAGER_STAGE}/neon" "${install_args[@]}" </dev/null || die "setup failed; the existing CLI and PATH were not changed"
+fi
 mv -f "${MANAGER_STAGE}/neon" "${BIN_DIR}/neon" || die "setup completed, but Neon could not be placed on PATH; re-run the installer"
 ensure_unix_path
 write_path_manager_marker

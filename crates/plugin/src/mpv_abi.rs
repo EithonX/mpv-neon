@@ -30,6 +30,7 @@ pub enum OwnedMpvEvent {
     Timeout,
     Shutdown,
     FileLoaded,
+    LoadHook(u64),
     EndFile,
     VideoReconfig,
     Seek,
@@ -449,6 +450,15 @@ impl MpvHandle {
 unsafe fn decode_event(ev: Option<&MpvEvent>) -> Result<OwnedMpvEvent, ()> {
     let ev = ev.ok_or(())?;
     Ok(match ev.event_id {
+        25 if !ev.data.is_null() => {
+            #[repr(C)]
+            struct Hook {
+                name: *const c_char,
+                id: u64,
+            }
+            // SAFETY: MPV_EVENT_HOOK carries a borrowed mpv_event_hook.
+            OwnedMpvEvent::LoadHook(unsafe { (*ev.data.cast::<Hook>()).id })
+        }
         MPV_EVENT_NONE => OwnedMpvEvent::Timeout,
         MPV_EVENT_SHUTDOWN => OwnedMpvEvent::Shutdown,
         MPV_EVENT_FILE_LOADED => OwnedMpvEvent::FileLoaded,

@@ -39,11 +39,15 @@ pub struct RetrySelection {
     pins: [bool; 2],
 }
 
+fn current_entry(mpv: &MpvHandle) -> Option<i64> {
+    let pos = mpv.get_property_i64("playlist-pos").filter(|i| *i >= 0)?;
+    mpv.get_property_i64(&format!("playlist/{pos}/id"))
+}
+
 impl RetrySelection {
     pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, pins: [bool; 2]) -> Option<Self> {
         if write.failed
             || !pins.contains(&true)
-            || mpv.get_property_i64("playlist-count") != Some(1)
             || !crate::cache_ctrl::is_network_path(&mpv.get_property_string("path")?)
         {
             return None;
@@ -58,7 +62,7 @@ impl RetrySelection {
             }
         }
         Some(Self {
-            entry: mpv.get_property_i64("playlist/0/id")?,
+            entry: current_entry(mpv)?,
             size: mpv.get_property_i64("file-size").filter(|v| *v > 0)?,
             duration: mpv
                 .get_property_f64("duration")
@@ -70,8 +74,12 @@ impl RetrySelection {
 
     pub fn restore(&self, mpv: &MpvHandle, pins: &mut [bool; 2]) -> bool {
         if mpv.get_property_flag("user-data/neon/retrying") != Some(true)
-            || mpv.get_property_i64("playlist-count") != Some(1)
-            || mpv.get_property_i64("playlist/0/id") != Some(self.entry)
+            || matches!(
+                mpv.get_property_string("user-data/neon/disk-identity")
+                    .as_deref(),
+                Some("changed" | "unverified")
+            )
+            || current_entry(mpv) != Some(self.entry)
             || mpv.get_property_i64("file-size") != Some(self.size)
             || !mpv
                 .get_property_f64("duration")

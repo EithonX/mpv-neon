@@ -1,4 +1,6 @@
+mod buffer;
 mod cache_ctrl;
+mod connectivity;
 mod discovery;
 mod history;
 mod mpv_abi;
@@ -182,6 +184,7 @@ impl PluginRuntime {
             dual_available: false,
             subs_ready_for_file: false,
             hud_visible: cfg.ui.render_hud,
+            finder: discovery::Finder::new(private, &cfg.subtitles.slang),
             cfg,
             governor,
             prefs,
@@ -197,7 +200,6 @@ impl PluginRuntime {
             last_osd_dims,
             rebuffer: cache_ctrl::Rebuffer::default(),
             cache_readjust: cache_ctrl::CacheController::default(),
-            finder: discovery::Finder::new(private),
             gen_id: 0,
             skip_request: None,
             epochs: Epochs::default(),
@@ -258,6 +260,9 @@ impl PluginRuntime {
         let path = mpv.get_property_string("path").unwrap_or_default();
         let is_net = cache_ctrl::is_network_path(&path);
         self.played = is_net.then(Default::default);
+        if is_net {
+            let _ = mpv.set_property_string("user-data/neon/link", connectivity::hint());
+        }
         let has_forced_title = mpv
             .get_property_string("force-media-title")
             .is_some_and(|s| !s.trim().is_empty());
@@ -504,6 +509,10 @@ impl PluginRuntime {
         let Some(cmd) = args.first().map(String::as_str) else {
             return;
         };
+        if cmd == "neon-check-link" {
+            let _ = mpv.set_property_string("user-data/neon/link", connectivity::hint());
+            return;
+        }
         self.last_action_id =
             neon_core::actions::find_action_by_message(cmd).map(|a| a.id.to_owned());
         if (cmd == "neon-speed-toggle" || cmd == "neon-toggle-smooth-pans" && !self.smooth_pans)
@@ -945,6 +954,7 @@ impl PluginRuntime {
                 mpv.get_property_i64("osd-height").unwrap_or(0),
             );
             if cur_dims != self.last_osd_dims && cur_dims.0 > 0 && cur_dims.1 > 0 {
+                self.governor.record_headroom(self.elapsed_secs(), false);
                 self.last_osd_dims = cur_dims;
                 if self.file_loaded_at.is_some() {
                     self.apply_quality_plan(mpv);
@@ -982,6 +992,13 @@ impl PluginRuntime {
                 self.pressure_label = pressure;
                 let _ = mpv.set_property_string("user-data/neon/pressure", pressure);
             }
+            if self.governor.can_recover() {
+                let stable = pressure == "Stable"
+                    && !self.ab_bypass
+                    && self.shader_mode == ShaderMode::Auto
+                    && quality_ctrl::has_headroom(mpv);
+                self.governor.record_headroom(self.elapsed_secs(), stable);
+            }
             let frozen = paused
                 || self.ab_bypass
                 || !matches!(pressure, "Stable" | "Rendering")
@@ -989,12 +1006,11 @@ impl PluginRuntime {
                     .active_plan
                     .as_ref()
                     .is_none_or(|p| p.shaders.is_empty());
-            if let GovernorAction::StepDown { toast, .. } =
+            if let GovernorAction::StepDown { .. } =
                 self.governor
                     .on_sample(self.elapsed_secs(), frozen, idle, drops)
             {
                 self.apply_quality_plan(mpv);
-                mpv.show_text(&toast, 2200);
                 self.publish_telemetry(mpv);
             }
         }
@@ -1029,6 +1045,7 @@ impl PluginRuntime {
                 }
             }
             let src = power::probe_power_source();
+            let previous_power = self.governor.power_source();
             match self.governor.on_power_update(src, self.smooth_pans) {
                 GovernorAction::BatteryMode {
                     disable_interpolation,
@@ -1061,6 +1078,7 @@ impl PluginRuntime {
                     mpv.show_text(&toast, 2200);
                     self.publish_telemetry(mpv);
                 }
+                _ if self.governor.power_source() != previous_power => self.publish_telemetry(mpv),
                 _ => {}
             }
         }
@@ -1392,10 +1410,20 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
     let mut rt = PluginRuntime::new(&mpv);
+    let mut reader = buffer::Reader::install(
+        handle,
+        rt.cfg.cache.enabled && rt.config_error.is_none(),
+        rt.cfg.cache.disk_buffer,
+    );
 
     let mut wait_failed = false;
     loop {
-        let ev = match mpv.wait_event(0.25) {
+        let timeout = if reader.as_ref().is_some_and(buffer::Reader::loading) {
+            0.02
+        } else {
+            0.25
+        };
+        let ev = match mpv.wait_event(timeout) {
             Ok(ev) => ev,
             Err(()) => {
                 eprintln!("neon: mpv_wait_event returned null; plugin exiting with error");
@@ -1406,7 +1434,18 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         match ev {
             OwnedMpvEvent::Shutdown => break,
             OwnedMpvEvent::FileLoaded => rt.on_file_loaded(&mpv),
-            OwnedMpvEvent::EndFile => rt.on_end_file(&mpv),
+            OwnedMpvEvent::LoadHook(id) => {
+                if let Some(reader) = reader.as_mut() {
+                    reader.begin(&mpv, id);
+                }
+            }
+            OwnedMpvEvent::EndFile => {
+                if let Some(reader) = reader.as_mut() {
+                    reader.reset();
+                    let _ = mpv.set_property_string("user-data/neon/disk", "");
+                }
+                rt.on_end_file(&mpv);
+            }
             OwnedMpvEvent::VideoReconfig if rt.file_loaded_at.is_some() => {
                 rt.pressure = quality_ctrl::PlaybackPressure::default();
                 rt.governor.on_seek(rt.elapsed_secs(), mpv.frame_drops());
@@ -1416,6 +1455,16 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             OwnedMpvEvent::Seek => {
                 rt.epochs.next_seek();
                 let drops = mpv.frame_drops();
+                if rt.file_loaded_at.is_some()
+                    && !rt.ab_bypass
+                    && rt.shader_mode == ShaderMode::Auto
+                    && mpv.get_property_flag("pause") == Some(true)
+                    && mpv.get_property_flag("paused-for-cache") != Some(true)
+                    && rt.governor.on_paused_seek(rt.elapsed_secs())
+                {
+                    rt.apply_quality_plan(&mpv);
+                    rt.publish_telemetry(&mpv);
+                }
                 rt.governor.on_seek(rt.elapsed_secs(), drops);
                 rt.update_tracked_media(&mpv);
             }
@@ -1531,6 +1580,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             OwnedMpvEvent::Timeout | OwnedMpvEvent::VideoReconfig | OwnedMpvEvent::Other(_) => {}
         }
 
+        if let Some(reader) = reader.as_mut() {
+            reader.tick(&mpv);
+        }
         rt.drain_worker_results(&mpv);
         rt.periodic_tick(&mpv);
     }

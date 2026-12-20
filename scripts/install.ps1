@@ -103,23 +103,20 @@ function Resolve-BetaTag {
     param([string]$RepoName)
     $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "neon-installer" }
     $Beta = $null
-    $Fallback = $null
     foreach ($Page in 1..3) {
         $Releases = Invoke-RestMethod -TimeoutSec 60 -Uri "https://api.github.com/repos/$RepoName/releases?per_page=100&page=$Page" -Headers $Headers
         if (@($Releases).Count -eq 0) { break }
-        $Pre = @($Releases | Where-Object { (-not $_.draft) -and $_.prerelease -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
+        $Pre = @($Releases | Where-Object { ($_.draft -eq $false) -and ($_.prerelease -eq $true) -and ($_.tag_name -match '^[A-Za-z0-9._-]{1,64}$') })
         foreach ($Release in $Pre) {
-            if ($Release.tag_name -like "*-beta.*") {
+            if ($Release.tag_name -cmatch '^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})-beta\.[1-9][0-9]{0,8}$') {
                 if (-not $Beta -or (Get-ReleaseVersionKey $Release.tag_name) -gt (Get-ReleaseVersionKey $Beta)) {
                     $Beta = $Release.tag_name
                 }
-            } elseif (-not $Fallback -or (Get-ReleaseVersionKey $Release.tag_name) -gt (Get-ReleaseVersionKey $Fallback)) {
-                $Fallback = $Release.tag_name
             }
         }
+        if (@($Releases).Count -lt 100) { break }
     }
     if ($Beta) { return $Beta }
-    if ($Fallback) { return $Fallback }
     throw "No published beta prerelease found for $RepoName."
 }
 
@@ -196,7 +193,7 @@ try {
 
     if ((Get-Item $ArchivePath).Length -eq 0) { throw "Downloaded $Archive is empty; refusing to install." }
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
-    foreach ($Required in @("neon.exe", "neon.dll", "manifest.json", "ui\neon_ui\main.lua", "ui\neon_ui\pages.lua", "ui\neon_ui\renderer.lua", "ui\neon_ui\widgets.lua")) {
+    foreach ($Required in @("neon.exe", "neon.dll", "manifest.json", "ui\neon_ui\main.lua", "ui\neon_ui\pages.lua", "ui\neon_ui\renderer.lua", "ui\neon_ui\widgets.lua", "ui\neon_ui\neon_i18n.lua")) {
         $RequiredPath = Join-Path $BundleDir $Required
         if (-not (Test-Path -LiteralPath $RequiredPath) -or (Get-Item -LiteralPath $RequiredPath).Length -eq 0) {
             throw "Incomplete release archive: missing or empty $Required; refusing to install."
@@ -211,7 +208,13 @@ try {
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline; $Downloading = $false }
-    & $StagedExe --dir $Dir install --channel $Channel --bundle-dir $BundleDir
+    $PreviousDigest = $env:NEON_BUNDLE_SHA256
+    try {
+        $env:NEON_BUNDLE_SHA256 = $Actual
+        & $StagedExe --dir $Dir install --channel $Channel --bundle-dir $BundleDir
+    } finally {
+        $env:NEON_BUNDLE_SHA256 = $PreviousDigest
+    }
     if ($LASTEXITCODE -ne 0) { throw "Neon setup failed ($LASTEXITCODE). The existing CLI and PATH were not changed." }
     Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force
     if (-not $NoPath) {

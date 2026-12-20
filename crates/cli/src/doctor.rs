@@ -42,6 +42,24 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
+    pub fn share(&self) -> serde_json::Value {
+        let checks: Vec<_> = self
+            .checks
+            .iter()
+            .map(|check| {
+                let component = match check.component.as_str() {
+                    "install-dir" | "plugin" | "manifest" | "ui" | "neon.toml" | "shaders"
+                    | "fonts" | "scripts" | "user.conf" | "mpv.conf" | "input.conf"
+                    | "mpv-syntax" | "mpv" | "ffmpeg" | "yt-dlp" | "deno" | "neon" | "path"
+                    | "neon-path" => check.component.as_str(),
+                    _ => "other",
+                };
+                serde_json::json!({"component":component,"status":check.status})
+            })
+            .collect();
+        serde_json::json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"target":crate::provision::current_release_target().0,"avx2":self.hardware.avx2,"ram_gib":self.hardware.ram_mib.map(|m|m.div_ceil(1024)),"checks":checks})
+    }
+
     pub fn has_failures(&self) -> bool {
         self.checks.iter().any(|c| c.status == CheckStatus::Fail)
     }
@@ -211,10 +229,16 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         _ => file_check("plugin", &plugin),
     });
     let ui_dir = paths.config_dir.join("scripts").join("neon_ui");
-    let missing_ui: Vec<&str> = ["main.lua", "pages.lua", "renderer.lua", "widgets.lua"]
-        .into_iter()
-        .filter(|name| file_state(&ui_dir.join(name)) != FileState::Present)
-        .collect();
+    let missing_ui: Vec<&str> = [
+        "main.lua",
+        "pages.lua",
+        "renderer.lua",
+        "widgets.lua",
+        "neon_i18n.lua",
+    ]
+    .into_iter()
+    .filter(|name| file_state(&ui_dir.join(name)) != FileState::Present)
+    .collect();
     checks.push(if missing_ui.is_empty() {
         CheckItem {
             component: "ui".to_string(),
@@ -233,6 +257,15 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         &paths.config_dir.join("input.conf"),
     ));
 
+    for (file, overrides) in [("mpv.conf", "user.conf"), ("input.conf", "user-input.conf")] {
+        if crate::launch::drifted(&paths.config_dir.join(file)) {
+            checks.push(CheckItem {
+                component: file.to_owned(),
+                status: CheckStatus::Warn,
+                detail: format!("Edited or older output. Next rebuild saves a copy. Put permanent changes in {overrides}."),
+            });
+        }
+    }
     checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
     checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
     checks.push(check_tool(&paths.root_dir, "deno", &["--version"]));
@@ -720,6 +753,23 @@ mod tests {
                 .expect("component present");
             assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
         }
+        let mut sensitive = report.clone();
+        sensitive.hardware.gpu_name = "PRIVATE_HOST".into();
+        sensitive.checks.push(CheckItem {
+            component: "/Users/PRIVATE_HOST".into(),
+            status: CheckStatus::Warn,
+            detail: "https://server/?sig=PRIVATE_TOKEN".into(),
+        });
+        let packet = sensitive.share();
+        assert_eq!(packet["schema"], 1);
+        assert!(!packet.to_string().contains("PRIVATE"));
+        assert!(
+            packet["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("detail").is_none())
+        );
         let json = serde_json::to_string(&report).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&json).is_ok());
         assert!(!report.format_markdown().contains('\u{1b}'));

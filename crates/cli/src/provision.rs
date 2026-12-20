@@ -270,7 +270,9 @@ fn copy_with_limit<R: Read + ?Sized, W: Write>(
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
+        let background = std::env::var("NEON_BACKGROUND_PROBE").as_deref() == Ok("1");
         ureq::Agent::config_builder()
+            .timeout_global(background.then_some(Duration::from_secs(6)))
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_recv_body(Some(Duration::from_secs(600)))
@@ -365,7 +367,14 @@ pub fn download_bytes_labeled(
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
-    if total.is_some_and(|len| len > DEFAULT_MAX_EXTRACT_BYTES) {
+    let limit = if url.ends_with("/SHA256SUMS.txt") {
+        256 * 1024
+    } else if url.starts_with(NEON_RELEASES_API) {
+        8 * 1024 * 1024
+    } else {
+        DEFAULT_MAX_EXTRACT_BYTES
+    };
+    if total.is_some_and(|len| len > limit) {
         ui::clear_live();
         return Err("Download exceeds size limit".into());
     }
@@ -386,13 +395,13 @@ pub fn download_bytes_labeled(
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() as u64 > DEFAULT_MAX_EXTRACT_BYTES {
+        if buf.len() as u64 > limit {
             ui::clear_live();
             return Err("Download exceeds size limit".into());
         }
         if let (Some(ph), Some(name)) = (phase, label)
             && ui::is_tty()
-            && last_draw.elapsed() >= Duration::from_millis(80)
+            && last_draw.elapsed() >= Duration::from_millis(125)
         {
             render_progress(
                 ph,
@@ -455,7 +464,14 @@ impl Versions {
 
     pub fn record_install(&mut self) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
-        self.record("neon", env!("CARGO_PKG_VERSION").into(), &exe)
+        let source = std::env::var("NEON_BUNDLE_SHA256")
+            .ok()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map_or_else(
+                || env!("CARGO_PKG_VERSION").into(),
+                |s| s.to_ascii_lowercase(),
+            );
+        self.record("neon", source, &exe)
     }
 
     pub fn save(&self, stage: &Path) -> Result<(), String> {
@@ -471,6 +487,56 @@ impl Versions {
 
     pub fn source(&self, key: &str) -> Option<&str> {
         self.files.get(key).map(|(source, _)| source.as_str())
+    }
+
+    pub fn record_bundle(&mut self, stage: &Path, plugin: &str) -> Result<(), String> {
+        let source = self
+            .source("neon")
+            .ok_or("Missing release receipt")?
+            .to_owned();
+        let folder = stage.join("scripts/neon_ui");
+        for item in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+            let path = item.map_err(|e| e.to_string())?.path();
+            if path.is_file() {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or("Invalid UI filename")?;
+                self.record(&format!("scripts/neon_ui/{name}"), source.clone(), &path)?;
+            }
+        }
+        let key = format!("scripts/{plugin}");
+        self.record(&key, source, &stage.join(&key))
+    }
+
+    pub fn intact(&self, paths: &InstallPaths) -> bool {
+        if !self
+            .files
+            .contains_key(&format!("scripts/{}", paths.plugin_filename))
+            || !self.files.contains_key("scripts/neon_ui/main.lua")
+        {
+            return false;
+        }
+        self.files.iter().all(|(key, (source, _))| {
+            let name = Path::new(key);
+            if !name
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return false;
+            }
+            let file = if key == "neon" {
+                let Ok(exe) = std::env::current_exe() else {
+                    return false;
+                };
+                exe
+            } else if cfg!(windows) && key.ends_with(".exe") {
+                paths.root_dir.join(key)
+            } else {
+                paths.config_dir.join(key)
+            };
+            !file.is_symlink() && self.current(key, source, &file)
+        })
     }
 
     fn current(&self, key: &str, source: &str, file: &Path) -> bool {
@@ -737,12 +803,19 @@ pub fn current_release_target() -> (&'static str, &'static str) {
     }
 }
 
-fn is_safe_release_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 64
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+fn valid_beta(tag: &str) -> bool {
+    let Some((version, number)) = tag.strip_prefix('v').and_then(|v| v.split_once("-beta.")) else {
+        return false;
+    };
+    let numeric = |v: &str| {
+        (1..=9).contains(&v.len())
+            && v.bytes().all(|c| c.is_ascii_digit())
+            && (v == "0" || !v.starts_with('0'))
+    };
+    numeric(number)
+        && number != "0"
+        && version.split('.').count() == 3
+        && version.split('.').all(numeric)
 }
 
 fn release_version_key(tag: &str) -> (u64, u64, u64, u64, String) {
@@ -767,69 +840,45 @@ fn release_version_key(tag: &str) -> (u64, u64, u64, u64, String) {
     )
 }
 
-fn scan_beta_tags(releases_json: &str) -> Result<(Option<String>, Option<String>, usize), String> {
+fn scan_beta_tags(releases_json: &str) -> Result<(Option<String>, usize), String> {
     let list: serde_json::Value = serde_json::from_str(releases_json)
         .map_err(|e| format!("GitHub releases response is not valid JSON: {e}"))?;
     let items = list
         .as_array()
         .ok_or("GitHub releases response is not a release list")?;
     let mut beta: Option<String> = None;
-    let mut fallback: Option<String> = None;
     for rel in items {
-        let draft = rel
-            .get("draft")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let prerelease = rel
-            .get("prerelease")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if draft || !prerelease {
+        if rel["draft"] != false || rel["prerelease"] != true {
             continue;
         }
-        let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !is_safe_release_tag(tag) {
-            continue;
-        }
-        let slot = if tag.contains("-beta.") {
-            &mut beta
-        } else {
-            &mut fallback
-        };
-        if slot
-            .as_ref()
-            .is_none_or(|current| release_version_key(tag) > release_version_key(current))
+        if let Some(tag) = rel["tag_name"].as_str().filter(|t| valid_beta(t))
+            && beta
+                .as_ref()
+                .is_none_or(|current| release_version_key(tag) > release_version_key(current))
         {
-            *slot = Some(tag.to_string());
+            beta = Some(tag.to_owned());
         }
     }
-    Ok((beta, fallback, items.len()))
+    Ok((beta, items.len()))
 }
 
 fn resolve_latest_beta_tag() -> Result<String, String> {
     let mut beta: Option<String> = None;
-    let mut fallback: Option<String> = None;
-    for page in 1..=10 {
+    for page in 1..=3 {
         let raw = download_bytes(&format!("{NEON_RELEASES_API}&page={page}"))?;
-        let text = String::from_utf8_lossy(&raw);
-        let (page_beta, page_fallback, count) = scan_beta_tags(&text)?;
-        for (slot, found) in [(&mut beta, page_beta), (&mut fallback, page_fallback)] {
-            if let Some(tag) = found
-                && slot
-                    .as_ref()
-                    .is_none_or(|current| release_version_key(&tag) > release_version_key(current))
-            {
-                *slot = Some(tag);
-            }
+        let (candidate, count) = scan_beta_tags(&String::from_utf8_lossy(&raw))?;
+        if let Some(tag) = candidate
+            && beta
+                .as_ref()
+                .is_none_or(|current| release_version_key(&tag) > release_version_key(current))
+        {
+            beta = Some(tag);
         }
         if count < 100 {
             break;
         }
     }
-    beta.or(fallback)
-        .ok_or_else(|| "No published beta prerelease found on GitHub".to_string())
+    beta.ok_or_else(|| "No published beta prerelease found on GitHub".to_owned())
 }
 
 pub struct ReleaseRef {
@@ -1223,19 +1272,27 @@ mod tests {
         );
 
         let unsafe_tag = r#"[{"tag_name": "../evil", "draft": false, "prerelease": true}]"#;
-        assert_eq!(scan_beta_tags(unsafe_tag).unwrap(), (None, None, 1));
+        assert_eq!(scan_beta_tags(unsafe_tag).unwrap(), (None, 1));
 
         let page_one = r#"[{"tag_name": "v0.2.0-rc.1", "draft": false, "prerelease": true}]"#;
         let page_two = r#"[{"tag_name": "v0.1.0-beta.9", "draft": false, "prerelease": true}]"#;
-        assert_eq!(
-            scan_beta_tags(page_one).unwrap().1.as_deref(),
-            Some("v0.2.0-rc.1")
-        );
+        assert_eq!(scan_beta_tags(page_one).unwrap().0, None);
         assert_eq!(
             scan_beta_tags(page_two).unwrap().0.as_deref(),
             Some("v0.1.0-beta.9")
         );
 
+        for invalid in [
+            "v1.2.3-alpha.7",
+            "v1.2.3-beta.1-extra",
+            "v1.2.3-beta.0",
+            "1.2.3-beta.1",
+            "v1.2.3-beta.01",
+            "v2-beta.3",
+            "v1.2.3-beta.x",
+        ] {
+            assert!(!valid_beta(invalid));
+        }
         let hotfix_first = r#"[
             {"tag_name": "v0.1.0-beta.9", "draft": false, "prerelease": true},
             {"tag_name": "v0.2.0-beta.1", "draft": false, "prerelease": true},
@@ -1248,7 +1305,7 @@ mod tests {
         );
         assert!(scan_beta_tags("{broken").is_err());
         assert!(scan_beta_tags(r#"{"message": "rate limited"}"#).is_err());
-        assert_eq!(scan_beta_tags("[]").unwrap(), (None, None, 0));
+        assert_eq!(scan_beta_tags("[]").unwrap(), (None, 0));
     }
 
     #[test]

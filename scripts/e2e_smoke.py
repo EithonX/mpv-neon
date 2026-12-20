@@ -425,7 +425,7 @@ def smoke() -> int:
                 if initial_state.get("deband") is not False:
                     print(f"error: expected deband=False on {clip.name}, got {initial_state}", file=sys.stderr)
                     return 1
-                after_msgs = [s for s in snaps if s.get("acoustics") == "night"]
+                after_msgs = [s for s in loaded if s["generation"] == initial_state["generation"] and s.get("acoustics") == "night"]
                 if not after_msgs or after_msgs[-1].get("deband") is not True:
                     print(f"error: expected neon-deband-toggle and neon-set-acoustics night to update telemetry on {clip.name}, got {snaps}", file=sys.stderr)
                     return 1
@@ -439,10 +439,23 @@ def smoke() -> int:
         launch.write_text("""
 local mp = require "mp"
 mp.register_event("file-loaded",function()
-    mp.add_timeout(0.3,function()
-        local state = require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state"))
-        if state.subtitles.scope=="file" and not mp.get_property_number("sid") then print("OFF_OK") end
-        mp.commandv("quit")
+    local utils = require("mp.utils")
+    local ticks = 0
+    mp.add_periodic_timer(0.05,function()
+        ticks = ticks + 1
+        local state = utils.parse_json(mp.get_property_native("user-data/neon/state") or "{}")
+        if not state.generation or state.generation == 0 or not state.subtitles then
+            if ticks >= 60 then mp.commandv("quit","2") end
+            return
+        end
+        if state.subtitles.scope~="file" or mp.get_property_number("sid") then
+            print("Unexpected launch selection",state.subtitles.scope,mp.get_property("sid"))
+            return mp.commandv("quit","3")
+        end
+        if ticks >= 6 then
+            print("OFF_OK")
+            mp.commandv("quit")
+        end
     end)
 end)
 """,encoding="utf-8")

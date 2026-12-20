@@ -1,0 +1,245 @@
+use crate::{Cleanup, InstallPaths, NeonConfig, atomic, compile_stage, settings};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub fn stamp(cfg: &NeonConfig, bindings: Option<&str>) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(cfg).map_err(|e| e.to_string())?);
+    hash.update([0]);
+    hash.update(bindings.unwrap_or_default().as_bytes());
+    Ok(format!(
+        "# neon-settings-v1 {}",
+        hex::encode(hash.finalize())
+    ))
+}
+
+const MARKER: &str = "# neon-output-v1 ";
+
+pub fn generated(body: &str) -> String {
+    format!(
+        "{MARKER}{}\n{body}",
+        hex::encode(Sha256::digest(body.as_bytes()))
+    )
+}
+
+fn intact(text: &str) -> bool {
+    let body = if text.starts_with("# neon-settings-v1 ") {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        text
+    };
+    body.strip_prefix(MARKER)
+        .and_then(|s| s.split_once('\n'))
+        .is_some_and(|(hash, content)| hash == hex::encode(Sha256::digest(content.as_bytes())))
+}
+
+pub fn drifted(path: &Path) -> bool {
+    settings::read(path).is_ok_and(|text| !text.is_empty() && !intact(&text))
+}
+
+pub fn preserve_output(dst: &Path, previous: &Path, next: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let Some(name @ ("mpv.conf" | "input.conf")) = dst.file_name().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    if !settings::read(next).is_ok_and(|text| intact(&text)) {
+        return Ok(());
+    }
+    let old = settings::read(previous)?;
+    if intact(&old) {
+        return Ok(());
+    }
+    let digest = hex::encode(Sha256::digest(old.as_bytes()));
+    let saved = dst.with_file_name(format!("{name}.saved-{}", &digest[..12]));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&saved) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(old.as_bytes()).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&saved);
+                return Err(format!("Cannot preserve {name}: {e}"));
+            }
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && settings::read(&saved).as_ref() == Ok(&old) => {}
+        Err(e) => return Err(format!("Cannot preserve {name}: {e}")),
+    }
+    eprintln!("Previous {name} saved at {}", saved.display());
+    Ok(())
+}
+
+fn optional(file: &Path) -> Result<Option<String>, String> {
+    if file.is_symlink() {
+        return Err("Linked settings file. Run neon doctor.".into());
+    }
+    if !file.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    settings::read(file).map(Some)
+}
+
+#[derive(Debug)]
+pub enum SyncError {
+    InvalidSettings(String),
+    Update(String),
+}
+
+impl From<String> for SyncError {
+    fn from(message: String) -> Self {
+        Self::Update(message)
+    }
+}
+impl From<SyncError> for String {
+    fn from(error: SyncError) -> Self {
+        match error {
+            SyncError::InvalidSettings(message) | SyncError::Update(message) => message,
+        }
+    }
+}
+
+fn source(paths: &InstallPaths) -> Result<(NeonConfig, String), SyncError> {
+    let raw = settings::read(&paths.neon_toml_path())?;
+    let cfg = NeonConfig::from_install(&raw, &paths.config_dir).map_err(|e| {
+        SyncError::InvalidSettings(format!("Check neon.toml with neon config edit. {e}"))
+    })?;
+    let bindings = optional(&paths.config_dir.join("user-input.conf"))?;
+    let fingerprint = stamp(&cfg, bindings.as_deref())?;
+    Ok((cfg, fingerprint))
+}
+
+pub fn sync(paths: &InstallPaths) -> Result<bool, SyncError> {
+    paths.validate_target_dir()?;
+    atomic::validate_destination_ancestors(
+        &paths.root_dir,
+        &atomic::ownership_path(&paths.config_dir),
+    )?;
+    let _lock = atomic::lock(&paths.root_dir)?;
+    atomic::recover_interrupted_transaction(&paths.root_dir)?;
+    sync_locked(paths)
+}
+
+pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
+    let dir = &paths.config_dir;
+    if !atomic::has_install_marker(&paths.root_dir, dir) {
+        return Ok(false);
+    }
+    for _ in 0..2 {
+        let (cfg, expected) = source(paths)?;
+        if optional(&dir.join("mpv.conf"))?
+            .is_some_and(|text| text.lines().next() == Some(expected.as_str()))
+            && dir.join("input.conf").is_file()
+        {
+            return Ok(false);
+        }
+        let stage = atomic::staging(&paths.root_dir)?;
+        let _cleanup = Cleanup(stage.clone());
+        compile_stage(&cfg, paths, &stage)?;
+        if source(paths)?.1 != expected
+            || !settings::read(&stage.join("mpv.conf"))?.starts_with(&expected)
+        {
+            continue;
+        }
+        atomic::apply_staged_config(&stage, &paths.root_dir, dir)?;
+        return Ok(true);
+    }
+    Err(SyncError::Update(
+        "Settings changed while opening. Finish editing and try again.".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn output_edits_survive_recompile_and_a_collision_aborts_the_swap() {
+        let root = std::env::temp_dir().join(format!("neon-output-{}", std::process::id()));
+        let paths = InstallPaths::resolve(Some(&root));
+        let dir = &paths.config_dir;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
+        fs::write(dir.join("installed-versions.json"), "{}").unwrap();
+        assert!(sync(&paths).unwrap());
+        let input = dir.join("input.conf");
+        let mpv = dir.join("mpv.conf");
+        let old = fs::read_to_string(&mpv).unwrap() + "volume=32\n";
+        fs::write(&mpv, &old).unwrap();
+        fs::write(&input, "manual").unwrap();
+        assert!(drifted(&mpv) && drifted(&input));
+        assert!(!sync(&paths).unwrap());
+        let key = hex::encode(Sha256::digest(b"manual"));
+        let collision = dir.join(format!("input.conf.saved-{}", &key[..12]));
+        fs::write(&collision, "mine").unwrap();
+        fs::write(
+            paths.neon_toml_path(),
+            "schema_version = 2\n[audio]\nalang=['ja']",
+        )
+        .unwrap();
+        assert!(sync(&paths).is_err());
+        assert_eq!(fs::read_to_string(&mpv).unwrap(), old);
+        assert_eq!(fs::read_to_string(&input).unwrap(), "manual");
+        assert_eq!(fs::read_to_string(&collision).unwrap(), "mine");
+        fs::remove_file(&collision).unwrap();
+        assert!(sync(&paths).unwrap());
+        assert_eq!(fs::read_to_string(&collision).unwrap(), "manual");
+        let key = hex::encode(Sha256::digest(old.as_bytes()));
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("mpv.conf.saved-{}", &key[..12]))).unwrap(),
+            old
+        );
+        assert!(!drifted(&mpv) && !drifted(&input));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_open_tracks_user_input_and_preserves_invalid_edits() {
+        let root = std::env::temp_dir().join(format!("neon-launch-sync-{}", std::process::id()));
+        let paths = InstallPaths::resolve(Some(&root));
+        let dir = &paths.config_dir;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
+        fs::write(dir.join("installed-versions.json"), "{}").unwrap();
+        fs::write(dir.join("user.conf"), "keep-open=yes\n").unwrap();
+        assert!(sync(&paths).unwrap());
+        assert!(!sync(&paths).unwrap());
+        let original = fs::read(dir.join("mpv.conf")).unwrap();
+        let hand_edit = "\u{feff}schema_version = 2\r\n[audio]\r\nalang = [\"fr\"] # keep\r\n";
+        fs::write(paths.neon_toml_path(), hand_edit).unwrap();
+        assert!(sync(&paths).unwrap());
+        assert_ne!(fs::read(dir.join("mpv.conf")).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(paths.neon_toml_path()).unwrap(),
+            hand_edit
+        );
+        let keys = "Ctrl+9 show-text \"custom\"\n";
+        fs::write(dir.join("user-input.conf"), keys).unwrap();
+        assert!(sync(&paths).unwrap());
+        assert!(
+            fs::read_to_string(dir.join("input.conf"))
+                .unwrap()
+                .contains("custom")
+        );
+        assert!(!sync(&paths).unwrap());
+        let before = fs::read(dir.join("mpv.conf")).unwrap();
+        fs::write(paths.neon_toml_path(), "schema_version = [").unwrap();
+        assert!(sync(&paths).is_err());
+        assert_eq!(fs::read(dir.join("mpv.conf")).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(paths.neon_toml_path()).unwrap(),
+            "schema_version = ["
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("user.conf")).unwrap(),
+            "keep-open=yes\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

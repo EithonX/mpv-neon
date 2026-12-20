@@ -1,5 +1,6 @@
 local mp = require "mp"
 local R = require "renderer"
+local T = require "neon_i18n"
 
 local M = {}
 
@@ -175,7 +176,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         R.draw_round_rect(0, 0, osd_w, osd_h, 0, R.TOKENS.backdrop, "00", R.TOKENS.backdrop, 0),
         R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "00", R.TOKENS.border, 1),
-        R.draw_text(x + pad, y + R.scaled(24, scale), count > 0 and "Continue watching" or "Open a file", {
+        R.draw_text(x + pad, y + R.scaled(24, scale), count > 0 and T("Continue watching") or T("Open a file"), {
             font = R.FONT_UI,
             size = R.scaled(21, scale),
             color = R.TOKENS.text,
@@ -183,10 +184,19 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         }),
     }
 
+    if M.update_available then
+        local font = R.scaled(14, scale)
+        local msg = T("Update available · neon update")
+        local width = R.estimate_width(msg, font)
+        if width < w - pad * 2 and y + h + R.scaled(42, scale) < osd_h then
+            lines[#lines + 1] = R.draw_text(x + pad, y + h + R.scaled(10, scale), msg,
+                {font = R.FONT_UI, size = font, color = R.TOKENS.muted})
+        end
+    end
     local hit_rows = {}
     if count == 0 then
         lines[#lines + 1] = R.draw_text(x + pad, y + title_h + R.scaled(6, scale),
-            "Drop a file anywhere.", {
+            T("Drop a file anywhere."), {
                 font = R.FONT_UI,
                 size = R.scaled(15, scale),
                 color = R.TOKENS.muted,
@@ -257,8 +267,8 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         R.TOKENS.border, "40", R.TOKENS.border, 0)
     local text_y = actions_y + R.scaled(18, scale)
     local actions = {
-        { label = "Open file", action = open_file_action },
-        { label = "Play from clipboard", action = clipboard_action },
+        { label = T("Open file"), action = open_file_action },
+        { label = T("Play from clipboard"), action = clipboard_action },
     }
     local action_font = R.scaled(15, scale)
     local gap = R.scaled(18, scale)
@@ -266,7 +276,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     local total_action_w = R.estimate_width(actions[1].label, action_font)
         + R.estimate_width(actions[2].label, action_font) + button_pad * 2 + gap
     if total_action_w > w - pad * 2 then
-        actions[2].label = "Play clipboard"
+        actions[2].label = T("Play clipboard")
     end
     local ax = x + pad
     for i, act in ipairs(actions) do
@@ -289,8 +299,8 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         }
         ax = ax + aw + gap
     end
-    if count > 0 and ax + R.estimate_width("Drop a file anywhere", R.scaled(14, scale)) <= x + w - pad then
-        lines[#lines + 1] = R.draw_text(x + w - pad, text_y + R.scaled(2, scale), "Drop a file anywhere", {
+    if count > 0 and ax + R.estimate_width(T("Drop a file anywhere"), R.scaled(14, scale)) <= x + w - pad then
+        lines[#lines + 1] = R.draw_text(x + w - pad, text_y + R.scaled(2, scale), T("Drop a file anywhere"), {
             font = R.FONT_UI,
             size = R.scaled(14, scale),
             color = R.TOKENS.muted,

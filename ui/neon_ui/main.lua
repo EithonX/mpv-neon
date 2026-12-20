@@ -1,3 +1,4 @@
+local T = require "neon_i18n"
 local mp = require "mp"
 local utils = require "mp.utils"
 
@@ -323,7 +324,7 @@ end
 
 local function remove_search_keys()
     local names = {
-        "neon-search-slot", "neon-search-esc", "neon-search-enter", "neon-search-kp-enter", "neon-search-bs",
+        "neon-search-point", "neon-search-point-click", "neon-search-sync", "neon-search-align", "neon-search-slot", "neon-search-esc", "neon-search-enter", "neon-search-kp-enter", "neon-search-bs",
         "neon-search-up", "neon-search-down", "neon-search-click", "neon-search-space",
         "neon-search-wheel-up", "neon-search-wheel-down",
         "neon-search-home", "neon-search-end", "neon-search-pgup", "neon-search-pgdn", "neon-search-move",
@@ -859,10 +860,15 @@ local function request_search()
     mp.commandv("script-message", "neon-sub-search", search_query, search_slot)
 end
 
+local function cue_time(hit)
+    if search_state and search_state.status=="played" then return hit.start_sec end
+    return hit.start_sec * mp.get_property_number("sub-speed",1)
+end
+
 local function seek_result(hit)
     if mp.get_property_number(search_slot, 0) ~= search_id then return end
     local delay = mp.get_property_number(search_slot == "sid" and "sub-delay" or "secondary-sub-delay", 0)
-    mp.commandv("seek", tostring(math.max(0, hit.start_sec + delay)), "absolute+exact")
+    mp.commandv("seek", tostring(math.max(0, cue_time(hit) + delay)), "absolute+exact")
 end
 
 local function open_search()
@@ -977,6 +983,41 @@ local function open_search()
             end
         end
     end, { complex = true })
+    local function mark(hit)
+        if not hit or not search_state or not mp.get_property_bool("pause") then return end
+        local pos=mp.get_property_number("time-pos")
+        local local_text=search_state.status=="ready"
+        local slot,id=search_slot,search_id
+        close_search()
+        if not Pages.mark_line(slot,id,hit.start_sec,pos,local_text) then
+            mp.osd_message(T("Sync point unavailable"),1400)
+        end
+    end
+    mp.add_forced_key_binding("Ctrl+ENTER","neon-search-point",function() mark(search_hits[search_selected]) end)
+    mp.add_forced_key_binding("Ctrl+MBTN_LEFT","neon-search-point-click",function()
+        local mx,my=mp.get_mouse_pos()
+        for _,hit in pairs(search_hits) do
+            if R.point_in_rect(mx,my,hit) then return mark(hit) end
+        end
+    end)
+    local function align(hit)
+        local pos = mp.get_property_number("time-pos")
+        if not hit or not pos or not mp.get_property_bool("pause") or mp.get_property_bool("seeking") then return end
+        local offset = pos - cue_time(hit)
+        if math.abs(offset) > 30 then
+            mp.osd_message(T("Choose a line within 30 seconds"), 1600)
+        elseif Pages.adjust_delay(search_slot, search_id, offset) then
+            close_search()
+            mp.osd_message(string.format("%+.0f ms", offset * 1000), 1200)
+        end
+    end
+    mp.add_forced_key_binding("Shift+ENTER", "neon-search-sync", function() align(search_hits[search_selected]) end)
+    mp.add_forced_key_binding("Shift+MBTN_LEFT", "neon-search-align", function()
+        local mx, my = mp.get_mouse_pos()
+        for _, hit in pairs(search_hits) do
+            if R.point_in_rect(mx, my, hit) then return align(hit) end
+        end
+    end)
     mp.add_forced_key_binding("ENTER", "neon-search-enter", accept_search)
     mp.add_forced_key_binding("KP_ENTER", "neon-search-kp-enter", accept_search)
     mp.add_forced_key_binding("MBTN_LEFT", "neon-search-click", function()
@@ -1171,7 +1212,7 @@ mp.observe_property("user-data/neon/finder", "native", function(_, raw)
     local ok, input = pcall(require, "mp.input")
     if not ok then return end
     input.select({
-        prompt = data.episodes and "More episodes" or "OpenSubtitles",
+        prompt = data.episodes and "More episodes" or data.prompt or "OpenSubtitles",
         items = data.items,
         submit = function(index)
             if not locked and telemetry and telemetry.generation == data.generation then
@@ -1225,6 +1266,7 @@ for _, prop in ipairs({
     "track-list", "chapter-list", "playlist", "secondary-sub-delay", "user-data/neon/catalog",
 }) do
     mp.observe_property(prop, "native", function()
+        if prop=="sid" or prop=="secondary-sid" then Pages.track_changed() end
         if search_open and prop == search_slot and mp.get_property_number(prop, 0) ~= search_id then
             search_state, search_hits, search_selected = nil, {}, 1
             request_search()
@@ -1236,6 +1278,8 @@ for _, prop in ipairs({
         end
     end)
 end
+
+Widgets.update_available = os.getenv("NEON_UPDATE_AVAILABLE") == "1" and os.getenv("NEON_PRIVATE") ~= "1"
 
 mp.observe_property("idle-active", "bool", function()
     render_widgets()
@@ -1250,12 +1294,14 @@ mp.observe_property("osd-dimensions", "native", function()
 end)
 
 local function reset_file_ui()
+    Pages.reset_output()
     end_compare()
     if rclick_timer then rclick_timer:kill() end
     if pause_timer then pause_timer:kill() end
     if skip_hide_timer then skip_hide_timer:kill() end
     rclick_timer, pause_timer, skip_hide_timer = nil, nil, nil
     pause_suppress_until, rclick_suppress_until = 0, 0
+    Pages.reset_timing()
     skip_state, skip_rect, search_state = nil, nil, nil
     search_query, search_hits, search_selected = "", {}, 1
     close_search()
@@ -1318,14 +1364,50 @@ end)
 local stream
 local delays = {2, 6, 15}
 local function entry()
-    if mp.get_property_number("playlist-count") == 1 then
-        return mp.get_property_native("playlist/0/id")
+    local count = mp.get_property_number("playlist-count", 0)
+    local index = count == 1 and 0 or mp.get_property_number("playlist-pos", -1)
+    if index < 0 and stream and stream.ended and stream.held_index then
+        index = stream.held_index
+    end
+    if index >= 0 and index < count then
+        return mp.get_property_native("playlist/" .. index .. "/id"), index
     end
 end
+
+local function hold_queue(s, hold)
+    if s.holding and mp.get_property("keep-open") ~= "always" then
+        s.holding, s.override = false, true
+    end
+    if s.holding and not hold then
+        mp.set_property("file-local-options/keep-open", "yes")
+        s.holding = false
+    elseif hold and not s.holding and not s.override and mp.get_property("keep-open") == "yes"
+        and mp.get_property("loop-file", "no") == "no" then
+        s.holding = mp.set_property("file-local-options/keep-open", "always")
+    end
+end
+
+local function stop_status(s)
+    if s.listening then
+        s.listening = false
+        mp.enable_messages("no")
+    end
+end
+
+mp.register_event("log-message", function(e)
+    local s = stream
+    if not s or not s.listening or not s.started or e.prefix ~= "ffmpeg" then return end
+    local code = tonumber((e.text or ""):match("^https?: HTTP error (%d%d%d)%s"))
+    if code == 401 or code == 403 then s.failure = T("Access denied")
+    elseif code == 404 or code == 410 then s.failure = T("File unavailable")
+    elseif code == 429 then s.failure = T("Rate limited") end
+end)
 
 local function clear_stream()
     if not stream then return end
     local s = stream
+    stop_status(s)
+    if s.holding and entry() == s.id then hold_queue(s, false) end
     stream = nil
     Pages.recovery = nil
     mp.set_property_bool("user-data/neon/retrying", false)
@@ -1347,25 +1429,59 @@ local function interrupted(s,manual)
             mp.osd_message("Reconnect cancelled",1400)
         end,
     }
+    if s.failure and not manual then
+        s.attempt = #delays + 1
+        mp.osd_message(s.failure .. "   ·   Ctrl+Shift+R", 4500)
+        return
+    end
+    s.failure = nil
     s.attempt = s.attempt + 1
     local delay = manual and 0 or delays[s.attempt]
     if not delay then
-        mp.osd_message("Stream interrupted   ·   Ctrl+Shift+R to retry", 4500)
+        mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4500)
         return
     end
     mp.osd_message(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1600)
-    s.timer = mp.add_timeout(delay, function()
+    local wait_started
+    local function sample_link()
+        mp.set_property("user-data/neon/link","unknown")
+        mp.commandv("script-message", "neon-check-link")
+    end
+    if not manual and s.had_route then sample_link() end
+    local function reconnect()
         s.timer = nil
         if stream ~= s then return end
-        if entry() ~= s.id then return clear_stream() end
+        local id, index = entry()
+        if id ~= s.id then return clear_stream() end
         if not s.ended and not mp.get_property_bool("eof-reached") then
             return clear_stream()
         end
+        if not manual and s.had_route then
+            local link = mp.get_property("user-data/neon/link", "unknown")
+            if link == "down" then
+                if not wait_started then
+                    wait_started = mp.get_time()
+                    mp.osd_message(T("Waiting for network"), 1800)
+                elseif mp.get_time() - wait_started >= 600 then
+                    s.attempt = #delays + 1
+                    mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4500)
+                    return
+                end
+                sample_link()
+                s.timer = mp.add_timeout(3, reconnect)
+                return
+            end
+        end
         Pages.recovery = nil
         s.loading = true
+        if mp.enable_messages then
+            s.listening = true
+            mp.enable_messages("warn")
+        end
         mp.set_property_bool("user-data/neon/retrying", true)
-        mp.commandv("playlist-play-index", "0")
-    end)
+        mp.commandv("playlist-play-index", tostring(index))
+    end
+    s.timer = mp.add_timeout(delay, reconnect)
 end
 
 local function track_signature(track)
@@ -1419,17 +1535,38 @@ local function checkpoint(s)
     if not pos or pos~=pos or pos<0 or pos>s.duration then return end
     if s.resume and pos<s.resume-3 and not s.restarted then return end
     if s.resume and pos>s.resume+20 then s.attempt,s.resume=0,nil end
+    if not s.had_route then s.had_route = mp.get_property("user-data/neon/link") == "up" end
     s.pos=pos
     s.paused=mp.get_property_bool("pause")
     s.speed=mp.get_property_number("speed",1)
     capture_audio(s)
 end
 
+local function protect_queue(s)
+    local id, index = entry()
+    if id ~= s.id then return end
+    local queued = index + 1 < mp.get_property_number("playlist-count", 0)
+    hold_queue(s, queued and (s.pos or 0) + 12 < s.duration)
+end
+
 local function monitor(s)
+    protect_queue(s)
     s.watch=mp.add_periodic_timer(0.5,function()
         if entry()~=s.id then return clear_stream() end
-        if mp.get_property_bool("eof-reached") then return interrupted(s) end
+        if mp.get_property_bool("eof-reached") then
+            if s.holding and mp.get_property_number("time-pos", 0) + 0.5 >= s.duration then
+                local _, index = entry()
+                hold_queue(s, false)
+                if index and index + 1 < mp.get_property_number("playlist-count", 0) then
+                    mp.set_property_bool("pause", s.paused or false)
+                    mp.commandv("playlist-next", "weak")
+                end
+                return
+            end
+            return interrupted(s)
+        end
         checkpoint(s)
+        protect_queue(s)
     end)
 end
 
@@ -1457,16 +1594,28 @@ mp.register_event("end-file", function(e)
     release_lock()
     if s and e and (e.reason == "error" or e.reason == "eof")
         and s.pos and s.pos + 12 < s.duration and entry() == s.id then
+        stop_status(s)
         s.loading, s.ended = false, true
         interrupted(s)
     else
         clear_stream()
     end
 end)
+if mp.add_hook then
+    mp.add_hook("on_after_end_file", 50, function()
+        local s = stream
+        if not s or not s.ended or s.loading or mp.get_property_number("playlist-count", 0) < 2 then return end
+        local id, index = entry()
+        if id ~= s.id then return end
+        s.held_index = index
+        mp.commandv("stop", "keep-playlist")
+    end)
+end
 mp.register_event("start-file", function(e)
     reset_file_ui()
     if stream and stream.loading and e and e.playlist_entry_id == stream.id then
         stream.started = true
+        stream.held_index = nil
     else
         clear_stream()
     end
@@ -1482,13 +1631,18 @@ mp.register_event("file-loaded", function()
         or not path:match("^https?://") or not (path:match("%.mkv$") or path:match("%.mp4$"))
         or mp.get_property("end", "none") ~= "none" then return clear_stream() end
     if stream and stream.loading and stream.id == id then
-        if math.abs(stream.duration - duration) >= 1 or (stream.size > 0 and size ~= stream.size) then
+        local identity = mp.get_property("user-data/neon/disk-identity", "")
+        if identity == "changed" or identity == "unverified"
+            or math.abs(stream.duration - duration) >= 1 or (stream.size > 0 and size ~= stream.size) then
             clear_stream()
             mp.set_property_bool("pause", true)
-            mp.osd_message("Stream changed   ·   Resume cancelled", 2800)
+            mp.osd_message(identity=="unverified" and T("Resume unavailable") or "Stream changed   ·   Resume cancelled", 2800)
             return
         end
         local s = stream
+        stop_status(s)
+        s.failure = nil
+        s.holding = false
         s.loading, s.started, s.ended = false, false, false
         s.resume, s.restarted = s.pos, false
         restore_audio(s)

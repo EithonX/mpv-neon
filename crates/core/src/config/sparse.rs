@@ -99,6 +99,7 @@ pub struct SparseSubtitlesConfig {
 pub struct SparseCacheConfig {
     pub enabled: Option<bool>,
     pub network_only: Option<bool>,
+    pub disk_buffer: Option<bool>,
     pub ram_override_mib: Option<u64>,
 }
 
@@ -344,6 +345,12 @@ pub fn resolve_sparse(
         "cache.network_only",
         sparse.cache.network_only,
         defaults.cache.network_only
+    );
+    effective.cache.disk_buffer = resolve_field!(
+        traces,
+        "cache.disk_buffer",
+        sparse.cache.disk_buffer,
+        defaults.cache.disk_buffer
     );
     effective.cache.ram_override_mib = resolve_field!(
         traces,
@@ -764,7 +771,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         key: "hardware.battery_guard",
         section: "hardware",
         field: "battery_guard",
-        summary: "Cap discretionary shaders and interpolation on battery",
+        summary: "Strict saver: cap at Lite and suspend smoothing on battery",
         accepted_values: "true | false",
         scope: "global",
         restart_behavior: "live_on_reload",
@@ -912,6 +919,15 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         accepted_values: "true | false",
         scope: "global",
         restart_behavior: "next_file_or_apply",
+    },
+    SettingDescriptor {
+        key: "cache.disk_buffer",
+        section: "cache",
+        field: "disk_buffer",
+        summary: "Use bounded temporary disk storage for compatible direct streams",
+        accepted_values: "true | false",
+        scope: "global",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "cache.ram_override_mib",

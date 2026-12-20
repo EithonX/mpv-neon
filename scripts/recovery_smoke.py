@@ -13,7 +13,23 @@ from e2e_smoke import BAD_OUTPUT_MARKERS, locate_binaries, seed_install
 PROBE = """
 local mp = require "mp"
 local loaded, checkpoint, resumed = 0, 0, false
-local searched = false
+local searched, finishing = false, false
+local queued = os.getenv("NEON_TEST_QUEUE") == "1"
+local entry
+if os.getenv("NEON_TEST_DENIED") == "1" then
+    mp.register_event("end-file",function(e)
+        if e.reason=="error" then
+            mp.add_timeout(7,function()
+                if loaded==1 and mp.get_property_number("playlist-count")==3 then
+                    print("DENIED_HELD")
+                    mp.commandv("quit")
+                else
+                    mp.commandv("quit","6")
+                end
+            end)
+        end
+    end)
+end
 mp.observe_property("user-data/neon/search_results","native",function(_,raw)
     if type(raw)=="string" and raw:find("played") and raw:find("Satellite") then
         searched=true
@@ -21,9 +37,22 @@ mp.observe_property("user-data/neon/search_results","native",function(_,raw)
 end)
 mp.register_event("file-loaded",function()
     loaded = loaded + 1
+    if queued then
+        local id = mp.get_property_native("playlist/1/id")
+        if loaded==1 then entry=id end
+        if entry~=id or mp.get_property_number("playlist-pos")~=(loaded==3 and 2 or 1) then
+            print("Unexpected queue position",loaded,mp.get_property("playlist-pos"))
+            return mp.commandv("quit","5")
+        end
+        if loaded==3 and finishing then
+            print("QUEUE_RECOVERED")
+            return mp.commandv("quit")
+        end
+    end
     if loaded==1 then
         mp.add_timeout(0.3,function()
             local state=require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state"))
+            mp.set_property_number("speed",1.35)
             mp.set_property_number("aid",2)
             mp.set_property_number("audio-delay",-0.125)
             mp.set_property_number("sub-delay",0.15)
@@ -34,6 +63,7 @@ mp.register_event("file-loaded",function()
     print("LOAD",loaded,mp.get_property("seekable"),mp.get_property("duration"))
 end)
 mp.add_periodic_timer(0.2,function()
+    if finishing then return end
     local pos=mp.get_property_number("time-pos",0)
     if loaded==1 and pos>0 then checkpoint=pos end
     if loaded==2 and pos>0 and not resumed then
@@ -52,18 +82,22 @@ mp.add_periodic_timer(0.2,function()
         mp.commandv("script-message","neon-sub-search","Satellite","sid")
     end
     if loaded==2 and resumed and pos>5 and searched then
-        if mp.get_property_number("aid")~=2 or math.abs(mp.get_property_number("audio-delay")+0.125)>0.001
+        if math.abs(mp.get_property_number("speed")-1.35)>0.001 or mp.get_property_number("aid")~=2 or math.abs(mp.get_property_number("audio-delay")+0.125)>0.001
             or math.abs(mp.get_property_number("sub-delay")-0.15)>0.001
             or math.abs(mp.get_property_number("secondary-sub-delay")+0.25)>0.001 then
             print("Stream sync or audio selection lost")
             mp.commandv("quit","4")
             return
         end
+        if queued then
+            finishing=true
+            return mp.commandv("seek","28","absolute+exact")
+        end
         print("RECOVERED")
         mp.commandv("quit")
     end
 end)
-mp.add_timeout(18,function() mp.commandv("quit", "1") end)
+mp.add_timeout(23,function() mp.commandv("quit", "1") end)
 """
 
 
@@ -164,6 +198,9 @@ def main():
                 start = int(match[1]) if match else 0
                 if start == 0:
                     starts.append(start)
+                    if queued and len(starts)==2:
+                        self.send_error(403 if denied else 503)
+                        return
                 self.send_response(206 if match else 200)
                 if match:
                     self.send_header("Content-Range", f"bytes {start}-{len(data)-1}/{len(data)}")
@@ -182,17 +219,29 @@ def main():
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                run = subprocess.run(["mpv", f"--config-dir={cfg}", f"--script={helper}",
-                                      "--vo=null", "--ao=null", "--hwdec=no", "--ytdl=no",
-                                      "--stream-lavf-o=reconnect=0", "--cache-pause=no",
-                                      f"http://127.0.0.1:{server.server_port}/stream.mkv?sig=fixture"],
-                                     env={**os.environ, "NEON_PRIVATE": "1"}, timeout=25,
-                                     capture_output=True, text=True)
+                url = f"http://127.0.0.1:{server.server_port}/stream.mkv?sig=fixture"
+                for queued, denied in ((True, True), (True, False), (False, False)):
+                    starts.clear()
+                    files = ["--playlist-start=1", clip, url, clip] if queued else [url]
+                    run = subprocess.run([
+                        "mpv", f"--config-dir={cfg}", f"--script={helper}",
+                        "--vo=null", "--ao=null", "--hwdec=no", "--ytdl=no",
+                        "--stream-lavf-o=reconnect=0", "--cache-pause=no", "--term-status-msg=",
+                        *files,
+                    ], env={**os.environ, "NEON_PRIVATE": "1", "NEON_TEST_QUEUE": str(int(queued)),
+                            "NEON_TEST_DENIED": str(int(denied))},
+                        timeout=30, capture_output=True, text=True)
+                    output = run.stdout + run.stderr
+                    marker = "QUEUE_RECOVERED" if queued else "RECOVERED"
+                    if denied:
+                        marker = "DENIED_HELD"
+                        if len(starts) != 2:
+                            raise RuntimeError(f"Retried denied request ({len(starts)} starts) {output[-1500:]}")
+                    if run.returncode or marker not in output or any(m in output for m in BAD_OUTPUT_MARKERS):
+                        raise RuntimeError(output[-3000:])
+                    print(marker)
             finally:
                 server.shutdown()
-        output = run.stdout + run.stderr
-        if run.returncode or "RECOVERED" not in output or any(m in output for m in BAD_OUTPUT_MARKERS):
-            raise RuntimeError(output[-3000:])
         if (cfg / "neon-history.jsonl").exists() or (cfg / "neon-state.json").exists():
             raise RuntimeError("Private session wrote persistent data")
         print("Single-process recovery and private history passed")

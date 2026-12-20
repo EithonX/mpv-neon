@@ -231,6 +231,7 @@ fn interactive_terminal() -> bool {
             cfg!(windows),
             io::stderr().is_terminal() && io::stdout().is_terminal(),
             std::env::var_os("NO_COLOR").is_some()
+                || std::env::var("NEON_REDUCED_MOTION").as_deref() == Ok("1")
                 || (std::env::var("CLICOLOR").is_ok_and(|value| value == "0")
                     && !std::env::var("CLICOLOR_FORCE")
                         .is_ok_and(|value| !value.is_empty() && value != "0")),
@@ -462,6 +463,7 @@ struct Step {
     details: Vec<String>,
     started: Instant,
     drawn: usize,
+    last_draw: Option<Instant>,
 }
 
 static STEP: Mutex<Option<Step>> = Mutex::new(None);
@@ -562,6 +564,14 @@ fn block_lines(step: &Step, failed: bool) -> Vec<String> {
         let frame = frames[FRAME.load(Ordering::Relaxed) % frames.len()];
         block_title(&step.title, frame, "38;2;255;130;50", elapsed, width - 1)
     };
+    if !failed && let Some(current) = step.details.last() {
+        let room = width.saturating_sub(display_width(&step.title) + 18);
+        if room > 10 {
+            let detail = truncate_to_width(current, room);
+            return vec![format!("{title}  \x1b[90m{detail}\x1b[0m")];
+        }
+        return vec![title];
+    }
     let mut lines = vec![title];
     for detail in &step.details {
         for wrapped in wrap_text(detail, width.saturating_sub(6)) {
@@ -603,6 +613,15 @@ fn clear_block_bytes(drawn: usize) -> String {
 }
 
 fn draw_block(step: &mut Step, failed: bool) {
+    if !failed
+        && step.drawn != 0
+        && step
+            .last_draw
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(125))
+    {
+        return;
+    }
+    step.last_draw = Some(Instant::now());
     let lines = block_lines(step, failed);
     let out = draw_block_bytes(step.drawn, &lines);
     step.drawn = lines.len();
@@ -626,7 +645,7 @@ fn start_ticker() {
     let flag = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::park_timeout(Duration::from_millis(125));
             if flag.load(Ordering::Relaxed) {
                 break;
             }
@@ -648,6 +667,7 @@ fn stop_ticker() {
         .take();
     if let Some((stop, handle)) = ticker {
         stop.store(true, Ordering::Relaxed);
+        handle.thread().unpark();
         let _ = handle.join();
     }
 }
@@ -721,6 +741,7 @@ pub fn status_live(phase: &str, detail: &str) {
                     details: vec![detail.to_string()],
                     started: Instant::now(),
                     drawn: 0,
+                    last_draw: None,
                 });
             }
         }
@@ -749,6 +770,7 @@ pub fn status_live(phase: &str, detail: &str) {
                     details: Vec::new(),
                     started: Instant::now(),
                     drawn: 0,
+                    last_draw: None,
                 };
                 upsert_detail(&mut step.details, detail);
                 draw_block(&mut step, false);

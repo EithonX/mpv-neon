@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod provider;
+mod public;
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn clean(s: &str) -> String {
@@ -23,6 +24,47 @@ fn media_name(path: &str) -> Option<String> {
     } else {
         clean_local_basename(path)
     }
+}
+
+fn movie_hint(name: &str) -> Option<String> {
+    let path = Path::new(name);
+    if !video(path) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    if stem.contains(['@', '?', '%', '#', '=', ':', '/', '\\']) || stem.len() > 240 {
+        return None;
+    }
+    let mut title = Vec::new();
+    for word in stem.split(['.', '_', ' ']).filter(|s| !s.is_empty()) {
+        let token = word.trim_matches(['[', ']', '(', ')']);
+        if !title.is_empty()
+            && (matches!(
+                token.to_ascii_lowercase().as_str(),
+                "480p"
+                    | "720p"
+                    | "1080p"
+                    | "2160p"
+                    | "bluray"
+                    | "webrip"
+                    | "web-dl"
+                    | "remux"
+                    | "x264"
+                    | "x265"
+            ) || token
+                .parse::<u32>()
+                .is_ok_and(|n| (1888..=2100).contains(&n)))
+        {
+            break;
+        }
+        if token.len() > 23 && token.bytes().any(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if !word.starts_with('[') {
+            title.push(word)
+        }
+    }
+    (!title.is_empty()).then(|| title.join(" "))
 }
 
 fn selection(mpv: &MpvHandle) -> [Option<i64>; 2] {
@@ -54,15 +96,53 @@ fn classify(t: &SubTrack, e: &neon_core::subs::scorer::TrackEvidence) -> &'stati
     }
 }
 
+#[derive(Clone, Default)]
+pub struct MatchContext {
+    release: String,
+    audio: Option<String>,
+    secondary: bool,
+    fps: Option<f64>,
+}
+impl MatchContext {
+    fn rank(
+        &self,
+        language: &str,
+        kind: &str,
+        release: &str,
+        fps: Option<f64>,
+    ) -> (u8, usize, bool) {
+        let same = self.audio.as_deref() == Some(language);
+        let role = match kind {
+            "Dub captions" | "Dub captions · CC/SDH" if self.secondary && same => 5,
+            "Signs / songs" | "Forced" if !self.secondary && same => 5,
+            "Songs" if !self.secondary && same => 3,
+            "Signs / songs" | "Forced" | "Songs" if self.secondary => 0,
+            "CC / SDH" | "SDH" if self.secondary => 4,
+            "Dialogue" | "Dialogue + signs" if !same => 4,
+            "Type unknown" | "Commentary" => 1,
+            _ => 2,
+        };
+        let timing = fps.zip(self.fps).is_some_and(|(a, b)| (a - b).abs() < 0.01);
+        (
+            role,
+            provider::score(&self.release, &release.to_lowercase()),
+            timing,
+        )
+    }
+}
+
 pub enum Job {
+    Public(Box<public::Task>),
     Local(PathBuf),
     Episodes(PathBuf),
-    Search(String, String),
+    Search(String, MatchContext),
     Download(u64, String, String),
 }
 pub struct File {
     path: PathBuf,
+    source: &'static str,
     online: bool,
+    content_id: Option<[u8; 32]>,
     title: String,
     lang: String,
 }
@@ -82,6 +162,7 @@ pub struct Choice {
     action: Action,
 }
 enum Action {
+    Public(Box<public::Task>),
     Append(Vec<PathBuf>),
     Download(u64, String, String),
 }
@@ -168,6 +249,7 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
 }
 pub fn run(job: Job) -> Result<Answer> {
     match job {
+        Job::Public(task) => public::run(*task),
         Job::Episodes(path) => following(&path).map(Answer::Choices),
         Job::Search(query, release) => provider::search(&query, &release).map(Answer::Choices),
         Job::Download(id, title, lang) => provider::download(id, title, lang).map(Answer::Subtitle),
@@ -182,6 +264,8 @@ pub fn run(job: Job) -> Result<Answer> {
             Ok(Answer::Subtitle(File {
                 path,
                 online: false,
+                content_id: None,
+                source: "External",
                 title: String::new(),
                 lang: String::new(),
             }))
@@ -191,6 +275,11 @@ pub fn run(job: Job) -> Result<Answer> {
 #[derive(Default)]
 pub struct Finder {
     online: bool,
+    gest: bool,
+    stremio: bool,
+    keyed: bool,
+    language: String,
+    prompt: &'static str,
     selection: [Option<i64>; 2],
     request: Option<u64>,
     slot: usize,
@@ -198,10 +287,27 @@ pub struct Finder {
     files: Vec<(i64, File)>,
 }
 impl Finder {
-    pub fn new(private: bool) -> Self {
+    pub fn new(private: bool, langs: &[String]) -> Self {
+        let enabled = |key: &str| std::env::var(key).as_deref() != Ok("0");
+        let online = !private
+            && std::env::var("NEON_OFFLINE").as_deref() != Ok("1")
+            && enabled("NEON_ONLINE_SUBS");
+        let gest = online && enabled("NEON_GESTDOWN");
+        let stremio = online && enabled("NEON_STREMIO_SUBS");
+        let keyed =
+            online && std::env::var("NEON_OPENSUBTITLES_KEY").is_ok_and(|s| !s.trim().is_empty());
+        let language = langs
+            .first()
+            .and_then(|s| neon_core::subs::scorer::LangTag::parse(s))
+            .map(|tag| tag.base)
+            .filter(|s| s.len() == 2)
+            .unwrap_or_else(|| "en".into());
         Self {
-            online: !private
-                && std::env::var("NEON_OPENSUBTITLES_KEY").is_ok_and(|s| !s.trim().is_empty()),
+            online: gest || stremio || keyed,
+            gest,
+            stremio,
+            keyed,
+            language,
             ..Default::default()
         }
     }
@@ -219,8 +325,8 @@ impl Finder {
     pub fn catalog(&self, mpv: &MpvHandle, generation: u64) {
         let mut tracks = BTreeMap::new();
         for t in subs_ctrl::parse_track_list(mpv).2 {
-            let source = if self.files.iter().any(|(id, _)| *id == t.id) {
-                "OpenSubtitles"
+            let source = if let Some((_, file)) = self.files.iter().find(|(id, _)| *id == t.id) {
+                file.source
             } else if t.external {
                 "External"
             } else {
@@ -246,12 +352,16 @@ impl Finder {
                 e.episode
             )
         });
-        let hint = self.online.then_some(hint).flatten();
+        let hint = if self.online {
+            hint.or_else(|| name.as_deref().and_then(movie_hint))
+        } else {
+            None
+        };
         let episodes = local && video(Path::new(&path)) && parsed.is_some();
         publish(
             mpv,
             "user-data/neon/catalog",
-            &json!({"generation":generation,"tracks":tracks,"online":self.online,"episodes":episodes,"hint":hint}),
+            &json!({"generation":generation,"tracks":tracks,"online":self.online,"gest":self.gest,"stremio":self.stremio,"keyed":self.keyed,"language":self.language,"episodes":episodes,"hint":hint}),
         );
     }
     pub fn start(
@@ -297,6 +407,15 @@ impl Finder {
                         }
                         return Ok(());
                     }
+                    Action::Public(task) => {
+                        if self.selection != selection(mpv) {
+                            return Err("Subtitle selection changed");
+                        }
+                        if self.files.len() >= 12 {
+                            return Err("Subtitle limit reached");
+                        }
+                        Job::Public(task)
+                    }
                     Action::Download(id, title, lang) => {
                         if self.selection != selection(mpv) {
                             return Err("Subtitle selection changed");
@@ -313,7 +432,7 @@ impl Finder {
             {
                 Job::Episodes(std::path::absolute(path).map_err(|_| "Folder unavailable")?)
             }
-            Some(kind @ ("local" | "search")) => {
+            Some(kind @ ("local" | "search" | "gest" | "stremio")) => {
                 self.cancel();
                 self.selection = selection(mpv);
                 self.slot = match args.get(4).map(String::as_str) {
@@ -327,8 +446,28 @@ impl Finder {
                 if kind == "local" {
                     Job::Local(value.trim_matches('"').into())
                 } else if self.online {
-                    let release = media_name(&path).unwrap_or_default();
-                    Job::Search(value.to_owned(), release)
+                    let release = MatchContext {
+                        release: media_name(&path).unwrap_or_default().to_lowercase(),
+                        audio: subs_ctrl::parse_track_list(mpv)
+                            .0
+                            .and_then(|t| neon_core::subs::scorer::LangTag::parse(&t.lang))
+                            .map(|tag| tag.base),
+                        secondary: self.slot == 1,
+                        fps: mpv.get_property_f64("container-fps"),
+                    };
+                    let source = match kind {
+                        "gest" if self.gest => Some(public::Source::Gest),
+                        "stremio" if self.stremio => Some(public::Source::Stremio),
+                        "search" if self.keyed => None,
+                        _ => return Err("Source disabled"),
+                    };
+                    if let Some(source) = source {
+                        self.prompt = source.name();
+                        Job::Public(Box::new(public::start(source, value, release)?))
+                    } else {
+                        self.prompt = "OpenSubtitles";
+                        Job::Search(value.to_owned(), release)
+                    }
                 } else {
                     return Err("Online subtitles disabled");
                 }
@@ -359,11 +498,14 @@ impl Finder {
                 let episodes = choices
                     .first()
                     .is_some_and(|c| matches!(c.action, Action::Append(_)));
+                if !episodes && self.selection != selection(mpv) {
+                    return Ok(None);
+                }
                 let labels: Vec<_> = choices.iter().map(|c| &c.label).collect();
                 publish(
                     mpv,
                     "user-data/neon/finder",
-                    &json!({"generation":generation,"request":request,"items":labels,"episodes":episodes}),
+                    &json!({"generation":generation,"request":request,"items":labels,"episodes":episodes,"prompt":self.prompt}),
                 );
                 self.request = Some(request);
                 self.choices = choices;
@@ -374,6 +516,17 @@ impl Finder {
                     return Err("Subtitle selection changed");
                 }
                 let old = subs_ctrl::parse_track_list(mpv).2;
+                if let Some(hash) = file.content_id
+                    && let Some((id, _)) = self.files.iter().find(|(id, loaded)| {
+                        loaded.content_id == Some(hash)
+                            && old.iter().any(|track| track.external && track.id == *id)
+                    })
+                {
+                    if self.selection[1 - self.slot] == Some(*id) {
+                        return Err("Already selected in the other slot");
+                    }
+                    return Ok(Some((self.slot, *id)));
+                }
                 let path = file.path.to_str().ok_or("Invalid filename")?;
                 let mut cmd = vec!["sub-add", path, "auto"];
                 if file.online {
@@ -402,6 +555,29 @@ impl Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_ranking_keeps_release_and_timing_separate_from_caption_evidence() {
+        let mut ctx = MatchContext {
+            release: "show.web.x265".into(),
+            audio: Some("en".into()),
+            secondary: true,
+            fps: Some(23.976),
+        };
+        let dub = ctx.rank("en", "Dub captions", "other", None);
+        let sdh = ctx.rank("en", "SDH", "Show.WEB.x265", None);
+        assert!(dub > sdh && sdh > ctx.rank("en", "Type unknown", "show", None));
+        assert!(ctx.rank("en", "Forced", "show.web", None) < sdh);
+        ctx.secondary = false;
+        assert!(ctx.rank("en", "Forced", "other", None) > ctx.rank("en", "SDH", "show.web", None));
+        assert!(
+            ctx.rank("fr", "Dialogue", "other", None) > ctx.rank("fr", "Forced", "show.web", None)
+        );
+        assert!(
+            ctx.rank("fr", "Dialogue", "show", Some(23.976))
+                > ctx.rank("fr", "Dialogue", "show", Some(25.))
+        );
+    }
 
     #[test]
     fn local_subtitles_reject_urls_devices_and_wrong_formats() {

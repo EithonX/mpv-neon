@@ -28,5 +28,6 @@ jobs:
           cargo build --locked --workspace
           python3 scripts/e2e_smoke.py
           python3 scripts/recovery_smoke.py
+          python3 scripts/disk_smoke.py
           python3 scripts/signal_smoke.py
           python3 scripts/discovery_smoke.py

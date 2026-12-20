@@ -51,6 +51,9 @@ jobs:
           lua5.2 scripts/ui_edge.lua
           python3 scripts/sync_upstream.py --check
           python3 scripts/hygiene_check.py
+          python3 scripts/locale_check.py
+          python3 scripts/release_check.py --test
+          NEON_LANGUAGE=es lua5.2 scripts/locale_smoke.lua
       - name: Rust fmt, clippy, and unit tests
         run: |
           cargo fmt --check
@@ -161,6 +164,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Check beta selection without network access
+        shell: pwsh
+        run: ./scripts/installer_channel.ps1
       - name: PSScriptAnalyzer and parse check
         shell: pwsh
         run: |

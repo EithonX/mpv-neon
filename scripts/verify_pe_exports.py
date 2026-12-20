@@ -9,6 +9,9 @@ from pathlib import Path
 
 REQUIRED_EXPORTS = (
     "mpv_open_cplugin",
+    "pfn_mpv_hook_add",
+    "pfn_mpv_hook_continue",
+    "pfn_mpv_stream_cb_add_ro",
     "pfn_mpv_client_api_version",
     "pfn_mpv_client_name",
     "pfn_mpv_wait_event",
