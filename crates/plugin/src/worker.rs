@@ -17,6 +17,10 @@ use neon_core::title::title_from_url;
 use crate::mpv_abi::MpvWakeup;
 
 pub enum WorkerTask {
+    Discover {
+        request: u64,
+        job: crate::discovery::Job,
+    },
     ResolveHttpTitle {
         gen_id: u64,
         url: String,
@@ -47,6 +51,10 @@ pub enum WorkerTask {
 }
 
 pub enum WorkerResult {
+    Discovered {
+        request: u64,
+        result: Result<crate::discovery::Answer, &'static str>,
+    },
     HttpTitle {
         gen_id: u64,
         title: String,
@@ -69,7 +77,7 @@ const RESULT_QUEUE_CAP: usize = 32;
 const MAX_API_BODY: u64 = 256 * 1024;
 
 pub struct BackgroundWorker {
-    tx: Option<[SyncSender<WorkerTask>; 3]>,
+    tx: Option<[SyncSender<WorkerTask>; 4]>,
     rx: Receiver<WorkerResult>,
     handles: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -106,6 +114,7 @@ impl BackgroundWorker {
         let lane = match task {
             WorkerTask::ExtractSubtitles { .. } => 1,
             WorkerTask::ExportAbClip { .. } => 2,
+            WorkerTask::Discover { .. } => 3,
             _ => 0,
         };
         let Some(tx) = self.tx.as_ref() else {
@@ -193,6 +202,17 @@ fn spawn_lane(
                 break;
             }
             match task {
+                WorkerTask::Discover { request, job } => {
+                    let result = crate::discovery::run(job);
+                    send_result(
+                        &res_tx,
+                        WorkerResult::Discovered { request, result },
+                        &stop,
+                        &dropped,
+                        Duration::from_secs(2),
+                    );
+                    wakeup_if_running(&stop, &waker);
+                }
                 WorkerTask::ResolveHttpTitle { gen_id, url } => {
                     if let Some(title) = resolve_http_title(&url) {
                         send_result(
@@ -283,7 +303,7 @@ fn spawn_lane(
     })
 }
 
-fn percent_encode_query(input: &str) -> String {
+pub(crate) fn percent_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

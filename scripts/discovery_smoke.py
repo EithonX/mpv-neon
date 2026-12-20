@@ -1,0 +1,109 @@
+"""Exercise the Neon picker, track selection and folder queue in mpv."""
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from e2e_smoke import BAD_OUTPUT_MARKERS, ROOT, locate_binaries
+
+DRIVER = r"""
+local mp = require "mp"
+local utils = require "mp.utils"
+package.path = os.getenv("NEON_TEST_UI") .. "/?.lua;" .. package.path
+local input = require "mp.input"
+local pages = require "pages"
+mp.add_timeout(8,function() mp.commandv("quit", "1") end)
+local function read(k)
+    return utils.parse_json(mp.get_property_native("user-data/neon/" .. k) or "{}")
+end
+local function row(page, label)
+    for _, item in ipairs(pages.build_page(page,read("state")).items) do
+        if item.label == label then return item end
+    end
+    error("Missing row " .. label)
+end
+local function wait_for(fn)
+    local count = 0
+    local function poll()
+        if fn() then return end
+        count = count + 1
+        assert(count < 65, "Timeout: " .. mp.get_property_native("user-data/neon/catalog","?"))
+        mp.add_timeout(0.04,poll)
+    end
+    poll()
+end
+mp.register_event("file-loaded", function()
+    wait_for(function()
+        local data = read("catalog")
+        if not data.generation or data.generation ~= read("state").generation then return end
+        assert(data.episodes and not data.online)
+        assert(data.tracks["1"].role == "Signs / songs", data.tracks["1"].role)
+        mp.commandv("script-message","neon-select-sub","sid","1",tostring(data.generation))
+        input.get = function(args) args.submit('"' .. os.getenv("CAPTIONS") .. '"') end
+        row("sub_secondary","Load subtitle file").action()
+        wait_for(function()
+            if mp.get_property_number("secondary-sid") ~= 2 then return end
+            assert(mp.get_property_number("sid")==1)
+            row("sub_secondary","Delay +25 ms").action()
+            assert(math.abs(mp.get_property_number("secondary-sub-delay")-0.025)<0.00001)
+            assert(mp.get_property_number("sub-delay")==0)
+            row("playlist","More episodes").action()
+            wait_for(function()
+                local result=read("finder")
+                if not result.items then return end
+                assert(result.episodes and #result.items==4 and result.items[1]=="Queue next 2 episodes",
+                    utils.format_json(result))
+                for _,gen in ipairs({data.generation+1,data.generation,data.generation}) do
+                    mp.commandv("script-message","neon-find",tostring(gen),"pick",tostring(result.request),"1")
+                end
+                wait_for(function()
+                    local list=mp.get_property_native("playlist")
+                    if #list<3 then return end
+                    assert(#list==3 and list[2].filename:find("E09") and list[3].filename:find("E10"))
+                    print("DISCOVERY_OK")
+                    mp.commandv("quit")
+                    return true
+                end)
+                return true
+            end)
+            return true
+        end)
+        return true
+    end)
+end)
+"""
+
+
+def main():
+    _, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        driver = root / "driver.lua"
+        driver.write_text(DRIVER, encoding="utf-8")
+        (root / "neon.toml").write_text("schema_version=1\n", encoding="utf-8")
+        captions = root / "English CC.srt"
+        captions.write_text("1\n00:00:00,000 --> 00:00:02,000\nExample\n", encoding="utf-8")
+        clip = root / "Violet Evergarden S01E08.mkv"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:duration=3",
+            "-i", captions, "-c:v", "mpeg4", "-c:s", "srt", "-metadata:s:s:0",
+            "title=Signs & Songs", "-metadata:s:s:0", "language=eng", clip,
+        ], check=True, timeout=15)
+        for ep in ("S01E09", "S01E10", "S01E12", "S02E11"):
+            shutil.copyfile(clip, root / f"Violet Evergarden {ep}.mkv")
+        shutil.copyfile(clip, root / "Other S01E11.mkv")
+        result = subprocess.run([
+            "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
+            "--vo=null", "--ao=null", "--pause", "--sub-auto=no", "--term-status-msg=", clip,
+        ], env=dict(os.environ, NEON_PRIVATE="1", NEON_TEST_UI=str(ROOT / "ui/neon_ui"),
+                    CAPTIONS=str(captions), NEON_OPENSUBTITLES_KEY="disabled"),
+            text=True, capture_output=True, timeout=12)
+        out = result.stdout + result.stderr
+        if result.returncode or "DISCOVERY_OK" not in out or any(m in out for m in BAD_OUTPUT_MARKERS):
+            raise RuntimeError(out[-4000:])
+        print("Discovery OK")
+
+
+if __name__ == "__main__":
+    main()

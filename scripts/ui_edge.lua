@@ -991,6 +991,44 @@ do
     events["file-loaded"]()
     check("different size never seeks",count("seek")==seeks and props.pause==true and props.idle=="no")
 end
+do
+    picker=nil
+    mock_json={generation=9100,revision=1}
+    observers["user-data/neon/state"]("x","{}")
+    mock_json={generation=9099,request=19,items={"Stale"}}
+    observers["user-data/neon/finder"]("x","{}")
+    check("ignore old discovery",picker==nil)
+    mock_json={generation=9100,request=20,items={"English · SDH"}}
+    observers["user-data/neon/finder"]("x","{}")
+    check("discovery prompt",picker and picker.prompt=="OpenSubtitles")
+    if picker then
+        picker.submit(1)
+        local command=commands[#commands]
+        check("choice bound to request",command[2]=="neon-find" and command[3]=="9100"
+            and command[4]=="pick" and command[5]=="20" and command[6]=="1")
+        mock_json={generation=9101,revision=1}
+        observers["user-data/neon/state"]("x","{}")
+        local count=#commands
+        picker.submit(1)
+        check("old picker cannot download",count==#commands)
+    end
+    props["user-data/neon/catalog"]="{}"
+    mock_json={generation=9101,tracks={},online=true,hint="Series S02E04"}
+    local page=Pages.build_page("sub_secondary",{generation=9101})
+    local find
+    for _,item in ipairs(page.items) do
+        if item.label=="Find subtitles" then find=item end
+    end
+    check("online search offered",find~=nil)
+    if find then
+        find.action()
+        check("editable query",picker.default_text=="Series S02E04 | en")
+        picker.submit("Series S02E03 | fr")
+        local c=commands[#commands]
+        check("corrected query and slot",c[4]=="search" and c[5]=="Series S02E03 | fr" and c[6]=="secondary-sid")
+    end
+    mock_json=nil
+end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

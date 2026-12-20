@@ -123,7 +123,20 @@ local function play_entry(id, idx, filename)
     mp.osd_message("Item no longer in playlist", 1400)
 end
 
-local function build_playlist()
+local function catalog(state)
+    if not state or type(state.generation) ~= "number" then return end
+    local raw = mp.get_property_native("user-data/neon/catalog")
+    if type(raw) ~= "string" or raw == "" then return end
+    local ok, data = pcall(require("mp.utils").parse_json, raw)
+    if ok and type(data) == "table" and data.generation == state.generation
+        and type(data.tracks) == "table" then return data end
+end
+
+local function discover(generation, kind, value, slot)
+    mp.commandv("script-message", "neon-find", string.format("%.0f", generation), kind, value or "", slot or "")
+end
+
+local function build_playlist(state)
     local items = {}
     local pl = mp.get_property_native("playlist") or {}
     local pos = mp.get_property_number("playlist-pos", -1)
@@ -139,6 +152,13 @@ local function build_playlist()
     local offset = add_find(items, pos, "Find in playlist")
     if #items > 0 then
         items[#items + 1] = { kind = "separator" }
+    end
+    local data = catalog(state)
+    if #pl == 1 and has_input and data and data.episodes then
+        items[#items + 1] = {
+            label = "More episodes", value = "In folder",
+            action = function() discover(data.generation, "episodes") end,
+        }
     end
     local loop_pl = mp.get_property("loop-playlist", "no")
     items[#items + 1] = {
@@ -370,6 +390,9 @@ local function build_audio(state)
 end
 
 local function build_sub_tracks(is_secondary, state)
+    local data = catalog(state)
+    local duplicates = {}
+    local focus = 1
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
     local prop = is_secondary and "secondary-sid" or "sid"
@@ -391,40 +414,92 @@ local function build_sub_tracks(is_secondary, state)
     }
     for _, t in ipairs(tracks) do
         if t.type == "sub" then
-            local parts = {}
-            if t.title and t.title ~= "" then parts[#parts + 1] = t.title end
-            if t.lang and t.lang ~= "" then parts[#parts + 1] = "[" .. t.lang .. "]" end
-            local label = (#parts > 0) and table.concat(parts, " ") or ("Subtitle " .. t.id)
+            local info = data and data.tracks[tostring(t.id)]
+            local name = safe_label(t.title)
+            if name and (name:find("://", 1, true) or name:find("[/\\]")) then name = nil end
+            local lang = safe_label(t.lang)
+            local label, detail
+            if info then
+                lang = lang or safe_label(info.lang)
+                label = (lang and (lang:upper() .. " · ") or "") .. info.role
+                if name and not name:find("OpenSubtitles", 1, true)
+                    and name:lower() ~= info.role:lower() then
+                    label = label .. " · " .. name
+                end
+                detail = (safe_label(t.codec) or ""):upper()
+                if info.source ~= "Embedded" then detail = info.source end
+            else
+                label = name or (not lang and ("Subtitle " .. t.id)) or ""
+                if lang then label = (name and label .. " " or "") .. "[" .. lang .. "]" end
+            end
+            local first = duplicates[label]
+            if first then
+                first.item.label = "#" .. first.id .. "  " .. label
+                label = "#" .. t.id .. "  " .. label
+            end
             local active = (t.id == cur)
+            if active then focus = #items + 1 end
             local occupied = t.id == other
             items[#items + 1] = {
                 label = label,
                 disabled = occupied and not (state and state.generation),
-                value = occupied and (cur > 0 and "Swap" or "Move") or nil,
+                value = occupied and (cur > 0 and "Swap" or "Move") or detail,
                 pill = active and "ON" or nil,
                 pill_active = active,
                 action = function() select_track(t.id) end,
             }
+            if not first then duplicates[label] = { item = items[#items], id = t.id } end
         end
     end
-    if is_secondary and cur > 0 then
+    focus = focus + add_find(items, focus - 1, "Filter tracks")
+    if data and has_input then
         items[#items + 1] = { kind = "separator" }
-        local delay = mp.get_property_number("secondary-sub-delay", 0)
-        for _, step in ipairs({-0.1, 0, 0.1}) do
+        items[#items + 1] = {
+            label = "Load subtitle file",
+            action = function()
+                input.get({
+                    prompt = "Subtitle file path",
+                    submit = function(path) discover(data.generation, "local", path, prop) end,
+                })
+            end,
+        }
+        if data.online then
             items[#items + 1] = {
-                label = step == 0 and "Reset timing" or string.format("Delay %+.1f s", step),
-                value = step == 0 and string.format("%+.1f s", delay) or nil,
+                label = "Find subtitles", value = "OpenSubtitles",
+                action = function()
+                    input.get({
+                        prompt = "Title | language",
+                        default_text = (safe_label(data.hint) or "") .. " | en",
+                        submit = function(text) discover(data.generation, "search", text, prop) end,
+                    })
+                end,
+            }
+        end
+    end
+    if cur > 0 then
+        items[#items + 1] = { kind = "separator" }
+        local prefix = is_secondary and "secondary-sub-" or "sub-"
+        local delay = mp.get_property_number(prefix .. "delay", 0)
+        local visible = mp.get_property_bool(prefix .. "visibility", true)
+        items[#items + 1] = {
+            label = "Visible", pill = visible and "ON" or "OFF", pill_active = visible, keep_open = true,
+            action = function() mp.commandv("cycle", prefix .. "visibility") end,
+        }
+        for _, step in ipairs({-100, -25, 0, 25, 100}) do
+            items[#items + 1] = {
+                label = step == 0 and "Reset timing" or string.format("Delay %+d ms", step),
+                value = step == 0 and string.format("%+.0f ms", delay * 1000) or nil,
                 keep_open = true,
                 action = function()
-                    if step == 0 then mp.set_property_number("secondary-sub-delay", 0)
-                    else mp.commandv("add", "secondary-sub-delay", tostring(step)) end
+                    if step == 0 then mp.set_property_number(prefix .. "delay", 0)
+                    else mp.commandv("add", prefix .. "delay", tostring(step / 1000)) end
                 end,
             }
         end
     end
     return {
         title = is_secondary and "SECONDARY SUBTITLE" or "PRIMARY SUBTITLE",
-        width = 410,
+        width = 500, focus = focus,
         items = items,
     }
 end
@@ -886,7 +961,7 @@ function M.build_page(id, state)
     if id == "video_signal" then return video_signal() end
     if id == "buffer" then return buffer_page(state) end
     if id == "root" then return build_root(state) end
-    if id == "playlist" then return build_playlist() end
+    if id == "playlist" then return build_playlist(state) end
     if id == "chapters" then return build_chapters() end
     if id == "audio" then return build_audio(state) end
     if id == "audio_devices" then return build_audio_devices() end

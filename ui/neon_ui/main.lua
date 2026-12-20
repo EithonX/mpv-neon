@@ -1163,6 +1163,25 @@ mp.observe_property("user-data/neon/state", "native", function(_, val)
     render_widgets()
 end)
 
+mp.observe_property("user-data/neon/finder", "native", function(_, raw)
+    local data = parse_json_prop(raw)
+    if locked or menu_open or search_open or type(data) ~= "table" or not telemetry
+        or data.generation ~= telemetry.generation or type(data.request) ~= "number"
+        or type(data.items) ~= "table" or #data.items == 0 then return end
+    local ok, input = pcall(require, "mp.input")
+    if not ok then return end
+    input.select({
+        prompt = data.episodes and "More episodes" or "OpenSubtitles",
+        items = data.items,
+        submit = function(index)
+            if not locked and telemetry and telemetry.generation == data.generation then
+                mp.commandv("script-message", "neon-find", string.format("%.0f", data.generation),
+                    "pick", string.format("%.0f", data.request), tostring(index))
+            end
+        end,
+    })
+end)
+
 mp.observe_property("user-data/neon/skip", "native", function(_, val)
     skip_state = parse_json_prop(val)
     if skip_hide_timer then
@@ -1203,7 +1222,7 @@ for _, prop in ipairs({
     "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
-    "track-list", "chapter-list", "playlist",
+    "track-list", "chapter-list", "playlist", "secondary-sub-delay", "user-data/neon/catalog",
 }) do
     mp.observe_property(prop, "native", function()
         if search_open and prop == search_slot and mp.get_property_number(prop, 0) ~= search_id then

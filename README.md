@@ -83,6 +83,12 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 
 Select an occupied subtitle track to swap the two slots. Choosing None pins that slot off for the current file. Choosing a subtitle mode again returns both slots to automatic selection. Selecting a search result applies the current delay for that slot.
 
+Right-click the subtitle button for the second track, audio for output devices, or playlist for chapters. Each subtitle slot has its own visibility and timing controls. **Load subtitle file** accepts an absolute path to an SRT, ASS, SSA or VTT file.
+
+For an optional **Find subtitles** action, set `NEON_OPENSUBTITLES_KEY` in the player environment to your own OpenSubtitles API key. You can supply a bearer token through `NEON_OPENSUBTITLES_TOKEN` for downloads. Keep both out of config files and issue reports. Review the title, episode and language before submitting (for example `Frieren S01E04 | en`). Search sends those fields to OpenSubtitles. Release ranking runs locally. Choosing a result requests a temporary SRT and can use download quota. Private mode disables this integration.
+
+When playing a single recognized local episode, **Playlist → More episodes** lists later episodes in the same folder and season. Queueing stops at the first gap or duplicate. Pick an individual release to append it.
+
 Local text tracks can be searched across the file. For direct HTTP playback, Played searches up to 1,024 recently displayed text cues per slot in memory. The list clears when the file closes. Bitmap subtitles have no text index.
 
 Clip export keeps audio, video, subtitles and attachments when compatible with Matroska. It starts near a keyframe. Publishing requires a filesystem with hard links. If a filename is taken, Neon appends a number.

@@ -181,7 +181,7 @@ show_title=yes
 show_chapter_title=yes
 hover_effect=size,color
 deadzonesize=1.0
-hidetimeout=50
+hidetimeout=800
 fadeduration=0
 fadein=no
 deadzone_hide=instant
@@ -202,8 +202,11 @@ seek_handle_color={accent}
 seek_handle_border_color={accent}
 hover_effect_color={accent}
 playlist_button=yes
+playlist_mbtn_right_command=script-message neon-menu-open-standalone chapters
 playlist_mbtn_left_command=script-message neon-menu-open-standalone playlist
+audio_track_mbtn_right_command=script-message neon-menu-open-standalone audio_devices
 audio_track_mbtn_left_command=script-message neon-menu-open-standalone audio
+sub_track_mbtn_right_command=script-message neon-menu-open-standalone sub_secondary
 sub_track_mbtn_left_command=script-message neon-menu-open-standalone subtitles
 chapter_title_mbtn_left_command=script-message neon-menu-open-standalone chapters
 ",
@@ -300,6 +303,16 @@ mod tests {
         assert!(mz.contains(
             "chapter_title_mbtn_left_command=script-message neon-menu-open-standalone chapters"
         ));
+        for (button, page) in [
+            ("playlist", "chapters"),
+            ("audio_track", "audio_devices"),
+            ("sub_track", "sub_secondary"),
+        ] {
+            assert!(mz.lines().any(|line| line
+                == format!(
+                    "{button}_mbtn_right_command=script-message neon-menu-open-standalone {page}"
+                )));
+        }
         assert!(mz.contains("font=Inter"));
         assert!(mz.contains("side_buttons_color=#F3F3F5"));
         assert!(!mz.contains("title_font="));

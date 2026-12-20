@@ -1,4 +1,5 @@
 mod cache_ctrl;
+mod discovery;
 mod history;
 mod mpv_abi;
 mod power;
@@ -62,6 +63,7 @@ struct PluginRuntime {
     last_osd_dims: (i64, i64),
     rebuffer: cache_ctrl::Rebuffer,
     cache_readjust: cache_ctrl::CacheController,
+    finder: discovery::Finder,
     gen_id: u64,
     skip_request: Option<(u64, bool)>,
     epochs: Epochs,
@@ -195,6 +197,7 @@ impl PluginRuntime {
             last_osd_dims,
             rebuffer: cache_ctrl::Rebuffer::default(),
             cache_readjust: cache_ctrl::CacheController::default(),
+            finder: discovery::Finder::new(private),
             gen_id: 0,
             skip_request: None,
             epochs: Epochs::default(),
@@ -290,12 +293,14 @@ impl PluginRuntime {
             self.refresh_dual_available(mpv);
         }
         self.subs_ready_for_file = true;
+        self.finder.catalog(mpv, self.gen_id);
         self.init_skip_intervals(mpv);
         self.update_tracked_media(mpv);
         self.publish_telemetry(mpv);
     }
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
+        self.finder.reset(mpv);
         self.persist_current_history();
         mpv.restore_initial_properties(&[
             "glsl-shaders",
@@ -484,6 +489,17 @@ impl PluginRuntime {
         }
     }
 
+    fn select_sub(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
+        self.finder.cancel();
+        if let Some(write) =
+            subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
+        {
+            self.retry_selection = subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
+            self.sub_write = Some(write);
+            self.publish_telemetry(mpv);
+        }
+    }
+
     fn handle_client_message(&mut self, mpv: &MpvHandle, args: &[String]) {
         let Some(cmd) = args.first().map(String::as_str) else {
             return;
@@ -532,16 +548,21 @@ impl PluginRuntime {
                 if args.get(3).and_then(|s| s.parse::<u64>().ok()) != Some(self.gen_id) {
                     return;
                 }
-                if let Some(write) =
-                    subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
+                self.select_sub(mpv, slot, id);
+            }
+            "neon-find"
+                if self.subs_ready_for_file
+                    && args.get(1).and_then(|s| s.parse().ok()) == Some(self.gen_id) =>
+            {
+                if let Err(e) =
+                    self.finder
+                        .start(mpv, args, &self.worker, self.epochs.next_request())
                 {
-                    self.retry_selection =
-                        subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
-                    self.sub_write = Some(write);
-                    self.publish_telemetry(mpv);
+                    mpv.show_text(e, 1800);
                 }
             }
             "neon-sub-mode-cycle" => {
+                self.finder.cancel();
                 self.sub_pins = [false; 2];
                 self.retry_selection = None;
                 self.sub_mode = match self.sub_mode {
@@ -560,6 +581,7 @@ impl PluginRuntime {
                     Some("off") => Some(SubtitleMode::Off),
                     _ => None,
                 } {
+                    self.finder.cancel();
                     self.sub_pins = [false; 2];
                     self.retry_selection = None;
                     self.sub_mode = mode;
@@ -808,6 +830,15 @@ impl PluginRuntime {
     fn drain_worker_results(&mut self, mpv: &MpvHandle) {
         while let Some(res) = self.worker.try_recv() {
             match res {
+                WorkerResult::Discovered { request, result } => {
+                    match self.finder.finish(mpv, self.gen_id, request, result) {
+                        Ok(Some((slot, id))) => self.select_sub(mpv, slot, id),
+                        Err(e) => {
+                            mpv.show_text(e, 1800);
+                        }
+                        _ => {}
+                    }
+                }
                 WorkerResult::HttpTitle { gen_id, title } if gen_id == self.gen_id => {
                     let _ = mpv.set_property_string("force-media-title", &title);
                     self.history.retitle(title);
@@ -1459,6 +1490,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     rt.publish_telemetry(&mpv)
                 }
                 "track-list" if rt.subs_ready_for_file && rt.file_loaded_at.is_some() => {
+                    rt.finder.catalog(&mpv, rt.gen_id);
                     let old = rt.dual_available;
                     rt.refresh_dual_available(&mpv);
                     if rt.cfg.subtitles.smart_subs
