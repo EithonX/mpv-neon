@@ -530,16 +530,45 @@ local function build_window()
     }
 end
 
+local function reading(key)
+    local value = mp.get_property_number(key)
+    if type(value) == "number" and value >= 0 and value < math.huge then return value end
+end
+
+function M.buffer_summary()
+    local seconds = reading("demuxer-cache-duration")
+    local speed = reading("speed")
+    if not seconds or not speed or speed == 0 then return "–" end
+    if mp.get_property_bool("paused-for-cache") then return "Buffering" end
+    return string.format("%.1f s ahead", seconds / speed)
+end
+
+local function buffer_page(state)
+    local cache = state and type(state.cache) == "table" and state.cache or {}
+    local rate = reading("cache-speed")
+    local speed = reading("speed")
+    local media = tonumber(cache.bitrate_mbps)
+    local forward = reading("demuxer-max-bytes")
+    local back = reading("demuxer-max-back-bytes")
+    local function row(label, value)
+        return { label = label, value = value or "–", disabled = true }
+    end
+    return {
+        title = "Buffer", width = 370,
+        items = {
+            row("Playback", M.buffer_summary()),
+            row("Receiving", rate and string.format("%.1f Mb/s", rate * 8 / 1000000)),
+            row("Estimated demand", cache.active and speed and media and media > 0
+                and string.format("%.1f Mb/s", media * speed)),
+            { kind = "separator" },
+            row("Forward limit", forward and string.format("%.0f MiB", forward / 1048576)),
+            row("Rewind limit", back and string.format("%.0f MiB", back / 1048576)),
+        },
+    }
+end
+
 local function build_tools(state)
     local hud = (state and state.hud_visible) or false
-    local cache_val = "idle"
-    if state and type(state.cache) == "table" and state.cache.active then
-        local mib = type(state.cache.forward_mib) == "number" and state.cache.forward_mib == state.cache.forward_mib
-            and math.floor(state.cache.forward_mib) or 0
-        local mbps = type(state.cache.bitrate_mbps) == "number" and state.cache.bitrate_mbps == state.cache.bitrate_mbps
-            and state.cache.bitrate_mbps or 0
-        cache_val = string.format("RAM %d MiB (%.1f Mbps)", mib, mbps)
-    end
     return {
         title = "Tools",
         width = 390,
@@ -598,9 +627,9 @@ local function build_tools(state)
                 action = function() mp.commandv("script-message", "neon-hud-toggle") end,
             },
             {
-                label = "Cache Status",
-                value = cache_val,
-                disabled = true,
+                label = "Buffer",
+                value = M.buffer_summary(),
+                submenu = "buffer",
             },
             { kind = "separator" },
             {
@@ -620,6 +649,7 @@ local function build_tools(state)
 end
 
 function M.build_page(id, state)
+    if id == "buffer" then return buffer_page(state) end
     if id == "root" then return build_root(state) end
     if id == "playlist" then return build_playlist() end
     if id == "chapters" then return build_chapters() end

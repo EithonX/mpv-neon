@@ -19,3 +19,8 @@ neon-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
+
+[[example]]
+name = "reader_probe"
+path = "../../scripts/reader_probe/probe.rs"
+crate-type = ["cdylib"]

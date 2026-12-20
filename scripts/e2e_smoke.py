@@ -402,6 +402,21 @@ def smoke() -> int:
                 f"deband={state['deband']} bpp={state.get('effective_bpp')}"
             )
 
+        launch = tmp / "launch.lua"
+        launch.write_text("""
+local mp = require "mp"
+mp.register_event("file-loaded",function()
+    mp.add_timeout(0.3,function()
+        local state = require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state"))
+        if state.subtitles.scope=="file" and not mp.get_property_number("sid") then print("OFF_OK") end
+        mp.commandv("quit")
+    end)
+end)
+""",encoding="utf-8")
+        result=run(["mpv", "--sid=no", "--pause=yes", "--vo=null", "--ao=null","--hwdec=no",
+                    f"--config-dir={cfg_dir}", f"--script={launch}", str(tmp / "dual_sub_anime.mkv")])
+        if result.returncode or "OFF_OK" not in result.stdout:
+            raise RuntimeError("Manual launch selection was lost: " + result.stdout[-400:])
         exercise_tools(tmp, cfg_dir, tmp / "dual_sub_anime.mkv")
 
         # Verify save-watch-history=no in user.conf prevents neon-history.jsonl creation.

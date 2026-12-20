@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-const BLOCK: usize = 64 * 1024;
+pub const BLOCK: usize = 64 * 1024;
 const SLOTS: usize = 4;
 pub const CAPACITY: u64 = (BLOCK * SLOTS) as u64;
 

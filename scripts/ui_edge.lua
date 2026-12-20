@@ -804,6 +804,13 @@ advance(1)
 
 do
     idle=false
+    props.speed, props["demuxer-cache-duration"], props["cache-speed"] = 2, 20, 1250000
+    local info = Pages.build_page("buffer",{cache={active=true,bitrate_mbps=25}})
+    check("wall time ahead",info.items[1].value=="10.0 s ahead")
+    check("read rate",info.items[2].value=="10.0 Mb/s")
+    check("speed adjusted demand",info.items[3].value=="50.0 Mb/s")
+    props.speed=0
+    check("unknown speed", Pages.buffer_summary()=="–")
     props.sid, props["secondary-sid"], props["secondary-sub-delay"] = 1, 2, 0.5
     handlers["neon-sub-search-toggle"]()
     check("search opens on captions",commands[#commands][4]=="secondary-sid")
@@ -871,6 +878,15 @@ do
     events["end-file"]({reason="eof"})
     advance(4)
     check("natural eof",count("playlist-play-index")==before+3 and props.idle=="no")
+    props["time-pos"],props["file-size"]=104,120000
+    start()
+    events["end-file"]({reason="error"})
+    advance(3)
+    local seeks=count("seek")
+    props["file-size"]=124000
+    events["start-file"]({playlist_entry_id=14})
+    events["file-loaded"]()
+    check("different size never seeks",count("seek")==seeks and props.pause==true and props.idle=="no")
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

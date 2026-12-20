@@ -5,6 +5,132 @@ use neon_core::subs::scorer::{
 
 use crate::mpv_abi::MpvHandle;
 
+#[derive(PartialEq, Eq)]
+struct TrackKey {
+    id: i64,
+    lang: String,
+    title: String,
+    codec: String,
+}
+
+impl TrackKey {
+    fn from_track(track: &SubTrack) -> Option<Self> {
+        if track.external
+            || track.title.len() > 1024
+            || track.lang.len() > 64
+            || track.codec.len() > 64
+        {
+            return None;
+        }
+        Some(Self {
+            id: track.id,
+            lang: track.lang.clone(),
+            title: track.title.clone(),
+            codec: track.codec.clone(),
+        })
+    }
+}
+
+pub struct RetrySelection {
+    entry: i64,
+    size: i64,
+    duration: f64,
+    keys: [Option<TrackKey>; 2],
+    pins: [bool; 2],
+}
+
+impl RetrySelection {
+    pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, pins: [bool; 2]) -> Option<Self> {
+        if write.failed
+            || !pins.contains(&true)
+            || mpv.get_property_i64("playlist-count") != Some(1)
+            || !crate::cache_ctrl::is_network_path(&mpv.get_property_string("path")?)
+        {
+            return None;
+        }
+        let tracks = parse_track_list(mpv).2;
+        let mut keys = [None, None];
+        for (i, id) in write.ids.into_iter().enumerate() {
+            if pins[i]
+                && let Some(id) = id
+            {
+                keys[i] = Some(TrackKey::from_track(tracks.iter().find(|s| s.id == id)?)?);
+            }
+        }
+        Some(Self {
+            entry: mpv.get_property_i64("playlist/0/id")?,
+            size: mpv.get_property_i64("file-size").filter(|v| *v > 0)?,
+            duration: mpv
+                .get_property_f64("duration")
+                .filter(|d| d.is_finite() && *d > 0.)?,
+            keys,
+            pins,
+        })
+    }
+
+    pub fn restore(&self, mpv: &MpvHandle, pins: &mut [bool; 2]) -> bool {
+        if mpv.get_property_flag("user-data/neon/retrying") != Some(true)
+            || mpv.get_property_i64("playlist-count") != Some(1)
+            || mpv.get_property_i64("playlist/0/id") != Some(self.entry)
+            || mpv.get_property_i64("file-size") != Some(self.size)
+            || !mpv
+                .get_property_f64("duration")
+                .is_some_and(|d| (d - self.duration).abs() < 1.)
+        {
+            return false;
+        }
+        let tracks = parse_track_list(mpv).2;
+        let mut ids = [
+            mpv.get_property_i64("sid"),
+            mpv.get_property_i64("secondary-sid"),
+        ];
+        for i in 0..2 {
+            if !self.pins[i] {
+                continue;
+            }
+            let id = self.keys[i].as_ref().map(|k| k.id);
+            if let Some(key) = &self.keys[i]
+                && !tracks
+                    .iter()
+                    .any(|s| s.id == key.id && TrackKey::from_track(s).as_ref() == Some(key))
+            {
+                return false;
+            }
+            if pins[i] && id != ids[i] {
+                return false;
+            }
+            if id.is_some() && ids[1 - i] == id && !self.pins[1 - i] {
+                if pins[1 - i] {
+                    return false;
+                }
+                ids[1 - i] = None;
+            }
+            ids[i] = id;
+        }
+        let keep = std::array::from_fn(|i| {
+            pins[i] || !self.pins[i] && ids[i] == mpv.get_property_i64(["sid", "secondary-sid"][i])
+        });
+        if write_slots(mpv, ids, keep).failed {
+            return false;
+        }
+        for (p, saved) in pins.iter_mut().zip(self.pins) {
+            *p |= saved;
+        }
+        true
+    }
+}
+
+pub fn explicit_slots(mpv: &MpvHandle) -> [bool; 2] {
+    ["sid", "secondary-sid"].map(|key| {
+        ["set-from-commandline", "set-locally"]
+            .iter()
+            .any(|flag| mpv.get_property_flag(&format!("option-info/{key}/{flag}")) == Some(true))
+            && mpv
+                .get_property_string(&format!("options/{key}"))
+                .is_some_and(|v| v != "auto")
+    })
+}
+
 pub fn refresh_dual_available(
     mpv: &MpvHandle,
     learner: &SessionSubLearner,

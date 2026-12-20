@@ -74,6 +74,7 @@ struct PluginRuntime {
     smooth_pans: bool,
     sub_mode: SubtitleMode,
     sub_pins: [bool; 2],
+    retry_selection: Option<subs_ctrl::RetrySelection>,
     dual_available: bool,
     subs_ready_for_file: bool,
     manual_deband: Option<bool>,
@@ -169,6 +170,7 @@ impl PluginRuntime {
             smooth_pans: cfg.video.smooth_pans,
             sub_mode: cfg.subtitles.default_mode,
             sub_pins: [false; 2],
+            retry_selection: None,
             dual_available: false,
             subs_ready_for_file: false,
             hud_visible: cfg.ui.render_hud,
@@ -218,7 +220,7 @@ impl PluginRuntime {
         self.subs_ready_for_file = false;
         self.gen_id = self.epochs.next_load();
         self.sub_write = None;
-        self.sub_pins = [false; 2];
+        self.sub_pins = subs_ctrl::explicit_slots(mpv);
         self.last_action_id = None;
         self.search.invalidate();
         self.manual_deband = None;
@@ -258,6 +260,15 @@ impl PluginRuntime {
 
         self.apply_quality_plan(mpv);
         self.apply_smart_cache(mpv, is_net);
+        if let Some(saved) = self.retry_selection.take()
+            && is_net
+            && saved.restore(mpv, &mut self.sub_pins)
+        {
+            self.retry_selection = Some(saved);
+        }
+        if mpv.get_property_flag("user-data/neon/retrying") == Some(true) {
+            let _ = mpv.set_property_string("user-data/neon/retrying", "no");
+        }
         if self.cfg.subtitles.smart_subs {
             self.apply_smart_subtitles(mpv);
         } else {
@@ -465,12 +476,15 @@ impl PluginRuntime {
                 if let Some(write) =
                     subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
                 {
+                    self.retry_selection =
+                        subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
                     self.sub_write = Some(write);
                     self.publish_telemetry(mpv);
                 }
             }
             "neon-sub-mode-cycle" => {
                 self.sub_pins = [false; 2];
+                self.retry_selection = None;
                 self.sub_mode = match self.sub_mode {
                     SubtitleMode::Primary => SubtitleMode::Dual,
                     SubtitleMode::Dual => SubtitleMode::Off,
@@ -488,6 +502,7 @@ impl PluginRuntime {
                     _ => None,
                 } {
                     self.sub_pins = [false; 2];
+                    self.retry_selection = None;
                     self.sub_mode = mode;
                     self.apply_smart_subtitles(mpv);
                     self.publish_telemetry(mpv);
@@ -1291,6 +1306,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     }
                     rt.publish_telemetry(&mpv);
                     if rt.subs_ready_for_file
+                        && rt.cfg.subtitles.smart_subs
                         && rt.file_loaded_at.is_some()
                         && let Some(sid) = mpv.get_property_i64("sid")
                     {

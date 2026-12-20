@@ -817,7 +817,29 @@ local function open_menu(page_id, at_mouse)
     end, { complex = true })
     mp.add_forced_key_binding("mouse_move", "neon-menu-move", handle_menu_mouse_move, { complex = true })
 
+    local refresh_at = mp.get_time() + 1
     marquee_timer = mp.add_periodic_timer(0.25, function()
+        if menu_open and mp.get_time() >= refresh_at then
+            refresh_at = mp.get_time() + 1
+            local changed = false
+            for _, panel in ipairs(panels) do
+                if panel.id == "buffer" then
+                    local fresh = Pages.build_page("buffer", telemetry)
+                    for i, item in ipairs(panel.items) do
+                        if fresh.items[i] then item.value = fresh.items[i].value end
+                    end
+                    changed = true
+                elseif panel.id == "tools" then
+                    for _, item in ipairs(panel.items) do
+                        if item.submenu == "buffer" then
+                            item.value = Pages.buffer_summary()
+                            changed = true
+                        end
+                    end
+                end
+            end
+            if changed then render_menus() end
+        end
         if menu_open and selected_needs_marquee() then
             marquee_offset = marquee_offset + 1
             render_menus()
@@ -1282,6 +1304,7 @@ local function clear_stream()
     if not stream then return end
     local s = stream
     stream = nil
+    mp.set_property_bool("user-data/neon/retrying", false)
     if s.timer then s.timer:kill() end
     if s.watch then s.watch:kill() end
     if s.idle and mp.get_property("idle") == "yes" then mp.set_property("idle", s.idle) end
@@ -1305,6 +1328,7 @@ local function interrupted(s)
             return clear_stream()
         end
         s.loading = true
+        mp.set_property_bool("user-data/neon/retrying", true)
         mp.commandv("playlist-play-index", "0")
     end)
 end
@@ -1316,7 +1340,7 @@ local function monitor(s)
         if mp.get_property_bool("seeking") then return end
         local pos = mp.get_property_number("time-pos")
         if not pos or pos < 0 or pos > s.duration then return end
-        if s.resume and pos < s.resume - 3 then return end
+        if s.resume and pos < s.resume - 3 and not s.restarted then return end
         if s.resume and pos > s.resume + 20 then s.attempt, s.resume = 0, nil end
         s.pos = pos
         s.paused = mp.get_property_bool("pause")
@@ -1358,20 +1382,27 @@ mp.register_event("file-loaded", function()
     close_menu()
     local id = entry()
     local duration = mp.get_property_number("duration", 0)
+    local size = mp.get_property_number("file-size", 0)
     local path = mp.get_property("path", ""):lower():match("^[^?#]*")
     if not id or duration <= 12 or duration == math.huge or not mp.get_property_bool("seekable")
         or not path:match("^https?://") or not (path:match("%.mkv$") or path:match("%.mp4$"))
         or mp.get_property("end", "none") ~= "none" then return clear_stream() end
-    if stream and stream.loading and stream.id == id and math.abs(stream.duration - duration) < 1 then
+    if stream and stream.loading and stream.id == id then
+        if math.abs(stream.duration - duration) >= 1 or (stream.size > 0 and size ~= stream.size) then
+            clear_stream()
+            mp.set_property_bool("pause", true)
+            mp.osd_message("Stream changed   ·   Resume cancelled", 2800)
+            return
+        end
         local s = stream
         s.loading, s.started, s.ended = false, false, false
-        s.resume = s.pos
+        s.resume, s.restarted = s.pos, false
         mp.commandv("seek", tostring(s.pos), "absolute+exact")
         mp.set_property_number("speed", s.speed)
         mp.set_property_bool("pause", s.paused)
     else
         clear_stream()
-        stream = {id=id, duration=duration, attempt=0}
+        stream = {id=id, duration=duration, size=size, attempt=0}
         local idle = mp.get_property("idle", "no")
         if idle ~= "yes" then
             stream.idle = idle
@@ -1379,5 +1410,11 @@ mp.register_event("file-loaded", function()
         end
     end
     monitor(stream)
+end)
+mp.register_event("playback-restart", function()
+    if stream and stream.resume and not stream.loading then
+        local pos = mp.get_property_number("time-pos")
+        if pos and math.abs(pos - stream.resume) < 3 then stream.restarted = true end
+    end
 end)
 mp.register_event("shutdown", clear_stream)

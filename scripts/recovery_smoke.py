@@ -20,7 +20,12 @@ mp.observe_property("user-data/neon/search_results","native",function(_,raw)
 end)
 mp.register_event("file-loaded",function()
     loaded = loaded + 1
-    mp.add_timeout(0.15,function() mp.set_property("sid","1") end)
+    if loaded==1 then
+        mp.add_timeout(0.3,function()
+            local state=require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state"))
+            mp.commandv("script-message","neon-select-sub","sid","2",tostring(state.generation))
+        end)
+    end
     print("LOAD",loaded,mp.get_property("seekable"),mp.get_property("duration"))
 end)
 mp.add_periodic_timer(0.2,function()
@@ -32,6 +37,11 @@ mp.add_periodic_timer(0.2,function()
             mp.commandv("quit","2")
         end
         resumed=true
+    end
+    if loaded==2 and resumed and pos>5 and mp.get_property_number("sid")~=2 then
+        print("Manual selection lost",mp.get_property_native("user-data/neon/state"))
+        mp.commandv("quit","3")
+        return
     end
     if loaded==2 and resumed and pos>5 and not searched then
         mp.commandv("script-message","neon-sub-search","Satellite","sid")
@@ -55,9 +65,13 @@ def main():
         clip = root / "stream.mkv"
         captions = root / "captions.srt"
         captions.write_text("1\n00:00:04,000 --> 00:00:05,000\nSatellite\n", encoding="utf-8")
+        signs = root / "signs.srt"
+        signs.write_text("1\n00:00:04,000 --> 00:00:05,000\nSign\n", encoding="utf-8")
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=320x180:rate=24:duration=30",
-                        "-i", captions, "-c:s", "srt", "-metadata:s:s:0", "language=eng",
+                        "-i", signs, "-i", captions, "-map", "0:v", "-map", "1:s", "-map", "2:s",
+                        "-c:s", "srt", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Signs",
+                        "-metadata:s:s:1", "language=spa", "-metadata:s:s:1", "title=Castilian",
                         "-c:v", "libx264", "-g", "24", "-preset", "ultrafast", clip],
                        check=True, timeout=30)
         data = clip.read_bytes()
