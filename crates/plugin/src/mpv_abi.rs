@@ -363,11 +363,10 @@ impl TrackedProperties {
 
     /// Returns the saved pre-write value only if the currently observed mpv
     /// property still matches the last value Neon applied (ownership check).
-    #[allow(dead_code)]
     pub fn restore_if_still_owned(&self, name: &str, observed: Option<&str>) -> Option<String> {
         let applied = self.current.get(name)?;
         if observed == Some(applied.as_str()) {
-            self.initial.get(name).cloned().flatten()
+            self.restore_value(name)
         } else {
             None
         }
@@ -532,6 +531,25 @@ impl MpvHandle {
         Some(val)
     }
 
+    pub fn automatic_allowed(&self, name: &str) -> bool {
+        let current = self.get_property_string(name);
+        if let Some(last) = self.tracked.borrow().current.get(name) {
+            return current.as_ref() == Some(last);
+        }
+        if name == "glsl-shaders" && current.is_some_and(|s| !s.trim().is_empty()) {
+            return false;
+        }
+        !["set-from-commandline", "set-locally"]
+            .iter()
+            .any(|flag| self.get_property_flag(&format!("option-info/{name}/{flag}")) == Some(true))
+    }
+
+    pub fn set_automatic(&self, name: &str, value: &str) {
+        if self.automatic_allowed(name) {
+            let _ = self.set_property_string(name, value);
+        }
+    }
+
     pub fn set_property_string(&self, name: &str, value: &str) -> c_int {
         let needs_initial =
             MANAGED_PROPERTIES.contains(&name) && !self.tracked.borrow().initial.contains_key(name);
@@ -540,8 +558,11 @@ impl MpvHandle {
             self.tracked.borrow_mut().note_initial(name, initial);
         }
         let rc = self.set_property_string_raw(name, value);
-        if rc == 0 {
-            self.tracked.borrow_mut().note_set(name, value);
+        if rc == 0 && MANAGED_PROPERTIES.contains(&name) {
+            let observed = self.get_property_string(name);
+            self.tracked
+                .borrow_mut()
+                .note_set(name, observed.as_deref().unwrap_or(value));
         }
         rc
     }
@@ -563,13 +584,21 @@ impl MpvHandle {
     }
 
     pub fn restore_initial_properties(&self, names: &[&str]) {
-        for name in names {
-            let value = self.tracked.borrow().restore_value(name);
+        for &name in names {
+            let observed = self.get_property_string(name);
+            let value = self
+                .tracked
+                .borrow()
+                .restore_if_still_owned(name, observed.as_deref());
             if let Some(value) = value
-                && self.set_property_string_raw(name, &value) == 0
+                && observed.as_ref() != Some(&value)
+                && self.set_property_string_raw(name, &value) < 0
             {
-                self.tracked.borrow_mut().note_set(name, &value);
+                continue;
             }
+            let mut tracked = self.tracked.borrow_mut();
+            tracked.initial.remove(name);
+            tracked.current.remove(name);
         }
     }
 
@@ -992,6 +1021,24 @@ mod tests {
             .expect("failure after the window logs again");
         assert!(later.contains("49 more failures suppressed"));
         assert!(later.contains("51 total"));
+    }
+
+    #[test]
+    fn external_edits_survive_automatic_refresh_and_end_file() {
+        let host =
+            test_support::MockMpv::new(&[("scale", "lanczos"), ("glsl-shaders", "user.glsl")]);
+        let mpv = host.handle();
+        mpv.set_automatic("glsl-shaders", "neon.glsl");
+        assert_eq!(host.prop("glsl-shaders").as_deref(), Some("user.glsl"));
+        mpv.set_automatic("scale", "spline36");
+        assert_eq!(host.prop("scale").as_deref(), Some("spline36"));
+        assert_eq!(mpv.set_property_string_raw("scale", "bilinear"), 0);
+        mpv.set_automatic("scale", "lanczos");
+        mpv.restore_initial_properties(&["scale"]);
+        assert_eq!(host.prop("scale").as_deref(), Some("bilinear"));
+        mpv.set_automatic("scale", "spline36");
+        mpv.restore_initial_properties(&["scale"]);
+        assert_eq!(host.prop("scale").as_deref(), Some("bilinear"));
     }
 
     #[test]

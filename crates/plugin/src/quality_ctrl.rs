@@ -7,6 +7,96 @@ use neon_core::skip::Chapter;
 use crate::mpv_abi::MpvHandle;
 use crate::subs_ctrl::parse_track_list;
 
+#[derive(Default)]
+pub struct PlaybackPressure {
+    decoder: Option<i64>,
+    renderer: Option<i64>,
+}
+
+impl PlaybackPressure {
+    pub fn sample(&mut self, mpv: &MpvHandle, network: bool, delayed: bool) -> &'static str {
+        let renderer = mpv.get_property_i64("frame-drop-count");
+        let decoder = mpv.get_property_i64("decoder-frame-drop-count");
+        let speed = mpv.get_property_f64("speed").unwrap_or(1.);
+        let low = network
+            && mpv
+                .get_property_f64("demuxer-cache-duration")
+                .is_none_or(|s| s < speed * 1.5 || !s.is_finite());
+        let status = self.classify(renderer, decoder, low, delayed);
+        if status == "Rendering" {
+            let fps = pick_fps(
+                mpv.get_property_f64("container-fps"),
+                mpv.get_property_f64("estimated-vf-fps"),
+            );
+            if let Some(cost) = render_ms(mpv)
+                && fps > 0.
+                && cost * fps * speed < 650.
+            {
+                return "Timing";
+            }
+        }
+        status
+    }
+
+    fn classify(
+        &mut self,
+        renderer: Option<i64>,
+        decoder: Option<i64>,
+        low: bool,
+        delayed: bool,
+    ) -> &'static str {
+        let previous = (self.renderer, self.decoder);
+        self.renderer = renderer;
+        self.decoder = decoder;
+        if delayed {
+            return "Settling";
+        }
+        if low {
+            return "Buffer low";
+        }
+        let ((Some(r0), Some(d0)), Some(r), Some(d)) = (previous, renderer, decoder) else {
+            return "Unknown";
+        };
+        if r < r0 || d < d0 || r < 0 || d < 0 {
+            return "Settling";
+        }
+        if d > d0 {
+            return "Decoding";
+        }
+        if r > r0 { "Rendering" } else { "Stable" }
+    }
+}
+
+fn render_ms(mpv: &MpvHandle) -> Option<f64> {
+    let passes = mpv.get_property_json("vo-passes/fresh")?;
+    let list = passes.as_array()?;
+    if list.is_empty() {
+        return None;
+    }
+    let mut total = 0_i64;
+    for pass in list {
+        let avg = pass.get("avg")?.as_i64()?;
+        if avg <= 0 {
+            return None;
+        }
+        total = total.checked_add(avg)?;
+    }
+    Some(total as f64 / 1e6)
+}
+
+fn safe_shader_input(gamma: &str, primaries: &str, rotation: i64, still: bool) -> bool {
+    !still
+        && rotation.rem_euclid(180) == 0
+        && matches!(
+            gamma,
+            "bt.1886" | "bt.709" | "srgb" | "gamma2.2" | "gamma2.4" | "gamma2.8"
+        )
+        && matches!(
+            primaries,
+            "bt.709" | "bt.601-525" | "bt.601-625" | "bt.470m"
+        )
+}
+
 pub fn image_size(mpv: &MpvHandle) -> [u32; 2] {
     let dimensions = mpv.get_property_json("osd-dimensions");
     let axis = |size: &str, lo: &str, hi: &str| -> u32 {
@@ -94,15 +184,39 @@ pub fn build_and_apply(
     ab_bypass: bool,
 ) -> QualityPlan {
     let (signals, metrics) = collect_media_info(mpv);
-    let plan = quality::build_quality_plan(
+    let gamma = mpv
+        .get_property_string("video-params/gamma")
+        .unwrap_or_default();
+    let primaries = mpv
+        .get_property_string("video-params/primaries")
+        .unwrap_or_default();
+    let rotation = mpv
+        .get_property_i64("video-params/rotate")
+        .unwrap_or(0)
+        .saturating_add(mpv.get_property_i64("video-rotate").unwrap_or(0));
+    let still = mpv.get_property_flag("current-tracks/video/image") == Some(true);
+    let qualified = mpv.automatic_allowed("glsl-shaders")
+        && safe_shader_input(&gamma, &primaries, rotation, still)
+        && !metrics.pixel_format.is_empty()
+        && metrics.video_w > 0
+        && metrics.video_h > 0
+        && metrics.display_w > 0
+        && metrics.display_h > 0;
+    let mut plan = quality::build_quality_plan(
         tier,
         shader_mode,
         deband_mode,
         manual_deband,
         &signals,
         &metrics,
-        |shader| config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file()),
+        |shader| {
+            qualified && config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file())
+        },
     );
+    if !qualified || shader_mode == ShaderMode::Purist {
+        plan.scale = "spline36";
+        plan.cscale = "spline36";
+    }
     if !ab_bypass {
         apply_plan_to_mpv(mpv, &plan);
     }
@@ -116,15 +230,15 @@ pub fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
         ":"
     };
     let joined = plan.shaders.join(sep);
-    let _ = mpv.set_property_string("glsl-shaders", &joined);
-    let _ = mpv.set_property_string("scale", plan.scale);
-    let _ = mpv.set_property_string("cscale", plan.cscale);
-    let _ = mpv.set_property_string("dscale", plan.dscale);
-    let _ = mpv.set_property_string(
+    mpv.set_automatic("glsl-shaders", &joined);
+    mpv.set_automatic("scale", plan.scale);
+    mpv.set_automatic("cscale", plan.cscale);
+    mpv.set_automatic("dscale", plan.dscale);
+    mpv.set_automatic(
         "linear-downscaling",
         if plan.linear_downscaling { "yes" } else { "no" },
     );
-    let _ = mpv.set_property_string("deband", if plan.deband { "yes" } else { "no" });
+    mpv.set_automatic("deband", if plan.deband { "yes" } else { "no" });
 }
 
 pub fn resolve_shader_path(config_dir: &Path, mpv_path: &str) -> PathBuf {
@@ -162,6 +276,34 @@ mod tests {
     use super::*;
     use crate::mpv_abi::test_support::MockMpv;
     use neon_core::quality::ContentKind;
+
+    #[test]
+    fn measured_pressure_distinguishes_decoder_and_supply() {
+        let mut p = PlaybackPressure::default();
+        for (r, d, low, delayed, want) in [
+            (1, 0, false, false, "Unknown"),
+            (9, 0, true, false, "Buffer low"),
+            (10, 1, false, false, "Decoding"),
+            (11, 1, false, true, "Settling"),
+            (0, 0, false, false, "Settling"),
+            (0, 0, false, false, "Stable"),
+            (3, 0, false, false, "Rendering"),
+        ] {
+            assert_eq!(p.classify(Some(r), Some(d), low, delayed), want);
+        }
+        assert_eq!(p.classify(Some(10), None, false, false), "Unknown");
+    }
+
+    #[test]
+    fn protect_hdr_rotated_sources_and_album_art() {
+        for gamma in ["pq", "hlg", "linear", "unknown", ""] {
+            assert!(!safe_shader_input(gamma, "bt.709", 0, false));
+        }
+        assert!(safe_shader_input("bt.1886", "bt.709", 0, false));
+        assert!(!safe_shader_input("srgb", "bt.2020", 0, false));
+        assert!(!safe_shader_input("srgb", "bt.709", 90, false));
+        assert!(!safe_shader_input("srgb", "bt.709", 0, true));
+    }
 
     #[test]
     fn resolve_shader_path_expands_mpv_config_prefix() {

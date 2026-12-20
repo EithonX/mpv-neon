@@ -10,6 +10,7 @@ pub struct Ring<R> {
     disk: Option<File>,
     tags: [Option<u64>; SLOTS],
     buffer: Vec<u8>,
+    hot: Option<u64>,
     pos: u64,
     pub size: u64,
     pub hits: u64,
@@ -23,6 +24,7 @@ impl<R: Read + Seek> Ring<R> {
             disk: Some(disk),
             tags: [None; SLOTS],
             buffer: vec![0; BLOCK],
+            hot: None,
             pos: 0,
             size,
             hits: 0,
@@ -48,15 +50,24 @@ impl<R: Read + Seek> Ring<R> {
         let offset = (self.pos - start) as usize;
         let len = (self.size - start).min(BLOCK as u64) as usize;
         let n = dst.len().min(len - offset);
+        if self.hot == Some(block) {
+            dst[..n].copy_from_slice(&self.buffer[offset..offset + n]);
+            self.hits += 1;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        self.hot = None;
         let base = (slot * BLOCK) as u64;
         if self.tags[slot] == Some(block)
             && let Some(file) = self.disk.as_mut()
         {
             if file
-                .seek(SeekFrom::Start(base + offset as u64))
-                .and_then(|_| file.read_exact(&mut dst[..n]))
+                .seek(SeekFrom::Start(base))
+                .and_then(|_| file.read_exact(&mut self.buffer[..len]))
                 .is_ok()
             {
+                self.hot = Some(block);
+                dst[..n].copy_from_slice(&self.buffer[offset..offset + n]);
                 self.pos += n as u64;
                 self.hits += 1;
                 return Ok(n);
@@ -65,6 +76,7 @@ impl<R: Read + Seek> Ring<R> {
         }
         self.source.seek(SeekFrom::Start(start))?;
         self.source.read_exact(&mut self.buffer[..len])?;
+        self.hot = Some(block);
         dst[..n].copy_from_slice(&self.buffer[offset..offset + n]);
         self.pos += n as u64;
         self.tags[slot] = None;
@@ -140,6 +152,10 @@ mod tests {
         assert_eq!(r.read(&mut buf).unwrap(), 3);
         assert_eq!(&buf[..3], b"end");
         assert!(r.footprint().is_none());
+        assert_eq!(r.seek(pos + 1), pos + 1);
+        assert_eq!(r.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"nd");
+        assert_eq!(r.hits, 1);
         drop(r);
         std::fs::remove_file(path).unwrap();
     }

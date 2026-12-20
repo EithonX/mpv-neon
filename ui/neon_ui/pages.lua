@@ -220,6 +220,46 @@ local function build_chapters()
     return { title = "Chapters", focus = cur >= 0 and cur+1+offset or nil, width = 390, items = items }
 end
 
+local function device_present(devices, name)
+    if type(devices) ~= "table" then return false end
+    for _, device in ipairs(devices) do
+        if device.name == name then return true end
+    end
+    return false
+end
+
+local function request_device(name)
+    if name == mp.get_property("audio-device","auto") then return end
+    if name ~= "auto" and not device_present(mp.get_property_native("audio-device-list"),name) then
+        mp.osd_message("Device unavailable",1500)
+        return
+    end
+    if mp.get_property_number("aid") then mp.set_property_bool("pause",true) end
+    local ok = mp.set_property("audio-device",name)
+    if not ok then mp.osd_message("Could not switch output",1600) end
+end
+
+local selected_device
+mp.observe_property("audio-device-list","native",function(_,devices)
+    local name = mp.get_property("audio-device","auto")
+    if name=="auto" or not devices then selected_device=nil return end
+    if device_present(devices,name) then
+        selected_device=name
+    elseif name==selected_device then
+        selected_device=nil
+        if mp.get_property_number("aid") and not mp.get_property_bool("idle-active") then
+            mp.set_property_bool("pause",true)
+            mp.osd_message("Audio device disconnected",2000)
+        end
+    end
+end)
+mp.observe_property("audio-device","string",function(_,name)
+    selected_device=nil
+    if name and name~="auto" and device_present(mp.get_property_native("audio-device-list"),name) then
+        selected_device=name
+    end
+end)
+
 local function build_audio_devices()
     local items = {}
     local devices = mp.get_property_native("audio-device-list") or {}
@@ -228,13 +268,14 @@ local function build_audio_devices()
         local active = (dev.name == cur)
         items[#items + 1] = {
             label = (dev.description and dev.description ~= "") and dev.description or dev.name,
-            pill = active and "ON" or nil,
+            pill = active and "SET" or nil,
             pill_active = active,
-            action = function() mp.set_property("audio-device", dev.name) end,
+            action = function() request_device(dev.name) end,
         }
     end
-    if #items == 0 then
-        items[#items + 1] = { label = "Auto", pill = "ON", pill_active = true }
+    if not device_present(devices,"auto") then
+        table.insert(items,1,{label="Auto",pill=cur=="auto" and "ON" or nil, pill_active=cur=="auto",
+            action=function() request_device("auto") end})
     end
     return { title = "Output device", width = 390, items = items }
 end
@@ -323,6 +364,8 @@ local function build_audio(state)
         keep_open = true,
         action = function() mp.commandv("add", "audio-delay", "-0.1") end,
     }
+    items[#items+1]={label="Fine sync",submenu="audio_sync"}
+    items[#items+1]={label="Signal",submenu="audio_signal"}
     return { title = "Audio", width = 440, items = items }
 end
 
@@ -521,6 +564,9 @@ local function build_video(state)
                 action = function() mp.commandv("screenshot", "subtitles") end,
             },
             {
+                label = "Signal", submenu = "video_signal",
+            },
+            {
                 label = "Screenshot (video only)",
                 action = function() mp.commandv("screenshot", "video") end,
             },
@@ -636,6 +682,90 @@ function M.buffer_summary()
     return string.format("%.1f s ahead", seconds / speed)
 end
 
+local function detail(label, value)
+    return {label = label, value = value or "–", disabled = true}
+end
+
+local function signed_ms(key)
+    local n = mp.get_property_number(key)
+    if n and math.abs(n) < 100000 then return string.format("%+.0f ms", n * 1000) end
+end
+
+local function audio_signal()
+    local function format_path(key)
+        local hz = reading(key .. "/samplerate")
+        local channels = reading(key .. "/channel-count")
+        if not hz or hz == 0 then return nil end
+        return string.format("%g kHz", hz/1000) .. (channels and channels > 0 and (" · " .. channels .. " ch") or "")
+    end
+    local filters = mp.get_property_native("af")
+    local out = mp.get_property("audio-out-params/format")
+    local encoded = out and out:lower():match("^spdif")
+    return {title="Audio signal", width=420, items={
+        detail("Input", format_path("audio-params")),
+        detail("Output", format_path("audio-out-params")),
+        detail("Format", encoded and "Passthrough" or out),
+        detail("Driver", mp.get_property("current-ao")),
+        detail("Filters", type(filters)=="table" and tostring(#filters)),
+        detail("Speed", string.format("%g×", mp.get_property_number("speed",1))),
+        detail("Audio delay", signed_ms("audio-delay")),
+        detail("A/V sync", signed_ms("avsync")),
+    }}
+end
+
+local function video_signal()
+    local decoder=mp.get_property("hwdec-current")
+    local fps=reading("container-fps")
+    local speed=reading("speed")
+    local passes=mp.get_property_native("vo-passes")
+    local fresh=type(passes)=="table" and passes.fresh
+    local cost
+    if type(fresh)=="table" and #fresh>0 then
+        local sum=0
+        for _,pass in ipairs(fresh) do
+            if type(pass.avg)~="number" or pass.avg<=0 then sum=0 break end
+            sum=sum+pass.avg
+        end
+        if sum>0 then cost=string.format("%.2f ms",sum/1e6) end
+    end
+    local list=mp.get_property_native("glsl-shaders")
+    local names={}
+    if type(list)=="table" then
+        for _,path in ipairs(list) do
+            if type(path)=="string" then
+                local stem=path:match("([^/\\]+)%.glsl$")
+                names[#names+1]=stem and stem:match("^[%w_%.%-]+$") or "Custom"
+            end
+        end
+    end
+    return {title="Video signal",width=480,items={
+        detail("Playback",mp.get_property_native("user-data/neon/pressure")),
+        detail("Decoder",decoder=="no" and "Software" or decoder),
+        detail("Pixel format",mp.get_property("video-params/hw-pixelformat") or mp.get_property("video-params/pixelformat")),
+        detail("Transfer",mp.get_property("video-params/gamma")),
+        detail("Primaries",mp.get_property("video-params/primaries")),
+        detail("Output",mp.get_property("current-vo")),
+        detail("Frame budget",fps and fps>0 and speed and speed>0 and string.format("%.2f ms",1000/(fps*speed))),
+        detail("Render passes",cost),
+        detail("Decoder drops",reading("decoder-frame-drop-count")),
+        detail("Output drops",reading("frame-drop-count")),
+        detail("Configured",type(list)=="table" and (#names>0 and table.concat(names," + ") or "None")),
+    }}
+end
+
+local function audio_sync()
+    local items={}
+    for _,ms in ipairs({-100,-25,-10,0,10,25,100}) do
+        local label=ms==0 and "Reset delay" or string.format("%+d ms",ms)
+        items[#items+1]={label=label,value=ms==0 and signed_ms("audio-delay") or nil,keep_open=true,
+            action=function()
+                local delay=mp.get_property_number("audio-delay",0)
+                mp.set_property_number("audio-delay",ms==0 and 0 or delay+ms/1000)
+            end}
+    end
+    return {title="Fine sync",width=320,items=items}
+end
+
 local function buffer_page(state)
     local cache = state and type(state.cache) == "table" and state.cache or {}
     local rate = reading("cache-speed")
@@ -643,9 +773,9 @@ local function buffer_page(state)
     local media = tonumber(cache.bitrate_mbps)
     local forward = reading("demuxer-max-bytes")
     local back = reading("demuxer-max-back-bytes")
-    local function row(label, value)
-        return { label = label, value = value or "–", disabled = true }
-    end
+    local buffered = reading("demuxer-cache-state/fw-bytes")
+    local wait = reading("cache-pause-wait")
+    local row = detail
     return {
         title = "Buffer", width = 370,
         items = {
@@ -656,13 +786,16 @@ local function buffer_page(state)
             { kind = "separator" },
             row("Forward limit", forward and string.format("%.0f MiB", forward / 1048576)),
             row("Rewind limit", back and string.format("%.0f MiB", back / 1048576)),
+            row("Buffered data", buffered and string.format("%.1f MiB",buffered/1048576)),
+            row("Rebuffer target", wait and string.format("%.1f s",wait)),
+            row("At current rate", rate and rate>0 and media and media>0 and speed and speed>0 and string.format("%.2f× demand",rate*8/1000000/media/speed)),
         },
     }
 end
 
 local function build_tools(state)
     local hud = (state and state.hud_visible) or false
-    return {
+    local page = {
         title = "Tools",
         width = 390,
         items = {
@@ -739,9 +872,18 @@ local function build_tools(state)
             },
         },
     }
+    if M.recovery then
+        local held=M.recovery
+        table.insert(page.items,1,{label="Cancel reconnect",action=held.cancel})
+        table.insert(page.items,1,{label="Retry now",action=held.retry})
+    end
+    return page
 end
 
 function M.build_page(id, state)
+    if id == "audio_sync" then return audio_sync() end
+    if id == "audio_signal" then return audio_signal() end
+    if id == "video_signal" then return video_signal() end
     if id == "buffer" then return buffer_page(state) end
     if id == "root" then return build_root(state) end
     if id == "playlist" then return build_playlist() end

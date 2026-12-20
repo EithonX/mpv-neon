@@ -108,8 +108,14 @@ def main():
             for fault in ("ok", "drop"):
                 with serve(source, fault) as (port, requests):
                     exercise(root, source, "play", port)
+                    if not any(end - start + 1 == 262144 for start, end in requests):
+                        raise RuntimeError("Sequential reads never coalesced")
                     if fault == "drop" and requests[1] != requests[2]:
                         raise RuntimeError("Incorrect retry offset")
+        with serve(media, "repeated_drop") as (port, requests):
+            exercise(root, media, "reject", port)
+            if len(requests) != 3 or requests[1] != requests[2]:
+                raise RuntimeError("Repeated failure exceeded retry budget")
         for fault in ("ignore", "changed", "weak", "missing", "duplicate", "length",
                       "offset", "total", "encoded", "302", "401", "403", "404", "410",
                       "416", "429", "503"):

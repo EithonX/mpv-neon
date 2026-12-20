@@ -10,27 +10,160 @@ const CACHE_PROPERTIES: &[&str] = &[
     "cache-secs",
 ];
 
-#[derive(Debug, Default)]
-pub struct CacheReadjustState {
-    attempts: u8,
-    done: bool,
+#[derive(Default)]
+pub struct Rebuffer {
+    last: Option<f64>,
+    severity: u8,
+    written: Option<f64>,
+    disabled: bool,
 }
 
-impl CacheReadjustState {
-    pub fn reset(&mut self) {
-        self.attempts = 0;
-        self.done = false;
+impl Rebuffer {
+    pub fn configure(&mut self, mpv: &MpvHandle, network: bool) {
+        *self = Self::default();
+        self.disabled = !network
+            || mpv.get_property_f64("cache-pause-wait") != Some(1.)
+            || ["set-from-commandline", "set-locally"].iter().any(|flag| {
+                mpv.get_property_flag(&format!("option-info/cache-pause-wait/{flag}")) == Some(true)
+            });
     }
 
-    pub fn due(&self, elapsed_secs: f64) -> bool {
-        !self.done && elapsed_secs >= 30.0 + f64::from(self.attempts) * 30.0
-    }
-
-    pub fn record(&mut self, succeeded: bool) {
-        self.attempts = self.attempts.saturating_add(1);
-        if succeeded || self.attempts >= 5 {
-            self.done = true;
+    fn target(&mut self, now: f64, stall: bool, speed: f64, headroom: u64) -> f64 {
+        if self.last.is_some_and(|t| now - t >= 90.) {
+            self.severity = 0;
+            self.last = None;
         }
+        if stall && self.last.is_none_or(|t| now - t > 2.) {
+            self.severity = (self.severity + 1).min(3);
+            self.last = Some(now);
+        }
+        if self.severity == 0 || !speed.is_finite() || speed <= 0. {
+            return 1.;
+        }
+        (f64::from(self.severity) * 4. * speed)
+            .min(0.75 * headroom as f64)
+            .clamp(1., 20.)
+    }
+
+    pub fn adjust(&mut self, mpv: &MpvHandle, now: f64, stall: bool, headroom: u64) {
+        if self.disabled || (!stall && self.last.is_none()) {
+            return;
+        }
+        let speed = mpv.get_property_f64("speed").unwrap_or(1.);
+        let wait = self.target(now, stall, speed, headroom);
+        let previous = self.written.unwrap_or(1.);
+        if (wait - previous).abs() < 0.001 {
+            return;
+        }
+        if mpv
+            .get_property_f64("cache-pause-wait")
+            .is_none_or(|v| (v - previous).abs() > 0.001)
+        {
+            self.disabled = true;
+            self.written = None;
+            return;
+        }
+        if mpv.set_property_string("cache-pause-wait", &format!("{wait:.4}")) == 0 {
+            self.written = Some(wait);
+        } else {
+            self.disabled = true;
+        }
+    }
+
+    pub fn finish(&mut self, mpv: &MpvHandle) {
+        if let Some(wait) = self.written.take()
+            && mpv
+                .get_property_f64("cache-pause-wait")
+                .is_some_and(|v| (v - wait).abs() < 0.001)
+        {
+            let _ = mpv.set_property_string("cache-pause-wait", "1");
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CacheController {
+    target: Option<CacheDecision>,
+    healthy: u8,
+    high_rate: Option<f64>,
+    boost_ticks: u8,
+}
+
+impl CacheController {
+    pub fn start(&mut self, target: CacheDecision) {
+        *self = Self {
+            target: target.active.then_some(target),
+            ..Self::default()
+        };
+    }
+
+    pub fn note_stall(&mut self) {
+        self.boost_ticks = 9;
+    }
+
+    pub fn update(
+        &mut self,
+        current: &CacheDecision,
+        available: Option<u64>,
+        rate: Option<f64>,
+        speed: f64,
+        ram: u64,
+    ) -> Option<CacheDecision> {
+        let target = self.target.as_mut()?;
+        if !current.active {
+            return None;
+        }
+        let rate = rate.filter(|r| r.is_finite() && *r > 0. && *r < 1e9);
+        if let (Some(a), Some(b)) = (self.high_rate, rate)
+            && let Some(updated) = cache::readjust_upward(target, a.min(b), ram, 0)
+        {
+            *target = updated;
+        }
+        self.high_rate = rate;
+        let mut next = target.clone();
+        self.boost_ticks = self.boost_ticks.saturating_sub(1);
+        let speed = if speed.is_finite() {
+            speed.clamp(1., 4.)
+        } else {
+            1.
+        };
+        let max = cache::ram_ceilings(ram);
+        if next.bitrate_mbps > 0. {
+            let multiplier = if self.boost_ticks > 0 {
+                speed.max(1.5)
+            } else {
+                speed
+            };
+            next.forward_mib =
+                ((next.forward_mib as f64 * multiplier).ceil() as u64).min(max.max_forward_mib);
+            let secs = next.forward_mib as f64 * 8.388608 / next.bitrate_mbps;
+            next.cache_secs = (secs.min(next.cache_secs as f64 * multiplier).floor() as u64).max(1);
+        }
+        budget(&mut next, available);
+        let old = current.forward_mib + current.back_mib;
+        let total = next.forward_mib + next.back_mib;
+        if total > old {
+            if available.is_none() || total - old < 8 {
+                self.healthy = 0;
+                return None;
+            }
+            self.healthy = self.healthy.saturating_add(1);
+            if self.healthy < 3 {
+                return None;
+            }
+            next.forward_mib = next.forward_mib.min(current.forward_mib + 32);
+            next.back_mib = next.back_mib.min(current.back_mib + 8);
+            budget(&mut next, available);
+        } else {
+            self.healthy = 0;
+            if old - total < 8
+                && next.forward_mib.abs_diff(current.forward_mib) < 8
+                && next.cache_secs.abs_diff(current.cache_secs) < 3
+            {
+                return None;
+            }
+        }
+        (next != *current).then_some(next)
     }
 }
 
@@ -49,12 +182,28 @@ pub fn media_bytes_per_sec(video: Option<f64>, audio: Option<f64>) -> Option<f64
     (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
-pub fn compute_and_apply(
+pub fn compute_target(
     mpv: &MpvHandle,
     cfg: &CacheConfig,
     system_ram_mib: u64,
     is_network: bool,
 ) -> CacheDecision {
+    if [
+        "demuxer-max-bytes",
+        "demuxer-max-back-bytes",
+        "cache-secs",
+        "cache-on-disk",
+        "cache",
+    ]
+    .iter()
+    .any(|key| {
+        ["set-from-commandline", "set-locally"]
+            .iter()
+            .any(|flag| mpv.get_property_flag(&format!("option-info/{key}/{flag}")) == Some(true))
+    }) || mpv.get_property_string("cache").as_deref() == Some("no")
+    {
+        return CacheDecision::inactive();
+    }
     let is_image = mpv
         .get_property_flag("current-tracks/video/image")
         .unwrap_or(false)
@@ -67,7 +216,7 @@ pub fn compute_and_apply(
     let file_size_bytes =
         neon_core::nonneg_i64_to_u64(mpv.get_property_i64("file-size").unwrap_or(0));
 
-    let decision = cache::compute_cache(&CacheInput {
+    cache::compute_cache(&CacheInput {
         enabled: cfg.enabled,
         network_only: cfg.network_only,
         is_network,
@@ -77,9 +226,7 @@ pub fn compute_and_apply(
         file_size_bytes,
         system_ram_mib,
         ram_override_mib: cfg.ram_override_mib,
-    });
-
-    apply_decision(mpv, cfg, system_ram_mib, decision)
+    })
 }
 
 pub fn budget(decision: &mut CacheDecision, available: Option<u64>) {
@@ -101,7 +248,7 @@ pub fn apply_decision(
     mut decision: CacheDecision,
 ) -> CacheDecision {
     if decision.active {
-        let _ = mpv.set_property_string("cache-on-disk", "no");
+        mpv.set_automatic("cache-on-disk", "no");
         let ram = match cfg.ram_override_mib {
             0 => system_ram_mib,
             n => n,
@@ -112,9 +259,9 @@ pub fn apply_decision(
         budget(&mut decision, crate::power::available_mib());
         let fwd_bytes = decision.forward_mib * 1024 * 1024;
         let back_bytes = decision.back_mib * 1024 * 1024;
-        let _ = mpv.set_property_string("demuxer-max-bytes", &fwd_bytes.to_string());
-        let _ = mpv.set_property_string("demuxer-max-back-bytes", &back_bytes.to_string());
-        let _ = mpv.set_property_string("cache-secs", &decision.cache_secs.to_string());
+        mpv.set_automatic("demuxer-max-bytes", &fwd_bytes.to_string());
+        mpv.set_automatic("demuxer-max-back-bytes", &back_bytes.to_string());
+        mpv.set_automatic("cache-secs", &decision.cache_secs.to_string());
     }
     decision
 }
@@ -153,27 +300,90 @@ mod tests {
     }
 
     #[test]
-    fn readjust_retries_bounded_until_success() {
-        let mut state = CacheReadjustState::default();
-        assert!(!state.due(29.0));
-        assert!(state.due(30.0));
-        state.record(false);
-        assert!(!state.due(30.0));
-        assert!(!state.due(59.0));
-        assert!(state.due(60.0));
-        state.record(true);
-        assert!(!state.due(90.0));
-        assert!(!state.due(3600.0));
-
-        let mut exhausted = CacheReadjustState::default();
-        for elapsed in [30.0, 60.0, 90.0, 120.0, 150.0] {
-            assert!(exhausted.due(elapsed), "{elapsed}");
-            exhausted.record(false);
+    fn rebuffer_requires_distinct_incidents_and_decays() {
+        let mut a = Rebuffer::default();
+        for (now, stall, speed, secs, want) in [
+            (0., false, 1., 90, 1.),
+            (8., true, 1., 30, 4.),
+            (9., true, 1., 30, 4.),
+            (20., true, 1.25, 30, 10.),
+            (35., true, 1., 12, 9.),
+            (36., false, 1., 30, 12.),
+            (126., false, 2., 30, 1.),
+            (130., true, 2., 1, 1.),
+        ] {
+            assert!((a.target(now, stall, speed, secs) - want).abs() < 1e-6);
         }
-        assert!(!exhausted.due(180.0));
-        assert!(!exhausted.due(3600.0));
-        exhausted.reset();
-        assert!(exhausted.due(30.0));
+    }
+
+    #[test]
+    fn pressure_shrinks_immediately_and_releases_slowly() {
+        let mut c = CacheController::default();
+        let target = CacheDecision {
+            active: true,
+            forward_mib: 160,
+            back_mib: 53,
+            cache_secs: 20,
+            bitrate_mbps: 65.,
+        };
+        c.start(target.clone());
+        let low = c.update(&target, Some(400), None, 1., 8192).unwrap();
+        assert_eq!((low.forward_mib, low.back_mib), (64, 16));
+        for mem in [Some(3000), None, Some(3000), Some(3000)] {
+            assert!(c.update(&low, mem, None, 1., 8192).is_none());
+        }
+        let grown = c.update(&low, Some(3000), None, 1., 8192).unwrap();
+        assert_eq!((grown.forward_mib, grown.back_mib), (96, 24));
+        assert!(grown.cache_secs > low.cache_secs);
+        c.start(CacheDecision::inactive());
+        assert!(c.update(&grown, Some(100), None, 2., 8192).is_none());
+    }
+
+    #[test]
+    fn demand_and_stall_grow_forward_only_under_ceiling() {
+        for speed in [1., 2.] {
+            let mut c = CacheController::default();
+            let target = CacheDecision {
+                active: true,
+                forward_mib: 96,
+                back_mib: 32,
+                cache_secs: 90,
+                bitrate_mbps: 8.,
+            };
+            c.start(target.clone());
+            if speed == 1. {
+                c.note_stall();
+            }
+            let mut current = target;
+            for _ in 0..8 {
+                if let Some(next) = c.update(&current, Some(3000), None, speed, 8192) {
+                    assert!(next.forward_mib <= 160);
+                    current = next;
+                }
+            }
+            assert_eq!(current.forward_mib, if speed == 1. { 144 } else { 160 });
+            assert_eq!(current.back_mib, 32);
+        }
+    }
+
+    #[test]
+    fn a_single_rate_spike_cannot_inflate_cache() {
+        let mut c = CacheController::default();
+        let d = CacheDecision {
+            active: true,
+            forward_mib: 32,
+            back_mib: 16,
+            cache_secs: 180,
+            bitrate_mbps: 1.,
+        };
+        c.start(d.clone());
+        for rate in [1e7, 1e5, 1e5, 1e5] {
+            assert!(c.update(&d, Some(5000), Some(rate), 1., 8192).is_none());
+        }
+        for _ in 0..3 {
+            c.update(&d, Some(5000), Some(1e7), 1., 8192);
+        }
+        assert!(c.update(&d, Some(5000), Some(1e7), 1., 8192).is_some());
     }
 
     #[test]

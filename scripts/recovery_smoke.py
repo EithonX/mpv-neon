@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -23,6 +24,10 @@ mp.register_event("file-loaded",function()
     if loaded==1 then
         mp.add_timeout(0.3,function()
             local state=require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state"))
+            mp.set_property_number("aid",2)
+            mp.set_property_number("audio-delay",-0.125)
+            mp.set_property_number("sub-delay",0.15)
+            mp.set_property_number("secondary-sub-delay",-0.25)
             mp.commandv("script-message","neon-select-sub","sid","2",tostring(state.generation))
         end)
     end
@@ -47,12 +52,81 @@ mp.add_periodic_timer(0.2,function()
         mp.commandv("script-message","neon-sub-search","Satellite","sid")
     end
     if loaded==2 and resumed and pos>5 and searched then
+        if mp.get_property_number("aid")~=2 or math.abs(mp.get_property_number("audio-delay")+0.125)>0.001
+            or math.abs(mp.get_property_number("sub-delay")-0.15)>0.001
+            or math.abs(mp.get_property_number("secondary-sub-delay")+0.25)>0.001 then
+            print("Stream sync or audio selection lost")
+            mp.commandv("quit","4")
+            return
+        end
         print("RECOVERED")
         mp.commandv("quit")
     end
 end)
 mp.add_timeout(18,function() mp.commandv("quit", "1") end)
 """
+
+
+STALL_PROBE = """
+local mp = require "mp"
+local held = false
+mp.observe_property("paused-for-cache", "bool", function(_, value)
+    if value then held=true end
+end)
+mp.add_periodic_timer(0.1, function()
+    local wait = mp.get_property_number("cache-pause-wait",0)
+    if held and wait>=3.9 and not mp.get_property_bool("paused-for-cache")
+        and mp.get_property_number("time-pos",0)>5 then
+        print("REBUFFER_OK")
+        mp.commandv("quit")
+    end
+end)
+mp.add_timeout(14, function()
+    print("STALL_TIMEOUT",held,mp.get_property("cache-pause-wait"),mp.get_property("time-pos"))
+    mp.commandv("quit","1")
+end)
+"""
+
+
+def exercise_stall(root, cfg, data):
+    helper = root / "stall.lua"
+    helper.write_text(STALL_PROBE, encoding="utf-8")
+
+    class SlowOrigin(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Type", "video/x-matroska")
+            self.end_headers()
+            cut = len(data) // 7
+            try:
+                self.wfile.write(data[:cut])
+                self.wfile.flush()
+                time.sleep(7)
+                self.wfile.write(data[cut:])
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowOrigin) as server:
+        task = threading.Thread(target=server.serve_forever, daemon=True)
+        task.start()
+        try:
+            result = subprocess.run([
+                "mpv", f"--config-dir={cfg}", f"--script={helper}", "--vo=null",
+                "--ao=null", "--hwdec=no", "--ytdl=no", "--term-status-msg=",
+                f"http://127.0.0.1:{server.server_port}/stall.mkv",
+            ], env={**os.environ, "NEON_PRIVATE": "1"}, timeout=20,
+                capture_output=True, text=True)
+        finally:
+            server.shutdown()
+            task.join()
+    output = result.stdout + result.stderr
+    if result.returncode or "REBUFFER_OK" not in output or any(m in output for m in BAD_OUTPUT_MARKERS):
+        raise RuntimeError(output[-1800:])
+    print("Rebuffer after a seven-second stall passed")
 
 
 def main():
@@ -69,12 +143,17 @@ def main():
         signs.write_text("1\n00:00:04,000 --> 00:00:05,000\nSign\n", encoding="utf-8")
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=320x180:rate=24:duration=30",
-                        "-i", signs, "-i", captions, "-map", "0:v", "-map", "1:s", "-map", "2:s",
+                        "-i", signs, "-i", captions,
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=30",
+                        "-f", "lavfi", "-i", "sine=frequency=880:duration=30",
+                        "-map", "0:v", "-map", "1:s", "-map", "2:s", "-map", "3:a", "-map", "4:a",
+                        "-c:a", "aac", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn",
                         "-c:s", "srt", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Signs",
                         "-metadata:s:s:1", "language=spa", "-metadata:s:s:1", "title=Castilian",
                         "-c:v", "libx264", "-g", "24", "-preset", "ultrafast", clip],
                        check=True, timeout=30)
         data = clip.read_bytes()
+        exercise_stall(root, cfg, data)
         starts = []
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):

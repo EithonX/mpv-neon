@@ -4,6 +4,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use ureq::http::HeaderMap;
 
+const BATCH: usize = 4 * BLOCK;
+
 struct Identity {
     tag: String,
     size: u64,
@@ -33,6 +35,7 @@ fn validate(
     headers: &HeaderMap,
     offset: u64,
     known: Option<&Identity>,
+    requested: usize,
 ) -> Result<(Identity, usize), Failure> {
     if headers.contains_key("transfer-encoding")
         || (headers.contains_key("content-encoding")
@@ -59,7 +62,7 @@ fn validate(
     {
         return Err(Failure::Invalid);
     }
-    let len = (total - offset).min(BLOCK as u64);
+    let len = (total - offset).min(requested as u64);
     if range != format!("bytes {offset}-{}/{total}", offset + len - 1)
         || unique(headers, "content-length")? != len.to_string()
     {
@@ -79,7 +82,9 @@ pub struct Remote {
     url: String,
     identity: Option<Identity>,
     pos: u64,
-    first: Option<Vec<u8>>,
+    window: Vec<u8>,
+    start: u64,
+    sequential: u64,
     failed: bool,
 }
 
@@ -98,13 +103,15 @@ impl Remote {
             url: format!("http://127.0.0.1:{port}/video?sig=a%2Fb%2Bc&v=1&v=2"),
             identity: None,
             pos: 0,
-            first: None,
+            window: Vec::new(),
+            start: 0,
+            sequential: 0,
             failed: false,
         };
         let mut buf = vec![0; BLOCK];
         let n = source.fetch(&mut buf)?;
         buf.truncate(n);
-        source.first = Some(buf);
+        source.window = buf;
         let size = source
             .identity
             .as_ref()
@@ -117,7 +124,7 @@ impl Remote {
         if CANCEL.load(Ordering::Acquire) {
             return Err(Failure::Stopped);
         }
-        let mut end = self.pos + BLOCK as u64 - 1;
+        let mut end = self.pos + dst.len() as u64 - 1;
         if let Some(id) = &self.identity {
             end = end.min(id.size - 1);
         }
@@ -133,7 +140,7 @@ impl Remote {
         if resp.status().as_u16() != 206 {
             return Err(Failure::Invalid);
         }
-        let (id, n) = validate(resp.headers(), self.pos, self.identity.as_ref())?;
+        let (id, n) = validate(resp.headers(), self.pos, self.identity.as_ref(), dst.len())?;
         let mut body = resp.body_mut().as_reader();
         for part in dst.get_mut(..n).ok_or(Failure::Invalid)?.chunks_mut(8192) {
             if CANCEL.load(Ordering::Acquire) {
@@ -184,17 +191,41 @@ impl Seek for Remote {
 }
 impl Read for Remote {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let n = if self.pos == 0
-            && let Some(first) = self.first.take()
-        {
-            dst.get_mut(..first.len())
-                .ok_or(io::ErrorKind::InvalidInput)?
-                .copy_from_slice(&first);
-            first.len()
-        } else {
-            self.fetch(dst)?
-        };
+        if self.failed || CANCEL.load(Ordering::Acquire) {
+            return Err(io::Error::other("Range stopped"));
+        }
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let size = self
+            .identity
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .size;
+        if self.pos >= size {
+            return Ok(0);
+        }
+        if self.pos < self.start || self.pos >= self.start + self.window.len() as u64 {
+            if !self.pos.is_multiple_of(BLOCK as u64) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let len = if self.sequential == self.pos {
+                BATCH
+            } else {
+                BLOCK
+            };
+            let mut buf = std::mem::take(&mut self.window);
+            buf.resize(len, 0);
+            let n = self.fetch(&mut buf)?;
+            buf.truncate(n);
+            self.window = buf;
+            self.start = self.pos;
+        }
+        let offset = (self.pos - self.start) as usize;
+        let n = dst.len().min(self.window.len() - offset);
+        dst[..n].copy_from_slice(&self.window[offset..offset + n]);
         self.pos += n as u64;
+        self.sequential = self.pos;
         Ok(n)
     }
 }

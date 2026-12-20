@@ -127,7 +127,7 @@ local sample_state = {
 for _, page_id in ipairs({
     "root", "playlist", "chapters", "audio", "audio_devices", "acoustics",
     "subtitles", "sub_primary", "sub_secondary", "video", "shader_modes",
-    "playback", "speed", "window", "tools",
+    "playback", "speed", "window", "tools", "audio_signal", "video_signal", "audio_sync", "buffer",
 }) do
     local page = Pages.build_page(page_id, sample_state)
     assert(page and page.items and #page.items > 0, "empty page: " .. page_id)

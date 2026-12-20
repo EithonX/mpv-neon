@@ -827,8 +827,8 @@ local function open_menu(page_id, at_mouse)
             refresh_at = mp.get_time() + 1
             local changed = false
             for _, panel in ipairs(panels) do
-                if panel.id == "buffer" then
-                    local fresh = Pages.build_page("buffer", telemetry)
+                if panel.id == "buffer" or panel.id == "audio_signal" or panel.id == "video_signal" then
+                    local fresh = Pages.build_page(panel.id, telemetry)
                     for i, item in ipairs(panel.items) do
                         if fresh.items[i] then item.value = fresh.items[i].value end
                     end
@@ -1308,22 +1308,33 @@ local function clear_stream()
     if not stream then return end
     local s = stream
     stream = nil
+    Pages.recovery = nil
     mp.set_property_bool("user-data/neon/retrying", false)
     if s.timer then s.timer:kill() end
     if s.watch then s.watch:kill() end
     if s.idle and mp.get_property("idle") == "yes" then mp.set_property("idle", s.idle) end
 end
 
-local function interrupted(s)
+local function interrupted(s,manual)
     if s.timer or s.loading or not s.pos or s.pos + 12 >= s.duration then return end
     if s.watch then s.watch:kill() s.watch = nil end
+    Pages.recovery={
+        retry=function()
+            if stream==s then mp.commandv("script-message","neon-retry") end
+        end,
+        cancel=function()
+            if stream~=s or s.loading then return end
+            clear_stream()
+            mp.osd_message("Reconnect cancelled",1400)
+        end,
+    }
     s.attempt = s.attempt + 1
-    local delay = delays[s.attempt]
+    local delay = manual and 0 or delays[s.attempt]
     if not delay then
         mp.osd_message("Stream interrupted   ·   Ctrl+Shift+R to retry", 4500)
         return
     end
-    mp.osd_message("Reconnecting  " .. s.attempt .. "/" .. #delays, 1600)
+    mp.osd_message(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1600)
     s.timer = mp.add_timeout(delay, function()
         s.timer = nil
         if stream ~= s then return end
@@ -1331,32 +1342,92 @@ local function interrupted(s)
         if not s.ended and not mp.get_property_bool("eof-reached") then
             return clear_stream()
         end
+        Pages.recovery = nil
         s.loading = true
         mp.set_property_bool("user-data/neon/retrying", true)
         mp.commandv("playlist-play-index", "0")
     end)
 end
 
+local function track_signature(track)
+    if not track or track.external then return nil end
+    local title, lang, codec = track.title or "", track.lang or "", track.codec or ""
+    if #title>1024 or #lang>64 or #codec>64 then return nil end
+    return {id=track.id, title=title, lang=lang, codec=codec}
+end
+
+local function capture_audio(s)
+    local aid=mp.get_property("aid")
+    if aid~=s.aid then
+        s.aid, s.audio = aid, nil
+        if tonumber(aid) then
+            for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+                if t.type=="audio" and t.id==tonumber(aid) then
+                    s.audio=track_signature(t)
+                    break
+                end
+            end
+        end
+    end
+    s.audio_delay=mp.get_property_number("audio-delay")
+    s.sub_delay=mp.get_property_number("sub-delay")
+    s.second_delay=mp.get_property_number("secondary-sub-delay")
+end
+
+local function restore_audio(s)
+    if s.size<=0 then return end
+    if s.aid=="no" then
+        mp.set_property("aid","no")
+    elseif s.audio then
+        for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+            if t.type=="audio" and t.id==s.audio.id then
+                local key=track_signature(t)
+                if key and key.lang==s.audio.lang and key.title==s.audio.title and key.codec==s.audio.codec then
+                    if mp.get_property_number("aid")~=key.id then mp.set_property_number("aid",key.id) end
+                    if s.audio_delay then mp.set_property_number("audio-delay",s.audio_delay) end
+                end
+                break
+            end
+        end
+    end
+    if s.sub_delay then mp.set_property_number("sub-delay",s.sub_delay) end
+    if s.second_delay then mp.set_property_number("secondary-sub-delay",s.second_delay) end
+end
+
+local function checkpoint(s)
+    if s.loading or s.timer or s.ended or mp.get_property_bool("seeking") then return end
+    local pos = mp.get_property_number("time-pos")
+    if not pos or pos~=pos or pos<0 or pos>s.duration then return end
+    if s.resume and pos<s.resume-3 and not s.restarted then return end
+    if s.resume and pos>s.resume+20 then s.attempt,s.resume=0,nil end
+    s.pos=pos
+    s.paused=mp.get_property_bool("pause")
+    s.speed=mp.get_property_number("speed",1)
+    capture_audio(s)
+end
+
 local function monitor(s)
-    s.watch = mp.add_periodic_timer(0.5, function()
-        if entry() ~= s.id then return clear_stream() end
+    s.watch=mp.add_periodic_timer(0.5,function()
+        if entry()~=s.id then return clear_stream() end
         if mp.get_property_bool("eof-reached") then return interrupted(s) end
-        if mp.get_property_bool("seeking") then return end
-        local pos = mp.get_property_number("time-pos")
-        if not pos or pos < 0 or pos > s.duration then return end
-        if s.resume and pos < s.resume - 3 and not s.restarted then return end
-        if s.resume and pos > s.resume + 20 then s.attempt, s.resume = 0, nil end
-        s.pos = pos
-        s.paused = mp.get_property_bool("pause")
-        s.speed = mp.get_property_number("speed", 1)
+        checkpoint(s)
     end)
 end
 
-mp.register_script_message("neon-retry", function()
-    local s = stream
-    if s and s.attempt > #delays and entry() == s.id then
-        s.attempt = 0
-        interrupted(s)
+mp.observe_property("pause","bool",function(_,paused)
+    if stream and not stream.loading and not stream.ended and not stream.timer
+        and not mp.get_property_bool("eof-reached") and paused~=nil then
+        stream.paused=paused
+    end
+end)
+
+mp.register_script_message("neon-retry",function()
+    local s=stream
+    if not s or s.loading or entry()~=s.id then return end
+    if s.timer or s.attempt>#delays then
+        if s.timer then s.timer:kill() s.timer=nil end
+        s.attempt=#delays-1
+        interrupted(s,true)
     end
 end)
 
@@ -1401,6 +1472,7 @@ mp.register_event("file-loaded", function()
         local s = stream
         s.loading, s.started, s.ended = false, false, false
         s.resume, s.restarted = s.pos, false
+        restore_audio(s)
         mp.commandv("seek", tostring(s.pos), "absolute+exact")
         mp.set_property_number("speed", s.speed)
         mp.set_property_bool("pause", s.paused)
@@ -1420,5 +1492,6 @@ mp.register_event("playback-restart", function()
         local pos = mp.get_property_number("time-pos")
         if pos and math.abs(pos - stream.resume) < 3 then stream.restarted = true end
     end
+    if stream and stream.watch and not mp.get_property_bool("eof-reached") then checkpoint(stream) end
 end)
 mp.register_event("shutdown", clear_stream)

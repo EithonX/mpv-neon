@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use neon_core::acoustics;
-use neon_core::cache::{self, CacheDecision};
+use neon_core::cache::CacheDecision;
 use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode};
 use neon_core::governor::{Governor, GovernorAction};
 use neon_core::quality::{ContentKind, QualityPlan};
@@ -53,12 +53,15 @@ struct PluginRuntime {
     sub_learner: SessionSubLearner,
     worker: BackgroundWorker,
     started_at: Instant,
+    pressure: quality_ctrl::PlaybackPressure,
+    pressure_label: &'static str,
     last_gov_sample: Instant,
     last_power_poll: Instant,
     file_loaded_at: Option<Instant>,
     pending_resize_at: Option<Instant>,
     last_osd_dims: (i64, i64),
-    cache_readjust: cache_ctrl::CacheReadjustState,
+    rebuffer: cache_ctrl::Rebuffer,
+    cache_readjust: cache_ctrl::CacheController,
     gen_id: u64,
     skip_request: Option<(u64, bool)>,
     epochs: Epochs,
@@ -117,11 +120,12 @@ impl PluginRuntime {
             .filter(|_| !private)
             .map_or_else(PrefsStore::in_memory, PrefsStore::load);
         if let Some(vol) = prefs.volume()
+            && mpv.get_property_flag("option-info/volume/set-from-commandline") != Some(true)
             && mpv
                 .get_property_f64("volume")
                 .is_some_and(|cur| (cur - f64::from(cfg.audio.default_volume)).abs() < 1e-6)
         {
-            let _ = mpv.set_property_string("volume", &format!("{vol:.0}"));
+            let _ = mpv.set_property_string("volume", &format!("{:.0}", vol.min(100.)));
         }
 
         let last_osd_dims = (
@@ -140,9 +144,10 @@ impl PluginRuntime {
             disable_interpolation: true,
             ..
         } = governor.on_power_update(initial_power, cfg.video.smooth_pans)
+            && cfg.video.smooth_pans
         {
-            let _ = mpv.set_property_string("interpolation", "no");
-            let _ = mpv.set_property_string("video-sync", "audio");
+            mpv.set_automatic("interpolation", "no");
+            mpv.set_automatic("video-sync", "audio");
         }
         let system_ram_mib = power::probe_total_ram_mib();
         let opted_out = config_dir
@@ -181,12 +186,15 @@ impl PluginRuntime {
             sub_learner: SessionSubLearner::default(),
             worker,
             started_at: now,
+            pressure: quality_ctrl::PlaybackPressure::default(),
+            pressure_label: "",
             last_gov_sample: now,
             last_power_poll: now,
             file_loaded_at: None,
             pending_resize_at: None,
             last_osd_dims,
-            cache_readjust: cache_ctrl::CacheReadjustState::default(),
+            rebuffer: cache_ctrl::Rebuffer::default(),
+            cache_readjust: cache_ctrl::CacheController::default(),
             gen_id: 0,
             skip_request: None,
             epochs: Epochs::default(),
@@ -227,9 +235,12 @@ impl PluginRuntime {
         self.sub_pins = subs_ctrl::explicit_slots(mpv);
         self.last_action_id = None;
         self.search.invalidate();
+        self.pressure = quality_ctrl::PlaybackPressure::default();
+        self.pressure_label = "Settling";
+        let _ = mpv.set_property_string("user-data/neon/pressure", self.pressure_label);
         self.manual_deband = None;
         self.ab_bypass = false;
-        self.cache_readjust.reset();
+
         self.file_loaded_at = Some(Instant::now());
         self.pending_resize_at = None;
         self.last_osd_dims = (
@@ -323,6 +334,7 @@ impl PluginRuntime {
             },
         );
         if self.active_cache.active {
+            self.rebuffer.finish(mpv);
             cache_ctrl::restore_cache_properties(mpv);
             self.active_cache.active = false;
         }
@@ -343,8 +355,11 @@ impl PluginRuntime {
     }
 
     fn apply_smart_cache(&mut self, mpv: &MpvHandle, is_network: bool) {
-        self.active_cache =
-            cache_ctrl::compute_and_apply(mpv, &self.cfg.cache, self.system_ram_mib, is_network);
+        let target =
+            cache_ctrl::compute_target(mpv, &self.cfg.cache, self.system_ram_mib, is_network);
+        self.rebuffer.configure(mpv, is_network && target.active);
+        self.cache_readjust.start(target.clone());
+        self.apply_cache_decision(mpv, target);
     }
 
     fn apply_cache_decision(&mut self, mpv: &MpvHandle, decision: CacheDecision) {
@@ -475,6 +490,14 @@ impl PluginRuntime {
         };
         self.last_action_id =
             neon_core::actions::find_action_by_message(cmd).map(|a| a.id.to_owned());
+        if (cmd == "neon-speed-toggle" || cmd == "neon-toggle-smooth-pans" && !self.smooth_pans)
+            && mpv
+                .get_property_string("audio-out-params/format")
+                .is_some_and(|f| f.starts_with("spdif"))
+        {
+            mpv.show_text("Unavailable during passthrough", 1500);
+            return;
+        }
         match cmd {
             "neon-speed-toggle" => {
                 let cur = mpv.get_property_f64("speed").unwrap_or(1.0);
@@ -625,6 +648,10 @@ impl PluginRuntime {
             "neon-ab-bypass" => {
                 let on = args.get(1).is_some_and(|v| v == "on");
                 if on && !self.ab_bypass {
+                    if !mpv.automatic_allowed("glsl-shaders") || !mpv.automatic_allowed("deband") {
+                        mpv.show_text("Custom video settings active", 1400);
+                        return;
+                    }
                     self.ab_bypass = true;
                     let _ = mpv.set_property_string("glsl-shaders", "");
                     let _ = mpv.set_property_string("deband", "no");
@@ -896,6 +923,7 @@ impl PluginRuntime {
         }
 
         if self.last_gov_sample.elapsed().as_secs_f64() >= 2.0 {
+            let delayed = self.last_gov_sample.elapsed().as_secs_f64() > 3.5;
             self.last_gov_sample = Instant::now();
             self.update_tracked_media(mpv);
             let paused = ["pause", "paused-for-cache", "seeking"]
@@ -903,9 +931,36 @@ impl PluginRuntime {
                 .any(|p| mpv.get_property_flag(p) == Some(true));
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
             let drops = mpv.frame_drops();
+            if self.active_cache.active {
+                self.rebuffer.adjust(
+                    mpv,
+                    self.elapsed_secs(),
+                    false,
+                    self.active_cache.cache_secs,
+                );
+            }
+            let pressure = if idle || self.file_loaded_at.is_none() {
+                "Idle"
+            } else if paused {
+                self.pressure = quality_ctrl::PlaybackPressure::default();
+                "Waiting"
+            } else {
+                self.pressure.sample(mpv, self.played.is_some(), delayed)
+            };
+            if pressure != self.pressure_label {
+                self.pressure_label = pressure;
+                let _ = mpv.set_property_string("user-data/neon/pressure", pressure);
+            }
+            let frozen = paused
+                || self.ab_bypass
+                || !matches!(pressure, "Stable" | "Rendering")
+                || self
+                    .active_plan
+                    .as_ref()
+                    .is_none_or(|p| p.shaders.is_empty());
             if let GovernorAction::StepDown { toast, .. } =
                 self.governor
-                    .on_sample(self.elapsed_secs(), paused, idle, drops)
+                    .on_sample(self.elapsed_secs(), frozen, idle, drops)
             {
                 self.apply_quality_plan(mpv);
                 mpv.show_text(&toast, 2200);
@@ -916,12 +971,29 @@ impl PluginRuntime {
         if self.last_power_poll.elapsed().as_secs_f64() >= 10.0 {
             self.last_power_poll = Instant::now();
             if self.active_cache.active {
-                let mut budget = self.active_cache.clone();
-                cache_ctrl::budget(&mut budget, power::available_mib());
-                if budget.forward_mib + budget.back_mib + 16
-                    < self.active_cache.forward_mib + self.active_cache.back_mib
+                let ram = match self.cfg.cache.ram_override_mib {
+                    0 => self.system_ram_mib,
+                    n => n,
+                };
+                let rate = if ["pause", "paused-for-cache", "seeking"]
+                    .iter()
+                    .any(|p| mpv.get_property_flag(p) == Some(true))
                 {
-                    self.apply_cache_decision(mpv, budget);
+                    None
+                } else {
+                    cache_ctrl::media_bytes_per_sec(
+                        mpv.get_property_f64("video-bitrate"),
+                        mpv.get_property_f64("audio-bitrate"),
+                    )
+                };
+                if let Some(next) = self.cache_readjust.update(
+                    &self.active_cache,
+                    power::available_mib(),
+                    rate,
+                    mpv.get_property_f64("speed").unwrap_or(1.),
+                    ram,
+                ) {
+                    self.apply_cache_decision(mpv, next);
                     self.publish_telemetry(mpv);
                 }
             }
@@ -932,11 +1004,13 @@ impl PluginRuntime {
                     toast,
                     ..
                 } => {
-                    if disable_interpolation {
-                        let _ = mpv.set_property_string("interpolation", "no");
-                        let _ = mpv.set_property_string("video-sync", "audio");
+                    if disable_interpolation && self.smooth_pans {
+                        mpv.set_automatic("interpolation", "no");
+                        mpv.set_automatic("video-sync", "audio");
                     }
-                    self.apply_quality_plan(mpv);
+                    if self.file_loaded_at.is_some() {
+                        self.apply_quality_plan(mpv);
+                    }
                     mpv.show_text(&toast, 2200);
                     self.publish_telemetry(mpv);
                 }
@@ -946,41 +1020,18 @@ impl PluginRuntime {
                     ..
                 } => {
                     if restore_smooth_pans {
-                        let _ = mpv.set_property_string("video-sync", "display-resample");
-                        let _ = mpv.set_property_string("interpolation", "yes");
-                        let _ = mpv.set_property_string("tscale", "oversample");
+                        mpv.set_automatic("video-sync", "display-resample");
+                        mpv.set_automatic("interpolation", "yes");
+                        mpv.set_automatic("tscale", "oversample");
                     }
-                    self.apply_quality_plan(mpv);
+                    if self.file_loaded_at.is_some() {
+                        self.apply_quality_plan(mpv);
+                    }
                     mpv.show_text(&toast, 2200);
                     self.publish_telemetry(mpv);
                 }
                 _ => {}
             }
-        }
-
-        // Media bitrate, not network read throughput, determines cache duration.
-        if self.active_cache.active
-            && let Some(elapsed) = self.file_loaded_at.map(|t| t.elapsed().as_secs_f64())
-            && self.cache_readjust.due(elapsed)
-        {
-            let updated = cache_ctrl::media_bytes_per_sec(
-                mpv.get_property_f64("video-bitrate"),
-                mpv.get_property_f64("audio-bitrate"),
-            )
-            .and_then(|rate| {
-                cache::readjust_upward(
-                    &self.active_cache,
-                    rate,
-                    self.system_ram_mib,
-                    self.cfg.cache.ram_override_mib,
-                )
-            });
-            let succeeded = updated.is_some();
-            if let Some(updated) = updated {
-                self.apply_cache_decision(mpv, updated);
-                self.publish_telemetry(mpv);
-            }
-            self.cache_readjust.record(succeeded);
         }
     }
 
@@ -1022,7 +1073,10 @@ impl PluginRuntime {
         let hwdec = mpv
             .get_property_string("hwdec-current")
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "sw".to_string());
+            .map_or_else(
+                || "unknown".to_string(),
+                |s| if s == "no" { "sw".into() } else { s },
+            );
         let vw = mpv.get_property_i64("video-params/w").unwrap_or(0);
         let vh = mpv.get_property_i64("video-params/h").unwrap_or(0);
         let [dw, dh] = quality_ctrl::image_size(mpv).map(i64::from);
@@ -1165,7 +1219,7 @@ impl PluginRuntime {
                 seekable,
                 dual_subtitles: self.dual_available,
                 shaders: !shaders.is_empty(),
-                hwdec: hwdec != "sw",
+                hwdec: !matches!(hwdec.as_str(), "sw" | "unknown"),
             },
             tier: tier_str,
             shader_mode: shader_mode_str,
@@ -1302,6 +1356,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     }
     mpv.observe_property(11, "sub-text", mpv_abi::MPV_FORMAT_STRING);
     mpv.observe_property(12, "secondary-sub-text", mpv_abi::MPV_FORMAT_STRING);
+    mpv.observe_property(13, "paused-for-cache", MPV_FORMAT_FLAG);
     mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
@@ -1322,6 +1377,8 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             OwnedMpvEvent::FileLoaded => rt.on_file_loaded(&mpv),
             OwnedMpvEvent::EndFile => rt.on_end_file(&mpv),
             OwnedMpvEvent::VideoReconfig if rt.file_loaded_at.is_some() => {
+                rt.pressure = quality_ctrl::PlaybackPressure::default();
+                rt.governor.on_seek(rt.elapsed_secs(), mpv.frame_drops());
                 rt.apply_quality_plan(&mpv);
                 rt.publish_telemetry(&mpv);
             }
@@ -1335,6 +1392,19 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.update_tracked_media(&mpv);
             }
             OwnedMpvEvent::PropertyChange(name) => match name.as_str() {
+                "paused-for-cache"
+                    if rt.active_cache.active
+                        && rt.played.is_some()
+                        && mpv.get_property_flag("paused-for-cache") == Some(true)
+                        && mpv.get_property_flag("seeking") != Some(true)
+                        && mpv.get_property_flag("pause") != Some(true) =>
+                {
+                    rt.cache_readjust.note_stall();
+                    rt.rebuffer
+                        .adjust(&mpv, rt.elapsed_secs(), true, rt.active_cache.cache_secs);
+                    rt.pressure = quality_ctrl::PlaybackPressure::default();
+                    rt.governor.on_seek(rt.elapsed_secs(), mpv.frame_drops());
+                }
                 "volume" => {
                     if !rt.volume_initialized {
                         rt.volume_initialized = true;

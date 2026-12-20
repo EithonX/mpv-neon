@@ -23,7 +23,7 @@ def serve(media, fault, *, fault_at=2):
                 return
             start, end = map(int, block.groups())
             end = min(len(data) - 1, end)
-            if (start > end or end - start >= 65536 or start % 65536
+            if (start > end or end - start >= (262144 if requests else 65536) or start % 65536
                     or self.headers.get("If-Range") != ('"v1"' if requests else None)
                     or self.headers.get("Accept-Encoding") != "identity"):
                 errors.append("Unbounded or unguarded request")
@@ -31,6 +31,8 @@ def serve(media, fault, *, fault_at=2):
                 return
             requests.append((start, end))
             mode = fault if len(requests) == fault_at else "ok"
+            if fault == "repeated_drop" and len(requests) >= fault_at:
+                mode = "drop"
             if mode.isdigit():
                 self.send_response(int(mode))
                 if mode == "302":

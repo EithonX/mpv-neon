@@ -140,6 +140,7 @@ pub struct CalibrationResult {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BenchmarkSample {
     ms_per_frame: f64,
+    p95_ms: f64,
     drops: u64,
 }
 
@@ -231,7 +232,10 @@ pub fn run_calibration(
         ("lite", outcome.lite),
     ] {
         if let Some(sample) = sample {
-            ui::detail(&format!("{label} {:.1} ms/frame", sample.ms_per_frame));
+            ui::detail(&format!(
+                "{label} {:.1} ms/frame · p95 {:.1} ms · {} drops",
+                sample.ms_per_frame, sample.p95_ms, sample.drops
+            ));
         }
     }
     ui::clear_live();
@@ -608,13 +612,14 @@ end
 local start_tier
 local function finish_tier()
     local med = median(samples)
+    local p95 = samples[math.ceil(#samples * 0.95)] or 0
     local drops = mp.get_property_number("frame-drop-count", 0)
     if baseline_drops then drops = math.max(0, drops - baseline_drops) end
-    results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d",
+    results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f",
         current.name, med, drops, #samples, win_w, win_h,
         mp.get_property("current-vo", ""), mp.get_property("gpu-api", ""), window_stable,
         mp.get_property_number("dwidth", 0), mp.get_property_number("dheight", 0),
-        max_passes, tier_error)
+        max_passes, tier_error, p95)
     if current.name == "balanced" and high_tier
         and (heuristic_high or tier_error == 1 or (med > 0 and med < probe_max)) then
         table.insert(tiers, tier_idx + 1, high_tier)
@@ -829,7 +834,7 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
             };
             return Err(BenchReject::Window(width, height, stable));
         }
-        if parts.len() != 13 {
+        if !matches!(parts.len(), 13 | 14) {
             return Err(BenchReject::Invalid);
         }
         let rank = match parts[0] {
@@ -846,6 +851,13 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
             saw_shader_tier = true;
         }
         let ms_per_frame = parts[1].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
+        let p95_ms = parts
+            .get(13)
+            .map_or(Ok(ms_per_frame), |v| v.parse::<f64>())
+            .map_err(|_| BenchReject::Invalid)?;
+        if !p95_ms.is_finite() || p95_ms < ms_per_frame {
+            return Err(BenchReject::Invalid);
+        }
         let drops = parts[2].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
         let samples = parts[3].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
         let width = parts[4].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
@@ -893,6 +905,7 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
         }
         let sample = BenchmarkSample {
             ms_per_frame,
+            p95_ms,
             drops,
         };
         match rank {
@@ -916,9 +929,15 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
 
 fn tier_accepted(tier: HardwareTier, sample: &BenchmarkSample) -> bool {
     match tier {
-        HardwareTier::High => sample.ms_per_frame < HIGH_MAX_MS && sample.drops <= MAX_BENCH_DROPS,
+        HardwareTier::High => {
+            sample.p95_ms < 32.
+                && sample.ms_per_frame < HIGH_MAX_MS
+                && sample.drops <= MAX_BENCH_DROPS
+        }
         HardwareTier::Balanced => {
-            sample.ms_per_frame < BALANCED_MAX_MS && sample.drops <= MAX_BENCH_DROPS
+            sample.p95_ms < 36.
+                && sample.ms_per_frame < BALANCED_MAX_MS
+                && sample.drops <= MAX_BENCH_DROPS
         }
         HardwareTier::Lite | HardwareTier::Purist => true,
     }
@@ -1186,6 +1205,24 @@ mod tests {
     }
 
     #[test]
+    fn slow_tail_blocks_promotion_even_if_median_is_fast() {
+        for p95 in ["39", "NaN", "0", "12", "inf"] {
+            let raw = format!(
+                "high 14 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 {p95}\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5\n"
+            );
+            let result = parse_benchmark_result(&raw, "vulkan");
+            if p95 == "39" {
+                assert!(!tier_accepted(
+                    HardwareTier::High,
+                    &result.unwrap().high.unwrap()
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn parses_median_results_and_enforces_24fps_tier_thresholds() {
         let session = parse_benchmark_result(
             "balanced 16.500000 1 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.000000 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
@@ -1262,22 +1299,27 @@ mod tests {
 
         let fast = BenchmarkSample {
             ms_per_frame: 12.0,
+            p95_ms: 12.0,
             drops: 0,
         };
         let mid = BenchmarkSample {
             ms_per_frame: 22.0,
+            p95_ms: 22.0,
             drops: 2,
         };
         let drop_heavy = BenchmarkSample {
             ms_per_frame: 15.0,
+            p95_ms: 15.0,
             drops: 4,
         };
         let slow = BenchmarkSample {
             ms_per_frame: 30.0,
+            p95_ms: 30.0,
             drops: 0,
         };
         let lite = BenchmarkSample {
             ms_per_frame: 5.0,
+            p95_ms: 5.0,
             drops: 0,
         };
         assert_eq!(
@@ -1328,10 +1370,12 @@ mod tests {
                 None,
                 Some(&BenchmarkSample {
                     ms_per_frame: 49.6,
+                    p95_ms: 49.6,
                     drops: 2,
                 }),
                 Some(&BenchmarkSample {
                     ms_per_frame: 3.6,
+                    p95_ms: 3.6,
                     drops: 0,
                 }),
                 "Intel Iris Xe",
@@ -1367,6 +1411,7 @@ mod tests {
     fn missing_shader_benchmarks_fall_back_to_heuristic_instead_of_lite() {
         let lite_only = BenchmarkSample {
             ms_per_frame: 4.0,
+            p95_ms: 4.0,
             drops: 0,
         };
         assert_eq!(
@@ -1375,6 +1420,7 @@ mod tests {
         );
         let slow_balanced = BenchmarkSample {
             ms_per_frame: 35.0,
+            p95_ms: 35.0,
             drops: 5,
         };
         assert_eq!(

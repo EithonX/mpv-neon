@@ -39,7 +39,7 @@ package.loaded["mp"] = {
     get_property_number = function(k, d) return props[k] or d or 0 end,
     get_property_native = function(k) return props[k] end,
     get_property = function(k, d) return props[k] or d or "" end,
-    set_property = function(k, v) props[k] = v end,
+    set_property = function(k, v) props[k] = v return true end,
     set_property_bool = function(k, v) props[k] = v end,
     set_property_number = function(k, v) props[k] = v end,
     osd_message = function(m) commands[#commands + 1] = { "osd", m } end,
@@ -116,6 +116,52 @@ do
     rows[2].action()
     check("stale chapter ignored",commands[#commands][2]=="Chapters changed")
     props["chapter-list"]={}
+end
+
+do
+    local function row(page,label)
+        for _,item in ipairs(Pages.build_page(page,state).items) do
+            if item.label==label then return item end
+        end
+        error("Missing "..label)
+    end
+    props["audio-delay"],props["avsync"]=0,-0.043
+    local actions=Pages.build_page("audio_sync",state).items
+    actions[2].action()
+    check("fine negative sync",math.abs(props["audio-delay"]+0.025)<1e-6)
+    actions[7].action()
+    check("fine positive sync",math.abs(props["audio-delay"]-0.075)<1e-6)
+    actions[4].action()
+    check("fine reset",props["audio-delay"]==0)
+    check("signed avsync",row("audio_signal","A/V sync").value=="-43 ms")
+    props["audio-out-params/format"]="spdif-ac3"
+    check("encoded format",row("audio_signal","Format").value=="Passthrough")
+    props["audio-out-params/format"]=nil
+    props["container-fps"],props.speed=25,2
+    props["vo-passes"]={fresh={{avg=1000000},{avg=2500000}}}
+    check("actual frame budget",row("video_signal","Frame budget").value=="20.00 ms")
+    check("sum render passes",row("video_signal","Render passes").value=="3.50 ms")
+    props["vo-passes"].fresh[2].avg=nil
+    check("partial render timing unknown",row("video_signal","Render passes").value=="–")
+    props["container-fps"],props.speed,props["vo-passes"]=nil,1,nil
+    local devices=props["audio-device-list"]
+    props["audio-device-list"]={{name="usb/a",description="Headphones"}}
+    props.aid,props.pause,props["audio-device"]=1,false,"auto"
+    local choose=row("audio_devices","Headphones").action
+    choose()
+    check("route switch pauses",props.pause and props["audio-device"]=="usb/a")
+    props.pause=false
+    observers["audio-device-list"]("",props["audio-device-list"])
+    props["audio-device-list"]=devices
+    observers["audio-device-list"]("",devices)
+    check("lost selected device pauses",props.pause)
+    props.pause=false
+    observers["audio-device-list"]("",devices)
+    check("lost device fires once",not props.pause)
+    props["audio-device"]="auto"
+    choose()
+    check("removed device cannot be selected",props["audio-device"]=="auto" and not props.pause)
+    props.aid,props.pause,props["audio-device"]=nil,nil,nil
 end
 
 local rendered = {}
@@ -898,6 +944,20 @@ do
         for _,c in ipairs(commands) do if c[1]==name then n=n+1 end end
         return n
     end
+    start()
+    events["end-file"]({reason="error"})
+    local held = Pages.build_page("tools",state)
+    check("recovery menu",held.items[1].label=="Retry now" and held.items[2].label=="Cancel reconnect")
+    held.items[2].action()
+    advance(4)
+    check("cancel reconnect",count("playlist-play-index")==0 and props.idle=="no" and not Pages.recovery)
+    start()
+    events["end-file"]({reason="error"})
+    handlers["neon-retry"]()
+    advance(0.1)
+    check("immediate retry",count("playlist-play-index")==1 and not Pages.recovery)
+    start()
+    events["end-file"]({reason="stop"})
     local before=count("playlist-play-index")
     start()
     events["end-file"]({reason="error"})

@@ -170,15 +170,19 @@ impl Governor {
         };
         self.last_sample_drops = Some(total_drops);
 
+        let repeated = self.prev_delta > 0 && delta > 0;
         let window_drops = self.prev_delta.saturating_add(delta);
         self.prev_delta = delta;
 
-        if window_drops >= 4 {
+        if repeated && window_drops >= 4 {
             let uncapped = self
                 .base_tier
                 .min(self.drop_ceiling.unwrap_or(HardwareTier::High));
             if let Some(next_ceiling) = uncapped.step_down() {
                 let before = self.current_tier();
+                if before <= HardwareTier::Lite {
+                    return GovernorAction::None;
+                }
                 self.drop_ceiling = Some(next_ceiling);
                 self.prev_delta = 0;
                 self.last_step_down_at = Some(now_secs);
@@ -211,6 +215,23 @@ fn tier_label(tier: HardwareTier) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_or_counter_reset_does_not_justify_reduction() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(0., 0);
+        for (t, n) in [
+            (4., 0),
+            (6., 25),
+            (8., 25),
+            (10., 30),
+            (12., 0),
+            (14., 5),
+            (16., 5),
+        ] {
+            assert_eq!(gov.on_sample(t, false, false, n), GovernorAction::None);
+        }
+    }
 
     #[test]
     fn ignores_warmup_and_seek_grace_windows() {
@@ -310,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_on_battery_step_the_uncapped_tier() {
+    fn battery_drops_do_not_penalize_an_inactive_ac_tier() {
         let mut gov = Governor::new(HardwareTier::High, true, true);
         gov.on_file_loaded(0.0, 0);
         gov.on_power_update(PowerSource::Battery, true);
@@ -322,7 +343,7 @@ mod tests {
         assert!(matches!(
             gov.on_power_update(PowerSource::Ac, true),
             GovernorAction::AcRestored {
-                new_tier: HardwareTier::Balanced,
+                new_tier: HardwareTier::High,
                 ..
             }
         ));
