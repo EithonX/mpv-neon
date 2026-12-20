@@ -7,9 +7,15 @@ pub fn title_from_url(url: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode_utf8(seg);
+    if decoded.contains(['/', '\\', '?', '#', '=', '&', ':', '\u{fffd}']) || decoded.len() > 512 {
+        return None;
+    }
     let sanitized = sanitize_filename(&decoded);
     let has_ext = sanitized.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        !stem.is_empty()
+            && !opaque(stem)
+            && (1..=8).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
     });
     if sanitized.is_empty() || !has_ext {
         None
@@ -23,7 +29,7 @@ pub fn clean_local_basename(path: &str) -> Option<String> {
     if name.is_empty() {
         None
     } else {
-        Some(name.to_string())
+        Some(sanitize_filename(name)).filter(|s| !s.is_empty())
     }
 }
 
@@ -55,10 +61,21 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+pub(crate) fn opaque(s: &str) -> bool {
+    s.split([' ', '.', '[', ']']).any(|part| {
+        part.len() >= 24
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && (part.bytes().any(|b| b.is_ascii_digit())
+                || part.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     base.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'))
         .collect::<String>()
         .trim()
         .to_string()
@@ -67,6 +84,22 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_labels_are_single_segments() {
+        for tail in [
+            "a%2fb.mkv",
+            "a%5Cb.mkv",
+            "show%3Fsignature%3Dabc.mkv",
+            "1234567890abcdef12345678.mkv",
+        ] {
+            assert_eq!(title_from_url(&format!("https://cdn.test/{tail}")), None);
+        }
+        assert_eq!(
+            title_from_url("https://cdn.test/雪+%252F%E2%80%AE.mkv?auth=x").as_deref(),
+            Some("雪+%2F.mkv")
+        );
+    }
 
     #[test]
     fn title_from_url_requires_file_extension() {

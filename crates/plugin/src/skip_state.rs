@@ -16,6 +16,8 @@ pub enum SkipAction {
 #[derive(Default)]
 pub struct SkipState {
     intervals: Vec<SkipInterval>,
+    scene: Option<f64>,
+    local_count: usize,
     undo: Option<(std::time::Instant, f64)>,
     last_key: Option<String>,
     auto_skipped_keys: HashSet<String>,
@@ -25,6 +27,8 @@ impl SkipState {
     pub fn reset_for_file(&mut self) {
         self.undo = None;
         self.intervals.clear();
+        self.scene = None;
+        self.local_count = 0;
         self.last_key = None;
         self.auto_skipped_keys.clear();
     }
@@ -32,11 +36,23 @@ impl SkipState {
     pub fn reset_after_file(&mut self) {
         self.undo = None;
         self.intervals.clear();
+        self.scene = None;
+        self.local_count = 0;
         self.last_key = None;
     }
 
     pub fn set_intervals(&mut self, intervals: Vec<SkipInterval>) {
+        self.local_count = intervals.len();
         self.intervals = intervals;
+    }
+
+    pub fn load_chapters(&mut self, chapters: &[neon_core::skip::Chapter], duration: f64) {
+        self.set_intervals(neon_core::skip::detect_chapter_skips(chapters, duration));
+        self.scene = neon_core::skip::post_credits_scene(chapters, duration);
+    }
+
+    pub fn count(&self) -> usize {
+        self.intervals.len()
     }
 
     pub fn missing_theme(&self) -> bool {
@@ -116,7 +132,13 @@ impl SkipState {
     pub fn poll(&mut self, pos: f64, auto_skip: bool) -> SkipAction {
         if let Some(interval) = self.active_at(pos) {
             let key = format!("{}:{:.1}", interval.label, interval.end_secs);
-            if auto_skip {
+            if auto_skip
+                && self
+                    .intervals
+                    .iter()
+                    .take(self.local_count)
+                    .any(|item| *item == interval)
+            {
                 if self.auto_skipped_keys.insert(key) {
                     return SkipAction::Seek {
                         label: interval.label,
@@ -127,8 +149,14 @@ impl SkipState {
             }
             if self.last_key.as_deref() != Some(key.as_str()) {
                 self.last_key = Some(key);
+                let scene =
+                    interval.label == "Skip Ending" && self.scene == Some(interval.end_secs);
                 return SkipAction::Show {
-                    label: interval.label,
+                    label: if scene {
+                        "Skip to post-credits scene".to_owned()
+                    } else {
+                        interval.label
+                    },
                     end_secs: interval.end_secs,
                 };
             }
@@ -182,6 +210,24 @@ mod tests {
             end_secs: 100.0,
         }]);
         s
+    }
+
+    #[test]
+    fn community_is_manual_and_post_credit_hints_require_a_matching_boundary() {
+        let mut s = SkipState::default();
+        let ending = SkipInterval {
+            label: "Skip Ending".into(),
+            start_secs: 1200.,
+            end_secs: 1290.,
+        };
+        s.merge(vec![ending.clone()], 1320., &[], 900.);
+        assert!(matches!(s.poll(1210.,true),SkipAction::Show{label,..} if label=="Skip Ending"));
+        s.reset_for_file();
+        s.set_intervals(vec![ending]);
+        s.scene = Some(1290.);
+        assert!(
+            matches!(s.poll(1210.,false),SkipAction::Show{label,..} if label=="Skip to post-credits scene")
+        );
     }
 
     #[test]

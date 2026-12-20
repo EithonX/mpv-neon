@@ -104,6 +104,10 @@ Import previews the replacement. Add `--apply` to confirm. Run `neon config refe
 
 Interactive setup offers chapter lookup through Jikan and AniSkip. Choose Customize to disable it. Set `NEON_NONINTERACTIVE=1` for unattended setup. Unattended fresh installs leave lookup off. Local playback history excludes URLs. Private mode does not isolate third-party scripts or conceal playback from a media host.
 
+The Playlist and Chapters menus open at the current item. Lists of 12 or more entries include a search action at the top. Press Home to reach it. Playlist search keeps the original order.
+
+With chapter lookup enabled, choose **Chapters > Set AniSkip episode** and enter a MyAnimeList ID followed by the episode number, for example `52991 3`. The correction applies to the current load. Private mode hides this action. Local chapter boundaries take priority. Community timings always require a click or Tab, even with automatic local skipping enabled. An ending that leads directly to an explicitly named post-credits scene shows **Skip to post-credits scene**.
+
 Single seekable HTTP(S) MKV and MP4 files with a known duration can retry after a premature ending. Three attempts use the same playlist entry after 2, 6 and 15 seconds. A new playlist entry cancels recovery. Expired links need a fresh URL. If the reported duration changes by a second or more, or a known file size changes, Neon pauses and cancels the resume seek. Neon can restore embedded subtitle selections made in its menu when the entry, known size, duration and track metadata still match. Explicit choices such as `--sid=no` take priority.
 
 Open **Tools > Buffer** for seconds of playback left at the current speed, incoming throughput, estimated demand and forward and backward cache limits. The playback cache stays in RAM.

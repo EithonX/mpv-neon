@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use neon_core::skip::{
-    SkipInterval, parse_aniskip_response, parse_jikan_candidates, select_mal_candidate,
+    SkipInterval, aniskip_for_duration, parse_jikan_candidates, select_mal_candidate,
 };
 use neon_core::subs::search::{SubtitleCue, parse_subtitles};
 use neon_core::title::title_from_url;
@@ -218,19 +218,17 @@ fn spawn_lane(
                             resolve_mal_id_cached(&agent, t, season, &mut mal_id_cache)
                         })
                     });
-                    if let Some(id) = resolved_mal {
-                        let intervals = fetch_aniskip(&agent, id, episode, duration_secs);
-                        if !intervals.is_empty() {
-                            send_result(
-                                &res_tx,
-                                WorkerResult::AniSkip { gen_id, intervals },
-                                &stop,
-                                &dropped,
-                                Duration::from_secs(2),
-                            );
-                            wakeup_if_running(&stop, &waker);
-                        }
-                    }
+                    let intervals = resolved_mal
+                        .map(|id| fetch_aniskip(&agent, id, episode, duration_secs))
+                        .unwrap_or_default();
+                    send_result(
+                        &res_tx,
+                        WorkerResult::AniSkip { gen_id, intervals },
+                        &stop,
+                        &dropped,
+                        Duration::from_secs(2),
+                    );
+                    wakeup_if_running(&stop, &waker);
                 }
                 WorkerTask::ExtractSubtitles {
                     gen_id,
@@ -395,11 +393,7 @@ fn fetch_aniskip(
     let Some(body) = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY) else {
         return Vec::new();
     };
-    let mut intervals = parse_aniskip_response(&body);
-    if duration_secs.is_finite() && duration_secs > 0.0 {
-        intervals.retain(|i| i.end_secs <= duration_secs);
-    }
-    intervals
+    aniskip_for_duration(&body, Some(duration_secs))
 }
 
 fn aniskip_url(mal_id: u64, episode: u32, duration_secs: f64) -> String {

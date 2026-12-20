@@ -70,10 +70,53 @@ local function advance(dt)
 end
 
 local R = require "renderer"
+local picker
+package.loaded["mp.input"] = {get=function(t) picker=t end,select=function(t) picker=t end}
 local Pages = require "pages"
 local Widgets = require "widgets"
 local state = { idle_hub = true, hub_history = true, accent_color = "#FF8232",
     hud_visible = true, shaders = { "A" }, acoustics = "reference", shader_mode = "auto" }
+
+do
+    props.playlist = {
+        {id=71,filename="https://user:pw@cdn.domain/Folder/Title+One%20E01.mkv?sig=secret",title="https://user:pw@cdn.domain/secret"},
+        {id=72,filename="https://cdn.domain/Show%2Fsecret.mkv"},
+        {id=73,filename="https://cdn.domain/abcd1234567890abcd1234567890.mp4"},
+        {id=74,filename="C:\\Movies\\My Film.mkv"},
+    }
+    for i=5,30 do props.playlist[i]={id=i,filename=i..".mkv"} end
+    props["playlist-pos"]=20
+    local page=Pages.build_page("playlist",state)
+    check("queue opens on playing item",page.focus==22 and page.items[22].pill=="NOW")
+    check("url label keeps plus",page.items[2].label=="Title+One E01.mkv",page.items[2].label)
+    check("unsafe queue labels hidden",page.items[3].label=="Stream 2" and page.items[4].label=="Stream 3")
+    check("windows basename",page.items[5].label=="My Film.mkv")
+    page.items[1].action()
+    check("filter follows current",picker.default_item==21 and #picker.items==30)
+    props.playlist[1],props.playlist[2]=props.playlist[2],props.playlist[1]
+    picker.submit(1)
+    check("queue follows id",commands[#commands][1]=="playlist-play-index" and commands[#commands][2]==1)
+    table.remove(props.playlist,2)
+    picker.submit(1)
+    check("removed item cancels",commands[#commands][1]=="osd")
+    props.playlist={} props["playlist-pos"]=nil
+    props["user-data/neon/lookup"]="88"
+    local rows=Pages.build_page("chapters",state).items
+    rows[#rows].action()
+    picker.submit("52991 3")
+    check("episode override",commands[#commands][2]=="neon-lookup-episode" and commands[#commands][3]=="88" and commands[#commands][5]=="3")
+    picker.submit("52991 0")
+    check("invalid episode",commands[#commands][1]=="osd")
+    props["user-data/neon/lookup"]=nil
+    picker.submit("52991 3")
+    check("stale correction",commands[#commands][2]=="Video changed")
+    props["chapter-list"]={{time=0,title="Intro"},{time=40,title="Story"}}
+    rows=Pages.build_page("chapters",state).items
+    props["chapter-list"][2]={time=80,title="Other"}
+    rows[2].action()
+    check("stale chapter ignored",commands[#commands][2]=="Chapters changed")
+    props["chapter-list"]={}
+end
 
 local rendered = {}
 local orig_render = R.render_panel
@@ -762,7 +805,7 @@ for _,id in ipairs({"audio","sub_primary","chapters","playlist"}) do
 end
 mouse_x,mouse_y=200,200
 act(function() handlers["neon-menu-open-standalone"]("chapters") keys["neon-menu-end"]() end)
-check("hundreds end reachable", top().selected==300, top().selected)
+check("hundreds end reachable", top().items[top().selected].label=="Chapter 300", top().selected)
 check("hundreds panel on-screen", on_screen(top()))
 close_all()
 set_tracks(1,1,false) props["chapter-list"]={} props.playlist={}

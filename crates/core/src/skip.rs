@@ -13,6 +13,48 @@ pub struct SkipInterval {
     pub end_secs: f64,
 }
 
+fn chapter_label(raw: &str) -> String {
+    if raw.len() > 512 {
+        return String::new();
+    }
+    let folded: String = raw
+        .chars()
+        .map(|c| match c {
+            '！'..='～' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
+            _ => c,
+        })
+        .collect::<String>()
+        .to_lowercase();
+    let mut label = folded.trim().trim_start_matches(':').trim();
+    if let Some(("en" | "eng" | "ja" | "jpn", tail)) = label.split_once(':') {
+        label = tail.trim();
+    }
+    let marker = label.strip_prefix("chapter ").unwrap_or(label);
+    if let Some((n, tail)) = marker.split_once([':', '.', '-'])
+        && (1..=3).contains(&n.trim().len())
+        && n.trim().bytes().all(|b| b.is_ascii_digit())
+    {
+        label = tail.trim();
+    }
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn post_credits_scene(chapters: &[Chapter], duration: f64) -> Option<f64> {
+    let scene = chapters.iter().find(|c| {
+        c.start_secs > duration * 0.66
+            && c.start_secs < duration
+            && matches!(
+                chapter_label(&c.title).as_str(),
+                "post-credits scene"
+                    | "post-credit scene"
+                    | "post credits scene"
+                    | "after credits scene"
+                    | "after-credits scene"
+            )
+    })?;
+    Some(scene.start_secs)
+}
+
 pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInterval> {
     if !duration.is_finite()
         || duration <= 0.
@@ -21,17 +63,28 @@ pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInte
             .any(|c| !c.start_secs.is_finite() || c.start_secs < 0. || c.start_secs > duration)
         || chapters
             .windows(2)
-            .any(|p| p[1].start_secs <= p[0].start_secs)
+            .any(|p| p[1].start_secs < p[0].start_secs)
     {
         return vec![];
     }
-    chapters
+    let mut timeline: Vec<(f64, String)> = Vec::with_capacity(chapters.len());
+    for chapter in chapters {
+        let name = chapter_label(&chapter.title);
+        if let Some((time, old)) = timeline.last_mut()
+            && *time == chapter.start_secs
+        {
+            if *old != name {
+                old.clear();
+            }
+        } else {
+            timeline.push((chapter.start_secs, name));
+        }
+    }
+    timeline
         .windows(2)
         .filter_map(|pair| {
-            let start = pair[0].start_secs;
-            let end = pair[1].start_secs;
-            let name = pair[0].title.trim().to_lowercase();
-            let name = name.trim_start_matches(':').trim();
+            let (start, end) = (pair[0].0, pair[1].0);
+            let name = pair[0].1.as_str();
             let (label, min, max) = match name {
                 "op" | "op1" | "op2" | "opening" | "opening theme" | "opening credits"
                 | "オープニング"
@@ -45,7 +98,9 @@ pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInte
                 {
                     ("Skip Ending", 15., 150.)
                 }
-                "recap" | "previously on" | "前回のあらすじ" => ("Skip Recap", 8., 180.),
+                "recap" | "previously on" | "前回のあらすじ" if start < duration / 3. => {
+                    ("Skip Recap", 8., 180.)
+                }
                 n if n.starts_with("previously on ") && start == 0. => ("Skip Recap", 8., 180.),
                 "preview" | "next episode preview" | "次回予告" if start > duration * 0.66 => {
                     ("Skip Preview", 5., 90.)
@@ -72,28 +127,6 @@ pub struct AnimeEpisode {
 pub struct MalCandidate {
     pub mal_id: u64,
     pub titles: Vec<String>,
-}
-
-/// Parses anime release filenames into `(show_title, episode_number)`.
-/// Handles fansub formats (`[Group] Show Name - 05 (1080p).mkv`, `Show Name - 12v2 [1080p].mkv`)
-/// and scene formats (`Show.Name.S01E12.1080p.mkv`).
-pub fn parse_anime_episode(filename: &str) -> Option<AnimeEpisode> {
-    let (title, episode) = parse_anime_title_and_episode_inner(filename)?;
-    let (title, season, episode) = match episode {
-        EpisodeParse::SeasonEpisode(season, ep) => (title, Some(season), ep),
-        EpisodeParse::Episode(ep) => {
-            let (clean, season) = extract_season_marker(&title);
-            (clean, season, ep)
-        }
-    };
-    if title.is_empty() {
-        return None;
-    }
-    Some(AnimeEpisode {
-        title,
-        season,
-        episode,
-    })
 }
 
 pub fn parse_jikan_candidates(json_str: &str) -> Vec<MalCandidate> {
@@ -137,52 +170,52 @@ pub fn select_mal_candidate(
     candidates: &[MalCandidate],
 ) -> Option<u64> {
     let wanted = season.unwrap_or(1);
-    let mut best: Option<(f64, u64)> = None;
+    let query = title_tokens(query_title);
+    if query.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    let mut tied = false;
     for candidate in candidates {
-        let mut score = 0.0f64;
-        let mut marker: Option<u32> = None;
+        let mut marker = None;
+        let mut score = 0;
+        let mut conflict = false;
         for title in &candidate.titles {
             let (base, found) = extract_season_marker(title);
-            if found.is_some() {
-                marker = found;
+            if let Some(n) = found {
+                conflict |= n != wanted;
+                marker = Some(n);
             }
-            score = score.max(title_similarity(query_title, &base));
+            if title_tokens(&base) == query {
+                score = 2;
+            } else if let Some((main, _)) = base.split_once(':')
+                && title_tokens(main) == query
+            {
+                score = score.max(1);
+            }
         }
-        if marker.is_some_and(|m| m != wanted) {
+        if candidate.mal_id == 0 || conflict || (wanted > 1 && marker.is_none()) || score == 0 {
             continue;
         }
-        if wanted > 1 && marker != Some(wanted) {
-            continue;
-        }
-        if score >= 0.6 && best.is_none_or(|(b, _)| score > b) {
-            best = Some((score, candidate.mal_id));
+        match best {
+            Some((rank, id)) if rank == score => tied |= id != candidate.mal_id,
+            Some((rank, _)) if rank > score => (),
+            _ => {
+                best = Some((score, candidate.mal_id));
+                tied = false;
+            }
         }
     }
-    best.map(|(_, id)| id)
+    best.filter(|_| !tied).map(|(_, id)| id)
 }
 
 fn title_tokens(title: &str) -> Vec<String> {
     title
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(str::to_string)
+        .map(str::to_owned)
         .collect()
-}
-
-fn title_similarity(a: &str, b: &str) -> f64 {
-    let a = title_tokens(a);
-    let b = title_tokens(b);
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    if a == b {
-        return 1.0;
-    }
-    let shared = a.iter().filter(|t| b.contains(t)).count() as f64;
-    let dice = 2.0 * shared / (a.len() + b.len()) as f64;
-    let containment = shared / a.len().min(b.len()) as f64;
-    dice.max(containment * 0.85)
 }
 
 fn ordinal_number(token: &str) -> Option<u32> {
@@ -243,29 +276,57 @@ pub(crate) fn extract_season_marker(title: &str) -> (String, Option<u32>) {
     (title.trim().to_string(), None)
 }
 
-enum EpisodeParse {
-    Episode(u32),
-    SeasonEpisode(u32, u32),
-}
-
-fn parse_anime_title_and_episode_inner(filename: &str) -> Option<(String, EpisodeParse)> {
+pub fn parse_anime_episode(filename: &str) -> Option<AnimeEpisode> {
     let base = filename
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(filename)
         .trim();
-    if base.is_empty() {
+    if base.is_empty()
+        || base.len() > 512
+        || base.contains(['?', '#', '=', '@', '%', '{', '}'])
+        || base.chars().any(char::is_control)
+        || crate::title::opaque(base)
+    {
         return None;
     }
 
     let stem = match base.rsplit_once('.') {
-        Some((left, ext)) if ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) => {
+        Some((left, ext))
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mkv" | "mp4" | "avi" | "webm" | "m4v" | "ts" | "mov" | "ogm" | "m2ts"
+            ) =>
+        {
             left
         }
         _ => base,
     };
 
     let cleaned = strip_bracket_groups(stem);
+    for (i, _) in cleaned.match_indices('.') {
+        let mut prefix = cleaned[..i]
+            .split([' ', '.', '_'])
+            .rev()
+            .filter(|part| !part.is_empty());
+        let left = prefix.next()?.to_ascii_uppercase();
+        let previous = prefix.next().unwrap_or_default();
+        let right = cleaned[i + 1..].split([' ', '.', '_']).next()?;
+        let numbered = previous == "-" || previous.eq_ignore_ascii_case("episode");
+        let episode = (numbered && parse_episode_number(&left).is_some())
+            || parse_season_episode_token(&left).is_some()
+            || left
+                .strip_prefix("EP")
+                .or_else(|| left.strip_prefix('E'))
+                .and_then(parse_episode_number)
+                .is_some();
+        if episode
+            && ((right.bytes().all(|b| b.is_ascii_digit()) && !right.is_empty())
+                || parse_episode_number(right).is_some())
+        {
+            return None;
+        }
+    }
     let normalized = cleaned.replace(['.', '_'], " ");
     let collapsed = collapse_spaces(&normalized);
     if collapsed.is_empty() {
@@ -273,40 +334,54 @@ fn parse_anime_title_and_episode_inner(filename: &str) -> Option<(String, Episod
     }
 
     let tokens: Vec<&str> = collapsed.split_whitespace().collect();
-    for (i, tok) in tokens.iter().enumerate() {
-        if let Some((season, ep)) = parse_season_episode_token(tok) {
-            let title = clean_title_tokens(&tokens[..i]);
-            if !title.is_empty() {
-                return Some((title, EpisodeParse::SeasonEpisode(season, ep)));
-            }
-        }
-    }
-
-    if let Some(dash_pos) = collapsed.rfind(" - ") {
-        let left = collapsed[..dash_pos].trim();
-        let right = collapsed[dash_pos + 3..].trim();
-        let first_tok = right.split_whitespace().next().unwrap_or("");
-        if let Some(ep) = parse_episode_number(first_tok) {
-            let title = collapse_spaces(left);
-            if !title.is_empty() {
-                return Some((title, EpisodeParse::Episode(ep)));
-            }
-        }
-    }
-
+    let mut parsed_title = String::new();
+    let mut result = None;
+    let mut season = None;
     for (i, tok) in tokens.iter().enumerate() {
         let up = tok.to_ascii_uppercase();
-        if let Some(rest) = up.strip_prefix("EP").or_else(|| up.strip_prefix('E'))
-            && let Some(ep) = parse_episode_number(rest)
-        {
-            let title = clean_title_tokens(&tokens[..i]);
-            if !title.is_empty() {
-                return Some((title, EpisodeParse::Episode(ep)));
+        if matches!(
+            up.as_str(),
+            "OVA" | "OAD" | "SP" | "SPECIAL" | "SPECIALS" | "NCOP" | "NCED" | "PART" | "&" | "+"
+        ) {
+            return None;
+        }
+        let explicit = parse_season_episode_token(tok);
+        let previous = i.checked_sub(1).map_or("", |n| tokens[n]);
+        let numbered = previous == "-" || previous.eq_ignore_ascii_case("episode");
+        let ep = explicit
+            .map(|(_, ep)| ep)
+            .or_else(|| {
+                up.strip_prefix("EP")
+                    .or_else(|| up.strip_prefix('E'))
+                    .and_then(parse_episode_number)
+            })
+            .or_else(|| numbered.then(|| parse_episode_number(tok)).flatten());
+        if let Some(ep) = ep {
+            if let Some(old) = result {
+                if old != ep {
+                    return None;
+                }
+            } else {
+                let end = if numbered { i - 1 } else { i };
+                let title = clean_title_tokens(&tokens[..end]);
+                let (title, hint) = extract_season_marker(&title);
+                if title.is_empty() || hint.zip(explicit).is_some_and(|(n, (m, _))| n != m) {
+                    return None;
+                }
+                season = explicit.map(|(n, _)| n).or(hint);
+                result = Some(ep);
+                parsed_title = title;
+            }
+            if explicit.is_some_and(|(n, _)| Some(n) != season) {
+                return None;
             }
         }
     }
-
-    None
+    Some(AnimeEpisode {
+        title: parsed_title,
+        season,
+        episode: result?,
+    })
 }
 
 fn strip_bracket_groups(s: &str) -> String {
@@ -339,6 +414,15 @@ fn clean_title_tokens(tokens: &[&str]) -> String {
 
 fn parse_season_episode_token(tok: &str) -> Option<(u32, u32)> {
     let up = tok.to_ascii_uppercase();
+    if let Some((s, e)) = up.split_once('X')
+        && (1..=2).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_digit())
+    {
+        let n = s.parse().ok()?;
+        return (1..=20)
+            .contains(&n)
+            .then_some((n, parse_episode_number(e)?));
+    }
     let rest = up.strip_prefix('S')?;
     let e_pos = rest.find('E')?;
     let season_part = &rest[..e_pos];
@@ -392,6 +476,8 @@ struct AniSkipResult {
     interval: AniSkipInterval,
     #[serde(rename = "skipType")]
     skip_type: String,
+    #[serde(rename = "episodeLength", default)]
+    episode_length: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -403,14 +489,29 @@ struct AniSkipInterval {
 }
 
 pub fn parse_aniskip_response(json_str: &str) -> Vec<SkipInterval> {
+    aniskip_for_duration(json_str, None)
+}
+
+pub fn aniskip_for_duration(json_str: &str, duration: Option<f64>) -> Vec<SkipInterval> {
     let Ok(resp) = serde_json::from_str::<AniSkipResponse>(json_str) else {
         return Vec::new();
     };
     if !resp.found {
         return Vec::new();
     }
-    resp.results
+    let mut results: Vec<_> = resp
+        .results
         .into_iter()
+        .filter(|r| {
+            duration.is_none_or(|d| {
+                d.is_finite()
+                    && d > 0.
+                    && r.interval.end_time <= d
+                    && r.episode_length.is_none_or(|reported| {
+                        reported > 0. && (reported - d).abs() <= 2_f64.max(0.005 * d)
+                    })
+            })
+        })
         .filter(|r| {
             r.interval.start_time.is_finite()
                 && r.interval.end_time.is_finite()
@@ -430,7 +531,21 @@ pub fn parse_aniskip_response(json_str: &str) -> Vec<SkipInterval> {
                 end_secs: r.interval.end_time,
             })
         })
-        .collect()
+        .collect();
+    let mut conflicts = std::collections::HashSet::new();
+    let mut seen = std::collections::HashMap::new();
+    results.retain(|x| {
+        if let Some(old) = seen.insert(x.label.clone(), (x.start_secs, x.end_secs)) {
+            if old != (x.start_secs, x.end_secs) {
+                conflicts.insert(x.label.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    results.retain(|x| !conflicts.contains(&x.label));
+    results
 }
 
 pub fn active_skip_at(intervals: &[SkipInterval], pos_secs: f64) -> Option<&SkipInterval> {
@@ -442,6 +557,45 @@ pub fn active_skip_at(intervals: &[SkipInterval], pos_secs: f64) -> Option<&Skip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_prefixes_and_duplicate_boundaries() {
+        let chapters = |name: &str| {
+            [
+                (0., "en:Intro"),
+                (60., "en:Chapter 02: ＯＰ"),
+                (60., name),
+                (150., "Part A"),
+                (1200., "ja:エンディング"),
+                (1290., "en:Post-credits scene"),
+            ]
+            .map(|(start_secs, title)| Chapter {
+                start_secs,
+                title: title.into(),
+            })
+        };
+        let valid = chapters(":OP");
+        let skips = detect_chapter_skips(&valid, 1320.);
+        assert_eq!(skips.len(), 2);
+        assert_eq!(skips[0].start_secs, 60.);
+        assert_eq!(skips[1].end_secs, 1290.);
+        assert_eq!(post_credits_scene(&valid, 1320.), Some(1290.));
+        let mut conflict = chapters("Part B");
+        conflict[5].title = "Epilogue".into();
+        assert_eq!(detect_chapter_skips(&conflict, 1320.).len(), 1);
+        assert_eq!(post_credits_scene(&conflict, 1320.), None);
+    }
+
+    #[test]
+    fn community_conflicts_and_cut_mismatch_are_per_role() {
+        let body = r#"{"found":true,"results":[
+        {"skipType":"op","interval":{"startTime":10,"endTime":100},"episodeLength":1410},
+        {"skipType":"op","interval":{"startTime":11,"endTime":101},"episodeLength":1410},
+        {"skipType":"ed","interval":{"startTime":1300,"endTime":1390},"episodeLength":1410}
+        ]}"#;
+        assert_eq!(aniskip_for_duration(body, Some(1411.)).len(), 1);
+        assert!(aniskip_for_duration(body, Some(1450.)).is_empty());
+    }
 
     #[test]
     fn rejects_chapters_extending_beyond_media() {
@@ -534,6 +688,46 @@ mod tests {
                 .map(|p| (p.title, p.season, p.episode)),
             Some(("Show Name".to_string(), None, 5))
         );
+    }
+
+    #[test]
+    fn ambiguous_or_partial_matches_are_not_automatic() {
+        for name in [
+            "Show - 17.5.mkv",
+            "Show.EP17.5.mkv",
+            "Show - 17.00.mkv",
+            "Show - 17.5",
+            "Show.S01E12.5.mkv",
+            "Show.S01E02.E03.mkv",
+            "Show - 02 - 03.mkv",
+            "Show Season 3 S02E01.mkv",
+            "Show OVA - 01.mkv",
+            "Show - 01 & 02.mkv",
+        ] {
+            assert_eq!(parse_anime_episode(name), None, "{name}");
+        }
+        for (name, expected) in [
+            ("Show.2x03.mkv", 3),
+            ("Show.S02E01.BluRay.Dual-Audio.Opus.2.0.x265.mkv", 1),
+            ("Show.S01E05.EPISODE.05.mkv", 5),
+            ("[Group] Show - 0010 - Story.mkv", 10),
+        ] {
+            assert_eq!(
+                parse_anime_episode(name).map(|p| (p.title, p.episode)),
+                Some(("Show".into(), expected))
+            );
+        }
+        let mut rows = vec![MalCandidate {
+            mal_id: 1,
+            titles: vec!["青い春".into(), "Blue Spring".into()],
+        }];
+        assert_eq!(select_mal_candidate("Blue", None, &rows), None);
+        assert_eq!(select_mal_candidate("青い春", None, &rows), Some(1));
+        rows.push(MalCandidate {
+            mal_id: 2,
+            titles: vec!["Blue Spring".into()],
+        });
+        assert_eq!(select_mal_candidate("Blue Spring", None, &rows), None);
     }
 
     #[test]

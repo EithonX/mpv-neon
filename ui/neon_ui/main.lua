@@ -194,6 +194,10 @@ local function layout_panel(page_id, anchor_x, anchor_y)
             break
         end
     end
+    if page.focus and page.items[page.focus] and not page.items[page.focus].disabled then
+        first_sel = page.focus
+    end
+    local scroll = math.max(1, math.min(first_sel - math.floor(max_rows/2), #page.items-max_rows+1))
     return {
         id = page_id,
         title = page.title,
@@ -207,7 +211,7 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         scale = scale,
         header_h = header_h,
         max_rows = max_rows,
-        scroll = 1,
+        scroll = scroll,
         selected = first_sel,
         hovered = nil,
     }

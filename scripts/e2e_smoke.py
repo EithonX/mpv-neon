@@ -297,6 +297,38 @@ mp.add_timeout(12,function() mp.commandv("quit","1") end)
     print("Secondary search and collision-safe clip export passed")
 
 
+def exercise_lookup_menu(tmp: Path, plugin: Path, clip: Path) -> None:
+    cfg = tmp / "lookup"
+    cfg.mkdir()
+    (cfg / "neon.toml").write_text(
+        "schema_version = 1\n[skip]\nenabled = true\naniskip = true\n", encoding="utf-8"
+    )
+    helper = tmp / "lookup_menu.lua"
+    helper.write_text("""
+local mp = require "mp"
+package.path = os.getenv("NEON_TEST_UI") .. "/?.lua;" .. package.path
+local pages = require "pages"
+mp.register_event("file-loaded", function()
+    mp.add_timeout(0.4, function()
+        local page = pages.build_page("chapters", {})
+        local enabled = page.items[#page.items].label == "Set AniSkip episode"
+        print("LOOKUP_MENU=" .. tostring(enabled))
+        mp.commandv("quit")
+    end)
+end)
+mp.add_timeout(4, function() mp.commandv("quit", "1") end)
+""", encoding="utf-8")
+    for private, expected in (("0", "true"), ("1", "false")):
+        result = subprocess.run(
+            ["mpv", "--pause", "--vo=null", "--ao=null", "--hwdec=no",
+             f"--config-dir={cfg}", f"--script={plugin}", f"--script={helper}", str(clip)],
+            env=dict(os.environ, NEON_PRIVATE=private, NEON_TEST_UI=str(ROOT / "ui/neon_ui")),
+            text=True, capture_output=True, timeout=12,
+        )
+        if result.returncode or f"LOOKUP_MENU={expected}" not in result.stdout:
+            raise RuntimeError(f"Lookup menu failed, private={private}: {result.stderr[-400:]}")
+
+
 def main() -> int:
     before = set(ROOT.iterdir())
     status = smoke()
@@ -329,6 +361,7 @@ def smoke() -> int:
 
         clips = generate_synthetic_clips(tmp)
 
+        exercise_lookup_menu(tmp, plugin_bin, clips[0][0])
         for clip, label in clips:
             mpv_res = run([
                 "mpv",

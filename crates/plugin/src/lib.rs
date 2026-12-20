@@ -23,7 +23,7 @@ use neon_core::cache::{self, CacheDecision};
 use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode};
 use neon_core::governor::{Governor, GovernorAction};
 use neon_core::quality::{ContentKind, QualityPlan};
-use neon_core::skip::{detect_chapter_skips, parse_anime_episode};
+use neon_core::skip::parse_anime_episode;
 use neon_core::subs::scorer::{SessionSubLearner, classify_audio};
 use neon_core::subs::search::search_cues;
 use neon_core::title::clean_local_basename;
@@ -60,6 +60,7 @@ struct PluginRuntime {
     last_osd_dims: (i64, i64),
     cache_readjust: cache_ctrl::CacheReadjustState,
     gen_id: u64,
+    skip_request: Option<(u64, bool)>,
     epochs: Epochs,
     state_publisher: RefCell<StatePublisher>,
     last_action_id: Option<String>,
@@ -187,6 +188,7 @@ impl PluginRuntime {
             last_osd_dims,
             cache_readjust: cache_ctrl::CacheReadjustState::default(),
             gen_id: 0,
+            skip_request: None,
             epochs: Epochs::default(),
             state_publisher: RefCell::new(StatePublisher::default()),
             last_action_id: None,
@@ -219,6 +221,8 @@ impl PluginRuntime {
     fn on_file_loaded(&mut self, mpv: &MpvHandle) {
         self.subs_ready_for_file = false;
         self.gen_id = self.epochs.next_load();
+        self.skip_request = None;
+        let _ = mpv.set_property_string("user-data/neon/lookup", "");
         self.sub_write = None;
         self.sub_pins = subs_ctrl::explicit_slots(mpv);
         self.last_action_id = None;
@@ -295,6 +299,8 @@ impl PluginRuntime {
         ]);
         self.file_loaded_at = None;
         self.gen_id = self.epochs.next_load();
+        self.skip_request = None;
+        let _ = mpv.set_property_string("user-data/neon/lookup", "");
         self.sub_write = None;
         self.sub_pins = [false; 2];
         self.last_action_id = None;
@@ -382,10 +388,13 @@ impl PluginRuntime {
         }
         let duration = mpv.get_property_f64("duration").unwrap_or(0.0);
         let chapters = quality_ctrl::parse_chapters(mpv);
-        self.skip
-            .set_intervals(detect_chapter_skips(&chapters, duration));
+        self.skip.load_chapters(&chapters, duration);
+        if self.cfg.skip.aniskip && duration.is_finite() && duration > 0. {
+            let _ = mpv.set_property_string("user-data/neon/lookup", &self.gen_id.to_string());
+        } else {
+            return;
+        }
         if self.skip.missing_theme()
-            && self.cfg.skip.aniskip
             && self
                 .active_plan
                 .as_ref()
@@ -397,39 +406,66 @@ impl PluginRuntime {
                 mpv.get_property_i64("user-data/neon/episode")
                     .and_then(|v| u32::try_from(v).ok()),
             ) {
-                self.epochs.next_request();
-                self.worker.send(WorkerTask::LookupAniSkip {
-                    gen_id: self.gen_id,
-                    mal_id: Some(mal_id),
-                    anime_title: None,
-                    season: None,
-                    episode: ep,
-                    duration_secs: duration,
-                });
-            } else {
-                let candidate = mpv
-                    .get_property_string("filename")
-                    .or_else(|| mpv.get_property_string("media-title"))
-                    .unwrap_or_default();
-                let basename = candidate
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or_default()
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default();
-                if let Some(parsed) = parse_anime_episode(basename) {
-                    self.epochs.next_request();
-                    self.worker.send(WorkerTask::LookupAniSkip {
-                        gen_id: self.gen_id,
-                        mal_id: None,
-                        anime_title: Some(parsed.title),
-                        season: parsed.season,
-                        episode: parsed.episode,
-                        duration_secs: duration,
-                    });
+                self.lookup_themes(mpv, Some(mal_id), None, None, ep, false);
+            } else if let Some(path) = mpv.get_property_string("path") {
+                let name = if cache_ctrl::is_network_path(&path) {
+                    neon_core::title::title_from_url(path.trim_start_matches("ytdl://"))
+                } else if path.contains("://") {
+                    None
+                } else {
+                    clean_local_basename(&path)
+                };
+                if let Some(parsed) = name.as_deref().and_then(parse_anime_episode) {
+                    self.lookup_themes(
+                        mpv,
+                        None,
+                        Some(parsed.title),
+                        parsed.season,
+                        parsed.episode,
+                        false,
+                    );
                 }
             }
+        }
+    }
+
+    fn lookup_themes(
+        &mut self,
+        mpv: &MpvHandle,
+        mal_id: Option<u64>,
+        anime_title: Option<String>,
+        season: Option<u32>,
+        episode: u32,
+        manual: bool,
+    ) {
+        let duration_secs = mpv.get_property_f64("duration").unwrap_or_default();
+        if !self.cfg.skip.enabled
+            || !self.cfg.skip.aniskip
+            || self.file_loaded_at.is_none()
+            || !duration_secs.is_finite()
+            || duration_secs <= 0.
+            || !(1..=4999).contains(&episode)
+            || mal_id == Some(0)
+        {
+            return;
+        }
+        let gen_id = self.epochs.next_request();
+        if self.worker.send(WorkerTask::LookupAniSkip {
+            gen_id,
+            mal_id,
+            anime_title,
+            season,
+            episode,
+            duration_secs,
+        }) {
+            self.skip_request = Some((gen_id, manual));
+            if manual {
+                self.skip
+                    .load_chapters(&quality_ctrl::parse_chapters(mpv), duration_secs);
+                mpv.show_text("Checking AniSkip", 1200);
+            }
+        } else if manual {
+            mpv.show_text("Lookup busy", 1400);
         }
     }
 
@@ -574,6 +610,15 @@ impl PluginRuntime {
                     1200,
                 );
                 self.publish_telemetry(mpv);
+            }
+            "neon-lookup-episode" => {
+                if let [_, generation, id, episode] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                    && let Ok(id @ 1..=99999999) = id.parse::<u64>()
+                    && let Ok(episode @ 1..=4999) = episode.parse::<u32>()
+                {
+                    self.lookup_themes(mpv, Some(id), None, None, episode, true);
+                }
             }
             "neon-skip-accept" => self.skip.accept(mpv),
             "neon-skip-undo" => self.skip.undo(mpv),
@@ -740,13 +785,27 @@ impl PluginRuntime {
                     let _ = mpv.set_property_string("force-media-title", &title);
                     self.history.retitle(title);
                 }
-                WorkerResult::AniSkip { gen_id, intervals } if gen_id == self.gen_id => {
+                WorkerResult::AniSkip { gen_id, intervals }
+                    if self.skip_request.is_some_and(|(id, _)| id == gen_id) =>
+                {
+                    let manual = self.skip_request.take().is_some_and(|(_, manual)| manual);
+                    let before = self.skip.count();
                     self.skip.merge(
                         intervals,
                         mpv.get_property_f64("duration").unwrap_or_default(),
                         &quality_ctrl::parse_chapters(mpv),
                         mpv.get_property_f64("time-pos").unwrap_or_default(),
                     );
+                    if manual {
+                        mpv.show_text(
+                            if self.skip.count() > before {
+                                "Skip times updated"
+                            } else {
+                                "No usable skip times"
+                            },
+                            1600,
+                        );
+                    }
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
                     if gen_id == self.search.generation()

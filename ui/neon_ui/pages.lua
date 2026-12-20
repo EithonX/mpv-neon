@@ -63,20 +63,80 @@ local function build_root(state)
     }
 end
 
+local has_input, input = pcall(require, "mp.input")
+
+local function safe_label(value)
+    if type(value) ~= "string" or #value > 1024 then return nil end
+    local text = value:gsub("%c", " "):gsub("\226\128[\170-\174]", ""):gsub("\226\129[\166-\169]", "")
+    text = text:match("^%s*(.-)%s*$")
+    if text ~= "" then return text end
+end
+
+local function playlist_label(entry, i)
+    local path = entry.filename or ""
+    if not path:find("://", 1, true) then
+        return safe_label(entry.title) or safe_label(path:match("([^/\\]+)$")) or ("Item " .. i)
+    end
+    local fallback = "Stream " .. i
+    local tail = path:match("^[^?#]-://[^/?#]+(/[^?#]*)")
+    local name = tail and tail:match("([^/]+)$")
+    if not name or #name > 1024 then return fallback end
+    name = safe_label((name:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex,16)) end)))
+    if not name or name:find("[/\\?#=&:@%%]") or not name:lower():match("%.[a-z0-9]+$") then return fallback end
+    local stem, ext = name:match("^(.+)%.([^.]*)$")
+    if not stem or not ({mkv=true, mp4=true, m4v=true, webm=true, mov=true, avi=true, ts=true})[ext:lower()] then
+        return fallback
+    end
+    for token in stem:gmatch("[%w_%-]+") do
+        if #token >= 24 and (token:find("%d") or token:match("^%x+$")) then return fallback end
+    end
+    return name
+end
+
+local function add_find(items, current, prompt)
+    if not has_input or #items < 12 then return 0 end
+    local labels, actions = {}, {}
+    for i, row in ipairs(items) do
+        labels[i], actions[i] = i .. "   " .. row.label, row.action
+    end
+    table.insert(items, 1, {
+        label = prompt,
+        action = function()
+            input.select({
+                prompt = prompt, items = labels, default_item = math.max(1,current+1),
+                submit = function(i) if actions[i] then actions[i]() end end,
+            })
+        end,
+    })
+    return 1
+end
+
+local function play_entry(id, idx, filename)
+    local list = mp.get_property_native("playlist") or {}
+    if id then
+        for i, entry in ipairs(list) do
+            if entry.id == id then return mp.commandv("playlist-play-index", i-1) end
+        end
+    elseif list[idx+1] and list[idx+1].filename == filename then
+        return mp.commandv("playlist-play-index", idx)
+    end
+    mp.osd_message("Item no longer in playlist", 1400)
+end
+
 local function build_playlist()
     local items = {}
     local pl = mp.get_property_native("playlist") or {}
     local pos = mp.get_property_number("playlist-pos", -1)
     for i, entry in ipairs(pl) do
-        local idx = i - 1
-        local name = entry.title or (entry.filename and entry.filename:match("([^/\\]+)$")) or ("Item " .. i)
+        local idx, id, filename = i-1, entry.id, entry.filename
         items[#items + 1] = {
-            label = name,
+            label = playlist_label(entry, i),
             pill = (idx == pos) and "NOW" or nil,
             pill_active = (idx == pos),
-            action = function() mp.set_property_number("playlist-pos", idx) end,
+            action = function() play_entry(id, idx, filename) end,
         }
     end
+    local offset = add_find(items, pos, "Find in playlist")
     if #items > 0 then
         items[#items + 1] = { kind = "separator" }
     end
@@ -104,27 +164,60 @@ local function build_playlist()
         label = "Unshuffle Playlist",
         action = function() mp.commandv("playlist-unshuffle") end,
     }
-    return { title = "Playlist", width = 400, items = items }
+    return { title = "Playlist", focus = pos >= 0 and pos+1+offset or nil, width = 400, items = items }
 end
 
 local function build_chapters()
     local items = {}
     local chaps = mp.get_property_native("chapter-list") or {}
     local cur = mp.get_property_number("chapter", -1)
+    local entry = mp.get_property_number("playlist-pos", -1)
+    local entry_id = mp.get_property_number("playlist/" .. entry .. "/id", -1)
     for i, ch in ipairs(chaps) do
         local idx = i - 1
         items[#items + 1] = {
-            label = (ch.title and ch.title ~= "") and ch.title or ("Chapter " .. i),
+            label = safe_label(ch.title) or ("Chapter " .. i),
             value = format_time(ch.time),
             pill = (idx == cur) and "NOW" or nil,
             pill_active = (idx == cur),
-            action = function() mp.set_property_number("chapter", idx) end,
+            action = function()
+                local pos = mp.get_property_number("playlist-pos", -1)
+                local now = (mp.get_property_native("chapter-list") or {})[idx+1]
+                if mp.get_property_number("playlist/" .. pos .. "/id", -1) == entry_id
+                    and now and now.time == ch.time and now.title == ch.title then
+                    mp.set_property_number("chapter", idx)
+                else
+                    mp.osd_message("Chapters changed", 1400)
+                end
+            end,
         }
     end
     if #items == 0 then
         items[#items + 1] = { label = "No chapters", disabled = true }
     end
-    return { title = "Chapters", width = 390, items = items }
+    local offset = add_find(items, cur, "Find chapter")
+    local generation = (mp.get_property_native("user-data/neon/lookup") or "")
+    if has_input and generation:match("^%d+$") then
+        items[#items+1] = {
+            label = "Set AniSkip episode",
+            action = function()
+                input.get({
+                    prompt = "MyAnimeList ID and episode  (52991  3)",
+                    submit = function(line)
+                        local id, ep = line:match("^%s*(%d+)%s+(%d+)%s*$")
+                        if generation ~= (mp.get_property_native("user-data/neon/lookup") or "") then
+                            mp.osd_message("Video changed", 1400)
+                        elseif not id or #id > 8 or tonumber(id) < 1 or tonumber(ep) < 1 or tonumber(ep) > 4999 then
+                            mp.osd_message("Enter an ID and episode number", 1800)
+                        else
+                            mp.commandv("script-message","neon-lookup-episode",generation,id,ep)
+                        end
+                    end,
+                })
+            end,
+        }
+    end
+    return { title = "Chapters", focus = cur >= 0 and cur+1+offset or nil, width = 390, items = items }
 end
 
 local function build_audio_devices()
