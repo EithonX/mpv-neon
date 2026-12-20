@@ -231,6 +231,7 @@ pub struct SkipTelemetry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchTelemetry {
+    pub slot: &'static str,
     pub query: String,
     pub status: String,
     pub results: Vec<SearchMatch>,

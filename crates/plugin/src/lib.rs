@@ -67,11 +67,13 @@ struct PluginRuntime {
     transitions: RefCell<state::TransitionLog>,
     clock: state::SystemClock,
     search: SubSearchState,
+    played: Option<[search_state::PlayedLines; 2]>,
 
     shader_mode: ShaderMode,
     acoustics_mode: AcousticsMode,
     smooth_pans: bool,
     sub_mode: SubtitleMode,
+    sub_pins: [bool; 2],
     dual_available: bool,
     subs_ready_for_file: bool,
     manual_deband: Option<bool>,
@@ -166,6 +168,7 @@ impl PluginRuntime {
             acoustics_mode: cfg.audio.acoustics,
             smooth_pans: cfg.video.smooth_pans,
             sub_mode: cfg.subtitles.default_mode,
+            sub_pins: [false; 2],
             dual_available: false,
             subs_ready_for_file: false,
             hud_visible: cfg.ui.render_hud,
@@ -189,6 +192,7 @@ impl PluginRuntime {
             transitions: Default::default(),
             clock: Default::default(),
             search: SubSearchState::default(),
+            played: None,
             manual_deband: None,
             ab_bypass: false,
             active_plan: None,
@@ -214,6 +218,7 @@ impl PluginRuntime {
         self.subs_ready_for_file = false;
         self.gen_id = self.epochs.next_load();
         self.sub_write = None;
+        self.sub_pins = [false; 2];
         self.last_action_id = None;
         self.search.invalidate();
         self.manual_deband = None;
@@ -232,6 +237,7 @@ impl PluginRuntime {
 
         let path = mpv.get_property_string("path").unwrap_or_default();
         let is_net = cache_ctrl::is_network_path(&path);
+        self.played = is_net.then(Default::default);
         let has_forced_title = mpv
             .get_property_string("force-media-title")
             .is_some_and(|s| !s.trim().is_empty());
@@ -279,8 +285,12 @@ impl PluginRuntime {
         self.file_loaded_at = None;
         self.gen_id = self.epochs.next_load();
         self.sub_write = None;
+        self.sub_pins = [false; 2];
         self.last_action_id = None;
         self.search.invalidate();
+        self.ab_bypass = false;
+        let _ = mpv.set_property_string("user-data/neon/search_results", "");
+        self.played = None;
         self.active_plan = None;
         self.pending_resize_at = None;
         self.dual_available = false;
@@ -349,6 +359,7 @@ impl PluginRuntime {
             self.sub_mode,
             &mut self.sub_learner,
             &self.cfg.subtitles.slang,
+            self.sub_pins,
         );
         self.dual_available = dual;
         self.sub_write = Some(write);
@@ -435,7 +446,31 @@ impl PluginRuntime {
                 mpv.show_text(if next { "Deband: ON" } else { "Deband: OFF" }, 1200);
                 self.publish_telemetry(mpv);
             }
+            "neon-select-sub" if self.subs_ready_for_file => {
+                let slot = match args.get(1).map(String::as_str) {
+                    Some("sid") => 0,
+                    Some("secondary-sid") => 1,
+                    _ => return,
+                };
+                let Some(id) = args
+                    .get(2)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|v| *v >= 0)
+                else {
+                    return;
+                };
+                if args.get(3).and_then(|s| s.parse::<u64>().ok()) != Some(self.gen_id) {
+                    return;
+                }
+                if let Some(write) =
+                    subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
+                {
+                    self.sub_write = Some(write);
+                    self.publish_telemetry(mpv);
+                }
+            }
             "neon-sub-mode-cycle" => {
+                self.sub_pins = [false; 2];
                 self.sub_mode = match self.sub_mode {
                     SubtitleMode::Primary => SubtitleMode::Dual,
                     SubtitleMode::Dual => SubtitleMode::Off,
@@ -452,6 +487,7 @@ impl PluginRuntime {
                     Some("off") => Some(SubtitleMode::Off),
                     _ => None,
                 } {
+                    self.sub_pins = [false; 2];
                     self.sub_mode = mode;
                     self.apply_smart_subtitles(mpv);
                     self.publish_telemetry(mpv);
@@ -579,19 +615,27 @@ impl PluginRuntime {
             }
             "neon-sub-search" => {
                 let query = args.get(1).cloned().unwrap_or_default();
-                self.handle_sub_search(mpv, query);
+                let slot = if args.get(2).is_some_and(|s| s == "secondary-sid") {
+                    "secondary-sid"
+                } else {
+                    "sid"
+                };
+                self.handle_sub_search(mpv, query, slot);
             }
             _ => {}
         }
     }
 
-    fn handle_sub_search(&mut self, mpv: &MpvHandle, query: String) {
+    fn handle_sub_search(&mut self, mpv: &MpvHandle, query: String, slot: &'static str) {
+        let sid = mpv.get_property_i64(slot).unwrap_or(-1);
+        self.search.select(slot, sid);
         if let Some(cues) = self.search.cached_cues() {
             let results = search_cues(cues, &query, 12);
             publish(
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    slot: self.search.slot(),
                     query,
                     status: "ready".to_string(),
                     results,
@@ -604,13 +648,14 @@ impl PluginRuntime {
             return;
         }
         let Some((external_path, stream_index, is_bitmap)) =
-            subs_ctrl::active_sub_extract_info(mpv)
+            subs_ctrl::active_sub_extract_info(mpv, sid)
         else {
             self.search.take_pending();
             publish(
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    slot: self.search.slot(),
                     query,
                     status: "No active subtitle track".to_string(),
                     results: Vec::new(),
@@ -618,11 +663,31 @@ impl PluginRuntime {
             );
             return;
         };
+        if let Some(lines) = &self.played
+            && !is_bitmap
+            && external_path.as_ref().is_none_or(|p| p.contains("://"))
+        {
+            self.search.take_pending();
+            let cues = lines[usize::from(slot == "secondary-sid")].cues(sid);
+            let results = search_cues(cues, &query, 12);
+            publish(
+                mpv,
+                "user-data/neon/search_results",
+                &SearchTelemetry {
+                    slot,
+                    query,
+                    status: "played".into(),
+                    results,
+                },
+            );
+            return;
+        }
         let media_path = mpv.get_property_string("path").unwrap_or_default();
         publish(
             mpv,
             "user-data/neon/search_results",
             &SearchTelemetry {
+                slot: self.search.slot(),
                 query,
                 status: "loading".to_string(),
                 results: Vec::new(),
@@ -643,6 +708,7 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    slot: self.search.slot(),
                     query,
                     status: "Subtitle search unavailable: worker busy, try again".to_string(),
                     results: Vec::new(),
@@ -668,7 +734,10 @@ impl PluginRuntime {
                     );
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
-                    if gen_id == self.search.generation() =>
+                    if gen_id == self.search.generation()
+                        && self
+                            .search
+                            .current(mpv.get_property_i64(self.search.slot())) =>
                 {
                     let q = self.search.take_pending();
                     match cues {
@@ -679,6 +748,7 @@ impl PluginRuntime {
                                 mpv,
                                 "user-data/neon/search_results",
                                 &SearchTelemetry {
+                                    slot: self.search.slot(),
                                     query: q,
                                     status: "ready".to_string(),
                                     results,
@@ -690,6 +760,7 @@ impl PluginRuntime {
                                 mpv,
                                 "user-data/neon/search_results",
                                 &SearchTelemetry {
+                                    slot: self.search.slot(),
                                     query: q,
                                     status: msg,
                                     results: Vec::new(),
@@ -721,6 +792,7 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    slot: self.search.slot(),
                     query,
                     status: "Subtitle search timed out, try again".to_string(),
                     results: Vec::new(),
@@ -879,11 +951,10 @@ impl PluginRuntime {
             .unwrap_or_else(|| "sw".to_string());
         let vw = mpv.get_property_i64("video-params/w").unwrap_or(0);
         let vh = mpv.get_property_i64("video-params/h").unwrap_or(0);
-        let dw = mpv.get_property_i64("osd-width").unwrap_or(0);
-        let dh = mpv.get_property_i64("osd-height").unwrap_or(0);
+        let [dw, dh] = quality_ctrl::image_size(mpv).map(i64::from);
         let resolution = resolution_label(vw, vh, dw, dh);
         let power_str = power_label(self.governor.power_source());
-        let (content_kind, shaders, deband, effective_bpp) = match &self.active_plan {
+        let (content_kind, shaders, planned_deband, effective_bpp) = match &self.active_plan {
             Some(p) => (
                 p.content_kind.as_str().to_string(),
                 shader_names(&p.shaders),
@@ -898,6 +969,7 @@ impl PluginRuntime {
             ),
         };
 
+        let deband = mpv.get_property_flag("deband").unwrap_or(planned_deband);
         let read_slot = |name: &str| match mpv.get_property_string(name).as_deref() {
             Some("no") => Some(None),
             Some(s) => s.parse::<i64>().ok().filter(|id| *id > 0).map(Some),
@@ -932,6 +1004,9 @@ impl PluginRuntime {
         let observed_chain = mpv
             .get_property_json("glsl-shaders")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+        let bypass_confirmed = self.ab_bypass
+            && observed_chain.as_ref().is_some_and(Vec::is_empty)
+            && mpv.get_property_flag("deband") == Some(false);
         let filter_status = |asset: &Option<String>| match (asset, &observed_chain) {
             (None, _) => "inactive",
             (Some(_), None) => "unknown",
@@ -970,8 +1045,14 @@ impl PluginRuntime {
                 desired_ids: desired,
                 observed_ids: observed,
                 visible: visible.map(|v| v.unwrap_or(false)),
-                scope: "session".into(),
+                scope: if self.sub_pins.contains(&true) {
+                    "file"
+                } else {
+                    "session"
+                }
+                .into(),
                 reason: match status {
+                    "applied" if self.sub_pins.contains(&true) => "manual",
                     "applied" if desired == [None, None] && self.sub_mode != SubtitleMode::Off => {
                         "no_eligible_track"
                     }
@@ -987,7 +1068,12 @@ impl PluginRuntime {
             picture: PictureProtocolState {
                 requested: shader_mode_str.clone(),
                 decided: tier_str.clone(),
-                applied: "unverified".into(),
+                applied: if bypass_confirmed {
+                    "bypassed"
+                } else {
+                    "unverified"
+                }
+                .into(),
                 image: [dw, dh],
                 luma: FilterEvidence {
                     status: filter_status(&luma_asset).into(),
@@ -1023,7 +1109,7 @@ impl PluginRuntime {
             hub_history: self.cfg.ui.hub_history,
             accent_color: self.cfg.ui.accent_color.clone(),
             hud_visible: self.hud_visible,
-            ab_bypass: self.ab_bypass,
+            ab_bypass: bypass_confirmed,
             hwdec,
             resolution,
             cache: self.active_cache.clone(),
@@ -1140,6 +1226,8 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     {
         mpv.observe_property(8 + idx as u64, name, mpv_abi::MPV_FORMAT_NONE);
     }
+    mpv.observe_property(11, "sub-text", mpv_abi::MPV_FORMAT_STRING);
+    mpv.observe_property(12, "secondary-sub-text", mpv_abi::MPV_FORMAT_STRING);
     mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
@@ -1180,8 +1268,27 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         rt.prefs.set_volume(v);
                     }
                 }
+                "sub-text" | "secondary-sub-text" if rt.played.is_some() => {
+                    let secondary = name == "secondary-sub-text";
+                    let (slot, time) = if secondary {
+                        ("secondary-sid", "secondary-sub-start")
+                    } else {
+                        ("sid", "sub-start")
+                    };
+                    if let (Some(lines), Some(id), Some(start), Some(text)) = (
+                        &mut rt.played,
+                        mpv.get_property_i64(slot),
+                        mpv.get_property_f64(time),
+                        mpv.get_property_string(&name),
+                    ) {
+                        lines[usize::from(secondary)].record(id, start, text);
+                    }
+                }
                 "sid" => {
-                    rt.search.invalidate();
+                    if rt.search.slot() == "sid" && !rt.search.current(mpv.get_property_i64("sid"))
+                    {
+                        rt.search.invalidate();
+                    }
                     rt.publish_telemetry(&mpv);
                     if rt.subs_ready_for_file
                         && rt.file_loaded_at.is_some()
@@ -1193,6 +1300,13 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                             rt.sub_learner.on_user_sid_change(cls, track);
                         }
                     }
+                }
+                "secondary-sid"
+                    if rt.search.slot() == "secondary-sid"
+                        && !rt.search.current(mpv.get_property_i64("secondary-sid")) =>
+                {
+                    rt.search.invalidate();
+                    rt.publish_telemetry(&mpv);
                 }
                 "secondary-sid" | "sub-visibility" | "secondary-sub-visibility"
                     if rt.subs_ready_for_file =>
@@ -1208,6 +1322,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         && rt.subtitles_unchanged(&mpv)
                         && rt.sub_write.is_some_and(|w| w.ids[1].is_none())
                         && !old
+                        && !rt.sub_pins[1]
                     {
                         rt.apply_smart_subtitles(&mpv);
                     }

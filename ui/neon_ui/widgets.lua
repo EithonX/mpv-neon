@@ -19,7 +19,7 @@ function M.render_hud(state, osd_w, osd_h)
     local lines = {}
     local accent = resolve_accent(state)
     if state.ab_bypass then
-        local badge = "ORIGINAL (SHADERS BYPASSED)"
+        local badge = "Shaders bypassed"
         local bw = R.estimate_width(badge, font) + R.scaled(22, scale)
         lines[#lines + 1] = R.draw_round_rect(R.scaled(18, scale), R.scaled(18, scale), bw, R.scaled(30, scale), 4, R.TOKENS.panel, "22", accent, 1)
         lines[#lines + 1] = R.draw_text(R.scaled(29, scale), R.scaled(25, scale), badge, {
@@ -38,6 +38,16 @@ function M.render_hud(state, osd_w, osd_h)
                 end
             end
             if #names > 0 then shader_txt = table.concat(names, "+") end
+        end
+        if type(state.picture) == "table" then
+            local names = {}
+            for _, role in ipairs({"luma", "chroma"}) do
+                local item = state.picture[role]
+                if type(item) == "table" and item.status == "configured" and type(item.asset) == "string" then
+                    names[#names + 1] = item.asset:gsub("%.glsl$", "")
+                end
+            end
+            shader_txt = #names > 0 and ("Configured " .. table.concat(names, " + ")) or "No confirmed filters"
         end
         local bpp = type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp
             and state.effective_bpp or nil
@@ -291,7 +301,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     return table.concat(lines, "\n"), hit_rows
 end
 
-function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry)
+function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry, slot)
     local scale = R.scale_for(osd_h)
     local w = math.min(R.scaled(740, scale), math.max(160, osd_w - R.scaled(32, scale)))
     local results = (search_state and type(search_state.results) == "table" and search_state.results) or {}
@@ -310,15 +320,22 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local count_w = count_txt ~= "" and R.estimate_width(count_txt, count_font) + R.scaled(18, scale) or 0
     local input_x = x + R.scaled(32, scale)
     local input_right = x + w - R.scaled(32, scale) - count_w
+    local label = "Search: "
+    if slot and mp.get_property_number("secondary-sid", 0) > 0 then
+        label = slot == "sid" and "Primary · Tab   " or "Secondary · Tab   "
+    end
+    if search_state and search_state.status == "played" then
+        label = label == "Search: " and "Played   " or "Played · " .. label
+    end
     local display_q = R.fit_text(query, input_font,
-        input_right - input_x - R.estimate_width("Search: _", input_font), true)
+        input_right - input_x - R.estimate_width(label .. "_", input_font), true)
 
     local lines = {
         R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "10", R.TOKENS.border, 1),
         R.draw_round_rect(x + R.scaled(16, scale), y + R.scaled(14, scale), w - R.scaled(32, scale),
             R.scaled(44, scale), 8, R.TOKENS.surface, "00", R.TOKENS.border, 1),
-        R.draw_text(input_x, y + R.scaled(25, scale), "Search: " .. display_q .. "_", {
+        R.draw_text(input_x, y + R.scaled(25, scale), label .. display_q .. "_", {
             font = R.FONT_UI,
             size = input_font,
             color = R.TOKENS.text,
@@ -337,6 +354,7 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local hit_rows = {}
     if #results == 0 then
         local status = (search_state and search_state.status) or "Type to search dialogue"
+        if status == "played" then status = query == "" and "Search lines already played" or "No match in played lines" end
         if status == "ready" then status = "No matching lines" end
         lines[#lines + 1] = R.draw_text(x + R.scaled(32, scale), y + input_h + R.scaled(24, scale),
             R.fit_text(status, R.scaled(15, scale), w - R.scaled(64, scale)), {

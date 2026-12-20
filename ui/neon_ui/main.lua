@@ -19,6 +19,7 @@ local menu_open = false
 local search_open = false
 local hub_keys_bound = false
 local search_query = ""
+local search_slot, search_id = "sid", 0
 local search_selected = 1
 local search_hits = {}
 local hub_selected = 1
@@ -226,7 +227,7 @@ render_widgets = function()
     end
 
     if search_open then
-        local txt, hits = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry)
+        local txt, hits = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry, search_slot)
         parts[#parts + 1] = txt
         search_hits = hits
     elseif not menu_open then
@@ -318,7 +319,7 @@ end
 
 local function remove_search_keys()
     local names = {
-        "neon-search-esc", "neon-search-enter", "neon-search-kp-enter", "neon-search-bs",
+        "neon-search-slot", "neon-search-esc", "neon-search-enter", "neon-search-kp-enter", "neon-search-bs",
         "neon-search-up", "neon-search-down", "neon-search-click", "neon-search-space",
         "neon-search-wheel-up", "neon-search-wheel-down",
         "neon-search-home", "neon-search-end", "neon-search-pgup", "neon-search-pgdn", "neon-search-move",
@@ -827,6 +828,17 @@ local function open_menu(page_id, at_mouse)
     render_widgets()
 end
 
+local function request_search()
+    search_id = mp.get_property_number(search_slot, 0)
+    mp.commandv("script-message", "neon-sub-search", search_query, search_slot)
+end
+
+local function seek_result(hit)
+    if mp.get_property_number(search_slot, 0) ~= search_id then return end
+    local delay = mp.get_property_number(search_slot == "sid" and "sub-delay" or "secondary-sub-delay", 0)
+    mp.commandv("seek", tostring(math.max(0, hit.start_sec + delay)), "absolute+exact")
+end
+
 local function open_search()
     close_menu()
     remove_hub_keys()
@@ -836,7 +848,15 @@ local function open_search()
     search_open = true
     search_query = ""
     search_selected = 1
-    mp.commandv("script-message", "neon-sub-search", "")
+    search_slot = mp.get_property_number("secondary-sid", 0) > 0 and "secondary-sid" or "sid"
+    request_search()
+    mp.add_forced_key_binding("TAB", "neon-search-slot", function()
+        local other = search_slot == "sid" and "secondary-sid" or "sid"
+        if mp.get_property_number(other, 0) <= 0 then return end
+        search_slot, search_state, search_hits, search_selected = other, nil, {}, 1
+        request_search()
+        render_widgets()
+    end)
 
     local function push_char(ch)
         if #search_query + #ch > 512 then
@@ -849,7 +869,7 @@ local function open_search()
         end
         search_query = search_query .. ch
         search_selected = 1
-        mp.commandv("script-message", "neon-sub-search", search_query)
+        request_search()
         render_widgets()
     end
 
@@ -860,7 +880,7 @@ local function open_search()
         note_keyboard_input()
         local hit = search_hits[search_selected]
         if hit then
-            mp.commandv("seek", tostring(hit.start_sec), "absolute")
+            seek_result(hit)
             close_search()
         end
     end
@@ -877,7 +897,7 @@ local function open_search()
                 search_state = nil
             end
             search_selected = 1
-            mp.commandv("script-message", "neon-sub-search", search_query)
+            request_search()
             render_widgets()
         end
     end, { repeatable = true })
@@ -937,7 +957,7 @@ local function open_search()
         local mx, my = mp.get_mouse_pos()
         for _, hit in pairs(search_hits) do
             if R.point_in_rect(mx, my, hit) then
-                mp.commandv("seek", tostring(hit.start_sec), "absolute")
+                seek_result(hit)
                 close_search()
                 return
             end
@@ -1065,12 +1085,19 @@ mp.register_script_message("neon-primary-double", function()
     end
 end)
 
--- Complex keybind for hold-to-compare A/B bypass.
+local comparing = false
+local function end_compare()
+    if not comparing then return end
+    comparing = false
+    mp.commandv("script-message", "neon-ab-bypass", "off")
+end
+
 mp.add_key_binding(nil, "neon-ab-compare-hold", function(ev)
-    if ev.event == "down" then
+    if ev.canceled or ev.event == "up" then
+        end_compare()
+    elseif ev.event == "down" and not (locked or search_open or menu_open or comparing) then
+        comparing = true
         mp.commandv("script-message", "neon-ab-bypass", "on")
-    elseif ev.event == "up" then
-        mp.commandv("script-message", "neon-ab-bypass", "off")
     end
 end, { complex = true })
 
@@ -1137,6 +1164,7 @@ mp.observe_property("user-data/neon/search_results", "native", function(_, val)
     if not search_open or not next_state or next_state.query ~= search_query then
         return
     end
+    if (next_state.slot or "sid") ~= search_slot then return end
     search_state = next_state
     local count = (next_state.results and #next_state.results) or 0
     search_selected = math.max(1, math.min(search_selected, math.max(1, count)))
@@ -1152,6 +1180,11 @@ for _, prop in ipairs({
     "track-list", "chapter-list", "playlist",
 }) do
     mp.observe_property(prop, "native", function()
+        if search_open and prop == search_slot and mp.get_property_number(prop, 0) ~= search_id then
+            search_state, search_hits, search_selected = nil, {}, 1
+            request_search()
+            render_widgets()
+        end
         if menu_open then
             rebuild_panels()
             render_menus()
@@ -1172,6 +1205,7 @@ mp.observe_property("osd-dimensions", "native", function()
 end)
 
 local function reset_file_ui()
+    end_compare()
     if rclick_timer then rclick_timer:kill() end
     if pause_timer then pause_timer:kill() end
     if skip_hide_timer then skip_hide_timer:kill() end
@@ -1213,6 +1247,7 @@ mp.register_script_message("neon-lock-controls", function()
     if mp.get_property_bool("idle-active") then return end
     close_search()
     close_menu()
+    end_compare()
     locked = true
     render_widgets()
     old_visibility = mp.get_property("user-data/osc/visibility", "auto")
@@ -1232,6 +1267,7 @@ mp.register_script_message("neon-lock-controls", function()
 end)
 mp.observe_property("focused", "bool", function(_, focused)
     if not focused then cancel_unlock() end
+    if focused == false then end_compare() end
 end)
 
 local stream

@@ -46,6 +46,7 @@ pub fn apply_smart_subtitles(
     sub_mode: SubtitleMode,
     learner: &mut SessionSubLearner,
     slang: &[String],
+    pinned: [bool; 2],
 ) -> (bool, SubtitleWrite) {
     let (audio, _, subs) = parse_track_list(mpv);
     let cur_sid = mpv.get_property_i64("sid");
@@ -62,26 +63,78 @@ pub fn apply_smart_subtitles(
         slang,
     );
 
-    let ids = [sel.primary_sid, sel.secondary_sid];
+    let mut ids = [sel.primary_sid, sel.secondary_sid];
+    for (i, id) in [cur_sid, cur_sec].into_iter().enumerate() {
+        if pinned[i] {
+            ids[i] = id;
+            if id.is_some() && ids[1 - i] == id {
+                ids[1 - i] = None;
+            }
+        }
+    }
+    let write = write_slots(mpv, ids, pinned);
+    if !write.failed && !pinned[0] {
+        learner.record_auto_selection(ids[0]);
+    }
+    (dual_available, write)
+}
+
+fn write_slots(mpv: &MpvHandle, ids: [Option<i64>; 2], preserve: [bool; 2]) -> SubtitleWrite {
+    let cur_sec = mpv.get_property_i64("secondary-sid");
     let mut failed = false;
     let mut set = |name: &str, value: &str| {
         failed |= mpv.set_property_string(name, value) < 0;
     };
     if cur_sec.is_some() && cur_sec == ids[0] {
         set("secondary-sid", "no");
+        if mpv.get_property_i64("secondary-sid").is_some() {
+            return SubtitleWrite { ids, failed: true };
+        }
     }
-    for (id, name, visibility) in [
+    for (i, (id, name, visibility)) in [
         (ids[0], "sid", "sub-visibility"),
         (ids[1], "secondary-sid", "secondary-sub-visibility"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if preserve[i] {
+            continue;
+        }
+        if i == 1 && id.is_some() && id == mpv.get_property_i64("sid") {
+            return SubtitleWrite { ids, failed: true };
+        }
         let value = id.map_or_else(|| "no".into(), |v| v.to_string());
         set(name, &value);
         set(visibility, if id.is_some() { "yes" } else { "no" });
     }
-    if !failed {
-        learner.record_auto_selection(sel.primary_sid);
+    SubtitleWrite { ids, failed }
+}
+
+pub fn manual(
+    mpv: &MpvHandle,
+    slot: usize,
+    id: Option<i64>,
+    pins: &mut [bool; 2],
+) -> Option<SubtitleWrite> {
+    if slot > 1 || id.is_some_and(|id| !parse_track_list(mpv).2.iter().any(|track| track.id == id))
+    {
+        return None;
     }
-    (dual_available, SubtitleWrite { ids, failed })
+    let mut ids = [
+        mpv.get_property_i64("sid"),
+        mpv.get_property_i64("secondary-sid"),
+    ];
+    let mut keep = [true; 2];
+    if id.is_some() && ids[1 - slot] == id {
+        ids[1 - slot] = ids[slot];
+        pins[1 - slot] = true;
+        keep[1 - slot] = false;
+    }
+    ids[slot] = id;
+    pins[slot] = true;
+    keep[slot] = false;
+    Some(write_slots(mpv, ids, keep))
 }
 
 pub fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Vec<SubTrack>) {
@@ -174,8 +227,7 @@ pub fn parse_track_list_value(
     (selected_audio, audio_langs, subs)
 }
 
-pub fn active_sub_extract_info(mpv: &MpvHandle) -> Option<(Option<String>, usize, bool)> {
-    let sid = mpv.get_property_i64("sid")?;
+pub fn active_sub_extract_info(mpv: &MpvHandle, sid: i64) -> Option<(Option<String>, usize, bool)> {
     let val = mpv.get_property_json("track-list")?;
     subtitle_extract_info(&val, sid)
 }
@@ -311,7 +363,13 @@ mod tests {
         ]);
         let mut learner = SessionSubLearner::default();
         let slang = vec!["en".to_string()];
-        let _ = apply_smart_subtitles(mock.handle(), SubtitleMode::Off, &mut learner, &slang);
+        let _ = apply_smart_subtitles(
+            mock.handle(),
+            SubtitleMode::Off,
+            &mut learner,
+            &slang,
+            [false; 2],
+        );
         assert_eq!(mock.prop("sid").as_deref(), Some("no"));
         assert_eq!(mock.prop("secondary-sid").as_deref(), Some("no"));
         assert_eq!(mock.prop("sub-visibility").as_deref(), Some("no"));

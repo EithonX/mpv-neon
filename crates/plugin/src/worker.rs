@@ -479,15 +479,24 @@ fn extract_embedded_subs(
     mpv_dir: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, String> {
-    let clean = media_path.strip_prefix("ytdl://").unwrap_or(media_path);
-    if clean.starts_with("http://") || clean.starts_with("https://") {
+    if media_path.contains("://") || !Path::new(media_path).is_file() {
         return Err("Embedded subtitle search requires a local file".into());
     }
     let map_arg = format!("0:{stream_index}");
     let ffmpeg = resolve_ffmpeg(mpv_dir);
     run_ffmpeg(
         Command::new(ffmpeg).args([
-            "-v", "error", "-i", media_path, "-map", &map_arg, "-f", "srt", "pipe:1",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            media_path,
+            "-map",
+            &map_arg,
+            "-f",
+            "srt",
+            "pipe:1",
         ]),
         stop,
         45,
@@ -545,12 +554,15 @@ fn export_ab_clip(
     mpv_dir: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let clean = media_path.strip_prefix("ytdl://").unwrap_or(media_path);
-    if clean.starts_with("http://")
-        || clean.starts_with("https://")
-        || media_path.starts_with("ytdl://")
-    {
+    if media_path.contains("://") || !Path::new(media_path).is_file() {
         return Err("A-B clip export requires a local file".into());
+    }
+    if !start_secs.is_finite()
+        || !end_secs.is_finite()
+        || start_secs < 0.0
+        || end_secs <= start_secs
+    {
+        return Err("Invalid loop points".into());
     }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("Cannot create clip directory: {e}"))?;
 
@@ -566,12 +578,6 @@ fn export_ab_clip(
             }
         })
         .collect();
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or("mkv");
-
     let stem = safe_stem.trim();
     let stem = if stem.is_empty() { "clip" } else { stem };
     let base_name = format!(
@@ -580,17 +586,27 @@ fn export_ab_clip(
         start_secs.max(0.0),
         end_secs.max(0.0)
     );
-    let mut out_path = out_dir.join(format!("{base_name}.{ext}"));
-    let mut suffix = 2u32;
-    while out_path.exists() {
-        out_path = out_dir.join(format!("{base_name}_{suffix}.{ext}"));
-        suffix += 1;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let staging = out_dir.join(format!(".neon-clip-{}-{serial}", std::process::id()));
+    std::fs::create_dir(&staging).map_err(|e| format!("Cannot stage clip: {e}"))?;
+    struct PartialClip(PathBuf);
+    impl Drop for PartialClip {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
     }
+    let partial = PartialClip(staging.join("clip.mkv"));
     let ffmpeg = resolve_ffmpeg(mpv_dir);
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-n",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         &format!("{start_secs:.3}"),
         "-to",
@@ -603,19 +619,73 @@ fn export_ab_clip(
         "0:a?",
         "-map",
         "0:s?",
+        "-map",
+        "0:t?",
+        "-map_chapters",
+        "-1",
         "-c",
         "copy",
         "-avoid_negative_ts",
         "make_zero",
     ])
-    .arg(&out_path);
+    .arg(&partial.0);
     run_ffmpeg_status(&mut cmd, stop, 180)?;
-    Ok(out_path)
+    if !std::fs::metadata(&partial.0).is_ok_and(|m| m.len() > 0) || stop.load(Ordering::Relaxed) {
+        return Err("Clip export incomplete".into());
+    }
+    for index in 1..=1000 {
+        let name = if index == 1 {
+            format!("{base_name}.mkv")
+        } else {
+            format!("{base_name}_{index}.mkv")
+        };
+        let dest = out_dir.join(name);
+        match std::fs::hard_link(&partial.0, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not publish clip: {e}")),
+        }
+    }
+    Err("No free clip filename".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_encoder_cleans_staging_and_preserves_prior_clip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("neon-export-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tool = dir.join("ffmpeg");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\nfor arg do :; done\nprintf partial > \"$arg\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src = dir.join("video.mkv");
+        std::fs::write(&src, "input").unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let existing = out.join("video_0-1.mkv");
+        std::fs::write(&existing, "prior").unwrap();
+        let error = export_ab_clip(
+            src.to_str().unwrap(),
+            0.,
+            1.,
+            &out,
+            Some(&dir),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(error.contains("ffmpeg exited"));
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "prior");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn test_worker() -> (BackgroundWorker, Vec<Receiver<WorkerTask>>) {
         let (_results, rx) = mpsc::sync_channel(RESULT_QUEUE_CAP);

@@ -5,18 +5,32 @@ use neon_core::subs::search::SubtitleCue;
 #[derive(Default)]
 pub struct SubSearchState {
     generation: u64,
+    source: Option<(&'static str, i64)>,
     cached_cues: Option<Vec<SubtitleCue>>,
     pending_query: Option<String>,
     pending_since: Option<Instant>,
 }
 
 impl SubSearchState {
+    pub fn select(&mut self, slot: &'static str, id: i64) {
+        if self.source != Some((slot, id)) {
+            self.invalidate();
+            self.source = Some((slot, id));
+        }
+    }
+    pub fn slot(&self) -> &'static str {
+        self.source.map_or("sid", |p| p.0)
+    }
+    pub fn current(&self, id: Option<i64>) -> bool {
+        self.source.is_some_and(|p| Some(p.1) == id)
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     pub fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.source = None;
         self.cached_cues = None;
         self.pending_query = None;
         self.pending_since = None;
@@ -62,6 +76,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_reply_rejected_after_changing_slot_or_track() {
+        let mut state = SubSearchState::default();
+        state.select("sid", 1);
+        let first = state.generation();
+        state.select("sid", 1);
+        assert_eq!(first, state.generation());
+        state.select("secondary-sid", 2);
+        assert_ne!(first, state.generation());
+        assert!(!state.current(Some(1)));
+        assert!(state.current(Some(2)));
+        let second = state.generation();
+        state.select("secondary-sid", 3);
+        assert_ne!(second, state.generation());
+    }
+    #[test]
     fn second_begin_replaces_query_but_keeps_original_deadline() {
         let t0 = Instant::now();
         let mut s = SubSearchState::default();
@@ -97,4 +126,61 @@ mod tests {
         assert!(s.cached_cues().is_none());
         assert!(s.begin("q2".to_string(), Instant::now()));
     }
+}
+
+#[derive(Default)]
+pub struct PlayedLines {
+    id: Option<i64>,
+    cues: Vec<SubtitleCue>,
+}
+
+impl PlayedLines {
+    pub fn record(&mut self, id: i64, start: f64, text: String) {
+        if id <= 0
+            || !start.is_finite()
+            || start < 0.0
+            || text.trim().is_empty()
+            || text.len() > 2048
+        {
+            return;
+        }
+        if self.id != Some(id) {
+            self.cues.clear();
+            self.id = Some(id);
+        }
+        if self
+            .cues
+            .iter()
+            .rev()
+            .any(|cue| cue.start_secs == start && cue.text == text)
+        {
+            return;
+        }
+        if self.cues.len() >= 1024 {
+            self.cues.drain(..64);
+        }
+        self.cues.push(SubtitleCue {
+            start_secs: start,
+            end_secs: start,
+            text,
+        });
+    }
+
+    pub fn cues(&self, id: i64) -> &[SubtitleCue] {
+        if self.id == Some(id) { &self.cues } else { &[] }
+    }
+}
+
+#[test]
+fn bounded_track_specific_history() {
+    let mut lines = PlayedLines::default();
+    for i in 0..1100 {
+        lines.record(1, f64::from(i), "test".into());
+    }
+    assert!(lines.cues(1).len() <= 1024);
+    assert!(lines.cues(1)[0].start_secs > 0.0);
+    lines.record(2, 5.0, "hello".into());
+    lines.record(2, 5.0, "hello".into());
+    assert!(lines.cues(1).is_empty());
+    assert_eq!(lines.cues(2).len(), 1);
 }

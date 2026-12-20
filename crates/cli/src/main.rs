@@ -1263,6 +1263,7 @@ fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), Stri
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CalibrationApply {
+    Unchanged,
     Applied,
     Cancelled,
     TimedOut,
@@ -1306,29 +1307,22 @@ fn apply_calibration(
         }
     };
     let mut cfg = load_existing_config(paths)?;
+    if !result.used_live_benchmark {
+        ui::phase_info("Calibration", &result.summary_detail);
+        return Ok(CalibrationApply::Unchanged);
+    }
     let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.chosen_tier;
     apply_config_transaction(paths, &cfg, true)?;
 
-    if result.used_live_benchmark {
-        ui::phase_done(
-            "Calibration",
-            &format!(
-                "{} ({})",
-                result.chosen_tier.as_str(),
-                result.summary_detail
-            ),
-        );
-    } else {
-        ui::phase_info(
-            "Calibration",
-            &format!(
-                "{} ({})",
-                result.chosen_tier.as_str(),
-                result.summary_detail
-            ),
-        );
-    }
+    ui::phase_done(
+        "Calibration",
+        &format!(
+            "{} ({})",
+            result.chosen_tier.as_str(),
+            result.summary_detail
+        ),
+    );
 
     if result.chosen_tier != prev_tier
         && let Ok(manifest) = Manifest::from_json_str(EMBEDDED_MANIFEST)
@@ -1359,6 +1353,10 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<ExitCode, String> {
     ui::header("Neon Calibrate");
     let hw = HardwareProfile::detect();
     match apply_calibration(paths, &hw)? {
+        CalibrationApply::Unchanged => {
+            ui::outro("No measurement. Settings unchanged.");
+            Ok(ExitCode::SUCCESS)
+        }
         CalibrationApply::Applied => {
             ui::outro("Calibration applied.");
             Ok(ExitCode::SUCCESS)

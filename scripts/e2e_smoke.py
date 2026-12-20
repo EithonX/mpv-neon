@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -214,6 +215,88 @@ def parse_telemetry_snapshots(output: str) -> list[dict]:
     return snapshots
 
 
+def exercise_tools(root, cfg, clip):
+    helper = root / "tools.lua"
+    helper.write_text("""
+local mp = require "mp"
+local utils = require "mp.utils"
+local swapping = false
+local function verify(ok, stage)
+    if not ok then
+        print(stage, mp.get_property("sid"),mp.get_property("secondary-sid"),mp.get_property_native("user-data/neon/state"))
+        mp.commandv("quit", "1")
+    end
+end
+local searched = false
+mp.observe_property("user-data/neon/search_results", "native", function(_, raw)
+    if type(raw) ~= "string" or raw == "" then return end
+    local result = utils.parse_json(raw)
+    if result and result.slot == "secondary-sid" and result.status == "ready"
+        and result.results[1] and result.results[1].snippet:find("Welcome") then
+        searched = true
+    end
+end)
+mp.register_event("file-loaded", function()
+    mp.add_timeout(0.15, function()
+        mp.commandv("script-message","neon-set-sub-mode","dual")
+        mp.set_property_number("ab-loop-a", 0.05)
+        mp.set_property_number("ab-loop-b", 0.85)
+    end)
+    mp.add_timeout(0.35, function()
+        mp.commandv("script-message", "neon-sub-search", "Welcome", "secondary-sid")
+        mp.commandv("script-message", "neon-export-ab-clip")
+    end)
+end)
+mp.add_periodic_timer(0.1, function()
+    if searched and utils.file_info(os.getenv("NEON_EXPECT_CLIP")) then
+        if swapping then return end
+        swapping = true
+        local function select(id, generation)
+            mp.commandv("script-message", "neon-select-sub", "secondary-sid", tostring(id), tostring(generation))
+        end
+        local generation = utils.parse_json(mp.get_property_native("user-data/neon/state")).generation
+        select(1,generation)
+        mp.add_timeout(0.25,function()
+            verify(mp.get_property_number("sid")==2 and mp.get_property_number("secondary-sid")==1, "swap")
+            select(0,generation)
+            select(1,generation+1)
+            mp.add_timeout(0.25,function()
+                verify(not mp.get_property_number("secondary-sid"), "off")
+                local state=utils.parse_json(mp.get_property_native("user-data/neon/state"))
+                verify(state.subtitles.scope=="file" and state.subtitles.reason=="manual", "manual")
+                mp.commandv("script-message","neon-set-sub-mode","dual")
+                mp.add_timeout(0.25,function()
+                    verify(mp.get_property_number("sid")==1 and mp.get_property_number("secondary-sid")==2, "auto")
+                    print("TOOLS_OK")
+                    mp.commandv("quit")
+                end)
+            end)
+        end)
+    end
+end)
+mp.add_timeout(12,function() mp.commandv("quit","1") end)
+""", encoding="utf-8")
+    output = root / "Videos/neon-clips"
+    output.mkdir(parents=True)
+    original = output / "dual_sub_anime_0-1.mkv"
+    original.write_bytes(b"original")
+    expected = output / "dual_sub_anime_0-1_2.mkv"
+    result = subprocess.run(["mpv", f"--config-dir={cfg}", f"--script={helper}",
+                             "--pause=yes", "--vo=null", "--ao=null", "--hwdec=no", clip],
+                            env={**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                                 "NEON_EXPECT_CLIP": str(expected)},
+                            capture_output=True, text=True, timeout=20)
+    if result.returncode or "TOOLS_OK" not in result.stdout or original.read_bytes() != b"original":
+        raise RuntimeError((result.stdout + result.stderr)[-2800:])
+    if set(output.iterdir()) != {original, expected}:
+        raise RuntimeError("Unfinished clip file left behind")
+    probe = run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(expected)])
+    streams = json.loads(probe.stdout)["streams"]
+    if [s["codec_name"] for s in streams] != ["h264", "aac", "ass", "subrip"]:
+        raise RuntimeError("Unexpected stream selection")
+    print("Secondary search and collision-safe clip export passed")
+
+
 def main() -> int:
     before = set(ROOT.iterdir())
     status = smoke()
@@ -318,6 +401,8 @@ def smoke() -> int:
                 f"E2E clip OK: {clip.name} -> content={state['content_kind']} "
                 f"deband={state['deband']} bpp={state.get('effective_bpp')}"
             )
+
+        exercise_tools(tmp, cfg_dir, tmp / "dual_sub_anime.mkv")
 
         # Verify save-watch-history=no in user.conf prevents neon-history.jsonl creation.
         no_hist_dir = tmp / "cfg_no_hist"

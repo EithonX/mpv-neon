@@ -7,6 +7,25 @@ use neon_core::skip::Chapter;
 use crate::mpv_abi::MpvHandle;
 use crate::subs_ctrl::parse_track_list;
 
+pub fn image_size(mpv: &MpvHandle) -> [u32; 2] {
+    let dimensions = mpv.get_property_json("osd-dimensions");
+    let axis = |size: &str, lo: &str, hi: &str| -> u32 {
+        let Some(d) = dimensions.as_ref() else {
+            return 0;
+        };
+        let measure = || {
+            d[size]
+                .as_i64()?
+                .checked_sub(d[lo].as_i64()?)?
+                .checked_sub(d[hi].as_i64()?)
+        };
+        measure()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_default()
+    };
+    [axis("w", "ml", "mr"), axis("h", "mt", "mb")]
+}
+
 pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
     let (_, audio_langs, subs) = parse_track_list(mpv);
     let sub_codecs = subs.into_iter().map(|s| s.codec).collect();
@@ -27,26 +46,12 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
         fps,
     };
 
-    let dimensions = mpv.get_property_json("osd-dimensions");
-    let axis = |size: &str, lo: &str, hi: &str| -> u32 {
-        let Some(d) = dimensions.as_ref() else {
-            return 0;
-        };
-        let measure = || {
-            d[size]
-                .as_i64()?
-                .checked_sub(d[lo].as_i64()?)?
-                .checked_sub(d[hi].as_i64()?)
-        };
-        measure()
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or_default()
-    };
+    let [display_w, display_h] = image_size(mpv);
     let metrics = VideoMetrics {
         video_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/w").unwrap_or(0)),
         video_h: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/h").unwrap_or(0)),
-        display_w: axis("w", "ml", "mr"),
-        display_h: axis("h", "mt", "mb"),
+        display_w,
+        display_h,
         fps,
         file_size_bytes: neon_core::nonneg_i64_to_u64(
             mpv.get_property_i64("file-size").unwrap_or(0),

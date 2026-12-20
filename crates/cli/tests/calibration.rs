@@ -308,3 +308,15 @@ fn empty_result_on_clean_exit_preserves_existing_configuration() {
     assert_eq!(result.status.code(), Some(130));
     assert!(String::from_utf8_lossy(&result.stderr).contains("cancelled"));
 }
+
+#[test]
+fn clamped_window_leaves_previous_calibration_untouched() {
+    let f = Fixture::new("clamped");
+    f.shaders();
+    let before = f.config();
+    f.mpv_result("printf 'window 1366 768 1\\n' > \"$out\"");
+    let result = f.run("calibrate");
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("1366x768"));
+    assert_eq!(before, f.config());
+}

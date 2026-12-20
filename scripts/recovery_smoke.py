@@ -12,8 +12,15 @@ from e2e_smoke import BAD_OUTPUT_MARKERS, locate_binaries, seed_install
 PROBE = """
 local mp = require "mp"
 local loaded, checkpoint, resumed = 0, 0, false
+local searched = false
+mp.observe_property("user-data/neon/search_results","native",function(_,raw)
+    if type(raw)=="string" and raw:find("played") and raw:find("Satellite") then
+        searched=true
+    end
+end)
 mp.register_event("file-loaded",function()
     loaded = loaded + 1
+    mp.add_timeout(0.15,function() mp.set_property("sid","1") end)
     print("LOAD",loaded,mp.get_property("seekable"),mp.get_property("duration"))
 end)
 mp.add_periodic_timer(0.2,function()
@@ -26,7 +33,10 @@ mp.add_periodic_timer(0.2,function()
         end
         resumed=true
     end
-    if loaded==2 and resumed and pos>5 then
+    if loaded==2 and resumed and pos>5 and not searched then
+        mp.commandv("script-message","neon-sub-search","Satellite","sid")
+    end
+    if loaded==2 and resumed and pos>5 and searched then
         print("RECOVERED")
         mp.commandv("quit")
     end
@@ -43,8 +53,11 @@ def main():
         seed_install(cfg, plugin)
         subprocess.run([cli, "--dir", cfg, "apply"], check=True)
         clip = root / "stream.mkv"
+        captions = root / "captions.srt"
+        captions.write_text("1\n00:00:04,000 --> 00:00:05,000\nSatellite\n", encoding="utf-8")
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=320x180:rate=24:duration=30",
+                        "-i", captions, "-c:s", "srt", "-metadata:s:s:0", "language=eng",
                         "-c:v", "libx264", "-g", "24", "-preset", "ultrafast", clip],
                        check=True, timeout=30)
         data = clip.read_bytes()

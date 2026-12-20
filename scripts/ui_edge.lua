@@ -30,7 +30,7 @@ package.loaded["mp"] = {
     end,
     register_script_message = function(n, f) handlers[n] = f end,
     register_event = function(n, f) events[n] = f end,
-    add_key_binding = function() end,
+    add_key_binding = function(_, n, f) keys[n] = f end,
     observe_property = function(n, _, f) observers[n] = f end,
     add_forced_key_binding = function(k, n, f, o) keys[n] = f key_opts[n] = o end,
     remove_key_binding = function(n) keys[n] = nil end,
@@ -804,6 +804,23 @@ advance(1)
 
 do
     idle=false
+    props.sid, props["secondary-sid"], props["secondary-sub-delay"] = 1, 2, 0.5
+    handlers["neon-sub-search-toggle"]()
+    check("search opens on captions",commands[#commands][4]=="secondary-sid")
+    keys["neon-search-slot"]()
+    check("search swaps to signs",commands[#commands][4]=="sid")
+    keys["neon-search-slot"]()
+    mock_json={slot="sid",query="",status="ready",results={{start_sec=12,snippet="old"}}}
+    observers["user-data/neon/search_results"]("x","{}")
+    mock_json={slot="secondary-sid",query="",status="played",results={{start_sec=5,snippet="current"}}}
+    observers["user-data/neon/search_results"]("x","{}")
+    keys["neon-search-enter"]()
+    check("secondary delay included",commands[#commands][1]=="seek" and tonumber(commands[#commands][2])==5.5)
+    check("slot binding removed",keys["neon-search-slot"]==nil)
+    mock_json=nil
+    keys["neon-ab-compare-hold"]({event="down"})
+    observers.focused("focused",false)
+    check("comparison ends on focus loss",commands[#commands][2]=="neon-ab-bypass" and commands[#commands][3]=="off")
     handlers["neon-lock-controls"]()
     check("guard blocks clicks", keys["neon-guard-1"] ~= nil)
     keys["neon-release-lock"]({event="down"})

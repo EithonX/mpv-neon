@@ -95,6 +95,14 @@ pub const BASE_ACTIONS: &[ActionDescriptor] = &[
         default_binding: Some("Tab"),
     },
     ActionDescriptor {
+        id: "subtitles.select_track",
+        script_message: "neon-select-sub",
+        category: ActionCategory::Subtitles,
+        label_key: "action.subtitles.select_track",
+        default_label: "Select Subtitle Track",
+        default_binding: None,
+    },
+    ActionDescriptor {
         id: "subtitles.mode_cycle",
         script_message: "neon-sub-mode-cycle",
         category: ActionCategory::Subtitles,

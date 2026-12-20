@@ -233,17 +233,25 @@ local function build_audio(state)
     return { title = "Audio", width = 440, items = items }
 end
 
-local function build_sub_tracks(is_secondary)
+local function build_sub_tracks(is_secondary, state)
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
     local prop = is_secondary and "secondary-sid" or "sid"
     local cur = mp.get_property_number(prop, 0)
+    local function select_track(id)
+        if state and type(state.generation) == "number" then
+            mp.commandv("script-message", "neon-select-sub", prop, tostring(id), string.format("%.0f", state.generation))
+        else
+            mp.set_property(prop, id == 0 and "no" or tostring(id))
+            mp.set_property_bool(is_secondary and "secondary-sub-visibility" or "sub-visibility", id ~= 0)
+        end
+    end
     local other = mp.get_property_number(is_secondary and "sid" or "secondary-sid", 0)
     items[#items + 1] = {
         label = "None",
         pill = (cur == 0) and "ON" or nil,
         pill_active = (cur == 0),
-        action = function() mp.set_property(prop, "no") end,
+        action = function() select_track(0) end,
     }
     for _, t in ipairs(tracks) do
         if t.type == "sub" then
@@ -255,15 +263,11 @@ local function build_sub_tracks(is_secondary)
             local occupied = t.id == other
             items[#items + 1] = {
                 label = label,
-                disabled = occupied,
-                value = occupied and (is_secondary and "Primary" or "Secondary") or nil,
+                disabled = occupied and not (state and state.generation),
+                value = occupied and (cur > 0 and "Swap" or "Move") or nil,
                 pill = active and "ON" or nil,
                 pill_active = active,
-                action = function()
-                    if occupied then return end
-                    mp.set_property_number(prop, t.id)
-                    mp.set_property_bool(is_secondary and "secondary-sub-visibility" or "sub-visibility", true)
-                end,
+                action = function() select_track(t.id) end,
             }
         end
     end
@@ -623,8 +627,8 @@ function M.build_page(id, state)
     if id == "audio_devices" then return build_audio_devices() end
     if id == "acoustics" then return build_acoustics(state) end
     if id == "subtitles" then return build_subtitles(state) end
-    if id == "sub_primary" then return build_sub_tracks(false) end
-    if id == "sub_secondary" then return build_sub_tracks(true) end
+    if id == "sub_primary" then return build_sub_tracks(false, state) end
+    if id == "sub_secondary" then return build_sub_tracks(true, state) end
     if id == "video" then return build_video(state) end
     if id == "shader_modes" then return build_shader_modes(state) end
     if id == "playback" then return build_playback() end

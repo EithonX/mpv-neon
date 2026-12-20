@@ -18,8 +18,8 @@ const MIN_BENCH_SAMPLES: u64 = 20;
 const MAX_BENCH_SAMPLES: u64 = BENCH_LAST_SAMPLE_FRAME - BENCH_WARMUP_FRAMES;
 const SOURCE_WIDTH: u64 = 1280;
 const SOURCE_HEIGHT: u64 = 720;
-const MIN_BENCH_WIDTH: u64 = 1280;
-const MIN_BENCH_HEIGHT: u64 = 720;
+const MIN_BENCH_WIDTH: u64 = SOURCE_WIDTH * 13 / 10 + 1;
+const MIN_BENCH_HEIGHT: u64 = SOURCE_HEIGHT * 13 / 10 + 1;
 const HIGH_MAX_MS: f64 = 18.0;
 const BALANCED_MAX_MS: f64 = 26.0;
 const HIGH_PROBE_MAX_MS: f64 = 14.0;
@@ -568,6 +568,11 @@ local window_stable = 1
 local tier_error = 0
 local pending_error = 0
 local max_passes = 0
+local function image_size()
+    local d = mp.get_property_native("osd-dimensions")
+    if not d or not (d.w and d.ml and d.mr and d.h and d.mt and d.mb) then return 0, 0 end
+    return d.w - d.ml - d.mr, d.h - d.mt - d.mb
+end
 local done = false
 local overlay = mp.create_osd_overlay("ass-events")
 
@@ -643,6 +648,10 @@ start_tier = function()
         local loaded = mp.get_property_native("glsl-shaders", {})
         if type(loaded) ~= "table" or #loaded ~= #current.shaders then
             tier_error = 1
+        else
+            for i, path in ipairs(current.shaders) do
+                if path ~= loaded[i] then tier_error = 1 end
+            end
         end
     end
 end
@@ -671,21 +680,20 @@ mp.add_periodic_timer(0.02, function()
     frame_count = frame_count + 1
     if frame_count == warmup then
         baseline_drops = mp.get_property_number("frame-drop-count", 0)
-        win_w = mp.get_property_number("osd-width", 0)
-        win_h = mp.get_property_number("osd-height", 0)
-        if win_w < 1280 or win_h < 720 then
+        win_w, win_h = image_size()
+        if win_w <= 1664 or win_h <= 936 then
             write_lines(string.format("window %d %d %d", win_w, win_h, window_stable))
             return
         end
     end
     if frame_count > warmup and frame_count <= last_sample then
-        if mp.get_property_number("osd-width", 0) ~= win_w
-            or mp.get_property_number("osd-height", 0) ~= win_h then
+        local w,h = image_size()
+        if w ~= win_w or h ~= win_h then
             window_stable = 0
         end
         local vp = mp.get_property_native("vo-passes")
         if vp and vp.fresh and #vp.fresh > 0 then
-            if #vp.fresh > max_passes then max_passes = #vp.fresh end
+            if max_passes == 0 or #vp.fresh < max_passes then max_passes = #vp.fresh end
             local total_ns = 0
             for _, pass in ipairs(vp.fresh) do
                 if pass.last and pass.last > 0 then total_ns = total_ns + pass.last end
@@ -693,8 +701,8 @@ mp.add_periodic_timer(0.02, function()
             if total_ns > 0 then samples[#samples + 1] = total_ns / 1e6 end
         end
     elseif frame_count > last_sample then
-        if mp.get_property_number("osd-width", 0) ~= win_w
-            or mp.get_property_number("osd-height", 0) ~= win_h then
+        local w,h = image_size()
+        if w ~= win_w or h ~= win_h then
             window_stable = 0
         end
         finish_tier()
@@ -802,6 +810,7 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
     let mut passes: [Option<u64>; 3] = [None, None, None];
     let mut last_rank: Option<usize> = None;
     let mut saw_shader_tier = false;
+    let mut geometry = None;
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if line == "aborted" {
             return Err(BenchReject::Aborted);
@@ -848,6 +857,12 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
         };
         if width < MIN_BENCH_WIDTH || height < MIN_BENCH_HEIGHT || !stable {
             return Err(BenchReject::Window(width, height, stable));
+        }
+        if geometry
+            .replace((width, height))
+            .is_some_and(|prior| prior != (width, height))
+        {
+            return Err(BenchReject::Window(width, height, false));
         }
         let source_width = parts[9].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
         let source_height = parts[10].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
@@ -1150,6 +1165,24 @@ mod tests {
         assert!(lua.contains("neon-cal-quit"));
         assert!(lua.contains("create_osd_overlay"));
         assert!(!lua.contains("pass.avg"));
+    }
+
+    #[test]
+    fn rejects_inactive_artcnn_and_changed_baseline() {
+        for (w, h, stable) in [
+            (1366, 768, true),
+            (1664, 936, true),
+            (1920, 936, true),
+            (1664, 1080, true),
+            (1920, 1078, false),
+        ] {
+            let raw = format!(
+                "balanced 5 0 40 {w} {h} gpu-next vulkan 1 1280 720 9 0\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n"
+            );
+            assert!(
+                matches!(parse_benchmark_result(&raw,"vulkan"),Err(BenchReject::Window(_,_,s)) if s==stable)
+            );
+        }
     }
 
     #[test]
