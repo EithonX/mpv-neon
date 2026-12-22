@@ -4,6 +4,8 @@ use std::path::Path;
 
 pub fn stamp(cfg: &NeonConfig, bindings: Option<&str>) -> Result<String, String> {
     let mut hash = Sha256::new();
+    hash.update(include_bytes!("../../core/src/config/compiler.rs"));
+    hash.update(include_bytes!("../../core/src/config/presets.rs"));
     hash.update(serde_json::to_vec(cfg).map_err(|e| e.to_string())?);
     hash.update([0]);
     hash.update(bindings.unwrap_or_default().as_bytes());
@@ -75,6 +77,22 @@ pub fn preserve_output(dst: &Path, previous: &Path, next: &Path) -> Result<(), S
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+pub struct UpdateInputs {
+    bindings: Option<String>,
+    calibration: Option<String>,
+    battery: Option<String>,
+}
+impl UpdateInputs {
+    pub fn capture(dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            bindings: optional(&dir.join("user-input.conf"))?,
+            battery: optional(&dir.join("neon-battery.json"))?,
+            calibration: optional(&dir.join("neon-calibration.json"))?,
+        })
+    }
+}
+
 fn optional(file: &Path) -> Result<Option<String>, String> {
     if file.is_symlink() {
         return Err("Linked settings file. Run neon doctor.".into());
@@ -134,7 +152,7 @@ pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
         let (cfg, expected) = source(paths)?;
         if optional(&dir.join("mpv.conf"))?
             .is_some_and(|text| text.lines().next() == Some(expected.as_str()))
-            && dir.join("input.conf").is_file()
+            && optional(&dir.join("input.conf"))?.is_some_and(|text| !text.is_empty())
         {
             return Ok(false);
         }

@@ -23,6 +23,7 @@ const TOP_LEVEL_FILES: &[&str] = &[
     "input.conf",
     "installed-versions.json",
     "neon-calibration.json",
+    "neon-battery.json",
 ];
 const OWNERSHIP_FILE: &str = ".neon-ownership.json";
 const JOURNAL_FILE: &str = ".neon-tx.json";
@@ -443,7 +444,14 @@ fn valid_config_destination(config: &Path, path: &Path) -> bool {
         return false;
     };
     if relative.components().count() == 1 {
-        TOP_LEVEL_FILES.contains(&first) || [OWNERSHIP_FILE, "neon.toml"].contains(&first)
+        TOP_LEVEL_FILES.contains(&first)
+            || [
+                OWNERSHIP_FILE,
+                "neon.toml",
+                "neon.previous.toml",
+                "neon.pre-migration.toml",
+            ]
+            .contains(&first)
     } else {
         SHARED_SUBDIRS.contains(&first)
     }
@@ -1038,8 +1046,12 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         }
     }
 
-    if stage.join("neon.toml").is_file() {
-        plan.push((Some(stage.join("neon.toml")), config.join("neon.toml")));
+    if !restore && stage.join("neon.toml").is_file() {
+        for name in ["neon.previous.toml", "neon.pre-migration.toml", "neon.toml"] {
+            if stage.join(name).is_file() {
+                plan.push((Some(stage.join(name)), config.join(name)));
+            }
+        }
     }
 
     let receipt = OwnershipReceipt {
@@ -1364,6 +1376,7 @@ pub fn rollback(
     root_dir: &Path,
     config_dir: &Path,
     target_name: Option<&str>,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let snaps = list_snapshots(root_dir);
     let chosen = match target_name {
@@ -1378,12 +1391,45 @@ pub fn rollback(
     };
 
     verify_snapshot(&chosen)?;
+    let stage = staging(root_dir)?;
+    let _cleanup = crate::Cleanup(stage.clone());
+    copy_recursive(&chosen, &stage)?;
+    verify_snapshot(&stage)?;
+    let live = || {
+        Ok::<_, String>((
+            crate::settings::read(&config_dir.join("neon.toml"))?,
+            crate::launch::UpdateInputs::capture(config_dir)?,
+        ))
+    };
+    let before = live()?;
+    for name in [
+        "neon.toml",
+        "neon-calibration.json",
+        "neon-battery.json",
+        "input.conf",
+        "mpv.conf",
+        "script-opts/modernz.conf",
+        "script-opts/thumbfast.conf",
+    ] {
+        match fs::remove_file(stage.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("prepare rollback {name}: {e}")),
+        }
+    }
+    prepare(&stage)?;
+    if stage.join("neon.toml").exists() || before != live()? {
+        return Err("Settings changed during rollback. Retry.".into());
+    }
     let mut protected = vec![chosen.clone()];
     if load_ownership(config_dir).is_ok() && has_install_marker(root_dir, config_dir) {
         let pre = create_snapshot(root_dir, config_dir)?;
         protected.push(pre);
     }
-    commit(&chosen, root_dir, config_dir, true)?;
+    if before != live()? {
+        return Err("Settings changed during rollback. Retry.".into());
+    }
+    commit(&stage, root_dir, config_dir, true)?;
     prune_old_snapshots(&root_dir.join("snapshots"), MAX_SNAPSHOTS, &protected).map_err(|e| {
         format!(
             "restored {}, but pruning snapshots failed: {e}",
@@ -1566,7 +1612,7 @@ mod tests {
             fs::read(snap.join("complete")).unwrap()
         );
         fs::remove_file(snap.join("manager")).unwrap();
-        assert!(rollback(&base, &cfg, None).is_err());
+        assert!(rollback(&base, &cfg, None, |_| panic!("invalid snapshot")).is_err());
         swap_with_journal(
             &base,
             &[(Some(snap.join("mpv.conf")), cfg.join("mpv.conf"))],
@@ -1668,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_restores_neon_toml_and_snapshots_current_state() {
+    fn rollback_preserves_neon_toml_and_snapshots_current_state() {
         let base = std::env::temp_dir().join(format!("neon-rollback-toml-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let cfg = base.join("config");
@@ -1694,16 +1740,29 @@ mod tests {
         )
         .unwrap();
         fs::write(base.join(manager_filename()), "new-manager").unwrap();
-        let restored = rollback(&base, &cfg, None).unwrap();
+        let reject = rollback(&base, &cfg, None, |_| Err("unsupported pin".into()));
+        assert_eq!(reject.unwrap_err(), "unsupported pin");
+        assert_eq!(
+            fs::read_to_string(cfg.join("mpv.conf")).unwrap(),
+            "new-conf"
+        );
+        assert_eq!(list_snapshots(&base).len(), 1);
+        let restored = rollback(&base, &cfg, None, |stage| {
+            assert!(!stage.join("neon.toml").exists());
+            fs::write(stage.join("mpv.conf"), "target-conf").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        verify_snapshot(&snap).unwrap();
         assert_eq!(restored, snap);
         assert_eq!(
             fs::read_to_string(cfg.join("mpv.conf")).unwrap(),
-            "old-conf"
+            "target-conf"
         );
         assert!(
             fs::read_to_string(cfg.join("neon.toml"))
                 .unwrap()
-                .contains("beta")
+                .contains("stable")
         );
         assert_eq!(
             fs::read_to_string(base.join(manager_filename())).unwrap(),

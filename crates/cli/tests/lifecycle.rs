@@ -133,8 +133,36 @@ fn rollback_restores_manager_used_on_path() {
         );
     };
     run(&["update", "--offline"]);
+    let settings =
+        "schema_version = 2\n[updates]\nchannel = \"beta\"\n[subtitles]\nfont_size = 48\n";
+    fs::write(root.join("neon.toml"), settings).unwrap();
+    fs::write(root.join("user-input.conf"), "F11 show-text custom\n").unwrap();
+    fs::write(root.join("neon-history.jsonl"), "history").unwrap();
+    fs::write(root.join("neon-calibration.json"), "\"lite\"").unwrap();
     append_marker(&bin);
     run(&["rollback"]);
+    assert_eq!(
+        fs::read_to_string(root.join("neon.toml")).unwrap(),
+        settings
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("neon-history.jsonl")).unwrap(),
+        "history"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("neon-calibration.json")).unwrap(),
+        "\"lite\""
+    );
+    assert!(
+        fs::read_to_string(root.join("input.conf"))
+            .unwrap()
+            .contains("F11 show-text custom")
+    );
+    assert!(
+        fs::read_to_string(root.join("mpv.conf"))
+            .unwrap()
+            .contains("sub-font-size=48")
+    );
     assert!(
         fs::read(&bin).unwrap() == original,
         "PATH manager did not roll back"
@@ -523,6 +551,17 @@ fn migrate_edit_export_import_and_reject_invalid_edits() {
     run(&["config", "import", export.to_str().unwrap(), "--apply"]);
     let updated = fs::read_to_string(&file).unwrap();
     assert!(updated.contains("dual"));
+    run(&["config", "undo"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), updated);
+    run(&["config", "undo", "--apply"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), reset);
+    run(&["config", "undo", "--apply"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), updated);
+    assert_eq!(
+        fs::read_to_string(root.join("neon.pre-migration.toml")).unwrap(),
+        original
+    );
+    assert!(!root.join("snapshots").exists());
     assert!(
         !run_neon(
             std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
@@ -551,11 +590,17 @@ fn compiler_handoff_rejects_future_settings_before_output() {
     fs::write(home.join("target-settings.toml"), "schema_version = 99").unwrap();
     assert!(!run().status.success());
     assert!(!home.join("mpv.conf").exists());
+    fs::create_dir_all(home.join("scripts")).unwrap();
+    fs::write(home.join("scripts/.thumbfast-upstream.inc"), "-- upstream").unwrap();
     fs::write(home.join("target-settings.toml"), "schema_version = 2").unwrap();
     let result = run();
     assert!(result.status.success());
     assert_eq!(result.stdout.trim_ascii(), b"neon-compiled-v1");
     assert!(home.join("input.conf").is_file());
+    assert_eq!(
+        fs::read(home.join("scripts/thumbfast.lua")).unwrap(),
+        include_bytes!("../src/thumbfast.lua")
+    );
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -646,4 +691,55 @@ mv "$HOME/record.tmp" "$HOME/record"
         "invalid = ["
     );
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn fresh_and_migrated_outputs_match_with_identical_pins() {
+    let base = std::env::temp_dir().join(format!("neon-parity-{}", std::process::id()));
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let mut outputs = Vec::new();
+    for (name, initial) in [
+        ("fresh", "schema_version = 2\n"),
+        ("upgrade", include_str!("../src/bfabf07.toml")),
+    ] {
+        let home = base.join(name);
+        let root = home.join("config/mpv");
+        seed_complete_install(&root);
+        fs::write(root.join("neon.toml"), initial).unwrap();
+        let run = |args: &[&str]| {
+            let output = run_neon(exe, &home, args);
+            assert!(output.status.success(), "{args:?} {output:?}");
+            output.stdout
+        };
+        if name == "upgrade" {
+            run(&["config", "migrate", "--apply"]);
+        } else {
+            fs::write(root.join("neon-calibration.json"), "\"balanced\"").unwrap();
+        }
+        run(&["config", "set", "subtitles.font_size", "46"]);
+        let file = root.join("neon.toml");
+        let before = fs::read(&file).unwrap();
+        let preview = run(&["config", "preview", "--json"]);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&preview).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["key"] == "subtitles.font_size" && r["source"] == "user_pin")
+        );
+        assert_eq!(before, fs::read(&file).unwrap());
+        run(&["config", "reset", "subtitles.font_size"]);
+        run(&["apply"]);
+        outputs.push(
+            [
+                "mpv.conf",
+                "input.conf",
+                "script-opts/modernz.conf",
+                "script-opts/thumbfast.conf",
+            ]
+            .map(|path| fs::read(root.join(path)).unwrap()),
+        );
+    }
+    for (a, b) in outputs[0].iter().zip(&outputs[1]) {
+        assert!(a == b, "fresh and migrated output differ");
+    }
+    fs::remove_dir_all(base).unwrap();
 }

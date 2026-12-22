@@ -15,7 +15,7 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("failed to serialize neon.toml: {0}")]
     Serialize(#[from] toml::ser::Error),
-    #[error("unsupported schema_version {0}, expected {CURRENT_SCHEMA_VERSION}")]
+    #[error("unsupported schema_version {0}, expected 1 or 2")]
     UnsupportedSchema(u32),
     #[error("invalid accent_color '{0}', expected #RRGGBB hex")]
     InvalidAccentColor(String),

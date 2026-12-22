@@ -13,7 +13,19 @@ pub enum Action {
     Path,
     Edit,
     Reference,
+    /// Show effective settings and where they came from without changing files.
+    Preview {
+        /// Preview a replacement settings file.
+        file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     Show,
+    /// Preview the last settings edit or swap back with --apply.
+    Undo {
+        #[arg(long)]
+        apply: bool,
+    },
     Explain {
         key: String,
     },
@@ -72,6 +84,7 @@ pub fn save_machine(stage: &Path, cfg: &NeonConfig) -> Result<(), String> {
 }
 
 fn commit(paths: &InstallPaths, original: &str, updated: &str) -> Result<(), String> {
+    let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let mut cfg =
         NeonConfig::from_install(updated, &paths.config_dir).map_err(|e| e.to_string())?;
     let migrating = SparseConfig::from_toml_str(original)
@@ -93,12 +106,20 @@ fn commit(paths: &InstallPaths, original: &str, updated: &str) -> Result<(), Str
         save_machine(&stage, &cfg)?;
     }
     compile_stage(&cfg, paths, &stage)?;
-    if read(&paths.neon_toml_path())? != original {
-        return Err("Settings changed. Retry the edit.".into());
+    fs::write(stage.join("neon.previous.toml"), original).map_err(|e| e.to_string())?;
+    if migrating
+        && !paths
+            .config_dir
+            .join("neon.pre-migration.toml")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        fs::write(stage.join("neon.pre-migration.toml"), original).map_err(|e| e.to_string())?;
     }
-    atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
-    if read(&paths.neon_toml_path())? != original {
-        return Err("Settings changed during backup.".into());
+    if read(&paths.neon_toml_path())? != original
+        || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
+    {
+        return Err("Settings changed. Retry the edit.".into());
     }
     atomic::apply_staged_config(&stage, &paths.root_dir, &paths.config_dir)
 }
@@ -107,6 +128,16 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
     let file = paths.neon_toml_path();
     let raw = read(&file)?;
     match action {
+        Action::Undo { apply } => {
+            let previous = read(&paths.config_dir.join("neon.previous.toml"))
+                .map_err(|_| "No readable previous settings")?;
+            NeonConfig::from_install(&previous, &paths.config_dir).map_err(|e| e.to_string())?;
+            if apply {
+                commit(paths, &raw, &previous)?;
+            } else {
+                println!("Previous settings (use --apply to restore)\n{previous}");
+            }
+        }
         Action::Migrate { apply } => {
             if SparseConfig::from_toml_str(&raw)
                 .map_err(|e| e.to_string())?
@@ -168,6 +199,46 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
                 .to_toml_string()
                 .map_err(|e| e.to_string())?
         ),
+        Action::Preview { file, json } => {
+            let input = file
+                .as_deref()
+                .map(read)
+                .transpose()?
+                .unwrap_or_else(|| raw.clone());
+            let sparse = SparseConfig::from_toml_str(&input).map_err(|e| e.to_string())?;
+            let cfg =
+                NeonConfig::from_install(&input, &paths.config_dir).map_err(|e| e.to_string())?;
+            let mut defaults = NeonConfig::default();
+            if sparse.schema_version == 2 {
+                defaults.hardware.calibrated_tier = cfg.hardware.calibrated_tier;
+            }
+            let resolved = resolve_sparse(&sparse, &defaults).map_err(|e| e.to_string())?;
+            let mut rows = Vec::new();
+            for (key, trace) in &resolved.traces {
+                let mut row = serde_json::to_value(trace).map_err(|e| e.to_string())?;
+                if key == "hardware.calibrated_tier" && sparse.schema_version == 2 {
+                    row["source"] = "machine".into();
+                    row["release_default"] = serde_json::Value::Null;
+                }
+                if !json {
+                    if row["source"] == "machine" {
+                        println!(
+                            "{key} · {} · machine",
+                            cfg.hardware.calibrated_tier.as_str()
+                        );
+                    } else {
+                        println!("{key} · {}", trace.explain());
+                    }
+                }
+                rows.push(row);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+            }
+        }
         Action::Explain { key } => {
             let sparse = SparseConfig::from_toml_str(&raw).map_err(|e| e.to_string())?;
             let mut defaults = NeonConfig::default();

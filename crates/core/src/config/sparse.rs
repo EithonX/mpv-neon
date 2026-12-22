@@ -1,7 +1,7 @@
 //! N02: Sparse schema (v2), pure resolver with source tracing, baseline index,
 //! migration preview, lossless targeted TOML editing, and generated settings reference.
 //!
-//! Live installs remain on `CURRENT_SCHEMA_VERSION = 1` until N04 activates schema 2.
+//! Sparse documents resolve into the version 1 effective structure used by the compiler.
 
 use std::collections::{BTreeMap, BTreeSet};
 

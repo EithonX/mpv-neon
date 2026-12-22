@@ -164,7 +164,8 @@ fn main() -> ExitCode {
         let result = std::fs::read_to_string(stage.join("target-settings.toml"))
             .map_err(|e| e.to_string())
             .and_then(|s| NeonConfig::from_install(&s, stage).map_err(|e| e.to_string()))
-            .and_then(|cfg| compile_into_dir(&cfg, stage));
+            .and_then(|cfg| compile_into_dir(&cfg, stage))
+            .and_then(|()| stage_preview_adapter(stage));
         return match result {
             Ok(()) => {
                 println!("neon-compiled-v1");
@@ -1240,6 +1241,16 @@ fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result
     compile_into_dir(cfg, stage)
 }
 
+fn stage_preview_adapter(stage: &Path) -> Result<(), String> {
+    if stage.join("scripts/.thumbfast-upstream.inc").is_file() {
+        atomic::write_atomic(
+            &stage.join("scripts/thumbfast.lua"),
+            include_bytes!("thumbfast.lua"),
+        )?;
+    }
+    Ok(())
+}
+
 fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
     let manager = stage.join("manager");
     #[cfg(unix)]
@@ -1254,7 +1265,11 @@ fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
         paths.neon_toml_path()
     };
     std::fs::copy(source, stage.join("target-settings.toml")).map_err(|e| e.to_string())?;
-    for name in ["user-input.conf", "neon-calibration.json"] {
+    for name in [
+        "user-input.conf",
+        "neon-calibration.json",
+        "neon-battery.json",
+    ] {
         let file = paths.config_dir.join(name);
         if file.try_exists().map_err(|e| e.to_string())? {
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
@@ -1275,9 +1290,14 @@ fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
         .map_err(|e| format!("Target compiler failed: {e}"))?;
     if !output.status.success()
         || output.stdout.trim_ascii() != b"neon-compiled-v1"
-        || !["mpv.conf", "input.conf"]
-            .iter()
-            .all(|f| nonempty_file(&stage.join(f)))
+        || ![
+            "mpv.conf",
+            "input.conf",
+            "script-opts/modernz.conf",
+            "script-opts/thumbfast.conf",
+        ]
+        .iter()
+        .all(|f| std::fs::symlink_metadata(stage.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
     {
         return Err(
             "Target compiler incompatible or settings rejected. Installation unchanged.".into(),
@@ -1315,6 +1335,7 @@ fn cmd_update(
     no_header: bool,
 ) -> Result<(), String> {
     let original = settings::read(&paths.neon_toml_path())?;
+    let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let mut cfg =
         NeonConfig::from_install(&original, &paths.config_dir).map_err(|e| e.to_string())?;
     if offline && !install_files_complete(paths) {
@@ -1366,6 +1387,7 @@ fn cmd_update(
     }
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
+    let mut pending_receipt = None;
     if !offline {
         for dir in ["fonts", "shaders"] {
             std::fs::create_dir(staging.join(dir))
@@ -1408,8 +1430,7 @@ fn cmd_update(
         let assets =
             provision::provision_manifest_assets(&manifest, tier, &staging, paths, &mut versions)?;
         ui::phase_done("Assets", &format_assets_summary(tier, &assets));
-        versions.record_bundle(&staging, paths.plugin_filename)?;
-        versions.save(&staging)?;
+        pending_receipt = Some(versions);
         let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
         std::fs::rename(release.join(bin), staging.join("manager"))
             .map_err(|e| format!("rename {}: {e}", release.join(bin).display()))?;
@@ -1422,11 +1443,22 @@ fn cmd_update(
         compile_stage(&cfg, paths, &staging)?;
     } else {
         target_compile(paths, &staging)?;
+        if let Some(mut versions) = pending_receipt {
+            versions.record_bundle(&staging, paths.plugin_filename)?;
+            versions.save(&staging)?;
+        }
     }
-    if settings::read(&paths.neon_toml_path())? != original {
-        return Err("Settings changed during update. Retry.".into());
-    }
+    let validate = || -> Result<(), String> {
+        if settings::read(&paths.neon_toml_path())? != original
+            || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
+        {
+            return Err("Settings changed during update. Retry.".into());
+        }
+        Ok(())
+    };
+    validate()?;
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
+    validate()?;
     atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
     let snap_name = snap.file_name().map_or_else(
         || snap.display().to_string(),
@@ -1462,7 +1494,10 @@ fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), Stri
         _ => {}
     }
     ui::header("Neon Rollback");
-    let restored = atomic::rollback(&paths.root_dir, &paths.config_dir, snapshot)?;
+    let restored = atomic::rollback(&paths.root_dir, &paths.config_dir, snapshot, |stage| {
+        target_compile(paths, stage)
+            .map_err(|e| format!("Cannot restore this release with your current settings. {e}"))
+    })?;
     ui::phase_done("Snapshot", &format!("restored {}", restored.display()));
     ui::outro("Rollback complete.");
     Ok(())
@@ -2225,6 +2260,53 @@ fn cmd_uninstall(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn update_uses_target_bindings_and_rejects_incomplete_handoffs() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("neon handoff {}", std::process::id()));
+        let _cleanup = Cleanup(root.clone());
+        let paths = InstallPaths::resolve(Some(&root));
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
+        fs::write(paths.config_dir.join("user-input.conf"), "y mute\n").unwrap();
+        for (version, complete) in [("B", true), ("C", true), ("broken", false)] {
+            let stage = root.join(version);
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(
+                stage.join("manager"),
+                format!(
+                    r#"#!/bin/sh
+set -eu
+test "$1" = compile-bundle
+cd "$2"
+grep -q 'schema_version = 2' target-settings.toml
+mkdir -p script-opts
+echo 'vo=gpu-next' > mpv.conf
+echo 'x show-text {version}' > input.conf
+cat user-input.conf >> input.conf
+echo 'layout=modern' > script-opts/modernz.conf
+if test '{version}' != broken; then echo 'network=no' > script-opts/thumbfast.conf; fi
+echo neon-compiled-v1
+"#
+                ),
+            )
+            .unwrap();
+            let result = target_compile(&paths, &stage);
+            if complete {
+                result.unwrap();
+                atomic::apply_staged_config(&stage, &paths.root_dir, &paths.config_dir).unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+            let active = if complete { version } else { "C" };
+            assert_eq!(
+                fs::read_to_string(paths.config_dir.join("input.conf")).unwrap(),
+                format!("x show-text {active}\ny mute\n")
+            );
+        }
+    }
 
     #[test]
     fn setup_records_only_intent_and_can_cancel_at_review() {
