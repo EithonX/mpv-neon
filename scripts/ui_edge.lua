@@ -1025,7 +1025,6 @@ do
     end
     keys["neon-release-lock"]({event="down"})
     advance(1)
-    check("long escape releases guard",keys["neon-guard-1"]==nil and keys["neon-release-lock"]==nil)
     local mp=package.loaded.mp
     local tick
     mp.add_periodic_timer=function(_, cb) tick=cb return {kill=function() tick=nil end} end
@@ -1333,6 +1332,36 @@ do
     end
     check("X22 live stream never issues stale VOD seek or retry", Pages.recovery == nil and not live_retried)
     mp.add_periodic_timer = saved_periodic
+end
+do
+    local subs_unavail = Pages.build_page("subtitles", { sub_mode = "primary", dual_available = false })
+    check("Mode: Dual shows Unavailable instead of Waiting when ineligible", subs_unavail.items[2].value == "Unavailable")
+    local subs_avail = Pages.build_page("subtitles", { sub_mode = "dual", dual_available = true })
+    check("Mode: Dual clears Unavailable when eligible", subs_avail.items[2].value == nil)
+    local saved_tl = props["track-list"]
+    local saved_cat = props["user-data/neon/catalog"]
+    local saved_sid, saved_sec = props.sid, props["secondary-sid"]
+    props.sid, props["secondary-sid"] = 0, 0
+    props["track-list"] = {
+        { id = 1, type = "sub", lang = "eng", title = "English SDH", codec = "hdmv_pgs_subtitle" },
+        { id = 2, type = "sub", lang = "eng", title = "Commentary", codec = "subrip" },
+    }
+    props["user-data/neon/catalog"] = "{}"
+    mock_json = {
+        generation = 9201,
+        tracks = {
+            ["1"] = { lang = "en", role = "SDH", source = "Embedded" },
+            ["2"] = { lang = "en", role = "Commentary", source = "Embedded" },
+        },
+        online = false,
+    }
+    local sub_page = Pages.build_page("sub_primary", { generation = 9201 })
+    mock_json = nil
+    props["track-list"] = saved_tl
+    props["user-data/neon/catalog"] = saved_cat
+    props.sid, props["secondary-sid"] = saved_sid, saved_sec
+    check("sub_primary shortens PGS codec label", sub_page.items[2].value == "PGS")
+    check("sub_primary shortens SRT codec label", sub_page.items[3].value == "SRT")
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

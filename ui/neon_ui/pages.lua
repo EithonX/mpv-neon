@@ -742,7 +742,14 @@ local function build_sub_tracks(is_secondary, state)
                     and name:lower() ~= info.role:lower() then
                     label = label .. " · " .. name
                 end
-                detail = (safe_label(t.codec) or ""):upper()
+                local raw_codec = (safe_label(t.codec) or ""):lower()
+                local short_codecs = {
+                    hdmv_pgs_subtitle = "PGS",
+                    dvd_subtitle = "VOB",
+                    subrip = "SRT",
+                    webvtt = "VTT",
+                }
+                detail = short_codecs[raw_codec] or raw_codec:upper()
                 if info.source ~= "Embedded" then detail = T(info.source) end
             else
                 label = name or (not lang and ("Subtitle " .. t.id)) or ""
@@ -872,7 +879,7 @@ local function build_subtitles(state)
             },
             {
                 label = T("Mode: Dual"),
-                value = (state and state.dual_available == false) and "Waiting" or nil,
+                value = (state and state.dual_available == false) and T("Unavailable") or nil,
                 pill = (mode == "dual") and "ON" or nil,
                 pill_active = (mode == "dual"),
                 keep_open = true,
