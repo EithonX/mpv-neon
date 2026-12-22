@@ -11,12 +11,39 @@ const API: &str = "https://api.opensubtitles.com/api/v1";
 pub(super) const AGENT: &str = concat!("Neon v", env!("CARGO_PKG_VERSION"));
 const BAD: &str = "Invalid provider response";
 
-pub(super) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn trust_bundle(path: &std::path::Path) -> Result<ureq::tls::TlsConfig> {
+    use ureq::tls::{PemItem, TlsConfig, parse_pem};
+    const INVALID: &str = "Invalid subtitle CA bundle";
+    if !path.is_absolute()
+        || !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 2_097_152)
+    {
+        return Err(INVALID);
+    }
+    let bytes = std::fs::read(path).map_err(|_| INVALID)?;
+    let mut certs = Vec::new();
+    for item in parse_pem(&bytes) {
+        let Ok(PemItem::Certificate(cert)) = item else {
+            return Err(INVALID);
+        };
+        certs.push(cert.to_owned());
+    }
+    if certs.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(TlsConfig::builder().root_certs(certs.into()).build())
+}
+
+pub(super) fn agent() -> Result<ureq::Agent> {
+    let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .new_agent()
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_global(Some(Duration::from_secs(5)));
+    if let Some(path) = std::env::var_os("NEON_SUBTITLE_CA_BUNDLE") {
+        builder = builder
+            .timeout_global(Some(Duration::from_secs(10)))
+            .tls_config(trust_bundle(std::path::Path::new(&path))?);
+    }
+    Ok(builder.build().new_agent())
 }
 fn key() -> Result<String> {
     std::env::var("NEON_OPENSUBTITLES_KEY")
@@ -173,7 +200,7 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
 }
 pub(super) fn search(text: &str, release: &super::MatchContext) -> Result<Vec<Choice>> {
     let q = query(text)?;
-    let response = agent()
+    let response = agent()?
         .get(&q.url)
         .header("Api-Key", key()?)
         .header("User-Agent", AGENT)
@@ -252,7 +279,7 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
     Ok(file)
 }
 pub(super) fn download(id: u64, title: String, lang: String) -> Result<File> {
-    let agent = agent();
+    let agent = agent()?;
     let mut request = agent
         .post(format!("{API}/download"))
         .header("Api-Key", key()?)
@@ -283,6 +310,15 @@ pub(super) fn download(id: u64, title: String, lang: String) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_trust_rejects_relative_and_empty_files() {
+        assert!(trust_bundle(std::path::Path::new("ca.pem")).is_err());
+        let path = std::env::temp_dir().join(format!("neon-ca-{}", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        assert!(trust_bundle(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn query_omits_release_and_rejects_paths() {

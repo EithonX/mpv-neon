@@ -26,7 +26,8 @@ if not upstream.thumb or not upstream.clear then return end
 
 local width, height, overlay = 256, 144, 61
 local serial, active, remote, failed = 0, false, false, false
-local job, pending, image, path
+local job, pending, image, path, cooldown
+local frames, failures = {}, 0
 local function clear()
     serial = serial + 1
     if pending then pending:kill() pending = nil end
@@ -43,15 +44,17 @@ local function clear()
 end
 
 local function eligible()
-    if not enabled or failed or not remote or path ~= mp.get_property("path") or not mp.get_property_bool("seekable")
+    local pressure = mp.get_property_native("user-data/neon/pressure")
+    local paused = pressure == "Waiting" and mp.get_property_bool("pause")
+    if cooldown or not enabled or failed or not remote or path ~= mp.get_property("path") or not mp.get_property_bool("seekable")
         or mp.get_property_bool("seeking") or mp.get_property_bool("paused-for-cache")
         or mp.get_property_bool("user-data/neon/retrying") or mp.get_property_number("duration",0) <= 0
-        or mp.get_property_native("user-data/neon/pressure") ~= "Stable"
+        or (pressure ~= "Stable" and not paused)
         or mp.get_property_number("demuxer-cache-duration",0) < 8 * mp.get_property_number("speed",1)
         or not mp.get_property("stream-open-filename",""):match("^neonbuf://")
         or not path:match("^https?://[%w%.:%-_%[%]/~%%]+$") then return false end
     local disk = utils.parse_json(mp.get_property_native("user-data/neon/disk",""))
-    return type(disk) == "table" and disk.metered == false and not disk.slow and not disk.failed
+    return type(disk) == "table" and disk.metered == false and not disk.slow and not disk.failed and not disk.retrying
         and not disk.ram_only and disk.ahead and disk.ahead >= 1048576
 end
 
@@ -92,7 +95,26 @@ local function paint(data, x, y)
     return shown
 end
 
-local function capture(token, sec, x, y)
+local function backoff()
+    failures = failures + 1
+    if failures >= 3 then
+        failed = true
+    else
+        cooldown = mp.add_timeout(failures == 1 and 5 or 30, function()
+            cooldown = nil
+            refresh()
+        end)
+    end
+    refresh()
+end
+
+local function reset()
+    clear()
+    if cooldown then cooldown:kill() cooldown = nil end
+    frames, failures, active, failed = {}, 0, false, false
+end
+
+local function capture(token, sec, x, y, bucket)
     pending = nil
     if token ~= serial or not eligible() then return end
     local filter = "scale=256:144:force_original_aspect_ratio=decrease,pad=256:144:(ow-iw)/2:(oh-ih)/2"
@@ -111,11 +133,17 @@ local function capture(token, sec, x, y)
         work.timeout:kill()
         job = nil
         if not eligible() then return end
-        if not ok or not result or result.status ~= 0 or #(result.stdout or "") ~= size
-            or not paint(result.stdout,x,y) then failed=true refresh() end
+        if not ok or not result or result.status ~= 0 or #(result.stdout or "") ~= size then
+            backoff()
+            return
+        end
+        if not paint(result.stdout,x,y) then failed=true refresh() return end
+        failures = 0
+        frames[#frames+1] = {bucket=bucket, data=result.stdout}
+        if #frames > 6 then table.remove(frames,1) end
     end)
     work.timeout = mp.add_timeout(3,function()
-        if job == work then failed=true refresh() end
+        if job == work then backoff() end
     end)
 end
 
@@ -125,25 +153,35 @@ register("thumb", function(seconds,x,y,...)
     local sec = tonumber(seconds)
     x,y=tonumber(x),tonumber(y)
     if not active or not sec or not x or not y or sec < 0 or sec >= mp.get_property_number("duration",0) then return end
-    local key = math.floor(sec*4)..":"..x..":"..y
+    if sec ~= sec or x ~= x or y ~= y or math.abs(x)>65536 or math.abs(y)>65536 then return end
+    local bucket = math.floor(sec*4)
+    local key = bucket..":"..x..":"..y
     if key == last and (pending or job or image) then return end
     clear()
     last = key
+    if not eligible() then refresh() return end
+    for i, frame in ipairs(frames) do
+        if frame.bucket == bucket then
+            table.remove(frames, i)
+            frames[#frames+1] = frame
+            if not paint(frame.data, x, y) then failed=true refresh() end
+            return
+        end
+    end
     local token = serial
-    pending = mp.add_timeout(0.15,function() capture(token,sec,x,y) end)
+    pending = mp.add_timeout(0.15,function() capture(token,sec,x,y,bucket) end)
 end)
 register("clear",function(...)
     if remote then clear() else upstream.clear(...) end
 end)
 mp.register_event("file-loaded",function()
-    clear()
-    active,failed=false,false
+    reset()
     path = mp.get_property("path","")
     remote = path:match("^https?://") ~= nil
     if remote then announce(false) refresh() end
 end)
-mp.register_event("shutdown",clear)
-mp.register_event("end-file",function() clear() active,remote=false,false end)
-for _,key in ipairs({"user-data/neon/disk","user-data/neon/pressure","paused-for-cache","seeking","speed"}) do
+mp.register_event("shutdown",reset)
+mp.register_event("end-file",function() reset() remote=false end)
+for _,key in ipairs({"user-data/neon/disk","user-data/neon/pressure","paused-for-cache","seeking","speed","pause","demuxer-cache-duration"}) do
     mp.observe_property(key,"native",refresh)
 end

@@ -3,6 +3,7 @@
 import os
 import re
 import threading
+import time
 import subprocess
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +49,7 @@ MIB = 1 << 20
 def exercise(root, plugin, clip, mode):
     data = clip.read_bytes()
     seen = []
+    retries = []
 
     class Origin(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -61,6 +63,14 @@ def exercise(root, plugin, clip, mode):
             seen.append(
                 (start, stop, self.headers.get("If-Range"), bool(match and match[2]))
             )
+            if mode == "retry" and start:
+                retries.append((start,time.monotonic()))
+                if len(retries) <= 2:
+                    self.send_response(503)
+                    self.send_header("Retry-After","1")
+                    self.send_header("Content-Length","0")
+                    self.end_headers()
+                    return
             self.send_response(206 if match else 200)
             if match:
                 self.send_header(
@@ -91,7 +101,7 @@ def exercise(root, plugin, clip, mode):
                 NEON_METERED=str(int(mode == "metered")),
                 NEON_OFFLINE="0",
                 TEST_CHANGED=str(int(mode == "changed")),
-                TEST_DISK="yes" if mode in {"disk", "changed"} else "no",
+                TEST_DISK="yes" if mode in {"disk", "changed", "retry"} else "no",
             )
             if mode == "configured":
                 env.pop("NEON_DISK_BUFFER")
@@ -128,7 +138,7 @@ def exercise(root, plugin, clip, mode):
         or any(m in output for m in BAD_OUTPUT_MARKERS)
     ):
         raise RuntimeError(f"{seen[:10]} {output[-1800:]}")
-    if mode in {"disk", "configured", "changed"}:
+    if mode in {"disk", "configured", "changed", "retry"}:
         assert len(seen) > 1
         for i, (start, stop, tag, bounded) in enumerate(seen):
             assert bounded and start % MIB == 0 and stop - start <= 4 * MIB
@@ -137,6 +147,11 @@ def exercise(root, plugin, clip, mode):
         assert seen[0][3] and any(not r[3] for r in seen)
     else:
         assert not any(r[3] for r in seen)
+    if mode == "retry":
+        assert len(retries)>=3 and len({r[0] for r in retries[:3]})==1, retries
+        assert all(retries[i+1][1]-retries[i][1]>=0.95 for i in range(2)), retries
+    if mode=="changed":
+        assert len(seen)==2, seen
     print(clip.suffix, mode, "passed", len(seen), flush=True)
 
 
@@ -169,6 +184,7 @@ def main():
         )
         for mode in (
             "disk",
+            "retry",
             "changed",
             "private",
             "signed",

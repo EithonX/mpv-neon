@@ -342,7 +342,7 @@ pub(super) fn start(source: Source, text: &str, context: super::MatchContext) ->
     Ok(Task::Titles(search))
 }
 fn fetch(url: &str) -> Result<String> {
-    let response = provider::agent()
+    let response = provider::agent()?
         .get(url)
         .header("User-Agent", provider::AGENT)
         .call()
@@ -399,22 +399,29 @@ mod tests {
         rows
     }
     #[test]
-    #[ignore = "contacts Gestdown, Cinemeta and the Stremio subtitle add-on"]
-    fn live_public_lists() {
-        for (source, term) in [
-            (Source::Gest, "Breaking Bad S01E01 | en"),
-            (Source::Stremio, "Frieren S01E01 | en"),
-            (Source::Stremio, "Interstellar | en"),
-        ] {
-            let query = start(source, term, Default::default()).unwrap();
-            let mut shows = rows(run(query).expect("title list"));
-            let Action::Public(task) = shows.remove(0).action else {
-                panic!()
-            };
-            let tracks = rows(run(*task).expect("subtitle list"));
-            assert!(!tracks.is_empty());
-            eprintln!("{} · {term} · {} tracks", source.name(), tracks.len());
-        }
+    #[ignore = "contacts Gestdown"]
+    fn live_public_lists_gestdown() {
+        live_listing(Source::Gest, "Breaking Bad S01E01 | en");
+    }
+    #[test]
+    #[ignore = "contacts Cinemeta and the Stremio subtitle add-on"]
+    fn live_public_lists_series() {
+        live_listing(Source::Stremio, "Frieren S01E01 | en");
+    }
+    #[test]
+    #[ignore = "contacts Cinemeta and the Stremio subtitle add-on"]
+    fn live_public_lists_film() {
+        live_listing(Source::Stremio, "Interstellar | en");
+    }
+    fn live_listing(source: Source, term: &str) {
+        let query = start(source, term, Default::default()).unwrap();
+        let mut shows = rows(run(query).expect("title list"));
+        let Action::Public(task) = shows.remove(0).action else {
+            panic!()
+        };
+        let tracks = rows(run(*task).expect("subtitle list"));
+        assert!(!tracks.is_empty());
+        eprintln!("{} · {term} · {} tracks", source.name(), tracks.len());
     }
 
     #[test]

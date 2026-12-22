@@ -1,5 +1,5 @@
 use super::storage::BLOCK;
-use super::validation::{Failure, Identity, validate};
+use super::validation::{Failure, Identity, failure, validate};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -56,7 +56,10 @@ impl Origin {
         }
         let mut response = request.call().map_err(|_| Failure::Transport)?;
         if response.status().as_u16() != 206 {
-            return Err(Failure::Invalid);
+            return Err(failure(
+                response.status().as_u16(),
+                response.headers().get("retry-after"),
+            ));
         }
         let (id, len) = validate(
             response.headers(),
@@ -74,5 +77,24 @@ impl Origin {
         }
         self.identity = Some(id);
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn busy_retry_is_bounded_and_access_errors_never_spin() {
+        assert_eq!(failure(503, Some(&"3".parse().unwrap())), Failure::Busy(3));
+        for value in ["120", "next week"] {
+            assert_eq!(
+                failure(503, Some(&value.parse().unwrap())),
+                Failure::Limited
+            );
+        }
+        assert_eq!(failure(429, None), Failure::Limited);
+        assert_eq!(failure(403, None), Failure::Denied);
+        assert_eq!(failure(410, None), Failure::Gone);
+        assert_eq!(failure(200, None), Failure::Invalid);
     }
 }

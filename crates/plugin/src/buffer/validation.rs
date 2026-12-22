@@ -9,7 +9,27 @@ pub struct Identity {
 pub enum Failure {
     Invalid,
     Transport,
+    Busy(u64),
+    Denied,
+    Gone,
+    Limited,
     Stopped,
+}
+
+pub fn failure(status: u16, retry: Option<&ureq::http::HeaderValue>) -> Failure {
+    match status {
+        401 | 403 => Failure::Denied,
+        404 | 410 => Failure::Gone,
+        429 => Failure::Limited,
+        408 | 500 | 502 | 503 | 504 => match retry {
+            None => Failure::Transport,
+            Some(v) => match v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
+                Some(n @ 0..=5) => Failure::Busy(n),
+                _ => Failure::Limited,
+            },
+        },
+        _ => Failure::Invalid,
+    }
 }
 
 fn unique<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Failure> {

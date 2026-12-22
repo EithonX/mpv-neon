@@ -14,6 +14,8 @@ struct State {
     ahead: usize,
     hot: Option<(u64, Vec<u8>)>,
     failed: bool,
+    reason: Option<&'static str>,
+    retrying: bool,
     slow: bool,
     hits: u64,
     received: u64,
@@ -94,8 +96,10 @@ impl Prepared {
             tags,
             pos: 0,
             ahead: 0,
-            hot: Some((0, first)),
+            hot: None,
             failed: false,
+            reason: None,
+            retrying: false,
             slow: false,
             hits: 0,
             received: 0,
@@ -153,14 +157,31 @@ impl Shared {
                 };
                 (index, blocks)
             };
+            let mut blocks = blocks;
             let mut result = origin.read(index, blocks, &self.stop);
-            if matches!(result, Err(Failure::Transport))
-                && !self.stopped()
-                && self
-                    .state
-                    .lock()
-                    .is_ok_and(|s| s.next(self.size) == Some(index))
-            {
+            for delay in [300, 1200, 3000] {
+                let wait = match result {
+                    Err(Failure::Transport) => Duration::from_millis(delay),
+                    Err(Failure::Busy(seconds)) => {
+                        Duration::from_secs(seconds).max(Duration::from_millis(delay))
+                    }
+                    _ => break,
+                };
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                state.retrying = true;
+                let Ok((mut state, _)) = self.ready.wait_timeout_while(state, wait, |s| {
+                    !self.stopped() && s.next(self.size) == Some(index)
+                }) else {
+                    return;
+                };
+                state.retrying = false;
+                if self.stopped() || state.next(self.size) != Some(index) {
+                    break;
+                }
+                drop(state);
+                blocks = 1;
                 result = origin.read(index, blocks, &self.stop);
             }
             if self.stopped() {
@@ -170,9 +191,20 @@ impl Shared {
             if s.next(self.size) != Some(index) {
                 continue;
             }
-            let Ok(data) = result else {
-                s.failed = true;
-                break;
+            let data = match result {
+                Ok(data) => data,
+                Err(failure) => {
+                    s.failed = true;
+                    s.reason = Some(match failure {
+                        Failure::Invalid => "identity",
+                        Failure::Gone => "gone",
+                        Failure::Denied => "denied",
+                        Failure::Limited | Failure::Busy(_) => "limited",
+                        Failure::Transport | Failure::Stopped => "transport",
+                    });
+                    self.ready.notify_all();
+                    break;
+                }
             };
             s.received = s.received.saturating_add(data.len() as u64);
             for (relative, part) in data.chunks(BLOCK).enumerate() {
@@ -274,7 +306,7 @@ impl Shared {
         Some(
             serde_json::json!({
                 "ahead":end-start, "limit":s.tags.len(), "hits":s.hits,
-                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "rate":s.rate
+                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "reason":s.reason, "retrying":s.retrying, "rate":s.rate
             })
             .to_string(),
         )
@@ -294,6 +326,8 @@ mod tests {
             ahead: 3,
             hot: Some((0, vec![7; BLOCK])),
             failed: false,
+            reason: None,
+            retrying: false,
             slow: false,
             hits: 0,
             received: 0,

@@ -62,12 +62,35 @@ assert(jobs[3].cancelled)
 jobs[3].cb(true,frame)
 assert(#painted==1)
 props["paused-for-cache"]=false
+observers["paused-for-cache"]()
+calls.thumb(2,20,10)
+assert(#jobs==3 and painted[2]==20)
+calls.clear()
+props.pause=true
+props["user-data/neon/pressure"]="Waiting"
+observers.pause()
+hover(4)
+jobs[4].cb(true,{status=1})
+calls.thumb(5,5,5)
+assert(#jobs==4)
+timers[#timers].run()
+hover(5)
+jobs[5].cb(true,frame)
+assert(painted[3]==5)
+events["end-file"]()
+events["file-loaded"]()
+hover(5)
+assert(#jobs==6)
+props["demuxer-cache-duration"]=1
+observers["demuxer-cache-duration"]()
+assert(jobs[6].cancelled)
+props["demuxer-cache-duration"]=18
 for _,url in ipairs({"https://cdn.example/a.mp4?sig=a","https://u:p@cdn.example/a.mkv"}) do
     events["end-file"]()
     props.path=url
     events["file-loaded"]()
     calls.thumb(31,10,10)
-    assert(#jobs==3 and not delegated)
+    assert(#jobs==6 and not delegated)
 end
 events["end-file"]()
 props.path="local.mkv"

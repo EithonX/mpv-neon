@@ -69,7 +69,10 @@ impl Remote {
         }
         let mut resp = req.call().map_err(|_| Failure::Transport)?;
         if resp.status().as_u16() != 206 {
-            return Err(Failure::Invalid);
+            return Err(validation::failure(
+                resp.status().as_u16(),
+                resp.headers().get("retry-after"),
+            ));
         }
         let (id, n) = validate(resp.headers(), self.pos, self.identity.as_ref(), dst.len())?;
         let mut body = resp.body_mut().as_reader();
