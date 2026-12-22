@@ -28,7 +28,7 @@ path = "../../scripts/reader_probe/probe.rs"
 crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
