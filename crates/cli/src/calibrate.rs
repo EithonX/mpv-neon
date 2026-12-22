@@ -331,6 +331,8 @@ pub fn run_calibration(
                 width: u32::try_from(w).unwrap_or_default(),
                 height: u32::try_from(h).unwrap_or_default(),
                 api: gpu_api(TargetOs::current()).into(),
+                gpu: Some(hw.gpu_name.clone()),
+                driver: hw.gpu_driver.clone(),
             }
         }),
         chosen_tier,

@@ -103,9 +103,15 @@ impl SkipState {
     }
 
     pub fn accept(&mut self, mpv: &MpvHandle) {
-        if let Some(pos) = mpv.get_property_f64("time-pos")
-            && let Some(interval) = self.active_at(pos)
-        {
+        if let Some(pos) = mpv.get_property_f64("time-pos") {
+            self.accept_at(mpv, pos);
+        }
+    }
+
+    fn accept_at(&mut self, mpv: &MpvHandle, pos: f64) {
+        if let Some(interval) = self.active_at(pos) {
+            let key = format!("{}:{:.1}", interval.label, interval.end_secs);
+            self.auto_skipped_keys.insert(key);
             self.jump(mpv, pos, interval.end_secs);
         }
     }
@@ -280,6 +286,14 @@ mod tests {
             end_secs: 100.0,
         }]);
         assert!(matches!(s.poll(50.0, true), SkipAction::Seek { .. }));
+    }
+
+    #[test]
+    fn r13_manual_skip_click_marks_interval_so_seeking_back_never_auto_skips() {
+        let mock = crate::mpv_abi::test_support::MockMpv::new(&[]);
+        let mut s = state();
+        s.accept_at(mock.handle(), 50.0);
+        assert_eq!(s.poll(50.0, true), SkipAction::None);
     }
 
     #[test]

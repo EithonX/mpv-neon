@@ -113,7 +113,7 @@ enum Commands {
         /// Enable bounded disk read-ahead for compatible direct files.
         #[arg(long, conflicts_with_all = ["safe", "private"])]
         disk_buffer: bool,
-        /// Request isolated hover previews for eligible buffered direct links.
+        /// Request isolated hover previews for eligible buffered direct links (implies --disk-buffer).
         #[arg(long, conflicts_with_all = ["safe", "private"])]
         online_previews: bool,
         paths: Vec<String>,
@@ -634,12 +634,9 @@ fn cmd_open(
             "--idle=yes",
             "--force-window=yes",
         ]);
-    #[cfg(not(target_os = "windows"))]
     if explicit_dir {
         cmd.arg(format!("--config-dir={}", paths.config_dir.display()));
     }
-    #[cfg(target_os = "windows")]
-    let _ = explicit_dir;
     if safe {
         cmd.args([
             "--no-config",
@@ -864,7 +861,10 @@ fn missing_offline_requirements(
 }
 
 fn setup(cfg: &mut NeonConfig, preset_locked: bool) -> Result<Vec<&'static str>, String> {
-    ui::phase_info("Playback", "Source audio · smart subtitles");
+    ui::phase_info(
+        "Playback",
+        "Source audio · smart subtitles · online playback via yt-dlp and Deno",
+    );
     ui::phase_info(
         "Updates",
         "Check GitHub on idle launches · install manually",
@@ -872,7 +872,7 @@ fn setup(cfg: &mut NeonConfig, preset_locked: bool) -> Result<Vec<&'static str>,
     ui::phase_info("History", "Remember local files on this device");
     ui::phase_info(
         "Chapters",
-        "Send title and episode to Jikan and AniSkip for missing timings",
+        "Optional: send title and episode to Jikan and AniSkip for missing timings",
     );
     setup_choices(cfg, preset_locked, |prompt| {
         use std::io::Write;
@@ -910,88 +910,127 @@ fn setup_choices(
             }
         }
     }
-    let mut next = cfg.clone();
-    let mut keys = vec!["skip.aniskip"];
-    let choice = ask(
-        &mut input,
-        "Enter  Install    C  Customize    L  Local chapters    Q  Quit",
-        &["a", "c", "l"],
-    )?;
-    next.skip.aniskip = choice != "l";
-    if matches!(choice.as_str(), "a" | "c") {
-        next.skip.aniskip = ask(&mut input, "Look up missing chapters? [Y/n]", &["y", "n"])? != "n";
-        if ask(&mut input, "Remember local files? [Y/n]", &["y", "n"])? == "n" {
-            next.ui.hub_history = false;
-            keys.push("ui.hub_history");
-        }
-        for (key, langs, prompt) in [
-            (
-                "audio.alang",
-                &mut next.audio.alang,
-                "Audio language [en, ja]",
-            ),
-            (
-                "subtitles.slang",
-                &mut next.subtitles.slang,
-                "Subtitle language [en]",
-            ),
-        ] {
-            loop {
-                let value = input(prompt)?.trim().to_ascii_lowercase();
-                if value == "q" {
-                    return Err("Setup cancelled".into());
+    loop {
+        let mut next = cfg.clone();
+        let mut keys = vec!["skip.aniskip"];
+        let choice = ask(
+            &mut input,
+            "Enter  Install    C  Customize    L  Local chapters    Q  Quit",
+            &["a", "c", "l"],
+        )?;
+        next.skip.aniskip = choice != "l";
+        if matches!(choice.as_str(), "a" | "c") {
+            let ch = ask(
+                &mut input,
+                "Look up missing chapters? [Y/n] (Esc back)",
+                &["y", "n", "\x1b", "b"],
+            )?;
+            if matches!(ch.as_str(), "\x1b" | "b") {
+                continue;
+            }
+            next.skip.aniskip = ch != "n";
+            let hist = ask(
+                &mut input,
+                "Remember local files? [Y/n] (Esc back)",
+                &["y", "n", "\x1b", "b"],
+            )?;
+            if matches!(hist.as_str(), "\x1b" | "b") {
+                continue;
+            }
+            if hist == "n" {
+                next.ui.hub_history = false;
+                keys.push("ui.hub_history");
+            }
+            let mut go_back = false;
+            for (key, langs, prompt) in [
+                (
+                    "audio.alang",
+                    &mut next.audio.alang,
+                    "Audio language [en, ja]",
+                ),
+                (
+                    "subtitles.slang",
+                    &mut next.subtitles.slang,
+                    "Subtitle language [en]",
+                ),
+            ] {
+                loop {
+                    let value = input(prompt)?.trim().to_ascii_lowercase();
+                    if value == "q" {
+                        return Err("Setup cancelled".into());
+                    }
+                    if matches!(value.as_str(), "\x1b" | "b") {
+                        go_back = true;
+                        break;
+                    }
+                    if value.is_empty() {
+                        break;
+                    }
+                    let parts: Vec<_> = value.split(',').map(|s| s.trim().to_owned()).collect();
+                    if parts.len() <= 6
+                        && parts.iter().all(|s| {
+                            (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
+                        })
+                    {
+                        *langs = parts;
+                        keys.push(key);
+                        break;
+                    }
+                    ui::phase_warn(
+                        "Language",
+                        "Use two or three letters per language, e.g. en, ja",
+                    );
                 }
-                if value.is_empty() {
+                if go_back {
                     break;
                 }
-                let parts: Vec<_> = value.split(',').map(|s| s.trim().to_owned()).collect();
-                if parts.len() <= 6
-                    && parts.iter().all(|s| {
-                        (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
-                    })
-                {
-                    *langs = parts;
-                    keys.push(key);
-                    break;
+            }
+            if go_back {
+                continue;
+            }
+            let dual = ask(
+                &mut input,
+                "Pair signs with available captions? [y/N] (Esc back)",
+                &["y", "n", "\x1b", "b"],
+            )?;
+            if matches!(dual.as_str(), "\x1b" | "b") {
+                continue;
+            }
+            if dual == "y" {
+                next.subtitles.default_mode = neon_core::config::SubtitleMode::Dual;
+                keys.push("subtitles.default_mode");
+            }
+            if !preset_locked {
+                let preset = ask(
+                    &mut input,
+                    "Controls    Enter  Standard    P  PotPlayer (Esc back)",
+                    &["p", "\x1b", "b"],
+                )?;
+                if matches!(preset.as_str(), "\x1b" | "b") {
+                    continue;
                 }
-                ui::phase_warn(
-                    "Language",
-                    "Use two or three letters per language, e.g. en, ja",
-                );
+                if preset == "p" {
+                    next.input.preset = InputPreset::Potplayer;
+                    keys.push("input.preset");
+                }
+            }
+            let review = format!(
+                "Audio {} · Subtitles {} ({:?}) · {:?} controls\n  Chapters {} · History {}\n  Enter  Install    B  Back    Q  Quit",
+                next.audio.alang.join(", "),
+                next.subtitles.slang.join(", "),
+                next.subtitles.default_mode,
+                next.input.preset,
+                if next.skip.aniskip { "online" } else { "local" },
+                if next.ui.hub_history { "on" } else { "off" }
+            );
+            let confirm = ask(&mut input, &review, &["b", "\x1b"])?;
+            if matches!(confirm.as_str(), "b" | "\x1b") {
+                continue;
             }
         }
-        if ask(
-            &mut input,
-            "Pair signs with available captions? [y/N]",
-            &["y", "n"],
-        )? == "y"
-        {
-            next.subtitles.default_mode = neon_core::config::SubtitleMode::Dual;
-            keys.push("subtitles.default_mode");
-        }
-        if !preset_locked
-            && ask(
-                &mut input,
-                "Controls    Enter  Standard    P  PotPlayer",
-                &["p"],
-            )? == "p"
-        {
-            next.input.preset = InputPreset::Potplayer;
-            keys.push("input.preset");
-        }
-        let review = format!(
-            "Audio {} · Subtitles {} ({:?}) · {:?} controls\n  Chapters {} · History {}\n  Enter  Install    Q  Quit",
-            next.audio.alang.join(", "),
-            next.subtitles.slang.join(", "),
-            next.subtitles.default_mode,
-            next.input.preset,
-            if next.skip.aniskip { "online" } else { "local" },
-            if next.ui.hub_history { "on" } else { "off" }
-        );
-        ask(&mut input, &review, &[])?;
+        *cfg = next;
+        return Ok(keys);
     }
-    *cfg = next;
-    Ok(keys)
 }
 
 fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
@@ -1000,11 +1039,37 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
     cmd_install_with_manifest(paths, opts, &manifest)
 }
 
+fn foreign_mpv_install(paths: &InstallPaths, opts: &InstallOpts) -> bool {
+    if atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        return false;
+    }
+    if paths.config_dir.join("mpv.conf").is_file()
+        || paths.config_dir.join("input.conf").is_file()
+        || paths.config_dir.join("neon.toml").is_file()
+    {
+        return true;
+    }
+    if cfg!(windows)
+        && !opts.offline
+        && !opts.skip_binaries
+        && paths.root_dir.join("mpv.exe").is_file()
+    {
+        return true;
+    }
+    false
+}
+
 fn cmd_install_with_manifest(
     paths: &InstallPaths,
     opts: &InstallOpts,
     manifest: &Manifest,
 ) -> Result<(), String> {
+    if foreign_mpv_install(paths, opts) {
+        return Err(format!(
+            "Existing non-Neon mpv configuration found at {}; choose another directory with --dir. Nothing was changed.",
+            paths.root_dir.display()
+        ));
+    }
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
     if let Some(t) = opts.tier {
@@ -1336,7 +1401,9 @@ fn cmd_update(
     force: bool,
     no_header: bool,
 ) -> Result<(), String> {
+    settings::check_missing_config(paths)?;
     let original = settings::read(&paths.neon_toml_path())?;
+    let expected_digest = settings::content_sha256(&original);
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let mut cfg =
         NeonConfig::from_install(&original, &paths.config_dir).map_err(|e| e.to_string())?;
@@ -1378,6 +1445,9 @@ fn cmd_update(
         if versions.source("neon") == Some(release.expected_hash.as_str())
             && install_files_complete(paths)
             && versions.intact(paths)
+            && launch::script_opts_intact(&paths.config_dir)
+            && !launch::drifted(&paths.config_dir.join("mpv.conf"))
+            && !launch::drifted(&paths.config_dir.join("input.conf"))
         {
             ui::phase_done("Release", &format!("{ch_label} (up to date)"));
             if launch::sync_locked(paths)? {
@@ -1461,7 +1531,12 @@ fn cmd_update(
     validate()?;
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     validate()?;
-    atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
+    atomic::apply_staged_config_with_guard(
+        &staging,
+        &paths.root_dir,
+        &paths.config_dir,
+        Some(&expected_digest),
+    )?;
     let snap_name = snap.file_name().map_or_else(
         || snap.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -2366,6 +2441,11 @@ echo neon-compiled-v1
         let mut cancel = ["c", "y", "n", "fr", "en", "y", "p", "q"].into_iter();
         assert!(setup_choices(&mut cfg, false, |_| Ok(cancel.next().unwrap().into())).is_err());
         assert_eq!(cfg, before);
+        let mut back = ["c", "\x1b", "l"].into_iter();
+        let keys = setup_choices(&mut cfg, false, |_| Ok(back.next().unwrap().into())).unwrap();
+        assert_eq!(keys, ["skip.aniskip"]);
+        assert!(!cfg.skip.aniskip);
+        cfg = before;
         let mut advanced = ["c", "n", "n", "../bad", "ja, en", "fr", "y", "p", ""].into_iter();
         let keys = setup_choices(&mut cfg, false, |_| Ok(advanced.next().unwrap().into())).unwrap();
         assert_eq!(cfg.audio.alang, ["ja", "en"]);
@@ -3072,6 +3152,60 @@ echo neon-compiled-v1
             uninstall_outro(true, Path::new("/nonexistent-neon-root"), &paths.config_dir)
                 .contains("uninstalled from")
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn u20_missing_config_on_existing_install_offers_recovery() {
+        let base = std::env::temp_dir().join(format!("neon-u20-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            atomic::ownership_path(&paths.config_dir),
+            r#"{"schema_version":1,"config_files":["mpv.conf"],"runtime_files":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            paths.config_dir.join("neon.previous.toml"),
+            "schema_version = 2\n",
+        )
+        .unwrap();
+        let err = settings::check_missing_config(&paths).unwrap_err();
+        assert!(err.contains("neon.previous.toml"), "{err}");
+        assert!(err.contains("Nothing was reset"), "{err}");
+        assert!(!paths.neon_toml_path().exists());
+        let err2 = cmd_update(&paths, true, None, true, false, true).unwrap_err();
+        assert!(err2.contains("neon.previous.toml"), "{err2}");
+        assert!(!paths.neon_toml_path().exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn x08_foreign_mpv_dir_refuses_install_without_changes() {
+        let base = std::env::temp_dir().join(format!("neon-x08-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_dir.join("mpv.conf"), "vo=gpu\n").unwrap();
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        let opts = InstallOpts {
+            tier: None,
+            preset: None,
+            channel: None,
+            bundle_dir: None,
+            offline: false,
+            skip_binaries: true,
+            skip_calibrate: true,
+            no_header: true,
+        };
+        let err = cmd_install_with_manifest(&paths, &opts, &manifest).unwrap_err();
+        assert!(err.contains("non-Neon"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(paths.config_dir.join("mpv.conf")).unwrap(),
+            "vo=gpu\n"
+        );
+        assert!(!atomic::ownership_path(&paths.config_dir).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

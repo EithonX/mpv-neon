@@ -1211,6 +1211,17 @@ do
     check("J17 separates capacity from observed",rows["Estimated capacity"]=="33.6 s" and rows.Playback=="11.0 s ahead")
     check("buffer bypass visible",rows["Disk buffer"]=="Bypassed")
 end
+do
+    close_all()
+    act(function() handlers["neon-menu-open-standalone"]("root") end)
+    check("R11 menu open before Esc", keys["neon-menu-esc"] ~= nil)
+    act(function() keys["neon-menu-esc"]({event="down"}) end)
+    check("R11 menu closed on Esc down with swallow active", keys["neon-menu-esc"] == nil and keys["neon-esc-swallow"] ~= nil)
+    keys["neon-esc-swallow"]({event="repeat"})
+    check("R11 repeat keeps swallow active", keys["neon-esc-swallow"] ~= nil)
+    keys["neon-esc-swallow"]({event="up"})
+    check("R11 up releases swallow", keys["neon-esc-swallow"] == nil)
+end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

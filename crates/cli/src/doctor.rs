@@ -246,17 +246,28 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             continue;
         }
         let (status, detail) = if let Some(w) = loader(&paths.config_dir) {
-            (
-                CheckStatus::Ok,
-                format!(
-                    "24 fps {} · 60 fps {} · {}x{} · {}",
-                    w.cinema.as_str(),
-                    w.fast.as_str(),
-                    w.width,
-                    w.height,
-                    w.api
-                ),
-            )
+            if !w.matches_device(
+                Some(hardware.gpu_name.as_str()),
+                hardware.gpu_driver.as_deref(),
+            ) {
+                (
+                    CheckStatus::Warn,
+                    "Calibration is stale for the current GPU or driver. Run neon calibrate."
+                        .into(),
+                )
+            } else {
+                (
+                    CheckStatus::Ok,
+                    format!(
+                        "24 fps {} · 60 fps {} · {}x{} · {}",
+                        w.cinema.as_str(),
+                        w.fast.as_str(),
+                        w.width,
+                        w.height,
+                        w.api
+                    ),
+                )
+            }
         } else if crate::settings::read(&record).is_ok_and(|text| {
             serde_json::from_str::<neon_core::config::HardwareTier>(&text).is_ok()
         }) {
@@ -794,6 +805,51 @@ mod tests {
             assert_eq!(item.status, CheckStatus::Fail, "expected {comp} to FAIL");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x60_share_report_strips_canaries_and_keeps_allowlist_only() {
+        let report = DoctorReport {
+            hardware: HardwareProfile {
+                os: "windows".into(),
+                arch: "x86_64".into(),
+                avx2: true,
+                ram_mib: Some(7886),
+                gpu_name: "CANARY_GPU_DEVICE_ID".into(),
+                gpus: vec!["CANARY_GPU_DEVICE_ID".into()],
+                gpu_vram_mib: None,
+                display_gpu_known: true,
+                gpu_driver: Some("CANARY_DRIVER".into()),
+            },
+            checks: vec![
+                CheckItem {
+                    component: "neon.toml".into(),
+                    status: CheckStatus::Fail,
+                    detail: "https://private.invalid/file?token=CANARY_SECRET".into(),
+                },
+                CheckItem {
+                    component: "C:\\Users\\CANARY_PATH\\movie.mkv".into(),
+                    status: CheckStatus::Warn,
+                    detail: "CANARY_QUERY".into(),
+                },
+            ],
+        };
+        let encoded = report.share().to_string();
+        for canary in [
+            "CANARY_GPU_DEVICE_ID",
+            "CANARY_DRIVER",
+            "CANARY_SECRET",
+            "CANARY_PATH",
+            "CANARY_QUERY",
+            "private.invalid",
+            "movie.mkv",
+        ] {
+            assert!(!encoded.contains(canary), "{canary} leaked in {encoded}");
+        }
+        let parsed = report.share();
+        assert_eq!(parsed["checks"][0]["component"], "neon.toml");
+        assert_eq!(parsed["checks"][1]["component"], "other");
+        assert_eq!(parsed["ram_gib"], 8);
     }
 
     #[test]

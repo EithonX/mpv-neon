@@ -122,7 +122,22 @@ impl From<SyncError> for String {
     }
 }
 
+pub const REQUIRED_SCRIPT_OPTS: &[&str] = &[
+    "modernz.conf",
+    "thumbfast.conf",
+    "pause_indicator_lite.conf",
+    "console.conf",
+];
+
+pub fn script_opts_intact(dir: &Path) -> bool {
+    REQUIRED_SCRIPT_OPTS.iter().all(|name| {
+        let path = dir.join("script-opts").join(name);
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
 fn source(paths: &InstallPaths) -> Result<(NeonConfig, String), SyncError> {
+    settings::check_missing_config(paths).map_err(SyncError::InvalidSettings)?;
     let raw = settings::read(&paths.neon_toml_path())?;
     let cfg = NeonConfig::from_install(&raw, &paths.config_dir).map_err(|e| {
         SyncError::InvalidSettings(format!("Check neon.toml with neon config edit. {e}"))
@@ -153,6 +168,7 @@ pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
         if optional(&dir.join("mpv.conf"))?
             .is_some_and(|text| text.lines().next() == Some(expected.as_str()))
             && optional(&dir.join("input.conf"))?.is_some_and(|text| !text.is_empty())
+            && script_opts_intact(dir)
         {
             return Ok(false);
         }

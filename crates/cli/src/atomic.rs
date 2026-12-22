@@ -976,12 +976,27 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
 }
 
 pub fn apply_staged_config(stage: &Path, root: &Path, config: &Path) -> Result<(), String> {
-    commit(stage, root, config, false)?;
+    apply_staged_config_with_guard(stage, root, config, None)
+}
+
+pub fn apply_staged_config_with_guard(
+    stage: &Path,
+    root: &Path,
+    config: &Path,
+    expected_toml_sha256: Option<&str>,
+) -> Result<(), String> {
+    commit(stage, root, config, false, expected_toml_sha256)?;
     prune_old_snapshots(&root.join("snapshots"), MAX_SNAPSHOTS, &[])
         .map_err(|e| format!("applied, but pruning snapshots failed: {e}"))
 }
 
-fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(), String> {
+fn commit(
+    stage: &Path,
+    root: &Path,
+    config: &Path,
+    restore: bool,
+    expected_toml_sha256: Option<&str>,
+) -> Result<(), String> {
     validate_destination_ancestors(root, &ownership_path(config))?;
     fs::create_dir_all(config).map_err(|e| format!("mkdir {}: {e}", config.display()))?;
     let prev_receipt = load_ownership(config)?;
@@ -1095,15 +1110,24 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
         use std::os::windows::fs::OpenOptionsExt;
         let current_exe = std::env::current_exe().ok();
         for (_, dst) in &plan {
-            if current_exe.as_ref().is_some_and(|exe| exe == dst) {
+            let is_self = current_exe.as_ref().is_some_and(|exe| {
+                same_install_root(exe, dst)
+                    || exe
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&dst.to_string_lossy())
+            });
+            if is_self {
                 continue;
             }
-            if dst.is_file() {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .share_mode(0)
-                    .open(dst)
-                    .map_err(|e| format!("Close mpv and helpers: {}: {e}", dst.display()))?;
+            if dst.is_file()
+                && let Err(e) = fs::OpenOptions::new().write(true).share_mode(0).open(dst)
+            {
+                let busy = matches!(e.raw_os_error(), Some(32 | 33));
+                return Err(if busy {
+                    format!("Close mpv and helpers: {}: {e}", dst.display())
+                } else {
+                    format!("Cannot write {}: {e}", dst.display())
+                });
             }
         }
     }
@@ -1120,7 +1144,12 @@ fn commit(stage: &Path, root: &Path, config: &Path, restore: bool) -> Result<(),
             ));
         }
     }
-    swap_with_journal(root, &plan)?;
+    let toml_guard = expected_toml_sha256.map(|digest| (config.join("neon.toml"), digest));
+    swap_with_journal(
+        root,
+        &plan,
+        toml_guard.as_ref().map(|(p, d)| (p.as_path(), *d)),
+    )?;
     if let Some(digest) = path_manager_digest {
         write_path_manager_marker(root, &digest);
     }
@@ -1147,7 +1176,11 @@ pub fn prune_empty_dirs(dir: &Path, stop_at: &Path) {
     }
 }
 
-fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Result<(), String> {
+fn swap_with_journal(
+    root_dir: &Path,
+    plan: &[(Option<PathBuf>, PathBuf)],
+    expected_digest: Option<(&Path, &str)>,
+) -> Result<(), String> {
     let mut destinations = BTreeSet::new();
     if plan
         .iter()
@@ -1230,9 +1263,38 @@ fn swap_with_journal(root_dir: &Path, plan: &[(Option<PathBuf>, PathBuf)]) -> Re
     let mut created_only: Vec<PathBuf> = Vec::new();
     let result = (|| -> Result<(), String> {
         for (entry, new_opt) in entries.iter().zip(staged_new.iter()) {
+            let guard_digest = expected_digest
+                .filter(|(path, _)| *path == entry.dst.as_path())
+                .map(|(_, digest)| digest);
             match fs::rename(&entry.dst, &entry.backup) {
-                Ok(()) => undo.push((entry.backup.clone(), entry.dst.clone())),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(()) => {
+                    if let Some(expected) = guard_digest {
+                        let actual = crate::provision::digest(&entry.backup)?;
+                        if !actual.eq_ignore_ascii_case(expected) {
+                            let conflict = entry
+                                .dst
+                                .with_file_name(format!("neon.toml.conflict-{}", &actual[..12]));
+                            if entry.dst.exists() {
+                                let _ = fs::copy(&entry.backup, &conflict);
+                                let _ = fs::remove_file(&entry.backup);
+                            } else {
+                                undo.push((entry.backup.clone(), entry.dst.clone()));
+                            }
+                            return Err(
+                                "Settings changed during apply; retry from the updated file."
+                                    .into(),
+                            );
+                        }
+                    }
+                    undo.push((entry.backup.clone(), entry.dst.clone()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if guard_digest.is_some() {
+                        return Err(
+                            "Settings changed during apply; retry from the updated file.".into(),
+                        );
+                    }
+                }
                 Err(e) => {
                     return Err(format!("Close mpv and retry: {}: {e}", entry.dst.display()));
                 }
@@ -1437,7 +1499,7 @@ pub fn rollback(
     if before != live()? {
         return Err("Settings changed during rollback. Retry.".into());
     }
-    commit(&stage, root_dir, config_dir, true)?;
+    commit(&stage, root_dir, config_dir, true, None)?;
     prune_old_snapshots(&root_dir.join("snapshots"), MAX_SNAPSHOTS, &protected).map_err(|e| {
         format!(
             "restored {}, but pruning snapshots failed: {e}",
@@ -1555,7 +1617,7 @@ mod tests {
             (Some(a.clone()), b.clone()),
             (Some(a), blocked.join("child")),
         ];
-        assert!(swap_with_journal(&dir, &plan).is_err());
+        assert!(swap_with_journal(&dir, &plan, None).is_err());
         assert_eq!(fs::read_to_string(b).unwrap(), "old");
         assert!(!dir.join(JOURNAL_FILE).exists());
         fs::remove_dir_all(dir).unwrap();
@@ -1636,6 +1698,7 @@ mod tests {
         swap_with_journal(
             &base,
             &[(Some(snap.join("mpv.conf")), cfg.join("mpv.conf"))],
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2163,5 +2226,74 @@ mod tests {
         let result = create_snapshot(&base, &cfg);
         let _ = fs::remove_dir_all(&base);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn x02_guard_aborts_stale_swap_on_concurrent_save_and_retry_succeeds() {
+        let base = std::env::temp_dir().join(format!("neon-x02-café-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("portable_config");
+        let stage = base.join("staging");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        let original =
+            "\u{feff}schema_version = 2\r\n# user comment\r\n[subtitles]\r\nfont_size = 40\r\n";
+        let newer =
+            "\u{feff}schema_version = 2\r\n# notepad save\r\n[subtitles]\r\nfont_size = 48\r\n";
+        let stale_update =
+            "\u{feff}schema_version = 2\r\n# stale\r\n[subtitles]\r\nfont_size = 44\r\n";
+
+        let toml_path = cfg.join("neon.toml");
+        let mpv_conf = cfg.join("mpv.conf");
+        fs::write(&toml_path, original).unwrap();
+        fs::write(&mpv_conf, "old-mpv-conf").unwrap();
+        fs::write(stage.join("neon.toml"), stale_update).unwrap();
+        fs::write(stage.join("mpv.conf"), "stale-mpv-conf").unwrap();
+
+        let expected = crate::settings::content_sha256(original);
+        let editor_tmp = cfg.join("neon.toml.editor-tmp");
+        fs::write(&editor_tmp, newer).unwrap();
+        fs::rename(&editor_tmp, &toml_path).unwrap();
+
+        let plan = [
+            (Some(stage.join("mpv.conf")), mpv_conf.clone()),
+            (Some(stage.join("neon.toml")), toml_path.clone()),
+        ];
+        assert!(swap_with_journal(&base, &plan, Some((&toml_path, &expected))).is_err());
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), newer);
+        assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "old-mpv-conf");
+        assert!(!base.join(JOURNAL_FILE).exists());
+
+        let fresh_expected = crate::settings::content_sha256(newer);
+        fs::write(stage.join("mpv.conf"), "fresh-mpv-conf").unwrap();
+        fs::write(stage.join("neon.toml"), newer).unwrap();
+        swap_with_journal(&base, &plan, Some((&toml_path, &fresh_expected))).unwrap();
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), newer);
+        assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "fresh-mpv-conf");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn x02_guard_aborts_when_neon_toml_deleted_before_swap() {
+        let base = std::env::temp_dir().join(format!("neon-x02-del-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("portable_config");
+        let stage = base.join("staging");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let toml_path = cfg.join("neon.toml");
+        let mpv_conf = cfg.join("mpv.conf");
+        fs::write(&mpv_conf, "old").unwrap();
+        fs::write(stage.join("mpv.conf"), "new").unwrap();
+        fs::write(stage.join("neon.toml"), "schema_version = 2\n").unwrap();
+        let plan = [
+            (Some(stage.join("mpv.conf")), mpv_conf.clone()),
+            (Some(stage.join("neon.toml")), toml_path.clone()),
+        ];
+        assert!(swap_with_journal(&base, &plan, Some((&toml_path, &"0".repeat(64)))).is_err());
+        assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "old");
+        assert!(!toml_path.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

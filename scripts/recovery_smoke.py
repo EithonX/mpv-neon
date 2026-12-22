@@ -8,7 +8,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from e2e_smoke import BAD_OUTPUT_MARKERS, locate_binaries, seed_install
+from e2e_smoke import BAD_OUTPUT_MARKERS, config_root, locate_binaries, seed_install
 
 PROBE = """
 local mp = require "mp"
@@ -167,9 +167,10 @@ def main():
     cli, plugin = locate_binaries()
     with tempfile.TemporaryDirectory(prefix="neon-stream-") as td:
         root = Path(td)
-        cfg = root / "cfg"
-        seed_install(cfg, plugin)
-        subprocess.run([cli, "--dir", cfg, "apply"], check=True)
+        install_dir = root / "cfg"
+        cfg = config_root(install_dir)
+        seed_install(install_dir, plugin)
+        subprocess.run([cli, "--dir", install_dir, "apply"], check=True)
         clip = root / "stream.mkv"
         captions = root / "captions.srt"
         captions.write_text("1\n00:00:04,000 --> 00:00:05,000\nSatellite\n", encoding="utf-8")

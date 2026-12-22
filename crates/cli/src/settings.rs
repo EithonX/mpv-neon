@@ -83,8 +83,50 @@ pub fn save_machine(stage: &Path, cfg: &NeonConfig) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+pub fn check_missing_config(paths: &InstallPaths) -> Result<(), String> {
+    let file = paths.neon_toml_path();
+    if file.is_file() {
+        return Ok(());
+    }
+    let has_prev = paths.config_dir.join("neon.previous.toml").is_file();
+    let has_pre_mig = paths.config_dir.join("neon.pre-migration.toml").is_file();
+    let snaps = atomic::list_snapshots(&paths.root_dir);
+    let existing = atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+        || has_prev
+        || has_pre_mig
+        || !snaps.is_empty();
+    if !existing {
+        return Ok(());
+    }
+    let mut options = Vec::new();
+    if has_prev {
+        options.push("restore neon.previous.toml".to_string());
+    }
+    if has_pre_mig {
+        options.push("restore neon.pre-migration.toml".to_string());
+    }
+    if let Some(latest) = snaps.last().and_then(|p| p.file_name()) {
+        options.push(format!("run neon rollback {}", latest.to_string_lossy()));
+    }
+    let hint = if options.is_empty() {
+        "restore your backup or run neon install to recreate it".to_string()
+    } else {
+        options.join(", or ")
+    };
+    Err(format!(
+        "Missing settings file at {} on an existing install; {hint}. Nothing was reset.",
+        file.display()
+    ))
+}
+
+pub fn content_sha256(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
 fn commit(paths: &InstallPaths, original: &str, updated: &str) -> Result<(), String> {
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
+    let expected_digest = content_sha256(original);
     let mut cfg =
         NeonConfig::from_install(updated, &paths.config_dir).map_err(|e| e.to_string())?;
     let migrating = SparseConfig::from_toml_str(original)
@@ -121,10 +163,16 @@ fn commit(paths: &InstallPaths, original: &str, updated: &str) -> Result<(), Str
     {
         return Err("Settings changed. Retry the edit.".into());
     }
-    atomic::apply_staged_config(&stage, &paths.root_dir, &paths.config_dir)
+    atomic::apply_staged_config_with_guard(
+        &stage,
+        &paths.root_dir,
+        &paths.config_dir,
+        Some(&expected_digest),
+    )
 }
 
 pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
+    check_missing_config(paths)?;
     let file = paths.neon_toml_path();
     let raw = read(&file)?;
     match action {

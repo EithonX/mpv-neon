@@ -13,6 +13,10 @@ pub struct Workload {
     pub height: u32,
     pub api: String,
     pub shaders: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
 }
 
 fn standard_source() -> [u64; 2] {
@@ -67,6 +71,20 @@ impl Workload {
         .then_some(data)
     }
 
+    pub fn matches_device(&self, gpu: Option<&str>, driver: Option<&str>) -> bool {
+        if let Some(expected) = self.gpu.as_deref()
+            && gpu.is_some_and(|actual| !actual.eq_ignore_ascii_case(expected))
+        {
+            return false;
+        }
+        if let Some(expected) = self.driver.as_deref()
+            && driver.is_some_and(|actual| !actual.eq_ignore_ascii_case(expected))
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn limit(
         &self,
         input: [u32; 2],
@@ -110,6 +128,8 @@ mod tests {
             height: 1080,
             api: "vulkan".into(),
             shaders: String::new(),
+            gpu: None,
+            driver: None,
         };
         let measure = |output, hz| w.limit([1280, 720], output, hz, "vulkan");
         assert_eq!(measure([1920, 1080], 23.976), Some(High));
@@ -118,5 +138,24 @@ mod tests {
         assert_eq!(measure([3840, 2160], 24.), Some(Lite));
         assert_eq!(measure([0, 1080], 60.), None);
         assert_eq!(w.limit([1280, 720], [1920, 1080], 24., "opengl"), None);
+    }
+
+    #[test]
+    fn u13_matches_device_flags_gpu_or_driver_change_and_reuses_same_device() {
+        let w = Workload {
+            source: [1280, 720],
+            cinema: High,
+            fast: Balanced,
+            width: 1920,
+            height: 1080,
+            api: "d3d11".into(),
+            shaders: String::new(),
+            gpu: Some("Intel(R) Iris(R) Xe Graphics".into()),
+            driver: Some("32.0.101.7092".into()),
+        };
+        assert!(w.matches_device(Some("Intel(R) Iris(R) Xe Graphics"), Some("32.0.101.7092")));
+        assert!(w.matches_device(Some("intel(r) iris(r) xe graphics"), None));
+        assert!(!w.matches_device(Some("Intel(R) Iris(R) Xe Graphics"), Some("32.0.101.7100")));
+        assert!(!w.matches_device(Some("NVIDIA GeForce RTX 4060"), Some("32.0.101.7092")));
     }
 }

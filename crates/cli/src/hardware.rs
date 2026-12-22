@@ -14,6 +14,7 @@ pub struct HardwareProfile {
     pub gpus: Vec<String>,
     pub gpu_vram_mib: Option<u64>,
     pub display_gpu_known: bool,
+    pub gpu_driver: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,7 @@ struct GpuInfo {
     name: String,
     vram_mib: Option<u64>,
     display: bool,
+    driver: Option<String>,
 }
 
 impl HardwareProfile {
@@ -35,7 +37,8 @@ impl HardwareProfile {
         let avx2 = detect_avx2();
         let ram_mib = probe_ram_mib();
         let infos = probe_gpus();
-        let (gpu_name, gpus, gpu_vram_mib, display_gpu_known) = summarize_gpus(&infos, &os);
+        let (gpu_name, gpus, gpu_vram_mib, display_gpu_known, gpu_driver) =
+            summarize_gpus(&infos, &os);
         Self {
             os,
             arch,
@@ -45,6 +48,7 @@ impl HardwareProfile {
             gpus,
             gpu_vram_mib,
             display_gpu_known,
+            gpu_driver,
         }
     }
 
@@ -197,23 +201,38 @@ fn gpu_tier(gpu: &str) -> HardwareTier {
     }
 }
 
-fn summarize_gpus(infos: &[GpuInfo], os: &str) -> (String, Vec<String>, Option<u64>, bool) {
+fn summarize_gpus(
+    infos: &[GpuInfo],
+    os: &str,
+) -> (String, Vec<String>, Option<u64>, bool, Option<String>) {
     if infos.is_empty() {
         let unknown = match os {
             "windows" => "Unknown Windows GPU",
             "macos" => "Unknown Mac GPU",
             _ => "Unknown Linux GPU",
         };
-        return (unknown.to_string(), Vec::new(), None, false);
+        return (unknown.to_string(), Vec::new(), None, false, None);
     }
     let gpus: Vec<String> = infos.iter().map(|info| info.name.clone()).collect();
     if infos.len() == 1 {
-        return (infos[0].name.clone(), gpus, infos[0].vram_mib, true);
+        return (
+            infos[0].name.clone(),
+            gpus,
+            infos[0].vram_mib,
+            true,
+            infos[0].driver.clone(),
+        );
     }
     if let Some(display) = infos.iter().find(|info| info.display) {
-        return (display.name.clone(), gpus, display.vram_mib, true);
+        return (
+            display.name.clone(),
+            gpus,
+            display.vram_mib,
+            true,
+            display.driver.clone(),
+        );
     }
-    (gpus.join(", "), gpus, None, false)
+    (gpus.join(", "), gpus, None, false, None)
 }
 
 pub fn normalize_gpu_name(raw: &str) -> String {
@@ -343,10 +362,16 @@ fn parse_windows_gpus(text: &str) -> Vec<GpuInfo> {
                 .next()
                 .and_then(|raw| raw.trim().parse::<u64>().ok())
                 .is_some_and(|width| width > 0);
+            let driver = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             Some(GpuInfo {
                 name: name.to_string(),
                 vram_mib,
                 display,
+                driver,
             })
         })
         .collect()
@@ -377,6 +402,7 @@ fn parse_lspci_gpus(text: &str, display_ids: &[(String, String)]) -> Vec<GpuInfo
             name,
             vram_mib: None,
             display,
+            driver: None,
         });
     }
     infos
@@ -425,6 +451,7 @@ fn parse_macos_gpus(text: &str) -> Vec<GpuInfo> {
             name: name.to_string(),
             vram_mib,
             display,
+            driver: None,
         });
     }
     infos
@@ -433,7 +460,7 @@ fn parse_macos_gpus(text: &str) -> Vec<GpuInfo> {
 fn probe_gpus() -> Vec<GpuInfo> {
     #[cfg(target_os = "windows")]
     {
-        let script = "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)|$($_.AdapterRAM)|$($_.CurrentHorizontalResolution)\" }";
+        let script = "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)|$($_.AdapterRAM)|$($_.CurrentHorizontalResolution)|$($_.DriverVersion)\" }";
         if let Some(text) = probe_output(
             "powershell",
             &["-NoProfile", "-NonInteractive", "-Command", script],
@@ -497,6 +524,7 @@ fn probe_gpus() -> Vec<GpuInfo> {
                             name: name.to_string(),
                             vram_mib: None,
                             display: false,
+                            driver: None,
                         });
                     }
                 }
@@ -570,6 +598,7 @@ mod tests {
             gpus: vec![gpu_name.to_string()],
             gpu_vram_mib: None,
             display_gpu_known: true,
+            gpu_driver: None,
         }
     }
 
@@ -642,7 +671,7 @@ mod tests {
         assert_eq!(windows.len(), 2);
         assert!(windows[1].display);
         assert_eq!(windows[1].vram_mib, Some(4095));
-        let (name, _, vram, known) = summarize_gpus(&windows, "windows");
+        let (name, _, vram, known, _) = summarize_gpus(&windows, "windows");
         assert_eq!(name, "NVIDIA GeForce RTX 4060");
         assert_eq!(vram, Some(4095));
         assert!(known);

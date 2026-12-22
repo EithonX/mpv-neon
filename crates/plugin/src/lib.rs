@@ -772,8 +772,19 @@ impl PluginRuntime {
                         if mpv
                             .get_property_string("audio-out-params/format")
                             .is_some_and(|s| s.starts_with("spdif"))
-                            || mpv.command(&["af", "add", &format!("@neon:{filter}")]) < 0
                         {
+                            let msg = if mode == AcousticsMode::Headphones {
+                                "Headphone crossfeed unavailable during bitstream passthrough"
+                            } else {
+                                "Audio profile unavailable during bitstream passthrough"
+                            };
+                            mpv.show_text(msg, 1800);
+                            return;
+                        }
+                        if self.acoustics_mode != AcousticsMode::Reference {
+                            let _ = mpv.command(&["af", "remove", "@neon"]);
+                        }
+                        if mpv.command(&["af", "add", &format!("@neon:{filter}")]) < 0 {
                             mpv.show_text("Audio profile unavailable", 1200);
                             return;
                         }
@@ -791,22 +802,26 @@ impl PluginRuntime {
             }
             "neon-toggle-smooth-pans" => {
                 self.smooth_pans = !self.smooth_pans;
-                if self.smooth_pans {
+                let suspended = self.smooth_pans
+                    && self.cfg.hardware.battery_guard
+                    && self.governor.power_source() == neon_core::governor::PowerSource::Battery;
+                if suspended {
+                    self.pending_ac = Some(self.governor.current_tier());
+                    mpv.set_automatic("interpolation", "no");
+                    mpv.set_automatic("video-sync", "audio");
+                    mpv.show_text("Smooth pans · suspended on battery", 1600);
+                } else if self.smooth_pans {
+                    self.pending_ac = None;
                     let _ = mpv.set_property_string("video-sync", "display-resample");
                     let _ = mpv.set_property_string("interpolation", "yes");
                     let _ = mpv.set_property_string("tscale", "oversample");
+                    mpv.show_text("Smooth Pans: ON", 1200);
                 } else {
+                    self.pending_ac = None;
                     let _ = mpv.set_property_string("interpolation", "no");
                     let _ = mpv.set_property_string("video-sync", "audio");
+                    mpv.show_text("Smooth Pans: OFF", 1200);
                 }
-                mpv.show_text(
-                    if self.smooth_pans {
-                        "Smooth Pans: ON"
-                    } else {
-                        "Smooth Pans: OFF"
-                    },
-                    1200,
-                );
                 self.publish_telemetry(mpv);
             }
             "neon-lookup-episode" => {
@@ -1722,7 +1737,12 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         rt.search.invalidate();
                     }
                     rt.publish_telemetry(&mpv);
-                    if rt.subs_ready_for_file
+                    let echo = rt
+                        .sub_write
+                        .is_some_and(|w| w.ids[0] == mpv.get_property_i64("sid"));
+                    if !echo
+                        && !rt.sub_pins[0]
+                        && rt.subs_ready_for_file
                         && rt.cfg.subtitles.smart_subs
                         && rt.file_loaded_at.is_some()
                         && let Some(sid) = mpv.get_property_i64("sid")
@@ -1891,6 +1911,42 @@ mod tests {
         assert_eq!(
             clips_dir_from(Some(home.clone())),
             Some(home.join("Videos").join("neon-clips"))
+        );
+    }
+
+    #[test]
+    fn j09_battery_saver_suspends_smooth_pans_toggle_and_remembers_preference() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("interpolation", "no"),
+            ("video-sync", "audio"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.hardware.battery_guard = true;
+        rt.governor = Governor::new(neon_core::config::HardwareTier::Balanced, true, true);
+        rt.governor
+            .on_power_update(neon_core::governor::PowerSource::Battery, false);
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert!(rt.smooth_pans);
+        assert!(rt.pending_ac.is_some());
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
+        assert!(rt.resume_ac(mock.handle()));
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("yes"));
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("display-resample"));
+    }
+
+    #[test]
+    fn j10_headphone_crossfeed_preserves_bitstream_passthrough() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[("audio-out-params/format", "spdif-ac3")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-acoustics".into(), "headphones".into()],
+        );
+        assert_eq!(rt.acoustics_mode, AcousticsMode::Reference);
+        assert_eq!(
+            mock.prop("audio-out-params/format").as_deref(),
+            Some("spdif-ac3")
         );
     }
 }

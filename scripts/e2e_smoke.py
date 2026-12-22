@@ -77,7 +77,12 @@ def locate_binaries() -> tuple[Path, Path]:
     raise FileNotFoundError("Build the workspace first (cargo build --workspace).")
 
 
+def config_root(install_dir: Path) -> Path:
+    return install_dir / "portable_config" if sys.platform == "win32" else install_dir
+
+
 def seed_install(cfg_dir: Path, plugin_bin: Path) -> None:
+    cfg_dir = config_root(cfg_dir)
     scripts_dir = cfg_dir / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "neon.toml").write_text(
@@ -348,10 +353,11 @@ def smoke() -> int:
     cli_bin, plugin_bin = locate_binaries()
     with tempfile.TemporaryDirectory(prefix="neon-e2e-") as td:
         tmp = Path(td)
-        cfg_dir = tmp / "cfg"
-        seed_install(cfg_dir, plugin_bin)
+        install_dir = tmp / "cfg"
+        cfg_dir = config_root(install_dir)
+        seed_install(install_dir, plugin_bin)
 
-        res = run([str(cli_bin), "--dir", str(cfg_dir), "apply"])
+        res = run([str(cli_bin), "--dir", str(install_dir), "apply"])
         if res.returncode != 0:
             print(f"neon apply failed:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
             return 1
@@ -466,9 +472,10 @@ end)
         exercise_tools(tmp, cfg_dir, tmp / "dual_sub_anime.mkv")
 
         # Verify save-watch-history=no in user.conf prevents neon-history.jsonl creation.
-        no_hist_dir = tmp / "cfg_no_hist"
-        seed_install(no_hist_dir, plugin_bin)
-        res_nh = run([str(cli_bin), "--dir", str(no_hist_dir), "apply"])
+        no_hist_root = tmp / "cfg_no_hist"
+        no_hist_dir = config_root(no_hist_root)
+        seed_install(no_hist_root, plugin_bin)
+        res_nh = run([str(cli_bin), "--dir", str(no_hist_root), "apply"])
         if res_nh.returncode != 0:
             print(f"neon apply (no_hist) failed:\n{res_nh.stdout}\n{res_nh.stderr}", file=sys.stderr)
             return 1
@@ -509,7 +516,7 @@ end)
                 return 1
             dest = cfg_dir / asset["dest"]
             dest.unlink()
-            missing_doc = run([str(cli_bin), "--dir", str(cfg_dir), "doctor", "--json"])
+            missing_doc = run([str(cli_bin), "--dir", str(install_dir), "doctor", "--json"])
             if missing_doc.returncode == 0:
                 print(
                     f"error: expected neon doctor to fail when {asset['dest']} is missing",
@@ -518,7 +525,7 @@ end)
                 return 1
             dest.write_bytes(body)
 
-        doc_res = run([str(cli_bin), "--dir", str(cfg_dir), "doctor"])
+        doc_res = run([str(cli_bin), "--dir", str(install_dir), "doctor"])
         print(doc_res.stdout)
         if doc_res.returncode != 0:
             print(f"neon doctor failed (rc={doc_res.returncode}):\n{doc_res.stderr}", file=sys.stderr)

@@ -149,7 +149,12 @@ Remove-Item Env:NEON_PATH_SUMMARY -ErrorAction SilentlyContinue
 try {
     $ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
     $ExePath = Join-Path $Dir "neon.exe"
-    if ((Test-Path -LiteralPath $ExePath -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml") -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf") -PathType Leaf)) {
+    $HasExistingInstall = (Test-Path -LiteralPath $ExePath -PathType Leaf) -and (
+        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\.neon-ownership.json") -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\installed-versions.json") -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml") -PathType Leaf)
+    )
+    if ($HasExistingInstall) {
         if ($ChannelExplicit) {
             & $ExePath --dir $Dir update --channel $Channel
         } else {
@@ -211,7 +216,11 @@ try {
     $PreviousDigest = $env:NEON_BUNDLE_SHA256
     try {
         $env:NEON_BUNDLE_SHA256 = $Actual
-        & $StagedExe --dir $Dir install --channel $Channel --bundle-dir $BundleDir
+        $InstallArgs = @("--dir", $Dir, "install", "--bundle-dir", $BundleDir)
+        if ($ChannelExplicit) {
+            $InstallArgs += @("--channel", $Channel)
+        }
+        & $StagedExe @InstallArgs
     } finally {
         $env:NEON_BUNDLE_SHA256 = $PreviousDigest
     }

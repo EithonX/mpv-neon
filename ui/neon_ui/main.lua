@@ -770,7 +770,10 @@ local function open_menu(page_id, at_mouse)
     mp.add_forced_key_binding("SPACE", "neon-menu-space", activate_selected)
     mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
     mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
-    mp.add_forced_key_binding("ESC", "neon-menu-esc", function()
+    mp.add_forced_key_binding("ESC", "neon-menu-esc", function(ev)
+        if ev and (ev.event == "up" or ev.event == "repeat") then
+            return
+        end
         cancel_hover_switch()
         clear_hover()
         note_keyboard_input()
@@ -780,8 +783,19 @@ local function open_menu(page_id, at_mouse)
             render_menus()
         else
             close_menu()
+            if ev and ev.event == "down" then
+                local release_timer
+                local function release()
+                    if release_timer then release_timer:kill() release_timer = nil end
+                    mp.remove_key_binding("neon-esc-swallow")
+                end
+                mp.add_forced_key_binding("ESC", "neon-esc-swallow", function(se)
+                    if not se or se.event == "up" then release() end
+                end, { complex = true })
+                release_timer = mp.add_timeout(1.5, release)
+            end
         end
-    end)
+    end, { complex = true })
     mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click, { complex = true })
     mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", function()
         local p=panels[#panels]

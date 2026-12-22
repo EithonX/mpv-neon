@@ -1,5 +1,5 @@
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use neon_core::history::{
     HistoryEntry, append_capped_history, parse_watch_history, serialize_history_line,
@@ -220,7 +220,7 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 struct HistoryLock {
-    path: PathBuf,
+    file: std::fs::File,
 }
 
 impl HistoryLock {
@@ -230,27 +230,17 @@ impl HistoryLock {
 
     fn acquire_with(dir: &Path, wait: std::time::Duration) -> Option<Self> {
         let path = dir.join("neon-history.jsonl.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .ok()?;
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Some(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() >= 10);
-                    if stale && std::fs::remove_file(&path).is_ok() {
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Some(Self { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                     if remaining.is_zero() {
                         return None;
@@ -265,7 +255,7 @@ impl HistoryLock {
 
 impl Drop for HistoryLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
