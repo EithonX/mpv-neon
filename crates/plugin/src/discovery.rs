@@ -737,4 +737,31 @@ mod tests {
         assert_eq!(err, "Subtitle selection changed");
         assert_eq!(mock.prop("sid").as_deref(), Some("2"));
     }
+
+    #[test]
+    fn j03_natural_episode_order_sorts_2_before_10() {
+        let folder = std::env::temp_dir().join(format!("neon-j03-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        for name in [
+            "Show - 01.mkv",
+            "Show - 02.mkv",
+            "Show - 10.mkv",
+            "Show - 11.mkv",
+        ] {
+            fs::write(folder.join(name), []).unwrap();
+        }
+        let choices = following(&folder.join("Show - 01.mkv")).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+        let idx_2 = labels
+            .iter()
+            .position(|l| l.contains("Append E02"))
+            .unwrap();
+        let idx_10 = labels
+            .iter()
+            .position(|l| l.contains("Append E10"))
+            .unwrap();
+        assert!(idx_2 < idx_10, "{labels:?}");
+    }
 }

@@ -1606,6 +1606,18 @@ mod tests {
 mod rate_tests {
     use super::*;
     #[test]
+    fn x09_cancelled_calibration_never_promotes_incomplete_result() {
+        CANCELLED.store(true, Ordering::Relaxed);
+        let outcome = bounded_child(
+            &mut Command::new("does-not-matter"),
+            Instant::now() + Duration::from_secs(5),
+        );
+        CANCELLED.store(false, Ordering::Relaxed);
+        assert_eq!(outcome, ChildOutcome::Cancelled);
+        assert!(matches!(cancelled_outcome(), CalibrationOutcome::Cancelled));
+    }
+
+    #[test]
     fn compact_sessions_require_real_upscale_and_expected_source() {
         let run = "balanced 5 0 40 1280 680 gpu-next vulkan 1 854 480 9 0 9\nlite 3 0 40 1280 680 gpu-next vulkan 1 854 480 3 0 4";
         assert!(parse_session(run, "vulkan", COMPACT).is_ok());

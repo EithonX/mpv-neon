@@ -601,6 +601,50 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn open_args(
+    paths: &InstallPaths,
+    explicit_dir: bool,
+    media_paths: &[String],
+    private: bool,
+    safe: bool,
+    fallback: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--player-operation-mode=pseudo-gui".to_string(),
+        "--idle=yes".to_string(),
+        "--force-window=yes".to_string(),
+    ];
+    if explicit_dir {
+        args.push(format!("--config-dir={}", paths.config_dir.display()));
+    }
+    if safe {
+        args.extend([
+            "--no-config".to_string(),
+            "--load-scripts=no".to_string(),
+            "--no-osc".to_string(),
+            "--no-resume-playback".to_string(),
+        ]);
+    }
+    if fallback {
+        args.push("--osd-playing-msg=Safe mode · Check neon.toml".to_string());
+    }
+    if private || safe {
+        args.extend([
+            "--save-watch-history=no".to_string(),
+            "--save-position-on-quit=no".to_string(),
+            "--resume-playback=no".to_string(),
+            "--autocreate-playlist=no".to_string(),
+            "--cache-on-disk=no".to_string(),
+            "--ytdl=no".to_string(),
+        ]);
+    }
+    if !media_paths.is_empty() {
+        args.push("--".to_string());
+        args.extend(media_paths.iter().cloned());
+    }
+    args
+}
+
 fn cmd_open(
     paths: &InstallPaths,
     explicit_dir: bool,
@@ -629,25 +673,14 @@ fn cmd_open(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .args([
-            "--player-operation-mode=pseudo-gui",
-            "--idle=yes",
-            "--force-window=yes",
-        ]);
-    if explicit_dir {
-        cmd.arg(format!("--config-dir={}", paths.config_dir.display()));
-    }
-    if safe {
-        cmd.args([
-            "--no-config",
-            "--load-scripts=no",
-            "--no-osc",
-            "--no-resume-playback",
-        ]);
-    }
-    if fallback {
-        cmd.arg("--osd-playing-msg=Safe mode · Check neon.toml");
-    }
+        .args(open_args(
+            paths,
+            explicit_dir,
+            media_paths,
+            private,
+            safe,
+            fallback,
+        ));
     cmd.env(
         "NEON_PREVIEW_FFMPEG",
         provision::resolve_tool(&paths.root_dir, "ffmpeg"),
@@ -660,14 +693,6 @@ fn cmd_open(
     }
     if private || safe {
         cmd.env_remove("NEON_DISK_BUFFER");
-        cmd.args([
-            "--save-watch-history=no",
-            "--save-position-on-quit=no",
-            "--resume-playback=no",
-            "--autocreate-playlist=no",
-            "--cache-on-disk=no",
-            "--ytdl=no",
-        ]);
         cmd.env("NEON_PRIVATE", "1");
     }
     cmd.env_remove("NEON_UPDATE_AVAILABLE");
@@ -682,10 +707,6 @@ fn cmd_open(
     };
     if state == Some(true) {
         cmd.env("NEON_UPDATE_AVAILABLE", "1");
-    }
-    if !media_paths.is_empty() {
-        cmd.arg("--");
-        cmd.args(media_paths);
     }
     cmd.spawn()
         .map_err(|e| format!("Launch mpv ({}): {e}", paths.mpv_bin.display()))?;
@@ -3257,6 +3278,46 @@ echo neon-compiled-v1
         std::fs::write(&input_path, "# user edit\n").unwrap();
         assert!(launch::drifted(&input_path));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn j01_custom_path_with_spaces_keeps_single_file_and_config_dir() {
+        let base = std::env::temp_dir().join("Neon Test Café");
+        let paths = InstallPaths::resolve(Some(&base));
+        let movie = vec!["D:\\Movies With Spaces\\film.mkv".to_string()];
+        let args = open_args(&paths, true, &movie, false, false, false);
+        assert!(
+            args.contains(&format!("--config-dir={}", paths.config_dir.display())),
+            "{args:?}"
+        );
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&args[sep + 1..], movie.as_slice());
+        assert!(!args.iter().any(|a| a == "--no-config"));
+    }
+
+    #[test]
+    fn j11_safe_mode_isolates_playback_without_reset_or_history() {
+        let base = std::env::temp_dir().join("neon-safe-mode-check");
+        let paths = InstallPaths::resolve(Some(&base));
+        let movie = vec!["D:\\film.mkv".to_string()];
+        let args = open_args(&paths, true, &movie, false, true, true);
+        for required in [
+            "--no-config",
+            "--load-scripts=no",
+            "--no-osc",
+            "--no-resume-playback",
+            "--save-watch-history=no",
+            "--save-position-on-quit=no",
+            "--autocreate-playlist=no",
+            "--cache-on-disk=no",
+            "--ytdl=no",
+        ] {
+            assert!(args.iter().any(|a| a == required), "missing {required}");
+        }
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("--osd-playing-msg=Safe mode"))
+        );
     }
 
     #[test]

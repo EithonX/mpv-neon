@@ -80,7 +80,8 @@
   "U14": {
     "given": "Running player has DLL open",
     "when": "Activate B",
-    "expect": "No mixed live generation. Retry after close."
+    "expect": "No mixed live generation. Retry after close.",
+    "test_prefix": "u14_"
   },
   "U15": {
     "given": "Verified A and B",
@@ -367,7 +368,8 @@
   "J01": {
     "given": "File association, custom path with spaces",
     "when": "Open one local movie",
-    "expect": "Same effective config as CLI. No sibling playback."
+    "expect": "Same effective config as CLI. No sibling playback.",
+    "test_prefix": "j01_"
   },
   "J02": {
     "given": "8 items, third playing at 18m, manually paused",
@@ -380,7 +382,8 @@
   "J03": {
     "given": "Explicit folder queue",
     "when": "Play 2 then 10",
-    "expect": "Natural order for inferred sequence. No reorder of explicit playlist."
+    "expect": "Natural order for inferred sequence. No reorder of explicit playlist.",
+    "test_prefix": "j03_"
   },
   "J04": {
     "given": "Repeat list with stop-after-current",
@@ -432,7 +435,8 @@
   "J11": {
     "given": "Broken optional script",
     "when": "Open safe mode",
-    "expect": "One-off isolated playback with no persistent reset or history."
+    "expect": "One-off isolated playback with no persistent reset or history.",
+    "test_prefix": "j11_"
   },
   "J12": {
     "given": "Personal profile with credentials, URLs and presets",
@@ -578,7 +582,8 @@
     "task": "N09",
     "given": "Idle quick test",
     "when": "Open file during second sample",
-    "expect": "Cancel promptly. Incomplete result never promoted"
+    "expect": "Cancel promptly. Incomplete result never promoted",
+    "test_prefix": "x09_"
   },
   "X10": {
     "task": "N13",
@@ -663,7 +668,8 @@
     "task": "N04A",
     "given": "Replacement title same, other cut",
     "when": "Paste new signed URL",
-    "expect": "Fresh store. No silent timestamp transfer or secret persistence"
+    "expect": "Fresh store. No silent timestamp transfer or secret persistence",
+    "test_prefix": "x20_"
   },
   "X21": {
     "task": "N04A",
@@ -676,7 +682,8 @@
     "task": "N04A",
     "given": "Live stream with moving DVR window",
     "when": "Sleep then wake",
-    "expect": "No stale VOD seek, respect current range"
+    "expect": "No stale VOD seek, respect current range",
+    "lua": "ui_edge"
   },
   "X23": {
     "task": "N10",
@@ -752,7 +759,8 @@
     "task": "N10",
     "given": "Healthy link becomes slow",
     "when": "Next episode prefetch outstanding",
-    "expect": "Abort before it can compete. Demand reads first"
+    "expect": "Abort before it can compete. Demand reads first",
+    "test_prefix": "x32_"
   },
   "X33": {
     "task": "N12A",

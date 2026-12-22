@@ -2296,4 +2296,40 @@ mod tests {
         assert!(!toml_path.exists());
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn u14_locked_dll_aborts_swap_without_mixed_generation_and_retry_succeeds() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("neon-u14-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("portable_config");
+        let scripts = cfg.join("scripts");
+        let stage = base.join("staging");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::create_dir_all(stage.join("scripts")).unwrap();
+        let dll = scripts.join("neon.dll");
+        let toml = cfg.join("neon.toml");
+        fs::write(&dll, "genA-dll").unwrap();
+        fs::write(&toml, "genA-toml").unwrap();
+        fs::write(stage.join("scripts/neon.dll"), "genB-dll").unwrap();
+        fs::write(stage.join("neon.toml"), "genB-toml").unwrap();
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dll)
+            .unwrap();
+        let err = apply_staged_config(&stage, &base, &cfg).unwrap_err();
+        assert!(err.contains("Close mpv"), "{err}");
+        assert_eq!(fs::read_to_string(&dll).unwrap(), "genA-dll");
+        assert_eq!(fs::read_to_string(&toml).unwrap(), "genA-toml");
+        drop(lock);
+
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert_eq!(fs::read_to_string(&dll).unwrap(), "genB-dll");
+        assert_eq!(fs::read_to_string(&toml).unwrap(), "genB-toml");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

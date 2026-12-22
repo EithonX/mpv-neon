@@ -406,4 +406,29 @@ mod tests {
         blocked.cancel();
         assert_eq!(waiter.join().unwrap(), -1);
     }
+
+    #[test]
+    fn x32_slow_disk_caps_prefetch_to_single_demand_block() {
+        let s = State {
+            disk: Some(Storage::read_only_fixture()),
+            tags: vec![None; 8],
+            pos: 0,
+            ahead: 6,
+            hot: Some((0, vec![0; 1])),
+            failed: false,
+            reason: None,
+            retrying: false,
+            slow: true,
+            hits: 0,
+            received: 0,
+            sampled: Instant::now(),
+            rate: None,
+        };
+        assert_eq!(s.next(8 * BLOCK as u64), Some(1));
+        assert_eq!(s.next(2 * BLOCK as u64), Some(1));
+        let mut s_full = s;
+        s_full.tags[1] = Some(1);
+        s_full.tags[2] = Some(2);
+        assert_eq!(s_full.next(8 * BLOCK as u64), None);
+    }
 }

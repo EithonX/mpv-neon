@@ -1319,6 +1319,19 @@ do
     check("X15 user pause preserved across reconnect", props.pause == true)
     events["start-file"]({ playlist_entry_id = 95 })
     events["end-file"]({ reason = "stop" })
+    props["playlist-count"], props["playlist/0/id"], props["playlist-pos"] = 1, 96, 0
+    props.path, props.duration, props.seekable = "https://example.invalid/live.m3u8", math.huge, false
+    props.speed, props["time-pos"], props.idle = 1, 45, "no"
+    local before_live = #commands
+    events["start-file"]({ playlist_entry_id = 96 })
+    events["file-loaded"]()
+    events["end-file"]({ reason = "error" })
+    advance(5)
+    local live_retried = false
+    for i = before_live + 1, #commands do
+        if commands[i][1] == "seek" or commands[i][1] == "playlist-play-index" then live_retried = true end
+    end
+    check("X22 live stream never issues stale VOD seek or retry", Pages.recovery == nil and not live_retried)
     mp.add_periodic_timer = saved_periodic
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))

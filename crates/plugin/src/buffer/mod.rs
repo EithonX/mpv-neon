@@ -281,4 +281,15 @@ mod tests {
         assert_eq!(target(60_000_000_000, 7200., 1.5, 20.), 914);
         assert_eq!(target(60_000_000_000, 7200., 1., 99.), 1);
     }
+
+    #[test]
+    fn x20_signed_urls_bypass_disk_buffer_and_never_persist_history() {
+        for url in [
+            "https://cdn.example/show-cut-b.mkv?token=secret123",
+            "https://cdn.example/show-cut-b.mp4?sig=abc&exp=999",
+        ] {
+            assert!(!eligible(url));
+            assert!(crate::history::local_path(url).is_none());
+        }
+    }
 }
