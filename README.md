@@ -1,61 +1,51 @@
 # Neon
 
-Neon sets up mpv for Windows, Linux and macOS. It pairs signs with captions for dubbed anime, adjusts rendering to the hardware and retries interrupted direct streams.
+[![CI](https://img.shields.io/github/actions/workflow/status/EithonX/mpv-neon/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=ci&labelColor=18181b)](https://github.com/EithonX/mpv-neon/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/EithonX/mpv-neon?include_prereleases&sort=semver&style=flat-square&logo=github&logoColor=white&label=release&labelColor=18181b&color=ff8232)](https://github.com/EithonX/mpv-neon/releases)
+[![Last commit](https://img.shields.io/github/last-commit/EithonX/mpv-neon?style=flat-square&logo=git&logoColor=white&label=commit&labelColor=18181b&color=3f3f46)](https://github.com/EithonX/mpv-neon/commits/main)
+[![License](https://img.shields.io/github/license/EithonX/mpv-neon?style=flat-square&label=license&labelColor=18181b&color=3f3f46)](LICENSE)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-ff8232?style=flat-square&labelColor=18181b)](CONTRIBUTING.md)
 
-**Windows x64** includes the player and playback tools. **Linux x64** and **macOS** use your installed mpv 0.42+ and FFmpeg.
+mpv, configured properly and kept intact.
+
+Neon ships as a small Rust CLI, a native mpv C plugin, and a Lua menu overlay. It pairs signs with captions when you watch dubbed anime, scales shaders to your actual GPU, recovers dropped HTTP streams without losing your place, and updates atomically with rollback if anything goes wrong.
+
+No Electron, no background daemon, no telemetry. Upstream mpv and ModernZ stay untouched.
 
 ## Install
 
-### Windows (PowerShell)
+Currently in beta, so you probably want the beta channel for now.
 
-```powershell
-irm https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.ps1 | iex
-```
-
-For the beta channel:
+**Windows** (PowerShell, bundles mpv, FFmpeg, yt-dlp, and Deno):
 
 ```powershell
 $env:NEON_CHANNEL = "beta"; irm https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.ps1 | iex
 ```
 
-### Linux and macOS
+**Linux / macOS** (needs mpv 0.42+, FFmpeg, and Python 3 for beta; add yt-dlp and Deno if you stream):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash
+NEON_CHANNEL=beta curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash
 ```
 
-On Unix, install mpv 0.42+ and FFmpeg first. Install yt-dlp and Deno for online playback. The Windows installer adds the installation directory to your user `PATH` automatically, and the Unix installer places `neon` in `~/.local/bin`.
+Drop `NEON_CHANNEL=beta` for stable releases. During setup, press `Enter` for defaults, `C` to customize, `L` for local-only chapters, or `Q` to quit. Set `NEON_LANGUAGE` to `es`, `bn`, or `hi` for translated menus.
 
-Press **Enter** for the recommended setup, **L** for local chapters or **C** to choose languages, dual subtitles, history and controls. Use **Q** to cancel before installation. Set `NEON_REDUCED_MOTION=1` for plain progress output. Unix beta installation needs Python 3.
+## Usage
 
-The installer checks the downloaded archive against the release checksum. Running the bootstrap script trusts the repository and publisher. A checksum from the same release detects corruption but cannot establish publisher identity independently.
+Right-click in mpv for menus. `Tools > Session` shows what Neon actually applied vs. what you asked for.
 
-Neon starts with a hardware estimate. Run `neon calibrate` for a visible GPU test, or set `NEON_CALIBRATE=1` before installation to request that test during setup. Keep the test window visible. Cancel with Esc to keep the previous tier.
+```text
+neon open [file]       launch mpv (--private, --safe, --disk-buffer, --online-previews)
+neon calibrate         benchmark your GPU and tune shader tiers (Esc cancels)
+neon check / update    check or update the active channel
+neon config preview    inspect active config (neon config undo reverts the last edit)
+neon doctor --share    print an allowlisted local diagnostic JSON (sends nothing)
+```
 
-The Windows runtime source must publish a SHA-256 digest for each selected binary. On Unix these programs remain under your system package manager. Subtitle extraction accepts up to 8 MiB and has a 45-second FFmpeg deadline. Clip exports have a 180-second deadline and refuse to overwrite existing files.
+## Contributing
 
-## Updates and support
+PRs, bug reports, translations, and real-hardware playback notes are very welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to run the local checks, or open an issue on [GitHub](https://github.com/EithonX/mpv-neon/issues).
 
-Run `neon check` to check the active channel and `neon update` to install. For installs with a recorded release digest, opening Neon without media starts a background check when its 24-hour cache expires. A later launch shows an available update on the idle screen. Private and safe mode skip checks. Set `NEON_UPDATE_CHECK=0`, `NEON_OFFLINE=1` or `NEON_METERED=1` to suppress automatic checks. The offline flag also hides online subtitle search.
+---
 
-Use `neon doctor --share` for an issue report. It prints a local JSON summary with check names, outcomes, platform and basic hardware information. It sends nothing. Review ordinary doctor output before sharing it because it includes paths and diagnostic text.
-
-Set `NEON_LANGUAGE` to `es` (Spanish), `bn` (Bengali) or `hi` (Hindi) for translated menus, skip prompts and signal labels. English remains the fallback. This choice is independent of audio and subtitle languages.
-
-## Playback
-
-Right-click to open the player menu. **Tools > Session** shows requested and applied modes, filter status and failed writes. A timed pass indicates that the renderer reported work for the selected shader.
-
-Use `neon config preview` to inspect active settings and `neon config undo` to review your last CLI edit. Disk buffering and online previews are experimental and require opt-in.
-
-## Documentation
-
-- [Player guide](docs/guide.md) for shortcuts, subtitles, configuration and calibration.
-- [DESIGN.md](DESIGN.md): Palette, typography, and overlay behavior.
-- [ARCHITECTURE.md](ARCHITECTURE.md): Crate layout, mpv C-plugin ABI, governor state machine, and CI workflows.
-- [CONTRIBUTING.md](CONTRIBUTING.md): Local checks and coding standards.
-- [SECURITY.md](SECURITY.md): Asset verification and vulnerability reporting.
-
-## License
-
-GNU General Public License v3.0. See [LICENSE](LICENSE).
+[Guide](docs/guide.md) · [Design](DESIGN.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md) · [GPL-3.0](LICENSE)
