@@ -5,6 +5,8 @@ mod hardware;
 mod launch;
 mod notice;
 mod platform;
+#[path = "../../power_source.rs"]
+mod power_source;
 mod proc;
 mod provision;
 mod settings;
@@ -130,7 +132,7 @@ enum Commands {
         /// Optional snapshot directory name.
         snapshot: Option<String>,
     },
-    /// Benchmark GPU shader tiers and update calibrated_tier in neon.toml.
+    /// Measure shader limits for the current power source.
     Calibrate,
     /// Compile neon.toml into mpv.conf, input.conf, and script-opts/*.conf.
     Apply,
@@ -1529,6 +1531,13 @@ fn apply_calibration(
     hw: &HardwareProfile,
 ) -> Result<CalibrationApply, String> {
     validate_existing_config(paths)?;
+    let current = || {
+        Ok::<_, String>((
+            settings::read(&paths.neon_toml_path())?,
+            launch::UpdateInputs::capture(&paths.config_dir)?,
+        ))
+    };
+    let initial = current()?;
     let result = match calibrate::run_calibration(paths, hw)? {
         calibrate::CalibrationOutcome::Completed(result) => result,
         calibrate::CalibrationOutcome::Cancelled => {
@@ -1552,6 +1561,43 @@ fn apply_calibration(
     if !result.used_live_benchmark {
         ui::phase_info("Calibration", &result.summary_detail);
         return Ok(CalibrationApply::Unchanged);
+    }
+    if current()? != initial {
+        return Err("Settings changed during calibration. Run neon calibrate again.".into());
+    }
+    if result.profile.is_none()
+        && neon_core::config::sparse::SparseConfig::from_toml_str(&initial.0)
+            .map_err(|e| e.to_string())?
+            .schema_version
+            == 2
+    {
+        ui::phase_warn(
+            "Calibration",
+            "Both frame rates are required. Settings unchanged.",
+        );
+        return Ok(CalibrationApply::Incomplete);
+    }
+    if result.battery {
+        let Some(profile) = result.profile else {
+            return Ok(CalibrationApply::Incomplete);
+        };
+        let stage = atomic::staging(&paths.root_dir)?;
+        let _cleanup = Cleanup(stage.clone());
+        std::fs::write(
+            stage.join("neon-battery.json"),
+            serde_json::to_vec(&profile).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        atomic::apply_staged_config(&stage, &paths.root_dir, &paths.config_dir)?;
+        ui::phase_done(
+            "Battery",
+            &format!(
+                "24 fps · {}    60 fps · {}",
+                profile.cinema.as_str(),
+                profile.fast.as_str()
+            ),
+        );
+        return Ok(CalibrationApply::Applied);
     }
     let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.chosen_tier;

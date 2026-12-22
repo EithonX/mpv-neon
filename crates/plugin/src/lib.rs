@@ -5,6 +5,8 @@ mod discovery;
 mod history;
 mod mpv_abi;
 mod power;
+#[path = "../../power_source.rs"]
+mod power_source;
 mod prefs;
 mod quality_ctrl;
 mod search_state;
@@ -47,6 +49,8 @@ use crate::state::{
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
 struct PluginRuntime {
+    pending_ac: Option<neon_core::config::HardwareTier>,
+    battery_workload: Option<neon_core::workload::Workload>,
     workload: Option<neon_core::workload::Workload>,
     config_dir: Option<PathBuf>,
     volume_initialized: bool,
@@ -180,6 +184,10 @@ impl PluginRuntime {
             });
         let rt = Self {
             workload,
+            pending_ac: None,
+            battery_workload: config_dir
+                .as_deref()
+                .and_then(neon_core::workload::Workload::load_battery),
             config_dir,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
@@ -264,6 +272,7 @@ impl PluginRuntime {
 
         let drops = mpv.frame_drops();
         self.governor.on_file_loaded(self.elapsed_secs(), drops);
+        self.resume_ac(mpv);
 
         let path = mpv.get_property_string("path").unwrap_or_default();
         let is_net = cache_ctrl::is_network_path(&path);
@@ -360,27 +369,52 @@ impl PluginRuntime {
         self.publish_telemetry(mpv);
     }
 
+    fn resume_ac(&mut self, mpv: &MpvHandle) -> bool {
+        if self.pending_ac.take().is_none() {
+            return false;
+        }
+        if self.smooth_pans {
+            mpv.set_automatic("video-sync", "display-resample");
+            mpv.set_automatic("interpolation", "yes");
+            mpv.set_automatic("tscale", "oversample");
+        }
+        true
+    }
+
     fn apply_quality_plan(&mut self, mpv: &MpvHandle) {
-        let limit = self
-            .workload
-            .as_ref()
-            .filter(|_| self.shader_mode == ShaderMode::Auto)
-            .and_then(|w| {
-                let dimension = |key| {
-                    neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default())
-                };
-                let fps = mpv
-                    .get_property_f64("container-fps")
-                    .filter(|n| *n > 0.)
-                    .or_else(|| mpv.get_property_f64("estimated-vf-fps"))?;
-                w.limit(
-                    [dimension("video-params/w"), dimension("video-params/h")],
-                    quality_ctrl::image_size(mpv),
-                    fps * mpv.get_property_f64("speed").unwrap_or(1.),
-                    &mpv.get_property_string("gpu-api")?,
-                )
-            });
-        self.governor.set_workload(limit);
+        let measure = |w: &neon_core::workload::Workload| {
+            let dimension =
+                |key| neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default());
+            let fps = mpv
+                .get_property_f64("container-fps")
+                .filter(|n| *n > 0.)
+                .or_else(|| mpv.get_property_f64("estimated-vf-fps"))?;
+            w.limit(
+                [dimension("video-params/w"), dimension("video-params/h")],
+                quality_ctrl::image_size(mpv),
+                fps * mpv.get_property_f64("speed").unwrap_or(1.),
+                &mpv.get_property_string("gpu-api")?,
+            )
+        };
+        let auto = self.shader_mode == ShaderMode::Auto;
+        let dc = self.governor.power_source() == neon_core::governor::PowerSource::Battery
+            && self.cfg.hardware.battery_guard;
+        let limit = if dc {
+            self.battery_workload
+                .as_ref()
+                .filter(|_| auto)
+                .and_then(measure)
+        } else {
+            self.workload.as_ref().filter(|_| auto).and_then(measure)
+        };
+        self.governor
+            .set_battery_limit(if dc { limit } else { None });
+        let limit = match (self.pending_ac, limit) {
+            (Some(cap), Some(l)) => Some(cap.min(l)),
+            (Some(cap), None) => Some(cap),
+            (_, l) => l,
+        };
+        self.governor.set_workload(if dc { None } else { limit });
         let _ = mpv.set_property_string(
             "user-data/neon/workload",
             limit.map_or("", |tier| tier.as_str()),
@@ -1003,6 +1037,14 @@ impl PluginRuntime {
                 .iter()
                 .any(|p| mpv.get_property_flag(p) == Some(true));
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
+            if self.pending_ac.is_some()
+                && (idle || mpv.get_property_flag("pause") == Some(true))
+                && self.resume_ac(mpv)
+                && !idle
+            {
+                self.apply_quality_plan(mpv);
+                self.publish_telemetry(mpv);
+            }
             let drops = mpv.frame_drops();
             if self.active_cache.active {
                 self.rebuffer.adjust(
@@ -1078,12 +1120,13 @@ impl PluginRuntime {
             }
             let src = power::probe_power_source();
             let previous_power = self.governor.power_source();
+            let playing_tier = self.governor.current_tier();
             match self.governor.on_power_update(src, self.smooth_pans) {
                 GovernorAction::BatteryMode {
                     disable_interpolation,
-                    toast,
                     ..
                 } => {
+                    self.pending_ac = None;
                     if disable_interpolation && self.smooth_pans {
                         mpv.set_automatic("interpolation", "no");
                         mpv.set_automatic("video-sync", "audio");
@@ -1091,23 +1134,18 @@ impl PluginRuntime {
                     if self.file_loaded_at.is_some() {
                         self.apply_quality_plan(mpv);
                     }
-                    mpv.show_text(&toast, 2200);
+                    mpv.show_text("Battery power", 1400);
                     self.publish_telemetry(mpv);
                 }
-                GovernorAction::AcRestored {
-                    restore_smooth_pans,
-                    toast,
-                    ..
-                } => {
-                    if restore_smooth_pans {
-                        mpv.set_automatic("video-sync", "display-resample");
-                        mpv.set_automatic("interpolation", "yes");
-                        mpv.set_automatic("tscale", "oversample");
+                GovernorAction::AcRestored { .. } => {
+                    self.pending_ac = Some(playing_tier);
+                    if self.file_loaded_at.is_none() || mpv.get_property_flag("pause") == Some(true)
+                    {
+                        self.resume_ac(mpv);
+                        if self.file_loaded_at.is_some() {
+                            self.apply_quality_plan(mpv);
+                        }
                     }
-                    if self.file_loaded_at.is_some() {
-                        self.apply_quality_plan(mpv);
-                    }
-                    mpv.show_text(&toast, 2200);
                     self.publish_telemetry(mpv);
                 }
                 _ if self.governor.power_source() != previous_power => self.publish_telemetry(mpv),
@@ -1505,7 +1543,10 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.update_tracked_media(&mpv);
             }
             OwnedMpvEvent::PropertyChange(name) => match name.as_str() {
-                "speed" if rt.workload.is_some() && rt.file_loaded_at.is_some() => {
+                "speed"
+                    if (rt.workload.is_some() || rt.battery_workload.is_some())
+                        && rt.file_loaded_at.is_some() =>
+                {
                     rt.apply_quality_plan(&mpv);
                     rt.publish_telemetry(&mpv);
                 }

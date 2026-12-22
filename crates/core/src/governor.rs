@@ -30,6 +30,8 @@ pub enum GovernorAction {
 pub struct Governor {
     base_tier: HardwareTier,
     workload: HardwareTier,
+    battery_limit: HardwareTier,
+    battery_ceiling: HardwareTier,
     drop_ceiling: Option<HardwareTier>,
     drop_governor_enabled: bool,
     battery_guard_enabled: bool,
@@ -54,6 +56,8 @@ impl Governor {
         Self {
             base_tier,
             workload: HardwareTier::High,
+            battery_limit: HardwareTier::Lite,
+            battery_ceiling: HardwareTier::High,
             drop_ceiling: None,
             drop_governor_enabled,
             battery_guard_enabled,
@@ -80,13 +84,22 @@ impl Governor {
         }
     }
 
+    pub fn set_battery_limit(&mut self, tier: Option<HardwareTier>) {
+        let next = tier.unwrap_or(HardwareTier::Lite);
+        if self.battery_limit != next {
+            self.battery_limit = next;
+            self.prev_delta = 0;
+            self.grace_rebaseline = true;
+        }
+    }
+
     pub fn current_tier(&self) -> HardwareTier {
         let uncapped = self
             .base_tier
             .min(self.workload)
             .min(self.drop_ceiling.unwrap_or(HardwareTier::High));
         if self.power_source == PowerSource::Battery && self.battery_guard_enabled {
-            uncapped.min(HardwareTier::Lite)
+            uncapped.min(self.battery_limit).min(self.battery_ceiling)
         } else {
             uncapped
         }
@@ -102,6 +115,7 @@ impl Governor {
         self.last_sample_drops = Some(current_drops);
         self.prev_delta = 0;
         self.drop_ceiling = None;
+        self.battery_ceiling = HardwareTier::High;
         self.grace_rebaseline = true;
         self.last_step_down_at = None;
         self.headroom = None;
@@ -238,18 +252,18 @@ impl Governor {
         self.prev_delta = delta;
 
         if (self.trial_active && delta > 0) || (repeated && window_drops >= 4) {
-            let uncapped = self
-                .base_tier
-                .min(self.workload)
-                .min(self.drop_ceiling.unwrap_or(HardwareTier::High));
-            if let Some(next_ceiling) = uncapped.step_down() {
-                let before = self.current_tier();
-                if before <= HardwareTier::Lite {
-                    return GovernorAction::None;
-                }
+            let before = self.current_tier();
+            if before <= HardwareTier::Lite {
+                return GovernorAction::None;
+            }
+            if let Some(next_ceiling) = before.step_down() {
                 self.trial_active = false;
                 self.headroom = None;
-                self.drop_ceiling = Some(next_ceiling);
+                if self.power_source == PowerSource::Battery && self.battery_guard_enabled {
+                    self.battery_ceiling = next_ceiling;
+                } else {
+                    self.drop_ceiling = Some(next_ceiling);
+                }
                 self.prev_delta = 0;
                 self.last_step_down_at = Some(now_secs);
                 let after = self.current_tier();
@@ -393,6 +407,25 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(gov.current_tier(), HardwareTier::Balanced);
+    }
+
+    #[test]
+    fn measured_battery_ceiling_has_independent_drop_history() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(0., 0);
+        gov.set_battery_limit(Some(HardwareTier::Balanced));
+        gov.on_power_update(PowerSource::Battery, true);
+        assert_eq!(gov.current_tier(), HardwareTier::Balanced);
+        for (t, drops) in [(4., 0), (6., 3), (8., 6)] {
+            gov.on_sample(t, false, false, drops);
+        }
+        assert_eq!(gov.current_tier(), HardwareTier::Lite);
+        gov.on_power_update(PowerSource::Ac, true);
+        assert_eq!(gov.current_tier(), HardwareTier::High);
+        gov.on_power_update(PowerSource::Battery, true);
+        assert_eq!(gov.current_tier(), HardwareTier::Lite);
+        gov.on_file_loaded(10., 6);
         assert_eq!(gov.current_tier(), HardwareTier::Balanced);
     }
 

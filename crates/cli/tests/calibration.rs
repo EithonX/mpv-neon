@@ -342,5 +342,19 @@ fn schema_two_retains_independent_rates_across_apply_and_interrupted_retest() {
     let original = fs::read(&record).unwrap();
     f.mpv_result("printf 'aborted' > \"$out\"");
     f.run("calibrate");
-    assert_eq!(fs::read(record).unwrap(), original);
+    assert_eq!(fs::read(&record).unwrap(), original);
+    let broken = normal.replace("9 0 7", "9 1 7");
+    f.mpv_result(&format!("printf '{normal}\nfast\n{broken}\n' > \"$out\""));
+    f.run("calibrate");
+    assert_eq!(fs::read(&record).unwrap(), original);
+    f.mpv_result(&format!("printf '{broken}\nfast\n{normal}\n' > \"$out\""));
+    f.run("calibrate");
+    assert_eq!(fs::read(&record).unwrap(), original);
+    fs::copy(&record, dir.join("neon-battery.json")).unwrap();
+    assert!(neon_core::workload::Workload::load_battery(&dir).is_some());
+    fs::create_dir_all(dir.join("fonts")).unwrap();
+    fs::write(dir.join("fonts/test.ttf"), "changed").unwrap();
+    assert!(neon_core::workload::Workload::load(&dir).is_some());
+    fs::write(dir.join("shaders/ArtCNN_C4F16.glsl"), "changed").unwrap();
+    assert!(neon_core::workload::Workload::load(&dir).is_none());
 }

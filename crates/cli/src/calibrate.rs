@@ -132,6 +132,7 @@ pub enum CalibrationOutcome {
 
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
+    pub battery: bool,
     pub profile: Option<neon_core::workload::Workload>,
     pub chosen_tier: HardwareTier,
     pub used_live_benchmark: bool,
@@ -158,6 +159,7 @@ pub fn run_calibration(
     if balanced_shaders.is_none() && high_shaders.is_none() {
         return Ok(CalibrationOutcome::Completed(CalibrationResult {
             profile: None,
+            battery: false,
             chosen_tier: heuristic,
             used_live_benchmark: false,
             summary_detail: format!("heuristic for {} (benchmark shaders missing)", hw.gpu_name),
@@ -183,6 +185,7 @@ pub fn run_calibration(
             ui::clear_live();
             return Ok(CalibrationOutcome::Completed(CalibrationResult {
                 profile: None,
+                battery: false,
                 chosen_tier: heuristic,
                 used_live_benchmark: false,
                 summary_detail: format!("heuristic for {} (sample generation failed)", hw.gpu_name),
@@ -194,6 +197,9 @@ pub fn run_calibration(
     }
 
     ui::status_live("Calibration", "benchmarking in one window...");
+    let power = crate::power_source::probe_power_source();
+    let fingerprint = neon_core::workload::Workload::fingerprint(&paths.config_dir)
+        .ok_or("Cannot read benchmark shaders")?;
     let outcome = match benchmark_mpv(
         &paths.mpv_bin,
         &sample_path,
@@ -229,6 +235,28 @@ pub fn run_calibration(
     if CANCELLED.load(Ordering::Relaxed) {
         return Ok(cancelled_outcome());
     }
+    if crate::power_source::probe_power_source() != power
+        || neon_core::workload::Workload::fingerprint(&paths.config_dir).as_ref()
+            != Some(&fingerprint)
+    {
+        return Ok(CalibrationOutcome::Incomplete(
+            "Power or shaders changed during calibration".into(),
+        ));
+    }
+    if outcome.shader_failed
+        && outcome.high.is_none()
+        && outcome.balanced.is_none()
+        && (if power == neon_core::governor::PowerSource::Battery {
+            neon_core::workload::Workload::load_battery(&paths.config_dir)
+        } else {
+            neon_core::workload::Workload::load(&paths.config_dir)
+        })
+        .is_some()
+    {
+        return Ok(CalibrationOutcome::Incomplete(
+            "Shader passes could not be confirmed".into(),
+        ));
+    }
     for (label, sample) in [
         ("balanced", outcome.balanced),
         ("high", outcome.high),
@@ -262,9 +290,11 @@ pub fn run_calibration(
         outcome.shader_failed,
     );
     Ok(CalibrationOutcome::Completed(CalibrationResult {
+        battery: power == neon_core::governor::PowerSource::Battery,
         profile: outcome.geometry.zip(outcome.fast).map(|((w, h), fast)| {
             neon_core::workload::Workload {
                 cinema: chosen_tier,
+                shaders: fingerprint,
                 fast: fast.min(chosen_tier),
                 width: u32::try_from(w).unwrap_or_default(),
                 height: u32::try_from(h).unwrap_or_default(),
@@ -673,7 +703,7 @@ start_tier = function()
     max_passes = 0
     show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps"))
     if #current.shaders == 0 then
-        mp.set_property("glsl-shaders", "")
+        mp.commandv("change-list", "glsl-shaders", "clr", "")
     else
         mp.set_property_native("glsl-shaders", current.shaders)
         local loaded = mp.get_property_native("glsl-shaders", {})
@@ -727,9 +757,16 @@ mp.add_periodic_timer(0.008, function()
         if vp and vp.fresh and #vp.fresh > 0 then
             if max_passes == 0 or #vp.fresh < max_passes then max_passes = #vp.fresh end
             local total_ns = 0
+            local luma, chroma = false, false
+            local model = current.name == "high" and "C4F32" or "C4F16"
             for _, pass in ipairs(vp.fresh) do
-                if pass.last and pass.last > 0 then total_ns = total_ns + pass.last end
+                if type(pass.last) ~= "number" or pass.last <= 0 then return end
+                total_ns = total_ns + pass.last
+                local desc = type(pass.desc) == "string" and pass.desc or ""
+                luma = luma or desc:find("ArtCNN " .. model .. " (Depth-To-Space)", 1, true)
+                chroma = chroma or desc:find("Chroma From Luma Prediction (Upscaling Chroma)", 1, true)
             end
+            if #current.shaders > 0 and not (luma and chroma) then tier_error = 1 end
             if total_ns > 0 then samples[#samples + 1] = total_ns / 1e6 end
         end
     elseif frame_count > last_sample then
@@ -843,6 +880,11 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
     let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api)?;
     if let Some(raw_fast) = runs.next() {
         let fast = parse_run(raw_fast, expected_api)?;
+        if fast.shader_failed && fast.balanced.is_none() && fast.high.is_none() {
+            return Err(BenchReject::Incomplete(
+                "60 fps shader passes could not be confirmed".into(),
+            ));
+        }
         if runs.next().is_some() || fast.geometry != normal.geometry {
             return Err(BenchReject::Invalid);
         }
@@ -914,6 +956,9 @@ fn parse_run(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchRejec
             "1" => true,
             _ => return Err(BenchReject::Invalid),
         };
+        if width > 32768 || height > 32768 {
+            return Err(BenchReject::Invalid);
+        }
         if width < MIN_BENCH_WIDTH || height < MIN_BENCH_HEIGHT || !stable {
             return Err(BenchReject::Window(width, height, stable));
         }

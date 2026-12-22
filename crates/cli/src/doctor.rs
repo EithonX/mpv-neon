@@ -48,9 +48,26 @@ impl DoctorReport {
             .iter()
             .map(|check| {
                 let component = match check.component.as_str() {
-                    "install-dir" | "plugin" | "manifest" | "ui" | "neon.toml" | "shaders"
-                    | "fonts" | "scripts" | "user.conf" | "mpv.conf" | "input.conf"
-                    | "mpv-syntax" | "mpv" | "ffmpeg" | "yt-dlp" | "deno" | "neon" | "path"
+                    "install-dir"
+                    | "plugin"
+                    | "manifest"
+                    | "ui"
+                    | "neon.toml"
+                    | "shaders"
+                    | "fonts"
+                    | "scripts"
+                    | "user.conf"
+                    | "mpv.conf"
+                    | "input.conf"
+                    | "mpv-syntax"
+                    | "mpv"
+                    | "ffmpeg"
+                    | "yt-dlp"
+                    | "deno"
+                    | "neon"
+                    | "path"
+                    | "battery-calibration"
+                    | "calibration"
                     | "neon-path" => check.component.as_str(),
                     _ => "other",
                 };
@@ -211,6 +228,54 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     checks.push(check_neon_on_path(&paths.root_dir));
     checks.push(check_mpv(&paths.mpv_bin));
 
+    for (component, name, loader) in [
+        (
+            "calibration",
+            "neon-calibration.json",
+            neon_core::workload::Workload::load
+                as fn(&Path) -> Option<neon_core::workload::Workload>,
+        ),
+        (
+            "battery-calibration",
+            "neon-battery.json",
+            neon_core::workload::Workload::load_battery,
+        ),
+    ] {
+        let record = paths.config_dir.join(name);
+        if !record.exists() {
+            continue;
+        }
+        let (status, detail) = if let Some(w) = loader(&paths.config_dir) {
+            (
+                CheckStatus::Ok,
+                format!(
+                    "24 fps {} · 60 fps {} · {}x{} · {}",
+                    w.cinema.as_str(),
+                    w.fast.as_str(),
+                    w.width,
+                    w.height,
+                    w.api
+                ),
+            )
+        } else if crate::settings::read(&record).is_ok_and(|text| {
+            serde_json::from_str::<neon_core::config::HardwareTier>(&text).is_ok()
+        }) {
+            (
+                CheckStatus::Ok,
+                "Estimated tier. Run neon calibrate for measured limits.".into(),
+            )
+        } else {
+            (
+                CheckStatus::Warn,
+                "Calibration no longer matches. Run neon calibrate.".into(),
+            )
+        };
+        checks.push(CheckItem {
+            component: component.into(),
+            status,
+            detail,
+        });
+    }
     let plugin = paths.plugin_dest();
     checks.push(match file_state(&plugin) {
         FileState::Present if crate::native_binary_ok(&plugin) => CheckItem {

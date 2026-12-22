@@ -10,11 +10,41 @@ pub struct Workload {
     pub width: u32,
     pub height: u32,
     pub api: String,
+    pub shaders: String,
 }
 
 impl Workload {
+    pub fn fingerprint(dir: &Path) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for name in [
+            "ArtCNN_C4F16.glsl",
+            "ArtCNN_C4F32.glsl",
+            "CfL_Prediction_Lite.glsl",
+            "CfL_Prediction.glsl",
+        ] {
+            let path = dir.join("shaders").join(name);
+            hash.update(name.as_bytes());
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() <= 4 * 1024 * 1024 => {
+                    hash.update(m.len().to_le_bytes());
+                    hash.update(std::fs::read(path).ok()?);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+                _ => return None,
+            }
+        }
+        Some(hex::encode(hash.finalize()))
+    }
+
     pub fn load(dir: &Path) -> Option<Self> {
-        let path = dir.join("neon-calibration.json");
+        Self::load_record(dir, "neon-calibration.json")
+    }
+    pub fn load_battery(dir: &Path) -> Option<Self> {
+        Self::load_record(dir, "neon-battery.json")
+    }
+    fn load_record(dir: &Path, name: &str) -> Option<Self> {
+        let path = dir.join(name);
         let meta = std::fs::symlink_metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > 1024 {
             return None;
@@ -22,7 +52,10 @@ impl Workload {
         let data: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         (data.width > 1664
             && data.height > 936
+            && data.width <= 32768
+            && data.height <= 32768
             && data.fast <= data.cinema
+            && data.shaders == Self::fingerprint(dir)?
             && matches!(data.api.as_str(), "vulkan" | "d3d11" | "opengl"))
         .then_some(data)
     }
@@ -68,6 +101,7 @@ mod tests {
             width: 1920,
             height: 1080,
             api: "vulkan".into(),
+            shaders: String::new(),
         };
         let measure = |output, hz| w.limit([1280, 720], output, hz, "vulkan");
         assert_eq!(measure([1920, 1080], 23.976), Some(High));
