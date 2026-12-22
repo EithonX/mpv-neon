@@ -1,0 +1,23 @@
+# Adapter coverage
+
+Run `python3 scripts/evidence.py` from a checkout. It runs the locked workspace tests and reads new reports from a temporary directory. CI archives the results from `target/neon-evidence`. Review changes to the checked-in snapshot with `git diff` after running with `--write`.
+
+| Cases | Observation | Boundary |
+| --- | --- | --- |
+| S01-S48 | Primary and secondary track IDs from the selector | Excludes renderer visibility |
+| C01-C16 | Chapter labels and intervals in milliseconds | Excludes external providers |
+| P01-P06, P12 | Planned shaders, scaling and debanding including three P05 formats | Excludes GPU execution |
+
+## Integration evidence
+
+Run `cargo build --locked --workspace` first. CI runs the following scripts against the built player components.
+
+| Check | Observations |
+| --- | --- |
+| `runtime_smoke.py` | R01, R03, R04 and the playlist part of R06. Embedded ASS signs, CC, dialogue, late tracks, manual off, Compare while toggling deband, then Purist. See the 12 observations in the neon-runtime artifact. |
+| `e2e_smoke.py` | Manual slot swap, stale generation rejection and explicit sid=no. |
+| `disk_smoke.py` | Loopback MKV and MP4, two HTTP 503 responses, Retry-After, ETag changes and bypass conditions. |
+| `preview_capture.py` | Actual FFmpeg subprocess, remote range fetch, second-scene pixel color and repeat hover. Eligibility properties and overlay rendering are simulated. |
+| `recovery_smoke.py` | Interrupted stream, denied reconnect, queue recovery and private history. |
+
+The Linux runtime checks use null video and audio outputs. They cannot establish driver performance, display fidelity or physical audio output. Pre-release beta readers are outside the supported update path.

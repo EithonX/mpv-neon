@@ -25,8 +25,15 @@ local function values(page)
     return rows
 end
 
-mp.register_event("file-loaded",function()
-    mp.add_timeout(0.3,function()
+local started = false
+mp.register_event("playback-restart",function()
+    if started then return end
+    started = true
+    local ready
+    ready = mp.add_periodic_timer(0.05,function()
+        if not mp.get_property_number("audio-out-params/samplerate") or
+            not mp.get_property("video-params/gamma") or not mp.get_property("current-ao") then return end
+        ready:kill()
         local v = values("video_signal")
         local a = values("audio_signal")
         assert(v["Transfer"] == os.getenv("EXPECT_TRC"), tostring(v["Transfer"]))

@@ -1,0 +1,395 @@
+{
+  "chapter": {
+    "C01": [
+      [
+        "opening",
+        177010,
+        266933
+      ],
+      [
+        "ending",
+        1339880,
+        1429845
+      ]
+    ],
+    "C02": [
+      [
+        "opening",
+        248140,
+        335940
+      ],
+      [
+        "ending",
+        1340770,
+        1414850
+      ]
+    ],
+    "C03": [
+      [
+        "opening",
+        166040,
+        256005
+      ],
+      [
+        "ending",
+        1324990,
+        1414996
+      ]
+    ],
+    "C04": [
+      [
+        "opening",
+        106000,
+        195970
+      ],
+      [
+        "ending",
+        1324930,
+        1414980
+      ]
+    ],
+    "C05": [
+      [
+        "opening",
+        68590,
+        158680
+      ],
+      [
+        "ending",
+        1335730,
+        1425820
+      ]
+    ],
+    "C06": [
+      [
+        "recap",
+        197655,
+        248957
+      ]
+    ],
+    "C07": [],
+    "C08": [],
+    "C09": [
+      [
+        "recap",
+        0,
+        38000
+      ],
+      [
+        "opening",
+        105000,
+        150000
+      ],
+      [
+        "ending",
+        1370000,
+        1430000
+      ]
+    ],
+    "C10": [],
+    "C11": [],
+    "C12": [],
+    "C13": [
+      [
+        "opening",
+        0,
+        90000
+      ]
+    ],
+    "C14": [
+      [
+        "opening",
+        70000,
+        160000
+      ],
+      [
+        "ending",
+        1300000,
+        1390000
+      ]
+    ],
+    "C15": [],
+    "C16": [
+      [
+        "opening",
+        90000,
+        180000
+      ],
+      [
+        "opening",
+        250000,
+        340000
+      ]
+    ]
+  },
+  "picture": {
+    "P01": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [
+        "~~/shaders/CfL_Prediction.glsl"
+      ],
+      "scale": "ewa_lanczossharp"
+    },
+    "P02": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [
+        "~~/shaders/CfL_Prediction.glsl"
+      ],
+      "scale": "ewa_lanczossharp"
+    },
+    "P03": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [
+        "~~/shaders/CfL_Prediction.glsl"
+      ],
+      "scale": "ewa_lanczossharp"
+    },
+    "P04": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [
+        "~~/shaders/CfL_Prediction.glsl",
+        "~~/shaders/ArtCNN_C4F32.glsl"
+      ],
+      "scale": "ewa_lanczossharp"
+    },
+    "P05-444": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [],
+      "scale": "ewa_lanczossharp"
+    },
+    "P05-rgb": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [],
+      "scale": "ewa_lanczossharp"
+    },
+    "P05-unknown": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [],
+      "scale": "ewa_lanczossharp"
+    },
+    "P06": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [
+        "~~/shaders/CfL_Prediction.glsl"
+      ],
+      "scale": "ewa_lanczossharp"
+    },
+    "P12": {
+      "deband": false,
+      "dscale": "hermite",
+      "linear": true,
+      "planned": [],
+      "scale": "spline36"
+    }
+  },
+  "selection": {
+    "S01": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S02": {
+      "primary": 2,
+      "secondary": 3
+    },
+    "S03": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S04": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S05": {
+      "primary": null,
+      "secondary": null
+    },
+    "S06": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S07": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S08": {
+      "primary": null,
+      "secondary": null
+    },
+    "S09": {
+      "primary": 4,
+      "secondary": null
+    },
+    "S10": {
+      "primary": null,
+      "secondary": null
+    },
+    "S11": {
+      "primary": null,
+      "secondary": null
+    },
+    "S12": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S13": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S14": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S15": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S16": {
+      "primary": null,
+      "secondary": null
+    },
+    "S17": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S18": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S19": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S20": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S21": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S22": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S23": {
+      "primary": 3,
+      "secondary": null
+    },
+    "S24": {
+      "primary": 2,
+      "secondary": 1
+    },
+    "S25": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S26": {
+      "primary": 3,
+      "secondary": 4
+    },
+    "S27": {
+      "primary": 1,
+      "secondary": 3
+    },
+    "S28": {
+      "primary": 2,
+      "secondary": 3
+    },
+    "S29": {
+      "primary": 2,
+      "secondary": 4
+    },
+    "S30": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S31": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S32": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S33": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S34": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S35": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S36": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S37": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S38": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S39": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S40": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S41": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S42": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S43": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S44": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S45": {
+      "primary": 1,
+      "secondary": 2
+    },
+    "S46": {
+      "primary": 2,
+      "secondary": null
+    },
+    "S47": {
+      "primary": 1,
+      "secondary": null
+    },
+    "S48": {
+      "primary": 2,
+      "secondary": null
+    }
+  }
+}

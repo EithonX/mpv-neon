@@ -42,24 +42,36 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends lua5.2
-      - name: Lua syntax, UI smoke, manifest, and hygiene
+      - name: Lua syntax
         run: |
           for f in ui/neon_ui/*.lua; do
             luac5.2 -p "$f"
           done
-          lua5.2 scripts/ui_smoke.lua
-          lua5.2 scripts/ui_edge.lua
+      - name: UI smoke
+        run: lua5.2 scripts/ui_smoke.lua
+      - name: UI interactions
+        run: lua5.2 scripts/ui_edge.lua
+      - name: Manifest and hygiene
+        run: |
           python3 scripts/sync_upstream.py --check
           python3 scripts/hygiene_check.py
           python3 scripts/locale_check.py
           python3 scripts/release_check.py --test
+      - name: Localized menus
+        run: |
           for lang in es bn-BD hi_IN; do NEON_LANGUAGE="$lang" lua5.2 scripts/locale_smoke.lua; done
-          lua5.2 scripts/preview_smoke.lua
+      - name: Preview isolation
+        run: lua5.2 scripts/preview_smoke.lua
       - name: Rust fmt, clippy, and unit tests
         run: |
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          python3 scripts/evidence.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: neon-evidence
+          path: target/neon-evidence/
+          if-no-files-found: error
       - name: Rust docs
         env:
           RUSTDOCFLAGS: -D warnings
