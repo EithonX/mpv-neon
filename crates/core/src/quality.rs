@@ -200,8 +200,8 @@ where
     };
 
     let effective_bpp = compute_effective_bpp(metrics);
-    let deband =
-        manual_deband.unwrap_or(deband_mode == DebandMode::On && shader_mode != ShaderMode::Purist);
+    let purist = shader_mode == ShaderMode::Purist || tier == HardwareTier::Purist;
+    let deband = !purist && manual_deband.unwrap_or(deband_mode == DebandMode::On);
 
     let enlarged = |out: u32, src: u32| src > 0 && u64::from(out) * 10 > u64::from(src) * 13;
     let upscaling = enlarged(metrics.display_w, metrics.video_w)
@@ -284,8 +284,16 @@ where
         effective_bpp,
         deband,
         shaders,
-        scale: "ewa_lanczossharp",
-        cscale: "ewa_lanczossharp",
+        scale: if purist {
+            "spline36"
+        } else {
+            "ewa_lanczossharp"
+        },
+        cscale: if purist {
+            "spline36"
+        } else {
+            "ewa_lanczossharp"
+        },
         dscale: "hermite",
         linear_downscaling,
         upscaling,

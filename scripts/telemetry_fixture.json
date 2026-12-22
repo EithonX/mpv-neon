@@ -31,6 +31,9 @@
       "asset": null,
       "reason": "none_configured"
     },
+    "pressure": "Stable",
+    "pending_ac": false,
+    "downscale": {"status": "inactive", "asset": null, "reason": null},
     "power": "AC"
   },
   "capabilities": {

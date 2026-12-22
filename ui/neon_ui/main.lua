@@ -1180,7 +1180,7 @@ local function is_stale_telemetry(prev, next_t)
         end
         if ng == pg then
             local pr, nr = tonumber(prev.revision), tonumber(next_t.revision)
-            if pr and nr and nr < pr then
+            if pr and nr and nr <= pr then
                 return true
             end
         end
@@ -1192,6 +1192,18 @@ mp.observe_property("user-data/neon/state", "native", function(_, val)
     local next_t = parse_json_prop(val)
     if val ~= nil and val ~= "" and type(next_t) ~= "table" then
         return
+    end
+    if next_t and next_t.schema ~= nil then
+        if next_t.schema ~= 1 and next_t.schema ~= 2 then return end
+        if next_t.schema == 2 then
+            for _,key in ipairs({"generation","revision"}) do
+                local n = next_t[key]
+                if type(n)~="number" or n<0 or n%1~=0 then return end
+            end
+            for _,key in ipairs({"subtitles","picture","capabilities","cache","shaders"}) do
+                if next_t[key]~=nil and type(next_t[key])~="table" then return end
+            end
+        end
     end
     if is_stale_telemetry(telemetry, next_t) then
         return
@@ -1403,6 +1415,15 @@ mp.register_event("log-message", function(e)
     elseif code == 429 then s.failure = T("Rate limited") end
 end)
 
+mp.observe_property("user-data/neon/disk", "native", function(_,raw)
+    if not stream or not raw or raw == "" then return end
+    local disk = parse_json_prop(raw)
+    if type(disk) ~= "table" or not disk.failed then return end
+    local messages = {denied=T("Access denied"), gone=T("File unavailable"),
+        limited=T("Rate limited"), identity=T("File unavailable")}
+    if messages[disk.reason] then stream.failure = messages[disk.reason] end
+end)
+
 local function clear_stream()
     if not stream then return end
     local s = stream
@@ -1457,7 +1478,7 @@ local function interrupted(s,manual)
             return clear_stream()
         end
         if not manual and s.had_route then
-            local link = mp.get_property("user-data/neon/link", "unknown")
+            local link = mp.get_property_native("user-data/neon/link") or "unknown"
             if link == "down" then
                 if not wait_started then
                     wait_started = mp.get_time()
@@ -1535,7 +1556,7 @@ local function checkpoint(s)
     if not pos or pos~=pos or pos<0 or pos>s.duration then return end
     if s.resume and pos<s.resume-3 and not s.restarted then return end
     if s.resume and pos>s.resume+20 then s.attempt,s.resume=0,nil end
-    if not s.had_route then s.had_route = mp.get_property("user-data/neon/link") == "up" end
+    if not s.had_route then s.had_route = mp.get_property_native("user-data/neon/link") == "up" end
     s.pos=pos
     s.paused=mp.get_property_bool("pause")
     s.speed=mp.get_property_number("speed",1)
@@ -1631,7 +1652,7 @@ mp.register_event("file-loaded", function()
         or not path:match("^https?://") or not (path:match("%.mkv$") or path:match("%.mp4$"))
         or mp.get_property("end", "none") ~= "none" then return clear_stream() end
     if stream and stream.loading and stream.id == id then
-        local identity = mp.get_property("user-data/neon/disk-identity", "")
+        local identity = mp.get_property_native("user-data/neon/disk-identity") or ""
         if identity == "changed" or identity == "unverified"
             or math.abs(stream.duration - duration) >= 1 or (stream.size > 0 and size ~= stream.size) then
             clear_stream()

@@ -73,6 +73,16 @@ local R = require "renderer"
 local picker
 package.loaded["mp.input"] = {get=function(t) picker=t end,select=function(t) picker=t end}
 local Pages = require "pages"
+do
+    local rows = Pages.build_page("session", {
+        picture={luma={status="observed",asset="ArtCNN_C4F16.glsl"},chroma=false},
+        subtitles={requested="dual",applied="primary"}, property_failures=2,
+        overridden_properties={"https://example.org/private"},worker_drops=0,
+    }).items
+    assert(rows[1].value == "Dual → Primary" and rows[4].value == "ArtCNN C4F16 · Timed pass")
+    assert(rows[5].value == "–" and rows[11].value == "1" and rows[12].value == "2" and rows[13].value == "0")
+    assert(Pages.build_page("session",nil).items[1].disabled)
+end
 local Widgets = require "widgets"
 local state = { idle_hub = true, hub_history = true, accent_color = "#FF8232",
     hud_visible = true, shaders = { "A" }, acoustics = "reference", shader_mode = "auto" }
@@ -554,6 +564,8 @@ handlers["neon-menu-open-here"]() observers["user-data/neon/state"]("x","{}") mo
 check("telemetry fixture state renders menu", keys["neon-menu-esc"]~=nil)
 close_all()
 
+local before_fuzz = {}
+for k,v in pairs(props) do before_fuzz[k]=v end
 math.randomseed(20261217)
 set_tracks(5,5,false)
 props["chapter-list"]={} for i=1,20 do props["chapter-list"][i]={title="Ch "..i,time=i*30} end
@@ -600,6 +612,10 @@ end
 check("fuzz ops ran", fuzz_ops==30000, fuzz_ops)
 close_all() advance(2)
 check("timers cleaned after fuzz", periodic==0, periodic)
+props = before_fuzz
+Pages.reset_timing()
+Pages.reset_output()
+props["sub-delay"], props["secondary-sub-delay"], props["sub-speed"] = 0, 0, 1
 
 
 set_osd(1920,1080)

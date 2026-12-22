@@ -1095,11 +1095,59 @@ local function buffer_page(state)
         },
     }
     if disk then
-        local status=disk.failed and T("Interrupted") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or disk.slow and T("Reduced") or T("Active")
+        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or disk.slow and T("Reduced") or T("Active")
         table.insert(page.items,4,row(T("Disk buffer"),status))
         if not disk.ram_only then table.insert(page.items,5,row(T("Ahead on disk"),string.format("%.1f / %d MiB",disk.ahead/1048576,disk.limit))) end
     end
     return page
+end
+
+local session_labels = {
+    off=T("Off"), primary=T("Primary"), dual=T("Dual"), secondary_only=T("Only secondary"),
+    auto=T("Automatic"), anime="Anime", cinema="Cinema", purist="Purist", purist_configured="Purist",
+    applied=T("Applied"), matched=T("Matched"), manual=T("Manual"), no_eligible_track=T("No match"),
+    single_track=T("One track available"), partial_failure=T("Partially applied"), mismatch=T("Different selection"),
+    observed=T("Timed pass"), passes_observed=T("Timed pass"), configured=T("Configured"),
+    inactive=T("Inactive"), missing=T("Unavailable"), bypassed=T("Base picture"),
+    unverified=T("Unconfirmed"), bypass_unconfirmed=T("Unconfirmed"), unknown=T("Unavailable"),
+    AC="AC", BAT=T("Battery"), Waiting=T("Waiting"), Stable=T("Stable"), ["Buffer low"]=T("Buffer low"),
+    Decoding=T("Decoding"), Rendering=T("Rendering"), Timing=T("Timing"), Settling=T("Settling"),
+    high="High", balanced="Balanced", lite="Lite",
+}
+
+local function session_page(state)
+    local function object(v) return type(v) == "table" and v or {} end
+    local function code(v) return session_labels[v] or "–" end
+    local function count(n) return type(n) == "number" and tostring(n) or nil end
+    local function filter(item)
+        item = object(item)
+        local name = type(item.asset) == "string" and item.asset:match("^([%w_%-]+)%.glsl$")
+        if name and #name <= 28 then
+            return name:gsub("_", " ") .. " · " .. code(item.status)
+        end
+        return code(item.status)
+    end
+    local function selection(requested, applied)
+        if requested == applied then return code(applied) end
+        return code(requested) .. " → " .. code(applied)
+    end
+    state = object(state)
+    local sub, picture = object(state.subtitles), object(state.picture)
+    return {title=T("Session"), width=510, items={
+        detail(T("Subtitles"), selection(sub.requested, sub.applied)),
+        detail(T("Status"), code(sub.reason or sub.status)),
+        detail(T("Video"), selection(picture.requested, picture.decided)),
+        detail(T("Luma"), filter(picture.luma)),
+        detail(T("Chroma"), filter(picture.chroma)),
+        detail(T("Downscaling"), filter(picture.downscale)),
+        detail(T("Renderer"), code(picture.applied)),
+        detail(T("Playback"), code(picture.pressure)),
+        detail(T("Power"), picture.pending_ac and T("Pending pause") or code(picture.power)),
+        {kind="separator"},
+        detail(T("Overrides"), type(state.overridden_properties) == "table" and tostring(#state.overridden_properties)),
+        detail(T("Write failures"), count(state.property_failures)),
+        detail(T("Worker drops"), count(state.worker_drops)),
+    }}
 end
 
 local function build_tools(state)
@@ -1167,6 +1215,7 @@ local function build_tools(state)
                 submenu = "buffer",
             },
             { kind = "separator" },
+            {label = T("Session"), submenu = "session"},
             {
                 label = T("Stats Overlay"),
                 action = function() mp.commandv("script-binding", "stats/display-stats-toggle") end,
@@ -1208,6 +1257,7 @@ function M.build_page(id, state)
     if id == "playback" then return build_playback() end
     if id == "speed" then return build_speed() end
     if id == "window" then return build_window() end
+    if id == "session" then return session_page(state) end
     if id == "tools" then return build_tools(state) end
     return build_root(state)
 end

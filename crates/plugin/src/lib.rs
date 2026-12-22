@@ -93,6 +93,7 @@ struct PluginRuntime {
     manual_deband: Option<bool>,
     hud_visible: bool,
     ab_bypass: bool,
+    plan_since: Instant,
 
     active_plan: Option<QualityPlan>,
     active_cache: CacheDecision,
@@ -228,6 +229,7 @@ impl PluginRuntime {
             played: None,
             manual_deband: None,
             ab_bypass: false,
+            plan_since: now,
             active_plan: None,
             active_cache: CacheDecision::inactive(),
             skip: SkipState::default(),
@@ -419,6 +421,7 @@ impl PluginRuntime {
             "user-data/neon/workload",
             limit.map_or("", |tier| tier.as_str()),
         );
+        self.plan_since = Instant::now();
         self.active_plan = Some(quality_ctrl::build_and_apply(
             mpv,
             self.config_dir.as_deref(),
@@ -597,11 +600,27 @@ impl PluginRuntime {
                 mpv.show_text(&format!("Speed: {next:.2}x"), 1200);
             }
             "neon-deband-toggle" => {
-                let cur = mpv.get_property_flag("deband").unwrap_or(false);
+                if self.shader_mode == ShaderMode::Purist
+                    || self.governor.current_tier() == neon_core::config::HardwareTier::Purist
+                {
+                    mpv.show_text("Purist", 1000);
+                    return;
+                }
+                if !mpv.automatic_allowed("deband") {
+                    return;
+                }
+                let cur = if self.ab_bypass {
+                    self.active_plan.as_ref().is_some_and(|plan| plan.deband)
+                } else {
+                    mpv.get_property_flag("deband").unwrap_or(false)
+                };
                 let next = !cur;
                 self.manual_deband = Some(next);
                 if let Some(plan) = &mut self.active_plan {
                     plan.deband = next;
+                }
+                if self.ab_bypass {
+                    return;
                 }
                 let _ = mpv.set_property_string("deband", if next { "yes" } else { "no" });
                 mpv.show_text(if next { "Deband: ON" } else { "Deband: OFF" }, 1200);
@@ -755,6 +774,7 @@ impl PluginRuntime {
                     self.publish_telemetry(mpv);
                 } else if !on && self.ab_bypass {
                     self.ab_bypass = false;
+                    self.plan_since = Instant::now();
                     if let Some(plan) = &self.active_plan {
                         quality_ctrl::apply_plan_to_mpv(mpv, plan);
                     }
@@ -1062,7 +1082,8 @@ impl PluginRuntime {
             } else {
                 self.pressure.sample(mpv, self.played.is_some(), delayed)
             };
-            if pressure != self.pressure_label {
+            let changed = pressure != self.pressure_label;
+            if changed {
                 self.pressure_label = pressure;
                 let _ = mpv.set_property_string("user-data/neon/pressure", pressure);
             }
@@ -1085,6 +1106,15 @@ impl PluginRuntime {
                     .on_sample(self.elapsed_secs(), frozen, idle, drops)
             {
                 self.apply_quality_plan(mpv);
+                self.publish_telemetry(mpv);
+            } else if changed
+                || !idle
+                    && !paused
+                    && self
+                        .active_plan
+                        .as_ref()
+                        .is_some_and(|p| !p.shaders.is_empty())
+            {
                 self.publish_telemetry(mpv);
             }
         }
@@ -1254,23 +1284,52 @@ impl PluginRuntime {
         let bypass_confirmed = self.ab_bypass
             && observed_chain.as_ref().is_some_and(Vec::is_empty)
             && mpv.get_property_flag("deband") == Some(false);
-        let filter_status = |asset: &Option<String>| match (asset, &observed_chain) {
-            (None, _) => "inactive",
-            (Some(_), None) => "unknown",
-            (Some(name), Some(chain))
-                if chain
-                    .iter()
-                    .any(|p| p.rsplit(['/', '\\']).next() == Some(name.as_str())) =>
+        let passes = (!self.ab_bypass
+            && !shaders.is_empty()
+            && self.plan_since.elapsed() >= Duration::from_millis(500)
+            && mpv.get_property_flag("seeking") != Some(true))
+        .then(|| mpv.get_property_json("vo-passes"))
+        .flatten();
+        let evidence = |asset: Option<String>| {
+            let (status, reason) = quality_ctrl::filter_evidence(
+                self.config_dir.as_deref(),
+                asset.as_deref(),
+                observed_chain.as_deref(),
+                self.ab_bypass,
+                self.shader_mode,
+            );
+            let (status, reason) = if status == "configured"
+                && asset
+                    .as_deref()
+                    .zip(passes.as_ref())
+                    .is_some_and(|(name, data)| quality_ctrl::observed_pass(name, data))
             {
-                "configured"
+                ("observed", "timed_pass")
+            } else {
+                (status, reason)
+            };
+            FilterEvidence {
+                status: status.into(),
+                asset,
+                reason: Some(reason.into()),
             }
-            _ => "missing",
         };
         let luma_asset = shaders
             .iter()
             .find(|s| s.starts_with("ArtCNN") || s.starts_with("FSRCNNX"))
             .cloned();
         let chroma_asset = shaders.iter().find(|s| s.contains("CfL")).cloned();
+        let downscale_asset = shaders.iter().find(|s| s.starts_with("SSim")).cloned();
+        let luma = evidence(luma_asset);
+        let chroma = evidence(chroma_asset);
+        let downscale = evidence(downscale_asset);
+        let all_observed = !shaders.is_empty()
+            && [&luma, &chroma, &downscale]
+                .iter()
+                .filter(|f| f.asset.is_some())
+                .filter(|f| f.status == "observed")
+                .count()
+                == shaders.len();
         let tier_str = self.governor.current_tier().as_str().to_string();
         let shader_mode_str = format!("{:?}", self.shader_mode).to_ascii_lowercase();
         let mut telemetry = LiveTelemetry {
@@ -1317,21 +1376,25 @@ impl PluginRuntime {
                 decided: tier_str.clone(),
                 applied: if bypass_confirmed {
                     "bypassed"
+                } else if self.ab_bypass {
+                    "bypass_unconfirmed"
+                } else if self.shader_mode == ShaderMode::Purist
+                    && observed_chain.as_ref().is_some_and(Vec::is_empty)
+                    && mpv.get_property_flag("deband") == Some(false)
+                {
+                    "purist_configured"
+                } else if all_observed {
+                    "passes_observed"
                 } else {
                     "unverified"
                 }
                 .into(),
                 image: [dw, dh],
-                luma: FilterEvidence {
-                    status: filter_status(&luma_asset).into(),
-                    asset: luma_asset,
-                    reason: None,
-                },
-                chroma: FilterEvidence {
-                    status: filter_status(&chroma_asset).into(),
-                    asset: chroma_asset,
-                    reason: None,
-                },
+                luma,
+                chroma,
+                downscale,
+                pressure: self.pressure_label.into(),
+                pending_ac: self.pending_ac.is_some(),
                 power: power_str.to_string(),
             },
             capabilities: CapabilityFlags {

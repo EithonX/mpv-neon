@@ -77,8 +77,8 @@ pub fn has_headroom(mpv: &MpvHandle) -> bool {
 }
 
 fn render_ms(mpv: &MpvHandle) -> Option<f64> {
-    let passes = mpv.get_property_json("vo-passes/fresh")?;
-    let list = passes.as_array()?;
+    let passes = mpv.get_property_json("vo-passes")?;
+    let list = passes.get("fresh")?.as_array()?;
     if list.is_empty() {
         return None;
     }
@@ -250,6 +250,65 @@ pub fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
     mpv.set_automatic("deband", if plan.deband { "yes" } else { "no" });
 }
 
+pub fn observed_pass(name: &str, passes: &serde_json::Value) -> bool {
+    let Some(fresh) = passes.get("fresh").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let seen = |label: &str| {
+        fresh.iter().any(|pass| {
+            pass["last"].as_i64().is_some_and(|ns| ns > 0)
+                && pass["desc"].as_str().is_some_and(|s| s.contains(label))
+        })
+    };
+    match name {
+        "ArtCNN_C4F16.glsl" => seen("ArtCNN C4F16 (Depth-To-Space)"),
+        "ArtCNN_C4F32.glsl" => seen("ArtCNN C4F32 (Depth-To-Space)"),
+        "CfL_Prediction.glsl" | "CfL_Prediction_Lite.glsl" => {
+            seen("Chroma From Luma Prediction (Upscaling Chroma)")
+        }
+        "SSimDownscaler.glsl" => seen("SSimDownscaler final pass"),
+        "FSRCNNX_x2_8-0-4-1.glsl" => {
+            seen("sub-band residuals 2") && seen("sub-pixel convolution 1") && seen("aggregation")
+        }
+        _ => false,
+    }
+}
+
+pub fn filter_evidence(
+    dir: Option<&Path>,
+    asset: Option<&str>,
+    chain: Option<&[String]>,
+    bypass: bool,
+    mode: ShaderMode,
+) -> (&'static str, &'static str) {
+    if bypass {
+        return ("inactive", "compare_requested");
+    }
+    let Some(name) = asset else {
+        return (
+            "inactive",
+            if mode == ShaderMode::Purist {
+                "purist"
+            } else {
+                "not_selected"
+            },
+        );
+    };
+    let Some(observed) = chain else {
+        return ("unknown", "readback_unavailable");
+    };
+    let expected = format!("~~/shaders/{name}");
+    if observed.iter().any(|entry| {
+        entry == &expected
+            || dir
+                .is_some_and(|d| resolve_shader_path(d, entry) == resolve_shader_path(d, &expected))
+    }) {
+        ("configured", "execution_unverified")
+    } else {
+        ("missing", "readback_mismatch")
+    }
+}
+
 pub fn resolve_shader_path(config_dir: &Path, mpv_path: &str) -> PathBuf {
     if let Some(rest) = mpv_path.strip_prefix("~~/") {
         config_dir.join(rest)
@@ -285,6 +344,40 @@ mod tests {
     use super::*;
     use crate::mpv_abi::test_support::MockMpv;
     use neon_core::quality::ContentKind;
+
+    #[test]
+    fn only_recent_timed_model_passes_are_evidence() {
+        use serde_json::json;
+        let passes = json!({"fresh":[
+            {"last":128,"desc":"user shader: ArtCNN C4F32 (Depth-To-Space)"},
+            {"last":1,"desc":"ArtCNN C4F16 DN (Depth-To-Space)"},
+            {"last":0,"desc":"Chroma From Luma Prediction (Upscaling Chroma)"},
+            {"last":8,"desc":"aggregation"}],
+            "redraw":[{"last":1,"desc":"SSimDownscaler final pass"}]});
+        assert!(observed_pass("ArtCNN_C4F32.glsl", &passes));
+        for name in [
+            "ArtCNN_C4F16.glsl",
+            "CfL_Prediction.glsl",
+            "FSRCNNX_x2_8-0-4-1.glsl",
+            "SSimDownscaler.glsl",
+        ] {
+            assert!(!observed_pass(name, &passes));
+        }
+    }
+
+    #[test]
+    fn same_filename_in_another_directory_does_not_confirm_the_shader() {
+        let dir = Path::new("config");
+        let status = |chain: Option<&[String]>| {
+            filter_evidence(Some(dir), Some("x.glsl"), chain, false, ShaderMode::Auto)
+        };
+        assert_eq!(status(Some(&["owner/x.glsl".into()])).0, "missing");
+        assert_eq!(
+            status(Some(&["~~/shaders/x.glsl".into()])),
+            ("configured", "execution_unverified")
+        );
+        assert_eq!(status(None).0, "unknown");
+    }
 
     #[test]
     fn measured_pressure_distinguishes_decoder_and_supply() {

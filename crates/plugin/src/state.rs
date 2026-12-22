@@ -137,6 +137,9 @@ pub struct PictureProtocolState {
     pub image: [i64; 2],
     pub luma: FilterEvidence,
     pub chroma: FilterEvidence,
+    pub downscale: FilterEvidence,
+    pub pressure: String,
+    pub pending_ac: bool,
     pub power: String,
 }
 
@@ -328,6 +331,13 @@ mod tests {
                     status: "inactive".into(),
                     asset: None,
                     reason: Some("none_configured".into()),
+                },
+                pressure: "Stable".into(),
+                pending_ac: false,
+                downscale: FilterEvidence {
+                    status: "inactive".into(),
+                    asset: None,
+                    reason: None,
                 },
                 power: "AC".into(),
             },

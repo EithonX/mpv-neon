@@ -578,6 +578,11 @@ impl MpvHandle {
     }
 
     fn set_property_string_raw(&self, name: &str, value: &str) -> c_int {
+        if name == "glsl-shaders" && value.is_empty() {
+            let rc = self.command(&["change-list", name, "clr", ""]);
+            self.record_property_failure(name, rc);
+            return rc;
+        }
         let (Ok(c_name), Ok(c_val)) = (CString::new(name), CString::new(value)) else {
             self.record_property_failure(name, -4);
             return -4;

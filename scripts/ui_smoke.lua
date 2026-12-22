@@ -406,6 +406,32 @@ observers["user-data/neon/state"]("user-data/neon/state", "{}")
 -- Malformed non-table JSON payload must not wipe last good state
 mock_json = nil
 observers["user-data/neon/state"]("user-data/neon/state", "{not-json")
-assert(true, "schema 2 stale generation rejected")
+local captured
+local saved_build=Pages.build_page
+Pages.build_page=function(id,state)
+    captured=state
+    return saved_build(id,state)
+end
+local function inspect(mode)
+    captured=nil
+    handlers["neon-menu-open-here"]()
+    assert(captured and captured.sub_mode==mode,"wrong state reached the menu")
+    keys["neon-menu-esc"]()
+end
+inspect("dual")
+for _,bad in ipairs({
+    {schema=2,generation=5,revision=3,sub_mode="off"},
+    {schema=99,generation=6,revision=4,sub_mode="off"},
+    {schema=2,generation=6,revision="bad",sub_mode="off"},
+    {schema=2,generation=6,revision=1,picture="bad",sub_mode="off"},
+}) do
+    mock_json=bad
+    observers["user-data/neon/state"]("user-data/neon/state","{}")
+    inspect("dual")
+end
+mock_json={schema=2,generation=6,revision=1,sub_mode="primary"}
+observers["user-data/neon/state"]("user-data/neon/state","{}")
+inspect("primary")
+Pages.build_page=saved_build
 
 print("ui_smoke ok")
