@@ -476,6 +476,10 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         });
     }
 
+    if let Some(check) = integrity_check(paths) {
+        checks.push(check);
+    }
+
     let user_conf = paths.config_dir.join("user.conf");
     checks.push(if user_conf.exists() && !user_conf.is_file() {
         CheckItem {
@@ -513,6 +517,31 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     }
 
     DoctorReport { hardware, checks }
+}
+
+fn integrity_check(paths: &InstallPaths) -> Option<CheckItem> {
+    let versions_path = paths.config_dir.join("installed-versions.json");
+    if !versions_path.is_file() {
+        return None;
+    }
+    let versions = crate::provision::Versions::load(paths, false);
+    versions.source("neon")?;
+    let damaged = versions.mismatched(paths);
+    if damaged.is_empty() {
+        return Some(CheckItem {
+            component: "integrity".to_string(),
+            status: CheckStatus::Ok,
+            detail: "recorded managed files match SHA-256".to_string(),
+        });
+    }
+    Some(CheckItem {
+        component: "integrity".to_string(),
+        status: CheckStatus::Fail,
+        detail: format!(
+            "damaged or modified managed files: {} (run neon update --force to repair)",
+            damaged.join(", ")
+        ),
+    })
 }
 
 fn check_mpv(mpv_bin: &Path) -> CheckItem {
@@ -928,6 +957,39 @@ mod tests {
             .find(|c| c.component == "manifest")
             .expect("manifest present");
         assert_eq!(manifest.status, CheckStatus::Ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn j14_integrity_check_reports_exact_damaged_owned_file_without_deleting() {
+        let dir = std::env::temp_dir().join(format!("neon-doctor-j14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = InstallPaths::resolve(Some(&dir));
+        std::fs::create_dir_all(paths.config_dir.join("shaders")).unwrap();
+        let shader = paths.config_dir.join("shaders/CfL.glsl");
+        std::fs::write(&shader, "original").unwrap();
+        let user_conf = paths.config_dir.join("user.conf");
+        std::fs::write(&user_conf, "volume=75\n").unwrap();
+        let shader_hash = crate::settings::content_sha256("original");
+        let meta = serde_json::json!({
+            "files": {
+                "neon": ["rel", "0".repeat(64)],
+                "shaders/CfL.glsl": ["rel", shader_hash],
+            }
+        });
+        std::fs::write(
+            paths.config_dir.join("installed-versions.json"),
+            meta.to_string(),
+        )
+        .unwrap();
+        let ok = integrity_check(&paths).unwrap();
+        assert_eq!(ok.status, CheckStatus::Ok);
+
+        std::fs::write(&shader, "corrupted").unwrap();
+        let fail = integrity_check(&paths).unwrap();
+        assert_eq!(fail.status, CheckStatus::Fail);
+        assert!(fail.detail.contains("shaders/CfL.glsl"));
+        assert_eq!(std::fs::read_to_string(&user_conf).unwrap(), "volume=75\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

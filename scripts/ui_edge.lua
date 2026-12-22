@@ -1224,29 +1224,102 @@ do
 end
 do
     local mp=package.loaded.mp
-    props["playlist-count"],props["playlist/0/id"],props["playlist-pos"]=1,91,0
-    props.path,props.duration,props.seekable="https://example.invalid/curl.mkv",3600,true
-    props.speed,props["time-pos"],props.idle=1,120,"no"
-    local before=#commands
-    events["start-file"]({playlist_entry_id=91})
+    local saved_periodic=mp.add_periodic_timer
+    local watch_tick
+    mp.add_periodic_timer=function(_,cb) watch_tick=cb return {kill=function() watch_tick=nil end} end
+    local function count_retries(from)
+        local n=0
+        for i=from+1,#commands do if commands[i][1]=="playlist-play-index" or commands[i][1]=="loadfile" then n=n+1 end end
+        return n
+    end
+    for _,code in ipairs({403,410}) do
+        props["playlist-count"],props["playlist/0/id"],props["playlist-pos"]=1,91,0
+        props.path,props.duration,props.seekable="https://example.invalid/curl.mkv",3600,true
+        props.speed,props["time-pos"],props.idle=1,120,"no"
+        props["eof-reached"],props.seeking,props["end"]=false,false,"none"
+        local before=#commands
+        events["start-file"]({playlist_entry_id=91})
+        events["file-loaded"]()
+        watch_tick()
+        events["end-file"]({reason="error"})
+        advance(2.1)
+        events["start-file"]({playlist_entry_id=91})
+        events["end-file"]({reason="error"})
+        events["log-message"]({prefix="curl",text="HTTP error "..code.."\n"})
+        advance(6.1)
+        check("X17 curl HTTP "..code.." stops retry", Pages.recovery ~= nil and count_retries(before)==1)
+        events["start-file"]({playlist_entry_id=91})
+        events["end-file"]({reason="stop"})
+    end
+    mp.add_periodic_timer=saved_periodic
+end
+do
+    local hud = Widgets.render_hud({
+        hud_visible = true,
+        hwdec = "d3d11va",
+        resolution = "2160p->1080p",
+        effective_bpp = 0.21,
+        drops = 0,
+        power = "AC",
+        source_hdr = true,
+        picture = { luma = { status = "inactive" }, chroma = { status = "inactive" } },
+    }, 1920, 1080)
+    check("P13 HUD never claims HDR output", not hud:upper():find("HDR", 1, true))
+    props["user-data/osc/visibility"] = nil
+    close_all()
+    act(function() handlers["neon-menu-open-standalone"]("root") end)
+    check("R17 native menu opens without ModernZ", keys["neon-menu-esc"] ~= nil)
+    act(function() keys["neon-menu-esc"]({ event = "down" }) end)
+    keys["neon-esc-swallow"]({ event = "up" })
+    check("R17 native menu closes on Esc", keys["neon-menu-esc"] == nil)
+    local multi_entries = {
+        { title = "葬送のフリーレン · 第01話 · 冒険の終わり", time_pos = 120, duration = 1440, progress = 0.08 },
+        { title = "বাংলার চলচ্চিত্র ও দীর্ঘ শিরোনাম · পর্ব ০২", time_pos = 400, duration = 1440, progress = 0.28 },
+        { title = "فيلم عربي طويل جداً للاختبار على شاشة صغيرة", time_pos = 0, duration = 5400, progress = 0 },
+    }
+    local hub640 = Widgets.render_idle_hub(multi_entries, 1, 640, 360, {})
+    check("X53 640x360 hub renders RTL/CJK/Bengali", type(hub640) == "string" and #hub640 > 100)
+    local panel640 = require("renderer").render_panel({
+        title = "قائمة التشغيل · 再生 · প্লেলিস্ট",
+        items = {
+            { label = multi_entries[1].title, value = "02:00" },
+            { label = multi_entries[2].title, value = "06:40" },
+            { label = multi_entries[3].title, value = "90:00" },
+        },
+        selected = 2,
+        w = 360,
+        h = 220,
+        x = 20,
+        y = 20,
+        scale = 0.8,
+        scroll = 1,
+        max_rows = 5,
+    })
+    check("X53 640x360 panel renders RTL/CJK/Bengali", type(panel640) == "string" and #panel640 > 100)
+    local mp = package.loaded.mp
+    local saved_periodic = mp.add_periodic_timer
+    local watch_tick
+    mp.add_periodic_timer = function(_, cb) watch_tick = cb return { kill = function() watch_tick = nil end } end
+    props["playlist-count"], props["playlist/0/id"], props["playlist-pos"] = 1, 95, 0
+    props.path, props.duration, props.seekable = "https://example.invalid/long.mkv", 1500, true
+    props.speed, props["time-pos"], props.idle, props.pause = 1, 1440, "no", true
+    props["eof-reached"], props.seeking, props["end"] = false, false, "none"
+    events["start-file"]({ playlist_entry_id = 95 })
     events["file-loaded"]()
-    events["log-message"]({prefix="curl",text="HTTP error 403\n"})
-    events["end-file"]({reason="error"})
-    advance(5)
-    local reloaded=false
-    for i=before+1,#commands do if commands[i][1]=="loadfile" then reloaded=true end end
-    check("X17 curl HTTP 403 stops retry", not reloaded)
-    events["start-file"]({playlist_entry_id=91})
-    events["file-loaded"]()
-    local before410=#commands
-    events["log-message"]({prefix="curl",text="HTTP error 410\n"})
-    events["end-file"]({reason="error"})
-    advance(5)
-    local reloaded410=false
-    for i=before410+1,#commands do if commands[i][1]=="loadfile" then reloaded410=true end end
-    check("X17 curl HTTP 410 stops retry", not reloaded410)
-    events["start-file"]({playlist_entry_id=91})
-    events["end-file"]({reason="stop"})
+    watch_tick()
+    local before96 = #commands
+    events["end-file"]({ reason = "error" })
+    check("X19 unknown failure keeps recovery affordance", Pages.recovery ~= nil)
+    advance(3)
+    local retried96 = false
+    for i = before96 + 1, #commands do
+        if commands[i][1] == "playlist-play-index" or commands[i][1] == "loadfile" then retried96 = true end
+    end
+    check("X21 96% error on 1500s stream retries instead of completing", retried96)
+    check("X15 user pause preserved across reconnect", props.pause == true)
+    events["start-file"]({ playlist_entry_id = 95 })
+    events["end-file"]({ reason = "stop" })
+    mp.add_periodic_timer = saved_periodic
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

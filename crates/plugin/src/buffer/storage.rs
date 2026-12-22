@@ -146,4 +146,14 @@ mod tests {
         assert_eq!(allowance(3048 * MIB, 10 * 1024 * MIB), 100);
         assert_eq!(allowance(20000 * MIB, 20000 * MIB), 1024);
     }
+
+    #[test]
+    fn x28_second_storage_lease_is_rejected_and_release_recovers() {
+        let Ok(first) = Storage::open() else {
+            return;
+        };
+        assert!(Storage::open().is_err());
+        drop(first);
+        assert!(Storage::open().is_ok());
+    }
 }

@@ -852,6 +852,7 @@ pub(crate) mod test_support {
         pub(crate) props: HashMap<String, String>,
         pub(crate) handle: *const MpvHandle,
         pub(crate) fail_rc: c_int,
+        pub(crate) writes: usize,
     }
 
     pub(crate) struct MockMpv {
@@ -868,6 +869,7 @@ pub(crate) mod test_support {
                     .collect(),
                 handle: core::ptr::null(),
                 fail_rc: 0,
+                writes: 0,
             });
             let handle = MpvHandle {
                 raw: (&raw mut *host).cast::<c_void>(),
@@ -887,6 +889,40 @@ pub(crate) mod test_support {
         }
         pub(crate) fn prop(&self, key: &str) -> Option<String> {
             self.host.props.get(key).cloned()
+        }
+        pub(crate) fn set_prop(&mut self, key: &str, value: &str) {
+            self.host.props.insert(key.to_string(), value.to_string());
+        }
+        pub(crate) fn mark_local_option(&mut self, key: &str) {
+            self.host
+                .props
+                .insert(format!("option-info/{key}/set-locally"), "yes".to_string());
+        }
+        pub(crate) fn write_count(&self) -> usize {
+            self.host.writes
+        }
+        pub(crate) fn set_track_list(
+            &mut self,
+            tracks: &[(i64, &str, &str, &str, bool, bool, bool)],
+        ) {
+            let list: Vec<serde_json::Value> = tracks
+                .iter()
+                .map(|&(id, kind, lang, title, selected, default, forced)| {
+                    serde_json::json!({
+                        "id": id,
+                        "type": kind,
+                        "lang": lang,
+                        "title": title,
+                        "selected": selected,
+                        "default": default,
+                        "forced": forced,
+                    })
+                })
+                .collect();
+            self.host.props.insert(
+                "track-list".to_string(),
+                serde_json::json!(list).to_string(),
+            );
         }
     }
 
@@ -925,6 +961,7 @@ pub(crate) mod test_support {
             return host.fail_rc;
         }
         if let (Ok(k), Ok(v)) = (key.to_str(), value.to_str()) {
+            host.writes += 1;
             host.props.insert(k.to_string(), v.to_string());
         }
         0
@@ -938,7 +975,25 @@ pub(crate) mod test_support {
             core::ptr::null_mut()
         }
         unsafe extern "C" fn wakeup(_: *mut c_void) {}
-        unsafe extern "C" fn command(_: *mut c_void, _: *const *const c_char) -> c_int {
+        unsafe extern "C" fn command(raw: *mut c_void, args: *const *const c_char) -> c_int {
+            if raw.is_null() || args.is_null() {
+                return 0;
+            }
+            let mut items = Vec::new();
+            let mut i = 0;
+            unsafe {
+                while !(*args.add(i)).is_null() && i < 8 {
+                    if let Ok(s) = CStr::from_ptr(*args.add(i)).to_str() {
+                        items.push(s);
+                    }
+                    i += 1;
+                }
+                if items.as_slice() == ["change-list", "glsl-shaders", "clr", ""] {
+                    let host = &mut *(raw.cast::<MockHost>());
+                    host.writes += 1;
+                    host.props.insert("glsl-shaders".to_string(), String::new());
+                }
+            }
             0
         }
         unsafe extern "C" fn command_node(
@@ -1179,6 +1234,7 @@ mod tests {
             ]),
             handle: core::ptr::null(),
             fail_rc: 0,
+            writes: 0,
         });
         let handle = MpvHandle {
             raw: (&raw mut *host).cast::<c_void>(),

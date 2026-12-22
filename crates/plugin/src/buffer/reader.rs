@@ -347,4 +347,63 @@ mod tests {
         s.hot = Some((40960, vec![9; BLOCK]));
         assert_eq!(s.next(size), None);
     }
+
+    #[test]
+    fn x26_x27_x29_tiny_cancel_and_seek_demand_priority() {
+        let tiny = Arc::new(Shared {
+            state: Mutex::new(State {
+                disk: None,
+                tags: vec![None; 4],
+                pos: 10,
+                ahead: 2,
+                hot: None,
+                failed: false,
+                reason: None,
+                retrying: false,
+                slow: false,
+                hits: 0,
+                received: 0,
+                sampled: Instant::now(),
+                rate: None,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            size: 10,
+        });
+        let mut buf = [0u8; 8];
+        assert_eq!(tiny.read(&mut buf), 0);
+
+        let blocked = Arc::new(Shared {
+            state: Mutex::new(State {
+                disk: Some(Storage::read_only_fixture()),
+                tags: vec![Some(5), Some(6), None, None],
+                pos: 0,
+                ahead: 3,
+                hot: None,
+                failed: false,
+                reason: None,
+                retrying: false,
+                slow: false,
+                hits: 0,
+                received: 0,
+                sampled: Instant::now(),
+                rate: None,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            size: 10 * BLOCK as u64,
+        });
+        assert_eq!(blocked.seek((2 * BLOCK) as i64), (2 * BLOCK) as i64);
+        assert_eq!(blocked.seek((3 * BLOCK) as i64), (3 * BLOCK) as i64);
+        assert_eq!(blocked.state.lock().unwrap().next(blocked.size), Some(3));
+
+        let reader_ref = blocked.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut out = [0u8; 16];
+            reader_ref.read(&mut out)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        blocked.cancel();
+        assert_eq!(waiter.join().unwrap(), -1);
+    }
 }

@@ -693,4 +693,48 @@ mod tests {
             assert_eq!(role(&track), expected, "{title}")
         }
     }
+
+    #[test]
+    fn x45_manual_selection_blocks_late_discovery_choice_and_download() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "1"),
+            ("secondary-sid", "no"),
+            ("sub-visibility", "yes"),
+            ("secondary-sub-visibility", "no"),
+        ]);
+        let mut finder = Finder::new(false, &["en".into()]);
+        finder.request = Some(7);
+        finder.slot = 0;
+        finder.selection = selection(mock.handle());
+        mock.set_prop("sid", "2");
+        let choice = Answer::Choices(vec![Choice {
+            label: "EN · Dialogue · better".into(),
+            action: Action::Download(99, "Better".into(), "en".into()),
+        }]);
+        assert!(
+            finder
+                .finish(mock.handle(), 1, 7, Ok(choice))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+
+        finder.request = Some(8);
+        finder.selection = [Some(1), None];
+        let tmp = std::env::temp_dir().join(format!("neon-x45-{}.srt", std::process::id()));
+        std::fs::write(&tmp, "1\n00:00:00,000 --> 00:00:01,000\nLate\n").unwrap();
+        let file = File {
+            path: tmp,
+            online: true,
+            content_id: None,
+            source: "test",
+            title: "Late".into(),
+            lang: "en".into(),
+        };
+        let err = finder
+            .finish(mock.handle(), 1, 8, Ok(Answer::Subtitle(file)))
+            .unwrap_err();
+        assert_eq!(err, "Subtitle selection changed");
+        assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+    }
 }

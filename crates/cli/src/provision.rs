@@ -543,6 +543,33 @@ impl Versions {
         })
     }
 
+    pub fn mismatched(&self, paths: &InstallPaths) -> Vec<String> {
+        let mut damaged = Vec::new();
+        for (key, (source, _)) in &self.files {
+            if key == "neon" {
+                continue;
+            }
+            let name = Path::new(key);
+            if !name
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                damaged.push(key.clone());
+                continue;
+            }
+            let file = if cfg!(windows) && key.ends_with(".exe") {
+                paths.root_dir.join(key)
+            } else {
+                paths.config_dir.join(key)
+            };
+            if file.is_symlink() || !self.current(key, source, &file) {
+                damaged.push(key.clone());
+            }
+        }
+        damaged.sort();
+        damaged
+    }
+
     fn current(&self, key: &str, source: &str, file: &Path) -> bool {
         !self.force
             && self.files.get(key).is_some_and(|(id, hash)| {

@@ -167,12 +167,14 @@
   "R07": {
     "given": "Japanese audio, active translation",
     "when": "Choose English dub",
-    "expect": "Resolve only unlocked roles."
+    "expect": "Resolve only unlocked roles.",
+    "test_prefix": "r07_"
   },
   "R08": {
     "given": "Manual slot selection",
     "when": "Observe delayed setter echoes",
-    "expect": "Do not relearn or undo manual action."
+    "expect": "Do not relearn or undo manual action.",
+    "test_prefix": "r08_"
   },
   "R09": {
     "given": "A search pending",
@@ -207,7 +209,8 @@
   "R14": {
     "given": "Network stalled",
     "when": "Return to local clip",
-    "expect": "Restore user cache values."
+    "expect": "Restore user cache values.",
+    "test_prefix": "r14_"
   },
   "R15": {
     "given": "Private playback",
@@ -228,12 +231,14 @@
   "R17": {
     "given": "No ModernZ loaded",
     "when": "Right click or keyboard",
-    "expect": "Native Neon menus remain reachable."
+    "expect": "Native Neon menus remain reachable.",
+    "lua": "ui_edge"
   },
   "R18": {
     "given": "Smart off with manual tracks",
     "when": "Audio switch",
-    "expect": "No automatic writes or learning."
+    "expect": "No automatic writes or learning.",
+    "test_prefix": "r18_"
   },
   "R19": {
     "given": "Explicit command-line sid=no",
@@ -324,7 +329,8 @@
   "P13": {
     "given": "HDR source, target unknown",
     "when": "Show HUD",
-    "expect": "Never claim HDR output."
+    "expect": "Never claim HDR output.",
+    "lua": "ui_edge"
   },
   "P14": {
     "given": "Compare held",
@@ -337,7 +343,8 @@
   "P15": {
     "given": "User shader list",
     "when": "Compare, file transition, lost key-up",
-    "expect": "User effects preserved. No stale previous-file state."
+    "expect": "User effects preserved. No stale previous-file state.",
+    "test_prefix": "p15_"
   },
   "P16": {
     "given": "Known good calibration",
@@ -442,7 +449,8 @@
   "J14": {
     "given": "Managed file damaged",
     "when": "Run repair preview",
-    "expect": "Identify exact owned file and cost. No custom deletion."
+    "expect": "Identify exact owned file and cost. No custom deletion.",
+    "test_prefix": "j14_"
   },
   "J15": {
     "given": "Seekable VOD, interrupted transfer for 10 seconds",
@@ -494,7 +502,11 @@
   "J22": {
     "given": "Local loop export with styled subtitles",
     "when": "Interrupt FFmpeg",
-    "expect": "Do not overwrite existing file. Remove owned temporary only."
+    "expect": "Do not overwrite existing file. Remove owned temporary only.",
+    "runtime": [
+      "e2e_smoke.py"
+    ],
+    "test_prefix": "publish_clip_no_clobber_"
   },
   "J23": {
     "given": "TV to laptop, power, track and queue changes",
@@ -545,7 +557,8 @@
     "task": "N03",
     "given": "Brand-new terminal",
     "when": "Press Enter once",
-    "expect": "Show recipients and optional fields before acceptance. Playable before calibration"
+    "expect": "Show recipients and optional fields before acceptance. Playable before calibration",
+    "test_prefix": "setup_records_only_intent_"
   },
   "X07": {
     "task": "N03",
@@ -571,7 +584,8 @@
     "task": "N13",
     "given": "Update available during movie",
     "when": "Open two windows",
-    "expect": "One check and one idle notice. No forced install"
+    "expect": "One check and one idle notice. No forced install",
+    "test_prefix": "notice_bound_to_channel_"
   },
   "X11": {
     "task": "N13",
@@ -583,7 +597,8 @@
     "task": "N13",
     "given": "Stable latest installed",
     "when": "Newer alpha and beta appear",
-    "expect": "No stable notification. No prerelease implicit switch"
+    "expect": "No stable notification. No prerelease implicit switch",
+    "test_prefix": "selects_latest_non_draft_beta_"
   },
   "X13": {
     "task": "N04A",
@@ -607,7 +622,8 @@
     "task": "N04A",
     "given": "Paused by user while draining",
     "when": "Connection returns",
-    "expect": "Still paused at correct point"
+    "expect": "Still paused at correct point",
+    "lua": "ui_edge"
   },
   "X16": {
     "task": "N04A",
@@ -640,7 +656,8 @@
     "task": "N04A",
     "given": "Unknown native failure",
     "when": "Reconnect unsuccessful",
-    "expect": "No invented status or expired diagnosis. Keep retry affordance"
+    "expect": "No invented status or expired diagnosis. Keep retry affordance",
+    "lua": "ui_edge"
   },
   "X20": {
     "task": "N04A",
@@ -652,7 +669,8 @@
     "task": "N04A",
     "given": "Known-duration file near 96 percent",
     "when": "Network error before final scene",
-    "expect": "No completion, autoplay or progress loss"
+    "expect": "No completion, autoplay or progress loss",
+    "lua": "ui_edge"
   },
   "X22": {
     "task": "N04A",
@@ -688,25 +706,29 @@
     "task": "N10",
     "given": "Tiny file, unknown size or duration",
     "when": "Play to end",
-    "expect": "No divide by zero, no infinite re-open"
+    "expect": "No divide by zero, no infinite re-open",
+    "test_prefix": "x26_x27_x29_"
   },
   "X27": {
     "task": "N10",
     "given": "Reader blocked on network",
     "when": "Cancel or unload core",
-    "expect": "All waiters released. No callback into destroyed plugin"
+    "expect": "All waiters released. No callback into destroyed plugin",
+    "test_prefix": "x26_x27_x29_"
   },
   "X28": {
     "task": "N10",
     "given": "Two players sharing volume",
     "when": "Simulate near-full disk and dead lease",
-    "expect": "No overcommit, respect active owners, reclaim only proven orphans"
+    "expect": "No overcommit, respect active owners, reclaim only proven orphans",
+    "test_prefix": "x28_"
   },
   "X29": {
     "task": "N10",
     "given": "Slow HDD under contention",
     "when": "Seek twice during disk backlog",
-    "expect": "Demand first. No stale writes, queue bounded"
+    "expect": "Demand first. No stale writes, queue bounded",
+    "test_prefix": "x26_x27_x29_"
   },
   "X30": {
     "task": "N10",
@@ -750,13 +772,15 @@
     "task": "N12A",
     "given": "1281265 Intro / Part A",
     "when": "Open chapter page",
-    "expect": "First chapter navigable only. Real OP remains eligible"
+    "expect": "First chapter navigable only. Real OP remains eligible",
+    "test_prefix": "protected_chapter_boundaries"
   },
   "X36": {
     "task": "N12A",
     "given": "1071265 long Opening then Recap",
     "when": "Reach recap",
-    "expect": "Separate bounded recap. No combined jump"
+    "expect": "Separate bounded recap. No combined jump",
+    "test_prefix": "protected_chapter_boundaries"
   },
   "X37": {
     "task": "N12A",
@@ -802,7 +826,8 @@
     "task": "N12A",
     "given": "Episode mislabeled, manual correction current only",
     "when": "Refetch metadata then move to next",
-    "expect": "Corrected search now, no unrelated inheritance"
+    "expect": "Corrected search now, no unrelated inheritance",
+    "test_prefix": "x42_"
   },
   "X43": {
     "task": "N12B",
@@ -822,7 +847,8 @@
     "task": "N12B",
     "given": "Manual selection after async search starts",
     "when": "Result returns with better score",
-    "expect": "Keep selected tracks unchanged"
+    "expect": "Keep selected tracks unchanged",
+    "test_prefix": "x45_"
   },
   "X46": {
     "task": "N12B",
@@ -878,7 +904,8 @@
     "task": "N11",
     "given": "RTL UI with Japanese and Bengali titles at 640x360",
     "when": "Enlarge text and navigate",
-    "expect": "No clipped controls or broken focus. Full labels recoverable"
+    "expect": "No clipped controls or broken focus. Full labels recoverable",
+    "lua": "ui_edge"
   },
   "X54": {
     "task": "N11",

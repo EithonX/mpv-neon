@@ -350,6 +350,40 @@ impl PluginRuntime {
         self.publish_telemetry(mpv);
     }
 
+    fn on_sid_change(&mut self, mpv: &MpvHandle) {
+        if self.search.slot() == "sid" && !self.search.current(mpv.get_property_i64("sid")) {
+            self.search.invalidate();
+        }
+        self.publish_telemetry(mpv);
+        let echo = self
+            .sub_write
+            .is_some_and(|w| w.ids[0] == mpv.get_property_i64("sid"));
+        if !echo
+            && !self.sub_pins[0]
+            && self.subs_ready_for_file
+            && self.cfg.subtitles.smart_subs
+            && self.file_loaded_at.is_some()
+            && let Some(sid) = mpv.get_property_i64("sid")
+        {
+            let (audio, _, subs) = subs_ctrl::parse_track_list(mpv);
+            if let Some(track) = subs.iter().find(|s| s.id == sid) {
+                let cls = classify_audio(audio.as_ref());
+                self.sub_learner.on_user_sid_change(cls, track);
+            }
+        }
+    }
+
+    fn on_aid_change(&mut self, mpv: &MpvHandle) {
+        if self.subs_ready_for_file
+            && self.file_loaded_at.is_some()
+            && self.cfg.subtitles.smart_subs
+            && self.subtitles_unchanged(mpv)
+        {
+            self.apply_smart_subtitles(mpv);
+            self.publish_telemetry(mpv);
+        }
+    }
+
     fn on_end_file(&mut self, mpv: &MpvHandle) {
         self.finder.reset(mpv);
         self.persist_current_history();
@@ -1731,29 +1765,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         lines[usize::from(secondary)].record(id, start, text);
                     }
                 }
-                "sid" => {
-                    if rt.search.slot() == "sid" && !rt.search.current(mpv.get_property_i64("sid"))
-                    {
-                        rt.search.invalidate();
-                    }
-                    rt.publish_telemetry(&mpv);
-                    let echo = rt
-                        .sub_write
-                        .is_some_and(|w| w.ids[0] == mpv.get_property_i64("sid"));
-                    if !echo
-                        && !rt.sub_pins[0]
-                        && rt.subs_ready_for_file
-                        && rt.cfg.subtitles.smart_subs
-                        && rt.file_loaded_at.is_some()
-                        && let Some(sid) = mpv.get_property_i64("sid")
-                    {
-                        let (audio, _, subs) = subs_ctrl::parse_track_list(&mpv);
-                        if let Some(track) = subs.iter().find(|s| s.id == sid) {
-                            let cls = classify_audio(audio.as_ref());
-                            rt.sub_learner.on_user_sid_change(cls, track);
-                        }
-                    }
-                }
+                "sid" => rt.on_sid_change(&mpv),
                 "secondary-sid"
                     if rt.search.slot() == "secondary-sid"
                         && !rt.search.current(mpv.get_property_i64("secondary-sid")) =>
@@ -1784,16 +1796,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         rt.publish_telemetry(&mpv);
                     }
                 }
-                "aid" => {
-                    if rt.subs_ready_for_file
-                        && rt.file_loaded_at.is_some()
-                        && rt.cfg.subtitles.smart_subs
-                        && rt.subtitles_unchanged(&mpv)
-                    {
-                        rt.apply_smart_subtitles(&mpv);
-                        rt.publish_telemetry(&mpv);
-                    }
-                }
+                "aid" => rt.on_aid_change(&mpv),
                 "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
                     rt.refresh_history(&mpv);
                 }
@@ -1949,6 +1952,182 @@ mod tests {
         let active_gen = rt.search.generation();
         assert!(!(rt.search.generation() == stale_gen && rt.search.current(Some(1))));
         assert!(rt.search.generation() == active_gen && rt.search.current(Some(1)));
+    }
+
+    #[test]
+    fn p15_ab_bypass_preserves_user_shaders_and_resets_on_end_file() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("glsl-shaders", "~~/shaders/user.glsl"),
+            ("deband", "no"),
+        ]);
+        mock.mark_local_option("glsl-shaders");
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(!rt.ab_bypass);
+        assert_eq!(
+            mock.prop("glsl-shaders").as_deref(),
+            Some("~~/shaders/user.glsl")
+        );
+
+        let auto_mock =
+            mpv_abi::test_support::MockMpv::new(&[("glsl-shaders", ""), ("deband", "no")]);
+        auto_mock
+            .handle()
+            .set_automatic("glsl-shaders", "~~/shaders/CfL_Prediction_Lite.glsl");
+        auto_mock.handle().set_automatic("deband", "yes");
+        let mut auto_rt = PluginRuntime::new(auto_mock.handle());
+        auto_rt.handle_client_message(auto_mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(auto_rt.ab_bypass);
+        assert_eq!(auto_mock.prop("glsl-shaders").as_deref(), Some(""));
+        assert_eq!(auto_mock.prop("deband").as_deref(), Some("no"));
+        auto_rt.on_end_file(auto_mock.handle());
+        assert!(!auto_rt.ab_bypass);
+    }
+
+    #[test]
+    fn r07_audio_switch_resolves_only_unlocked_subtitle_slots() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "1"),
+            ("secondary-sid", "2"),
+            ("sub-visibility", "yes"),
+            ("secondary-sub-visibility", "yes"),
+        ]);
+        mock.set_track_list(&[
+            (1, "audio", "eng", "", true, false, false),
+            (1, "sub", "eng", "Signs & Songs", true, false, false),
+            (2, "sub", "eng", "English Full", false, false, false),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.subs_ready_for_file = true;
+        rt.sub_mode = SubtitleMode::Dual;
+        rt.sub_pins = [true, false];
+        rt.sub_write = Some(subs_ctrl::SubtitleWrite {
+            ids: [Some(1), Some(2)],
+            failed: false,
+        });
+        rt.on_aid_change(mock.handle());
+        assert_eq!(mock.prop("sid").as_deref(), Some("1"));
+        assert!(rt.sub_pins[0]);
+        assert!(!rt.sub_pins[1]);
+    }
+
+    #[test]
+    fn r08_delayed_setter_echo_does_not_relearn_or_unpin() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "2"),
+            ("secondary-sid", "no"),
+            ("sub-visibility", "yes"),
+            ("secondary-sub-visibility", "no"),
+        ]);
+        mock.set_track_list(&[
+            (1, "audio", "jpn", "", true, false, false),
+            (1, "sub", "eng", "Signs & Songs", true, false, false),
+            (2, "sub", "eng", "English [CC]", false, false, false),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.subs_ready_for_file = true;
+        rt.sub_write = Some(subs_ctrl::SubtitleWrite {
+            ids: [Some(2), None],
+            failed: false,
+        });
+        rt.on_sid_change(mock.handle());
+        assert_eq!(rt.sub_learner.prefs.len(), 0);
+        rt.sub_pins = [true, false];
+        rt.sub_write = Some(subs_ctrl::SubtitleWrite {
+            ids: [Some(1), None],
+            failed: false,
+        });
+        rt.on_sid_change(mock.handle());
+        assert_eq!(rt.sub_learner.prefs.len(), 0);
+        assert!(rt.sub_pins[0]);
+    }
+
+    #[test]
+    fn r14_end_file_restores_user_cache_after_network_stall() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("cache-on-disk", "no"),
+            ("demuxer-max-bytes", "33554432"),
+            ("demuxer-max-back-bytes", "8388608"),
+            ("cache-secs", "20"),
+            ("cache-pause-wait", "1"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.active_cache = cache_ctrl::apply_decision(
+            mock.handle(),
+            &rt.cfg.cache,
+            8192,
+            CacheDecision {
+                active: true,
+                forward_mib: 128,
+                back_mib: 32,
+                cache_secs: 60,
+                bitrate_mbps: 16.0,
+            },
+        );
+        rt.rebuffer.configure(mock.handle(), true);
+        rt.rebuffer.adjust(mock.handle(), 10.0, true, 60);
+        rt.on_end_file(mock.handle());
+        assert!(!rt.active_cache.active);
+        assert_eq!(mock.prop("demuxer-max-bytes").as_deref(), Some("33554432"));
+        assert_eq!(
+            mock.prop("demuxer-max-back-bytes").as_deref(),
+            Some("8388608")
+        );
+        assert_eq!(mock.prop("cache-secs").as_deref(), Some("20"));
+        assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn x42_manual_episode_lookup_rejects_stale_generation_and_resets_on_end_file() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[("duration", "1440")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.gen_id = 5;
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-lookup-episode".into(),
+                "4".into(),
+                "52991".into(),
+                "3".into(),
+            ],
+        );
+        assert!(rt.skip_request.is_none());
+        rt.skip_request = Some((5, true));
+        rt.on_end_file(mock.handle());
+        assert!(rt.skip_request.is_none());
+        assert_ne!(rt.gen_id, 5);
+    }
+
+    #[test]
+    fn r18_smart_subs_off_skips_writes_and_learning_on_audio_switch() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "2"),
+            ("secondary-sid", "no"),
+            ("sub-visibility", "yes"),
+            ("secondary-sub-visibility", "no"),
+        ]);
+        mock.set_track_list(&[
+            (1, "audio", "eng", "", true, false, false),
+            (1, "sub", "eng", "Signs", true, false, false),
+            (2, "sub", "eng", "Dialogue", false, false, false),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.subtitles.smart_subs = false;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.subs_ready_for_file = true;
+        rt.sub_write = Some(subs_ctrl::SubtitleWrite {
+            ids: [Some(2), None],
+            failed: false,
+        });
+        let writes_before = mock.write_count();
+        rt.on_aid_change(mock.handle());
+        assert_eq!(mock.write_count(), writes_before);
+        rt.on_sid_change(mock.handle());
+        assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+        assert_eq!(mock.prop("secondary-sid").as_deref(), Some("no"));
+        assert_eq!(rt.sub_learner.prefs.len(), 0);
     }
 
     #[test]
