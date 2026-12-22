@@ -384,6 +384,7 @@ pub struct UiConfig {
     pub accent_color: String,
     pub idle_hub: bool,
     pub hub_history: bool,
+    pub show_recent: bool,
     pub render_hud: bool,
 }
 
@@ -393,6 +394,7 @@ impl Default for UiConfig {
             accent_color: "#FF8232".to_string(),
             idle_hub: true,
             hub_history: true,
+            show_recent: true,
             render_hud: false,
         }
     }

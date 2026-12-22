@@ -21,6 +21,8 @@ def unique(pairs):
 
 def build():
     keys = ROLES | {"Skip", "Skip Opening", "Skip Ending", "Skip Recap", "Skip Preview", "Skip to post-credits scene"}
+    actions = (ROOT / "crates/core/src/actions.rs").read_text(encoding="utf8")
+    keys.update(re.findall(r'default_label: "([^"]+)"', actions))
     for file in UI.glob("*.lua"):
         if file != OUT:
             keys.update(re.findall(r'\bT\("([^"]+)"\)', file.read_text(encoding="utf8")))

@@ -237,6 +237,11 @@ impl PluginRuntime {
             config_error,
         };
 
+        publish(
+            mpv,
+            "user-data/neon/actions",
+            &neon_core::actions::BASE_ACTIONS,
+        );
         rt.refresh_history(mpv);
         rt.publish_telemetry(mpv);
         if rt.config_error.is_some() {
@@ -277,6 +282,21 @@ impl PluginRuntime {
         self.resume_ac(mpv);
 
         let path = mpv.get_property_string("path").unwrap_or_default();
+        let resume = self
+            .config_dir
+            .as_deref()
+            .filter(|_| self.history.save && mpv.get_property_i64("editions").unwrap_or(0) <= 1)
+            .and_then(|dir| {
+                HistoryState::resume(
+                    dir,
+                    &history::local_path(&path)?,
+                    mpv.get_property_f64("duration")?,
+                )
+            });
+        let _ = mpv.set_property_string(
+            "user-data/neon/resume",
+            &resume.unwrap_or_default().to_string(),
+        );
         let is_net = cache_ctrl::is_network_path(&path);
         self.played = is_net.then(Default::default);
         if is_net {
@@ -338,6 +358,7 @@ impl PluginRuntime {
             "force-media-title",
         ]);
         self.file_loaded_at = None;
+        let _ = mpv.set_property_string("user-data/neon/resume", "");
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
@@ -483,7 +504,11 @@ impl PluginRuntime {
         let duration = mpv.get_property_f64("duration").unwrap_or(0.0);
         let chapters = quality_ctrl::parse_chapters(mpv);
         self.skip.load_chapters(&chapters, duration);
-        if self.cfg.skip.aniskip && duration.is_finite() && duration > 0. {
+        if self.cfg.skip.aniskip
+            && duration.is_finite()
+            && duration > 0.
+            && mpv.get_property_i64("editions").unwrap_or(0) <= 1
+        {
             let _ = mpv.set_property_string("user-data/neon/lookup", &self.gen_id.to_string());
         } else {
             return;
@@ -536,6 +561,7 @@ impl PluginRuntime {
         if !self.cfg.skip.enabled
             || !self.cfg.skip.aniskip
             || self.file_loaded_at.is_none()
+            || mpv.get_property_i64("editions").unwrap_or(0) > 1
             || !duration_secs.is_finite()
             || duration_secs <= 0.
             || !(1..=4999).contains(&episode)
@@ -578,6 +604,32 @@ impl PluginRuntime {
         let Some(cmd) = args.first().map(String::as_str) else {
             return;
         };
+        if cmd == "neon-history-forget" {
+            if self.history.save
+                && self.cfg.ui.show_recent
+                && self.file_loaded_at.is_none()
+                && mpv.get_property_flag("idle-active") == Some(true)
+                && let Some(dir) = self.config_dir.as_deref()
+            {
+                let ok = match args {
+                    [_, all] if all == "clear-confirmed" => HistoryState::forget(dir, None),
+                    [_, path, time, duration] => {
+                        match (time.parse::<f64>(), duration.parse::<f64>()) {
+                            (Ok(t), Ok(d)) if t.is_finite() && d.is_finite() => {
+                                HistoryState::forget(dir, Some((path, t, d)))
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                self.refresh_history(mpv);
+                if !ok {
+                    mpv.show_text("History changed or busy", 1500);
+                }
+            }
+            return;
+        }
         if cmd == "neon-check-link" {
             let _ = mpv.set_property_string("user-data/neon/link", connectivity::hint());
             return;
@@ -1185,13 +1237,18 @@ impl PluginRuntime {
     }
 
     fn update_tracked_media(&mut self, mpv: &MpvHandle) {
-        if self.file_loaded_at.is_none() {
+        if !self.history.save
+            || self.file_loaded_at.is_none()
+            || mpv.get_property_i64("editions").unwrap_or(0) > 1
+        {
             return;
         }
-        let path = mpv.get_property_string("path").unwrap_or_default();
-        if path.is_empty() {
+        let Some(path) = mpv
+            .get_property_string("path")
+            .and_then(|p| history::local_path(&p))
+        else {
             return;
-        }
+        };
         let title = mpv
             .get_property_string("media-title")
             .filter(|t| !t.trim().is_empty())
@@ -1212,8 +1269,11 @@ impl PluginRuntime {
     }
 
     fn refresh_history(&self, mpv: &MpvHandle) {
-        let entries =
-            HistoryState::entries(self.config_dir.as_deref().filter(|_| self.history.save));
+        let entries = HistoryState::entries(
+            self.config_dir
+                .as_deref()
+                .filter(|_| self.history.save && self.cfg.ui.show_recent),
+        );
         publish(mpv, "user-data/neon/history", &entries);
     }
 
@@ -1416,7 +1476,7 @@ impl PluginRuntime {
             sub_mode: requested_sub,
             dual_available: self.dual_available,
             idle_hub: self.cfg.ui.idle_hub,
-            hub_history: self.cfg.ui.hub_history,
+            hub_history: self.history.save && self.cfg.ui.show_recent,
             accent_color: self.cfg.ui.accent_color.clone(),
             hud_visible: self.hud_visible,
             ab_bypass: bypass_confirmed,

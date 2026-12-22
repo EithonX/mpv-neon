@@ -69,36 +69,104 @@ impl HistoryState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return,
         };
-        let updated = append_capped_history(&existing, &line, 200);
-        let tmp_path = dir.join(format!("neon-history.jsonl.{}.tmp", std::process::id()));
-        let write_ok = std::fs::File::create(&tmp_path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(updated.as_bytes())?;
-                f.sync_all()
+        if media.time_pos <= 5.
+            && parse_watch_history(&existing, 200).iter().any(|e| {
+                e.path == media.path && e.time_pos > 5. && (e.duration - media.duration).abs() < 1.
             })
-            .is_ok();
-        if !write_ok || std::fs::rename(&tmp_path, &history_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+        {
+            self.current = None;
             return;
         }
-        self.current = None;
+        let updated = append_capped_history(&existing, &line, 200);
+        if Self::replace(dir, &updated) {
+            self.current = None;
+        }
+    }
+
+    fn replace(dir: &Path, updated: &str) -> bool {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = dir.join(format!(
+            "neon-history.jsonl.{}.{stamp}.tmp",
+            std::process::id()
+        ));
+        let history_path = dir.join("neon-history.jsonl");
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        else {
+            return false;
+        };
+        use std::io::Write;
+        let write_ok = f
+            .write_all(updated.as_bytes())
+            .and_then(|()| f.sync_all())
+            .is_ok();
+        drop(f);
+        if !write_ok || std::fs::rename(&tmp_path, &history_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+        true
+    }
+
+    pub fn forget(dir: &Path, item: Option<(&str, f64, f64)>) -> bool {
+        if !dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == dir) {
+            return false;
+        }
+        let Some(_lock) = HistoryLock::acquire_with(dir, std::time::Duration::ZERO) else {
+            return false;
+        };
+        let path = dir.join("neon-history.jsonl");
+        let Some((target, time, duration)) = item else {
+            return std::fs::remove_file(path).is_ok();
+        };
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let mut output = String::new();
+        let mut found = false;
+        for line in text.split_inclusive('\n') {
+            if let Some(e) = parse_watch_history(line, 1).first()
+                && e.path == target
+            {
+                if (e.time_pos - time).abs() > 0.001 || (e.duration - duration).abs() > 0.001 {
+                    return false;
+                }
+                found = true;
+            } else {
+                output.push_str(line);
+            }
+        }
+        found && Self::replace(dir, &output)
+    }
+
+    pub fn resume(dir: &Path, path: &str, duration: f64) -> Option<f64> {
+        let text = read_tail_utf8(&dir.join("neon-history.jsonl"), 256 * 1024)?;
+        let item = parse_watch_history(&text, 200)
+            .into_iter()
+            .find(|e| e.path == path)?;
+        let pos = resume_pos(item.time_pos, duration);
+        (pos > 0. && (item.duration - duration).abs() < 1.).then_some(pos)
     }
 
     pub fn entries(config_dir: Option<&Path>) -> Vec<HistoryEntry> {
         config_dir
-            .and_then(|dir| {
-                let neon_hist = dir.join("neon-history.jsonl");
-                if neon_hist.is_file() {
-                    read_tail_utf8(&neon_hist, 256 * 1024)
-                } else {
-                    read_tail_utf8(&dir.join("watch-history"), 256 * 1024)
-                }
-            })
+            .and_then(|dir| read_tail_utf8(&dir.join("neon-history.jsonl"), 256 * 1024))
             .map(|s| {
                 parse_watch_history(&s, 50)
                     .into_iter()
-                    .filter(|item| !item.path.contains("://") && Path::new(&item.path).is_file())
+                    .filter(|item| {
+                        local_path(&item.path).is_some()
+                            && Path::new(&item.path).is_absolute()
+                            && Path::new(&item.path).is_file()
+                    })
                     .take(5)
                     .collect::<Vec<_>>()
             })
@@ -106,8 +174,24 @@ impl HistoryState {
     }
 }
 
+pub fn local_path(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw == "-"
+        || raw.contains("://")
+        || raw.starts_with("//")
+        || raw.starts_with(r"\\")
+    {
+        return None;
+    }
+    std::path::absolute(raw)
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
 pub fn resume_pos(time_pos: f64, duration: f64) -> f64 {
-    if duration > 30.0 && time_pos > 5.0 && time_pos < duration * 0.95 {
+    if duration > 30.0 && time_pos > 5.0 && time_pos < duration - 5.0 {
         time_pos
     } else {
         0.0
@@ -190,12 +274,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_pos_only_inside_the_middle_of_long_media() {
+    fn resume_preserves_credits_until_the_final_seconds() {
         assert_eq!(resume_pos(100.0, 200.0), 100.0);
         assert_eq!(resume_pos(100.0, 30.0), 0.0);
         assert_eq!(resume_pos(5.0, 200.0), 0.0);
-        assert_eq!(resume_pos(190.0, 200.0), 0.0);
+        assert_eq!(resume_pos(190.0, 200.0), 190.0);
+        assert_eq!(resume_pos(199.0, 200.0), 0.0);
         assert_eq!(resume_pos(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn removal_checks_progress_under_lock_and_keeps_other_files() {
+        let dir = std::env::temp_dir().join(format!("neon-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = serialize_history_line("a", "A", 45., 120.);
+        let b = serialize_history_line("b", "B", 65., 120.);
+        std::fs::write(dir.join("neon-history.jsonl"), format!("{a}\n{b}\n")).unwrap();
+        assert_eq!(HistoryState::resume(&dir, "a", 120.), Some(45.));
+        assert_eq!(HistoryState::resume(&dir, "a", 100.), None);
+        assert!(!HistoryState::forget(&dir, Some(("a", 23., 120.))));
+        let lock = HistoryLock::acquire(&dir).unwrap();
+        assert!(!HistoryState::forget(&dir, None));
+        drop(lock);
+        assert!(HistoryState::forget(&dir, Some(("a", 45., 120.))));
+        assert_eq!(HistoryState::resume(&dir, "a", 120.), None);
+        assert_eq!(HistoryState::resume(&dir, "b", 120.), Some(65.));
+        assert!(HistoryState::forget(&dir, None));
+        assert!(!dir.join("neon-history.jsonl").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

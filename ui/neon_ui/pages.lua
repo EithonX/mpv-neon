@@ -45,7 +45,7 @@ local function build_root(state)
     if chapters[chapter + 1] then
         chapter_value = string.format("%d/%d", chapter + 1, #chapters)
     end
-    return {
+    local page = {
         title = nil,
         width = 370,
         items = {
@@ -62,6 +62,12 @@ local function build_root(state)
             { label = T("Quit"), action = function() mp.commandv("quit") end },
         },
     }
+    local video = mp.get_property_native("current-tracks/video")
+    local audio_only = mp.get_property("vid")=="no" and mp.get_property_number("aid",0)>0
+    if (audio_only or (video and video.albumart)) and #(mp.get_property_native("edition-list") or {})<2 then
+        table.remove(page.items,5)
+    end
+    return page
 end
 
 local has_input, input = pcall(require, "mp.input")
@@ -208,7 +214,7 @@ local function build_chapters()
                     and now and now.time == ch.time and now.title == ch.title then
                     mp.set_property_number("chapter", idx)
                 else
-                    mp.osd_message("Chapters changed", 1400)
+                    mp.osd_message(T("Chapters changed"), 1400)
                 end
             end,
         }
@@ -216,7 +222,7 @@ local function build_chapters()
     if #items == 0 then
         items[#items + 1] = { label = T("No chapters"), disabled = true }
     end
-    local offset = add_find(items, cur, "Find chapter")
+    local offset = add_find(items, cur, T("Find chapter"))
     local generation = (mp.get_property_native("user-data/neon/lookup") or "")
     if has_input and generation:match("^%d+$") then
         items[#items+1] = {
@@ -813,11 +819,52 @@ local function build_shader_modes(state)
     return { title = T("Shader mode"), width = 310, items = items }
 end
 
+local function active_entry()
+    local i=mp.get_property_number("playlist-pos",-1)
+    if i>=0 then return mp.get_property_native("playlist/"..i.."/id") end
+end
+
+local function editions_page()
+    local current = mp.get_property_number("current-edition",-1)
+    local id = active_entry()
+    local items = {}
+    for i,e in ipairs(mp.get_property_native("edition-list") or {}) do
+        local index = i-1
+        items[i] = {
+            label=safe_label(e.title) or string.format(T("Edition %d"),i),
+            pill=index==current and "NOW" or nil, pill_active=index==current,
+            action=function()
+                local list=mp.get_property_native("edition-list") or {}
+                if not id or active_entry()~=id or not list[i] or list[i].title~=e.title then return end
+                if index~=mp.get_property_number("current-edition",-1) then
+                    mp.set_property_number("edition",index)
+                end
+            end,
+        }
+    end
+    return {title=T("Editions"),width=360,focus=current+1,items=items}
+end
+
+local function live_target()
+    if not mp.get_property_bool("demuxer-via-network")
+        or mp.get_property_number("duration",0)>0
+        or not mp.get_property_bool("partially-seekable") then return end
+    local state=mp.get_property_native("demuxer-cache-state") or {}
+    local latest
+    for _,r in ipairs(state["seekable-ranges"] or {}) do
+        local a,b=r.start,r["end"]
+        if type(a)=="number" and type(b)=="number" and a>=0 and b<math.huge and b-a>=2 then
+            latest=math.max(latest or 0,b-1)
+        end
+    end
+    return latest
+end
+
 local function build_video(state)
     local deband = mp.get_property_bool("deband", false)
     local bpp_str = (state and type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
-    return {
+    local page = {
         title = T("Video"),
         width = 370,
         items = {
@@ -863,6 +910,10 @@ local function build_video(state)
             },
         },
     }
+    if #(mp.get_property_native("edition-list") or {})>1 then
+        table.insert(page.items,1,{label=T("Editions"),submenu="editions"})
+    end
+    return page
 end
 
 local function build_speed()
@@ -881,10 +932,30 @@ local function build_speed()
     return { title = T("Speed"), width = 240, items = items }
 end
 
+local function recent_actions()
+    local hit = M.recent
+    local e = hit and hit.entry
+    local items = {}
+    if e and type(e.path)=="string" and e.path~="" then
+        if type(e.time_pos)=="number" and e.time_pos>5 then
+            items[#items+1] = {label=T("Resume"), value=format_time(e.time_pos), action=hit.action}
+        end
+        items[#items+1] = {label=T("Play from start"), action=function()
+            mp.command_native({name="loadfile",url=e.path,flags="replace",options={start="0"}})
+        end}
+        items[#items+1] = {kind="separator"}
+        items[#items+1] = {label=T("Remove from recent"), action=function()
+            mp.commandv("script-message","neon-history-forget",e.path,tostring(e.time_pos),tostring(e.duration))
+        end}
+        items[#items+1] = {label=T("Clear Neon history"), submenu="clear_history"}
+    end
+    return {title=e and e.title or T("Continue watching"),width=340,items=items}
+end
+
 local function build_playback()
     local paused = mp.get_property_bool("pause", false)
     local loop_f = mp.get_property("loop-file", "no")
-    return {
+    local page = {
         title = T("Playback"),
         width = 320,
         items = {
@@ -910,13 +981,34 @@ local function build_playback()
             },
             {
                 label = T("Reload Current"),
-                action = function()
-                    local path = mp.get_property("path")
-                    if path then mp.commandv("loadfile", path, "replace") end
-                end,
+                action = function() mp.commandv("script-message", "neon-reload-current") end,
+            },
+            {
+                label = T("Stop after this video"),
+                pill = M.stop_after and "ON" or nil,
+                pill_active = M.stop_after ~= nil,
+                action = function() mp.commandv("script-message", "neon-stop-after") end,
             },
         },
     }
+    local saved=tonumber(mp.get_property_native("user-data/neon/resume"))
+    local id=active_entry()
+    if id and live_target() then
+        table.insert(page.items,2,{label=T("Go live"),action=function()
+            local target=live_target()
+            if id~=active_entry() or not target or not mp.commandv("seek",tostring(target),"absolute+exact") then
+                mp.osd_message(T("Live edge unavailable"),1500)
+            end
+        end})
+    end
+    if saved and saved>5 and id and mp.get_property_bool("seekable") then
+        table.insert(page.items,2,{label=T("Saved position"),value=format_time(saved),action=function()
+            if id==active_entry() then
+                mp.commandv("seek",tostring(saved),"absolute+exact")
+            end
+        end})
+    end
+    return page
 end
 
 local function build_window()
@@ -1150,6 +1242,72 @@ local function session_page(state)
     }}
 end
 
+local function binding_message(cmd)
+    if type(cmd) ~= "string" then return end
+    local name = cmd:match("^script%-message%s+([%w%-_]+)") or cmd:match("^script%-binding%s+([%w%-_]+)")
+    if name == "neon-potplayer-rclick" then return "neon-menu-open-here" end
+    if name == "neon-potplayer-rclick-dbl" then return "neon-primary-double" end
+    return name
+end
+
+function M.shortcuts(actions, bindings)
+    local winners, by_message = {}, {}
+    for _,b in ipairs(bindings or {}) do
+        local key = b.key
+        if type(key) == "string" and type(b.priority) == "number" and b.priority >= 0 then
+            local other = winners[key]
+            if not other or b.priority > other.priority
+                or (b.priority == other.priority and other.is_weak and not b.is_weak) then
+                winners[key] = b
+            end
+        end
+    end
+    for key,b in pairs(winners) do
+        local message = binding_message(b.cmd)
+        if message then
+            by_message[message] = by_message[message] or {}
+            table.insert(by_message[message],key)
+        end
+    end
+    local labels = {}
+    for _,a in ipairs(actions) do
+        local keys = by_message[a.script_message] or {}
+        table.sort(keys)
+        if a.default_binding or #keys>0 then
+            local value = #keys > 0 and table.concat(keys,", ") or T("Unassigned")
+            local other = winners[a.default_binding]
+            if other and binding_message(other.cmd) ~= a.script_message then
+                local source = safe_label(other.owner) or safe_label(other.section) or "mpv"
+                value = value.."   ·   "..a.default_binding.." "..T("overridden by").." "..source
+            end
+            labels[#labels+1] = T(a.default_label).."    "..value
+        end
+    end
+    return labels
+end
+
+local function show_shortcuts()
+    local raw = mp.get_property_native("user-data/neon/actions")
+    local actions = type(raw)=="string" and require("mp.utils").parse_json(raw)
+    local bindings = mp.get_property_native("input-bindings")
+    if not has_input or type(actions)~="table" or type(bindings)~="table" then
+        mp.osd_message(T("Shortcuts unavailable"),1500)
+        return
+    end
+    local labels = M.shortcuts(actions,bindings)
+    input.select({prompt=T("Keyboard and mouse"),items=labels,submit=function(i)
+        if labels[i] then mp.osd_message(labels[i],2500) end
+    end})
+end
+
+local function copy_text(value, notice)
+    if value=="" or not mp.set_property("clipboard/text",value) then
+        mp.osd_message(T("Could not copy"),1500)
+    else
+        mp.osd_message(notice,1200)
+    end
+end
+
 local function build_tools(state)
     local hud = (state and state.hud_visible) or false
     local page = {
@@ -1163,38 +1321,26 @@ local function build_tools(state)
                     if text ~= "" then
                         mp.commandv("loadfile", text, "replace")
                     else
-                        mp.osd_message("Clipboard is empty", 1.5)
+                        mp.osd_message(T("Clipboard is empty"), 1500)
                     end
                 end,
             },
             {
                 label = T("Copy Path / URL"),
                 action = function()
-                    local p = mp.get_property("path", "")
-                    if p ~= "" then
-                        mp.set_property("clipboard/text", p)
-                        mp.osd_message("Copied path", 1.2)
-                    end
+                    copy_text(mp.get_property("path", ""), T("Copied path"))
                 end,
             },
             {
                 label = T("Copy Title"),
                 action = function()
-                    local t = mp.get_property("media-title", "")
-                    if t ~= "" then
-                        mp.set_property("clipboard/text", t)
-                        mp.osd_message("Copied title", 1.2)
-                    end
+                    copy_text(mp.get_property("media-title", ""), T("Copied title"))
                 end,
             },
             {
                 label = T("Copy Subtitle"),
                 action = function()
-                    local s = mp.get_property("sub-text", "")
-                    if s ~= "" then
-                        mp.set_property("clipboard/text", s)
-                        mp.osd_message("Copied subtitle", 1.2)
-                    end
+                    copy_text(mp.get_property("sub-text", ""), T("Copied subtitle"))
                 end,
             },
             { kind = "separator" },
@@ -1215,6 +1361,7 @@ local function build_tools(state)
                 submenu = "buffer",
             },
             { kind = "separator" },
+            {label = T("Keyboard and mouse"), action = show_shortcuts},
             {label = T("Session"), submenu = "session"},
             {
                 label = T("Stats Overlay"),
@@ -1239,8 +1386,18 @@ local function build_tools(state)
 end
 
 function M.build_page(id, state)
+    if id=="recent" then return recent_actions() end
+    if id=="clear_history" then
+        return {title=T("Clear Neon history"),width=320,items={
+            {label=T("Cancel"),action=function() end},
+            {label=T("Clear all positions"),action=function()
+                mp.commandv("script-message","neon-history-forget","clear-confirmed")
+            end}
+        }}
+    end
     if id == "audio_sync" then return audio_sync() end
     if id == "audio_signal" then return audio_signal() end
+    if id == "editions" then return editions_page() end
     if id == "video_signal" then return video_signal() end
     if id == "buffer" then return buffer_page(state) end
     if id == "root" then return build_root(state) end

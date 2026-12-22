@@ -123,17 +123,17 @@ local function format_remaining(entry)
         return nil
     end
     local left = entry.duration - entry.time_pos
-    if left <= 0 then
+    if left <= 0 or entry.time_pos <= 0 then
         return nil
     end
-    if left < 90 then
-        return "under 1m left"
+    if left < 60 then
+        return T("under 1m left")
     end
     local mins = math.floor(left / 60 + 0.5)
     if mins >= 60 then
-        return string.format("%dh %02dm left", math.floor(mins / 60), mins % 60)
+        return string.format(T("%dh %02dm left"), math.floor(mins / 60), mins % 60)
     end
-    return string.format("%dm left", mins)
+    return string.format(T("%dm left"), mins)
 end
 
 local function open_file_action()
@@ -146,7 +146,7 @@ local function clipboard_action()
     if clip ~= "" then
         mp.commandv("loadfile", clip, "replace")
     else
-        mp.osd_message("Clipboard is empty", 1.5)
+        mp.osd_message(T("Clipboard is empty"), 1500)
     end
 end
 
@@ -216,7 +216,12 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         end
         local remaining = format_remaining(e)
         local reserve = remaining and (R.estimate_width(remaining, R.scaled(12, scale)) + R.scaled(24, scale)) or 0
-        local title_w = math.max(0, w - pad * 2 - reserve)
+        local more = R.scaled(38,scale)
+        if reserve + more > w - pad * 2 - R.scaled(75,scale) then remaining,reserve=nil,0 end
+        local title_w = math.max(0, w - pad * 2 - reserve - more)
+        lines[#lines + 1] = R.draw_text(x + w - pad, ry + R.scaled(5, scale), "…", {
+            size=R.scaled(18,scale), color=sel and R.TOKENS.text or R.TOKENS.muted, align=9,
+        })
         lines[#lines + 1] = R.draw_text(x + pad, ry + R.scaled(6, scale),
             R.fit_text((type(e) == "table" and (e.title or e.path)) or "", R.scaled(16, scale), title_w), {
                 font = R.FONT_UI,
@@ -226,7 +231,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
                 clip = { x + pad, ry, x + pad + title_w, ry + row_h },
             })
         if remaining then
-            lines[#lines + 1] = R.draw_text(x + w - pad, ry + R.scaled(9, scale), remaining, {
+            lines[#lines + 1] = R.draw_text(x + w - pad - more, ry + R.scaled(9, scale), remaining, {
                 font = R.FONT_MONO,
                 size = R.scaled(12, scale),
                 color = R.TOKENS.muted,
@@ -246,6 +251,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         hit_rows[#hit_rows + 1] = {
             x = x + R.scaled(14, scale), y = ry - R.scaled(4, scale),
             w = w - R.scaled(28, scale), h = row_h - R.scaled(4, scale),
+            entry = e, options_x = x + w - pad - more,
             action = function()
                 if type(e) ~= "table" or type(e.path) ~= "string" or e.path == "" then return end
                 if type(e.time_pos) == "number" and e.time_pos == e.time_pos and e.time_pos > 5 then

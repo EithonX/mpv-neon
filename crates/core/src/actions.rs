@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ActionCategory {
     Playback,
     Subtitles,
@@ -11,7 +11,7 @@ pub enum ActionCategory {
     Ui,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ActionDescriptor {
     pub id: &'static str,
     pub script_message: &'static str,
@@ -22,6 +22,22 @@ pub struct ActionDescriptor {
 }
 
 pub const BASE_ACTIONS: &[ActionDescriptor] = &[
+    ActionDescriptor {
+        id: "playback.stop_after",
+        script_message: "neon-stop-after",
+        category: ActionCategory::Playback,
+        label_key: "action.playback.stop_after",
+        default_label: "Stop after this video",
+        default_binding: None,
+    },
+    ActionDescriptor {
+        id: "playback.reload",
+        script_message: "neon-reload-current",
+        category: ActionCategory::Playback,
+        label_key: "action.playback.reload",
+        default_label: "Reload Current",
+        default_binding: None,
+    },
     ActionDescriptor {
         id: "ui.lock_controls",
         script_message: "neon-lock-controls",

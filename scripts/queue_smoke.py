@@ -1,0 +1,94 @@
+"""Exercise playback controls through mpv with duplicate queue entries."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from e2e_smoke import locate_binaries
+
+DRIVER = """
+local mp = require "mp"
+package.path="ui/neon_ui/?.lua;"..package.path
+local pages=require "pages"
+local utils=require "mp.utils"
+local step, ids, start = 0, {}, mp.get_time()
+local loads = 0
+mp.register_event("file-loaded", function() loads=loads+1 end)
+local function message(name) mp.commandv("script-message",name) end
+local function queue()
+    local list=mp.get_property_native("playlist")
+    assert(#list==8)
+    for i,e in ipairs(list) do
+        ids[i]=ids[i] or e.id
+        assert(e.id==ids[i])
+    end
+end
+local function check()
+    local pos=mp.get_property_number("time-pos")
+    local index=mp.get_property_number("playlist-pos")
+    if mp.get_time()-start>9 then error("timeout "..step.." index "..tostring(index).." pos "..tostring(pos)) end
+    if not pos or mp.get_property_bool("seeking") then return end
+    queue()
+    if step==0 and loads==1 then
+        local raw=mp.get_property_native("user-data/neon/actions")
+        if not raw then return end
+        local labels=pages.shortcuts(utils.parse_json(raw),mp.get_property_native("input-bindings"))
+        local count=0
+        for _,label in ipairs(labels) do
+            if label:find("Toggle Picture HUD",1,true) then
+                assert(label:find("F8",1,true) and label:find("Ctrl+i overridden",1,true),label)
+                count=count+1
+            end
+        end
+        assert(count==1)
+        assert(index==2)
+        mp.set_property_number("speed",1.25)
+        mp.commandv("seek","18","absolute+exact")
+        step=1
+    elseif step==1 and math.abs(pos-18)<0.2 then
+        message("neon-reload-current")
+        step=2
+    elseif step==2 and loads==2 and math.abs(pos-18)<0.2 then
+        assert(index==2 and mp.get_property_bool("pause") and mp.get_property_number("speed")==1.25)
+        message("neon-stop-after")
+        step=3
+    elseif step==3 and mp.get_property("keep-open")=="always" then
+        assert(mp.get_property("loop-file")=="no")
+        mp.commandv("seek","19.5","absolute+exact")
+        mp.set_property_bool("pause",false)
+        step=4
+    elseif step==4 and mp.get_property_bool("eof-reached") and mp.get_property_bool("pause") then
+        assert(index==2 and loads==2)
+        mp.commandv("playlist-next","force")
+        step=5
+    elseif step==5 and loads==3 then
+        assert(index==3 and mp.get_property("loop-playlist")=="inf")
+        assert(mp.get_property("loop-file")=="inf" and mp.get_property("keep-open")=="yes")
+        print("QUEUE_OK")
+        mp.commandv("quit","0")
+    end
+end
+mp.add_periodic_timer(0.05,function()
+    local ok,err=pcall(check)
+    if not ok then print(err) mp.commandv("quit","1") end
+end)
+"""
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    _, plugin = locate_binaries()
+    clip = root / "Episode 02.mkv"
+    driver = root / "queue.lua"
+    driver.write_text(DRIVER)
+    (root / "input.conf").write_text("Ctrl+i ignore\nF8 script-message neon-hud-toggle\n")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=black:s=160x90:r=24:d=20", "-c:v", "ffv1", clip], check=True)
+    result = subprocess.run([
+        "mpv", f"--config-dir={root}", "--script=ui/neon_ui", f"--script={plugin}",
+        f"--script={driver}", "--vo=null", "--ao=null", "--pause", "--playlist-start=2",
+        "--keep-open=yes", "--loop-file=inf", "--loop-playlist=inf", "--term-status-msg=",
+        *([clip] * 8)], capture_output=True, text=True, timeout=15,
+        env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="1", NEON_LANGUAGE="en"))
+    if result.returncode or "QUEUE_OK" not in result.stdout:
+        raise SystemExit(result.stdout + result.stderr)
+    print("Queue reload, pause, stop and repeat passed")

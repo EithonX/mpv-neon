@@ -108,7 +108,7 @@ local function remove_hub_keys()
     end
     hub_keys_bound = false
     for _, name in ipairs({
-        "neon-hub-up", "neon-hub-down", "neon-hub-enter", "neon-hub-kp-enter",
+        "neon-hub-options", "neon-hub-up", "neon-hub-down", "neon-hub-enter", "neon-hub-kp-enter",
         "neon-hub-home", "neon-hub-end", "neon-hub-left", "neon-hub-right",
         "neon-hub-wheel-up", "neon-hub-wheel-down", "neon-hub-move", "neon-hub-space",
     }) do
@@ -116,7 +116,7 @@ local function remove_hub_keys()
     end
 end
 
-local render_widgets
+local render_widgets, recent_menu
 
 local function sync_hub_keys(hub_visible)
     if not hub_visible or #hub_hits == 0 then
@@ -171,6 +171,9 @@ local function sync_hub_keys(hub_visible)
             end
         end
     end, { complex = true })
+    mp.add_forced_key_binding("Shift+ENTER", "neon-hub-options", function()
+        recent_menu(hub_hits[hub_selected], false)
+    end)
     mp.add_forced_key_binding("SPACE", "neon-hub-space", activate_hub)
     mp.add_forced_key_binding("ENTER", "neon-hub-enter", activate_hub)
     mp.add_forced_key_binding("KP_ENTER", "neon-hub-kp-enter", activate_hub)
@@ -1044,11 +1047,26 @@ local function open_search()
     render_widgets()
 end
 
+recent_menu = function(hit, pointer)
+    if not hit or type(hit.entry) ~= "table" then return false end
+    Pages.recent = hit
+    open_menu("recent", pointer)
+    return true
+end
+
+local function context_menu()
+    local mx,my = mp.get_mouse_pos()
+    for _,hit in ipairs(hub_hits) do
+        if R.point_in_rect(mx,my,hit) and recent_menu(hit,true) then return end
+    end
+    open_menu("root", true)
+end
+
 mp.register_script_message("neon-menu-open-here", function()
     if menu_open then
         close_menu()
     else
-        open_menu("root", true)
+        context_menu()
     end
 end)
 
@@ -1103,7 +1121,7 @@ mp.register_script_message("neon-potplayer-rclick", function()
         if menu_open then
             close_menu()
         else
-            open_menu("root", true)
+            context_menu()
         end
     end)
 end)
@@ -1120,6 +1138,7 @@ mp.register_script_message("neon-primary-click", function(mode)
     end
     for _, hit in ipairs(hub_hits) do
         if R.point_in_rect(mx, my, hit) then
+            if hit.options_x and mx >= hit.options_x and recent_menu(hit,true) then return end
             remove_hub_keys()
             hit.action()
             return
@@ -1253,6 +1272,8 @@ mp.observe_property("user-data/neon/skip", "native", function(_, val)
 end)
 
 mp.observe_property("user-data/neon/history", "native", function(_, val)
+    if menu_open and panels[1] and panels[1].id == "recent" then close_menu() end
+    Pages.recent = nil
     history_entries = parse_json_prop(val) or {}
     render_widgets()
 end)
@@ -1275,7 +1296,8 @@ for _, prop in ipairs({
     "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
-    "track-list", "chapter-list", "playlist", "secondary-sub-delay", "user-data/neon/catalog",
+    "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
+    "user-data/neon/resume", "user-data/neon/catalog",
 }) do
     mp.observe_property(prop, "native", function()
         if prop=="sid" or prop=="secondary-sid" then Pages.track_changed() end
@@ -1408,7 +1430,7 @@ end
 
 mp.register_event("log-message", function(e)
     local s = stream
-    if not s or not s.listening or not s.started or e.prefix ~= "ffmpeg" then return end
+    if not s or not s.listening or e.prefix ~= "ffmpeg" then return end
     local code = tonumber((e.text or ""):match("^https?: HTTP error (%d%d%d)%s"))
     if code == 401 or code == 403 then s.failure = T("Access denied")
     elseif code == 404 or code == 410 then s.failure = T("File unavailable")
@@ -1474,6 +1496,7 @@ local function interrupted(s,manual)
         if stream ~= s then return end
         local id, index = entry()
         if id ~= s.id then return clear_stream() end
+        if s.failure and not manual then return interrupted(s) end
         if not s.ended and not mp.get_property_bool("eof-reached") then
             return clear_stream()
         end
@@ -1496,7 +1519,7 @@ local function interrupted(s,manual)
         Pages.recovery = nil
         s.loading = true
         if mp.enable_messages then
-            s.listening = true
+            s.listening = {}
             mp.enable_messages("warn")
         end
         mp.set_property_bool("user-data/neon/retrying", true)
@@ -1550,6 +1573,94 @@ local function restore_audio(s)
     if s.second_delay then mp.set_property_number("secondary-sub-delay",s.second_delay) end
 end
 
+local reload
+local function stop_after(enable)
+    local id = entry()
+    local current = Pages.stop_after
+    if current then
+        Pages.stop_after = nil
+        if current.id == id then
+            for k, v in pairs(current.original) do
+                if mp.get_property(k) == current.applied[k] then
+                    mp.set_property("file-local-options/" .. k, v)
+                end
+            end
+        end
+    end
+    if not enable or not id or mp.get_property_bool("eof-reached") then return end
+    if stream then hold_queue(stream, false) end
+    local request = {id=id, original={}, applied={}}
+    Pages.stop_after = request
+    for k,v in pairs({["keep-open"]="always", ["keep-open-pause"]="yes", ["loop-file"]="no"}) do
+        request.original[k] = mp.get_property(k)
+        if not request.original[k] or not mp.set_property("file-local-options/" .. k, v) then
+            stop_after(false)
+            return
+        end
+        request.applied[k] = v
+    end
+end
+
+mp.register_script_message("neon-stop-after", function()
+    stop_after(not Pages.stop_after)
+end)
+
+mp.observe_property("eof-reached", "bool", function(_, eof)
+    if not eof and Pages.held and Pages.held.id == entry() then
+        Pages.stop_after, Pages.held = Pages.held, nil
+        stop_after(false)
+    end
+    local request = Pages.stop_after
+    if not request or not eof or request.id ~= entry() then return end
+    local pos = mp.get_property_number("time-pos", 0)
+    if stream and pos + 12 < stream.duration then return end
+    mp.set_property_bool("pause", true)
+    Pages.stop_after = nil
+    Pages.held = request
+end)
+
+mp.register_script_message("neon-reload-current", function()
+    local id, index = entry()
+    if not id or reload or (stream and (stream.loading or stream.timer)) then return end
+    local s = {id=id, pos=mp.get_property_number("time-pos"), path=mp.get_property("path"),
+        size=mp.get_property_number("file-size",0), duration=mp.get_property_number("duration"),
+        speed=mp.get_property_number("speed",1), paused=mp.get_property_bool("pause"),
+        edition=mp.get_property_number("edition"), stop=Pages.stop_after ~= nil}
+    if not s.path or not s.pos or not s.duration or s.pos >= s.duration
+        or not mp.get_property_bool("seekable") then
+        mp.osd_message(T("Resume unavailable"), 1500)
+        return
+    end
+    capture_audio(s)
+    reload = s
+    if not mp.commandv("playlist-play-index", tostring(index), "yes") then
+        reload = nil
+        mp.osd_message(T("Resume unavailable"), 1500)
+    end
+end)
+
+local function finish_reload(id, duration, size)
+    local s = reload
+    reload = nil
+    if not s or not s.started or s.id ~= id then return end
+    if s.path ~= mp.get_property("path") or s.edition ~= mp.get_property_number("edition")
+        or math.abs(duration-s.duration) >= 1 or (s.size > 0 and s.size ~= size)
+        or not mp.get_property_bool("seekable") then
+        mp.set_property_bool("pause", true)
+        mp.osd_message(T("Resume unavailable"), 2000)
+        return
+    end
+    restore_audio(s)
+    mp.set_property_number("speed", s.speed)
+    if s.stop then stop_after(true) end
+    if mp.commandv("seek", tostring(s.pos), "absolute+exact") then
+        mp.set_property_bool("pause", s.paused)
+    else
+        mp.set_property_bool("pause", true)
+        mp.osd_message(T("Resume unavailable"), 2000)
+    end
+end
+
 local function checkpoint(s)
     if s.loading or s.timer or s.ended or mp.get_property_bool("seeking") then return end
     local pos = mp.get_property_number("time-pos")
@@ -1564,6 +1675,7 @@ local function checkpoint(s)
 end
 
 local function protect_queue(s)
+    if Pages.stop_after or Pages.held then return end
     local id, index = entry()
     if id ~= s.id then return end
     local queued = index + 1 < mp.get_property_number("playlist-count", 0)
@@ -1575,6 +1687,7 @@ local function monitor(s)
     s.watch=mp.add_periodic_timer(0.5,function()
         if entry()~=s.id then return clear_stream() end
         if mp.get_property_bool("eof-reached") then
+            if Pages.held then return end
             if s.holding and mp.get_property_number("time-pos", 0) + 0.5 >= s.duration then
                 local _, index = entry()
                 hold_queue(s, false)
@@ -1610,12 +1723,19 @@ end)
 
 mp.register_event("end-file", function(e)
     reset_file_ui()
+    if reload and reload.started then reload = nil end
+    Pages.stop_after, Pages.held = nil, nil
     local s = stream
     if s and e and s.loading and not s.started and e.reason == "stop" then return end
     release_lock()
     if s and e and (e.reason == "error" or e.reason == "eof")
         and s.pos and s.pos + 12 < s.duration and entry() == s.id then
-        stop_status(s)
+        if s.listening then
+            local listener = s.listening
+            mp.add_timeout(0.5, function()
+                if stream == s and s.listening == listener then stop_status(s) end
+            end)
+        end
         s.loading, s.ended = false, true
         interrupted(s)
     else
@@ -1634,6 +1754,9 @@ if mp.add_hook then
 end
 mp.register_event("start-file", function(e)
     reset_file_ui()
+    if reload then
+        if e and e.playlist_entry_id == reload.id then reload.started = true else reload = nil end
+    end
     if stream and stream.loading and e and e.playlist_entry_id == stream.id then
         stream.started = true
         stream.held_index = nil
@@ -1647,6 +1770,7 @@ mp.register_event("file-loaded", function()
     local id = entry()
     local duration = mp.get_property_number("duration", 0)
     local size = mp.get_property_number("file-size", 0)
+    finish_reload(id, duration, size)
     local path = mp.get_property("path", ""):lower():match("^[^?#]*")
     if not id or duration <= 12 or duration == math.huge or not mp.get_property_bool("seekable")
         or not path:match("^https?://") or not (path:match("%.mkv$") or path:match("%.mp4$"))

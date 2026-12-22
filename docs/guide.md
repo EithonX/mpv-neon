@@ -49,6 +49,18 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 | `Ctrl+Shift+L` | Lock common playback controls. Hold Esc for 750 ms or use the shortcut again to release |
 | `Ctrl+Shift+R` | Retry an interrupted direct stream after automatic attempts run out |
 
+## Returning to a video
+
+Select a recent file to continue. Right-click it, click the ellipsis or press Shift+Enter to restart, remove one entry or clear saved positions. Clearing affects only Neon history. An open player can still save its own position when you close it.
+
+To keep saved positions off the home screen, set `show_recent = false` in `[ui]`. Open the file and choose **Playback > Saved position** to jump back. Set `hub_history = false` to stop recording as well. Private playback skips both. Neon saves local files longer than 30 seconds. The first five seconds protect an existing position from an accidental open. The final five seconds reset it.
+
+- **Playback > Reload Current** reopens the same playlist entry. Resume needs a seekable file with matching duration, edition and known size when available.
+- **Playback > Stop after this video** holds the last frame once. Choose the next item to continue.
+- **Playback > Go live** appears for network streams with a moving seek range and no known duration.
+- **Video > Editions** selects a cut when the file offers several. Neon uses local chapters and skips shared resume and external timing for these files.
+- **Tools > Keyboard and mouse** searches Neon actions and their current shortcuts. The source shown for an override is the owner or section mpv reports. **Keybinds** opens mpv's full list.
+
 ## Track selection and search
 
 Select an occupied subtitle track to swap the two slots. Choosing None pins that slot off for the current file. Choosing a subtitle mode again returns both slots to automatic selection. Selecting a search result applies the current delay for that slot.
@@ -150,7 +162,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 | subtitles | slang, smart_subs, default_mode, secondary_position, font, font_size |
 | cache | enabled, network_only, ram_override_mib, disk_buffer |
 | skip | enabled, aniskip, auto_skip |
-| ui | accent_color, idle_hub, hub_history, render_hud |
+| ui | accent_color, idle_hub, hub_history, show_recent, render_hud |
 | input | preset |
 | updates | channel |
 

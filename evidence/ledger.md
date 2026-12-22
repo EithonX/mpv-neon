@@ -14,6 +14,10 @@ Run `cargo build --locked --workspace` first. CI runs the following scripts agai
 
 | Check | Observations |
 | --- | --- |
+| `queue_smoke.py` | J02, J04 and part of J18. Eight duplicate entries with distinct IDs, exact reload at 18 seconds, pause, speed, one-shot stop, repeat restoration and an F8 reassignment. |
+| `history_smoke.py` | Local subset of J05. Private launch, accidental reopen, hidden recents with a seek, deletion by identity, clear and unchanged media files. |
+| `edition_smoke.py` | Part of J19. Select the second Matroska edition through the page action and observe the chapter title and generation change. No live provider call. |
+| `ui_edge.lua` | Includes delayed HTTP denial after end-file, stale live-window actions and recent-item menu dispatch with simulated mpv properties. |
 | `runtime_smoke.py` | R01, R03, R04 and the playlist part of R06. Embedded ASS signs, CC, dialogue, late tracks, manual off, Compare while toggling deband, then Purist. See the 12 observations in the neon-runtime artifact. |
 | `e2e_smoke.py` | Manual slot swap, stale generation rejection and explicit sid=no. |
 | `disk_smoke.py` | Loopback MKV and MP4, two HTTP 503 responses, Retry-After, ETag changes and bypass conditions. |

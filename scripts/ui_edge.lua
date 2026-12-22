@@ -29,6 +29,7 @@ package.loaded["mp"] = {
         overlays[#overlays + 1] = ov return ov
     end,
     register_script_message = function(n, f) handlers[n] = f end,
+    enable_messages = function() end,
     register_event = function(n, f) events[n] = f end,
     add_key_binding = function(_, n, f) keys[n] = f end,
     observe_property = function(n, _, f) observers[n] = f end,
@@ -54,7 +55,7 @@ package.loaded["mp"] = {
         periodic = periodic + 1 local live = true
         return { kill = function() if live then live = false periodic = periodic - 1 end end }
     end,
-    commandv = function(...) commands[#commands + 1] = { ... } end,
+    commandv = function(...) commands[#commands + 1] = { ... } return true end,
     command_native = function(c) commands[#commands + 1] = { "native", c } end,
 }
 package.loaded["mp.utils"] = { parse_json = function() return mock_json end }
@@ -1033,6 +1034,18 @@ do
         for _,c in ipairs(commands) do if c[1]==name then n=n+1 end end
         return n
     end
+    do
+        start()
+        events["end-file"]({reason="error"})
+        advance(2.1)
+        events["start-file"]({playlist_entry_id=14})
+        events["end-file"]({reason="error"})
+        events["log-message"]({prefix="ffmpeg",text="http: HTTP error 403 Forbidden"})
+        advance(6.1)
+        check("late HTTP denial cancels pending retry",count("playlist-play-index")==1)
+        events["end-file"]({reason="stop"})
+        commands={}
+    end
     start()
     events["end-file"]({reason="error"})
     local held = Pages.build_page("tools",state)
@@ -1135,6 +1148,46 @@ do
         check("corrected query and slot",c[4]=="gest" and c[5]=="Series S02E03 | fr" and c[6]=="secondary-sid")
     end
     mock_json=nil
+end
+do
+    local labels=Pages.shortcuts({
+        {script_message="neon-hud-toggle",default_label="HUD",default_binding="Ctrl+i"},
+        {script_message="neon-retry",default_label="Retry",default_binding="r"}
+    },{
+        {key="Ctrl+i",priority=0,cmd="script-message neon-hud-toggle"},
+        {key="Ctrl+i",priority=20,cmd="run secret-url",owner="player"},
+        {key="f",priority=12,cmd="script-message neon-hud-toggle"},
+        {key="r",priority=-1,cmd="script-message neon-retry"}
+    })
+    check("effective key replaces shadowed key",#labels==2 and labels[1]=="HUD    f   ·   Ctrl+i overridden by player")
+    check("inactive bindings excluded",labels[2]=="Retry    Unassigned")
+    props["playlist-pos"],props["playlist/2/id"]=2,72
+    props["demuxer-via-network"],props["partially-seekable"],props.duration=true,true,0
+    local ranges={{start=5,["end"]=20},{start=22,["end"]=32}}
+    props["demuxer-cache-state"]={["seekable-ranges"]=ranges}
+    local action=Pages.build_page("playback",{}).items[2]
+    check("live jump available", action.label=="Go live")
+    ranges[2]={start=43,["end"]=50}
+    action.action()
+    check("live jump follows latest range",commands[#commands][2]=="49")
+    props["playlist/2/id"]=73
+    action.action()
+    check("live jump cannot affect next entry",commands[#commands][1]=="osd")
+    props.duration,props["partially-seekable"]=400,false
+    check("no live jump for VOD",Pages.build_page("playback",{}).items[2].label~="Go live")
+    props["current-tracks/video"]={albumart=true}
+    check("album art hides picture tools",Pages.build_page("root",{}).items[5].submenu~="video")
+    props["current-tracks/video"]=nil
+    local _,hit=hub({{path="/a b.mkv",title="A",time_pos=11,duration=60}})
+    Pages.recent=hit[1]
+    local recent=Pages.build_page("recent",{})
+    recent.items[1].action()
+    check("recent resumes at saved time",commands[#commands][2].options.start=="11.00")
+    recent.items[2].action()
+    check("recent explicit restart",commands[#commands][2].options.start=="0")
+    recent.items[4].action()
+    check("remove uses identity and position",commands[#commands][3]=="/a b.mkv" and commands[#commands][4]=="11")
+    check("clear defaults to cancel",Pages.build_page("clear_history",{}).items[1].label=="Cancel")
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

@@ -117,6 +117,7 @@ pub struct SparseUiConfig {
     pub accent_color: Option<String>,
     pub idle_hub: Option<bool>,
     pub hub_history: Option<bool>,
+    pub show_recent: Option<bool>,
     pub render_hud: Option<bool>,
 }
 
@@ -395,6 +396,12 @@ pub fn resolve_sparse(
         "ui.hub_history",
         sparse.ui.hub_history,
         defaults.ui.hub_history
+    );
+    effective.ui.show_recent = resolve_field!(
+        traces,
+        "ui.show_recent",
+        sparse.ui.show_recent,
+        defaults.ui.show_recent
     );
     effective.ui.render_hud = resolve_field!(
         traces,
@@ -987,6 +994,15 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         key: "ui.hub_history",
         section: "ui",
         field: "hub_history",
+        summary: "Remember local playback positions",
+        accepted_values: "true | false",
+        scope: "global",
+        restart_behavior: "live_on_reload",
+    },
+    SettingDescriptor {
+        key: "ui.show_recent",
+        section: "ui",
+        field: "show_recent",
         summary: "Display recent items inside the idle hub",
         accepted_values: "true | false",
         scope: "global",
