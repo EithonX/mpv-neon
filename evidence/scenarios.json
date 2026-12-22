@@ -1,0 +1,918 @@
+{
+  "U01": {
+    "given": "A defaults size 40. Sparse empty.",
+    "when": "B defaults size 42",
+    "expect": "42 inherited. Identical to clean B.",
+    "test_prefix": "u01_"
+  },
+  "U02": {
+    "given": "A override size 40",
+    "when": "B defaults size 42",
+    "expect": "40 pinned. Reset yields 42.",
+    "test_prefix": "u02_"
+  },
+  "U03": {
+    "given": "A size 46 with TOML comments and CRLF",
+    "when": "Update twice",
+    "expect": "46 and bytes of user file unchanged. No second snapshot.",
+    "test_prefix": "u03_"
+  },
+  "U04": {
+    "given": "A generated v1 known baseline size 40",
+    "when": "Migrate to B",
+    "expect": "Back up bytes. Inherit 42. Show assumption.",
+    "test_prefix": "u04_"
+  },
+  "U05": {
+    "given": "A handwritten sparse v1 size 40",
+    "when": "Migrate to B",
+    "expect": "Keep 40 as explicit.",
+    "test_prefix": "u05_"
+  },
+  "U06": {
+    "given": "Ambiguous v1 across writers with different size defaults",
+    "when": "Migrate to B",
+    "expect": "Preserve uncertain value and list ambiguity.",
+    "test_prefix": "u06_"
+  },
+  "U07": {
+    "given": "Same settings, compiler B generates a different binding",
+    "when": "A manager downloads B",
+    "expect": "Active binding comes from B.",
+    "test_prefix": "update_uses_target_bindings_"
+  },
+  "U08": {
+    "given": "B generates different default and renamed key",
+    "when": "A skips intermediate bridge",
+    "expect": "Bridge bootstraps safely. B compiles B.",
+    "excluded": "Pre-release reader bridge retired by owner."
+  },
+  "U09": {
+    "given": "Same release digest, changed user input or broken shader",
+    "when": "Update",
+    "expect": "No false clean early exit. Repair only required content."
+  },
+  "U10": {
+    "given": "B current pins and history",
+    "when": "Rollback to compatible A",
+    "expect": "A defaults plus current pins, channel and intact history.",
+    "test_prefix": "snapshot_and_rollback_preserve_"
+  },
+  "U11": {
+    "given": "B-only setting",
+    "when": "Rollback to unsupported A",
+    "expect": "Preflight conflict. Preserve active B.",
+    "test_prefix": "compiler_handoff_rejects_"
+  },
+  "U12": {
+    "given": "Corrupt TOML or newer schema",
+    "when": "Install, calibrate, preset, update",
+    "expect": "Fail before live writes. Preserve complete source.",
+    "test_prefix": "u12_"
+  },
+  "U13": {
+    "given": "Calibration valid",
+    "when": "New font then changed driver",
+    "expect": "First reuse. Then mark affected evidence stale. No TOML mutation."
+  },
+  "U14": {
+    "given": "Running player has DLL open",
+    "when": "Activate B",
+    "expect": "No mixed live generation. Retry after close."
+  },
+  "U15": {
+    "given": "Verified A and B",
+    "when": "Kill process after each journal step",
+    "expect": "Recovery always yields coherent A or B.",
+    "test_prefix": "later_failure_reverts_prior_"
+  },
+  "U16": {
+    "given": "Existing raw overrides and unknown files",
+    "when": "Uninstall default",
+    "expect": "Keep user bytes and unrelated files.",
+    "test_prefix": "uninstall_preserves_unrelated_"
+  },
+  "U17": {
+    "given": "New input edit after staging",
+    "when": "Commit",
+    "expect": "Abort stale plan. Do not overwrite edit.",
+    "test_prefix": "output_edits_survive_recompile_"
+  },
+  "U18": {
+    "given": "No network",
+    "when": "Offline apply",
+    "expect": "No external requests. Installed generation only.",
+    "test_prefix": "offline_install_adopts_preseeded_"
+  },
+  "U19": {
+    "given": "Beta chosen and explicit empty slang",
+    "when": "Stable default changes",
+    "expect": "Channel remains beta and language list stays empty.",
+    "test_prefix": "u19_"
+  },
+  "U20": {
+    "given": "Missing existing preference file",
+    "when": "Normal update",
+    "expect": "Offer recovery. Never silently reset."
+  },
+  "R01": {
+    "given": "Dual selected on signs and CC",
+    "when": "Next file signs and Full then signs and CC",
+    "expect": "Dual intent persists. Pair, signs only, pair.",
+    "runtime": [
+      "runtime_smoke.py"
+    ]
+  },
+  "R02": {
+    "given": "Current IDs 1 and 2",
+    "when": "Swap manual slots",
+    "expect": "Release conflict, verify 2 and 1. Never duplicate.",
+    "runtime": [
+      "e2e_smoke.py"
+    ]
+  },
+  "R03": {
+    "given": "Dual requested, only signs",
+    "when": "Matching sidecar arrives late",
+    "expect": "Fill automatic slot once.",
+    "runtime": [
+      "runtime_smoke.py"
+    ]
+  },
+  "R04": {
+    "given": "Manual secondary off",
+    "when": "Late sidecar and resize",
+    "expect": "Remain off for this file.",
+    "runtime": [
+      "runtime_smoke.py"
+    ]
+  },
+  "R05": {
+    "given": "Primary setter succeeds",
+    "when": "Secondary setter fails",
+    "expect": "Primary visible. Partial status. No false pair or retry loop.",
+    "test_prefix": "observed_mismatch_cannot_become_"
+  },
+  "R06": {
+    "given": "Off",
+    "when": "Audio switch and playlist advance",
+    "expect": "Remain off.",
+    "runtime": [
+      "runtime_smoke.py"
+    ]
+  },
+  "R07": {
+    "given": "Japanese audio, active translation",
+    "when": "Choose English dub",
+    "expect": "Resolve only unlocked roles."
+  },
+  "R08": {
+    "given": "Manual slot selection",
+    "when": "Observe delayed setter echoes",
+    "expect": "Do not relearn or undo manual action."
+  },
+  "R09": {
+    "given": "A search pending",
+    "when": "B loads with same query and sid",
+    "expect": "Discard A results."
+  },
+  "R10": {
+    "given": "Submenu keyboard focus",
+    "when": "Stationary mouse and telemetry update",
+    "expect": "Focus stays on same action.",
+    "lua": "ui_edge"
+  },
+  "R11": {
+    "given": "Menu open from OSC",
+    "when": "Esc held",
+    "expect": "Dismiss once. Never quit."
+  },
+  "R12": {
+    "given": "PotPlayer first right click",
+    "when": "Second right click within threshold",
+    "expect": "Exactly one fullscreen toggle and no menu flash.",
+    "lua": "ui_edge"
+  },
+  "R13": {
+    "given": "Visible skip button",
+    "when": "Click button then seek back",
+    "expect": "Exactly one seek, no pause, no repeat auto-skip."
+  },
+  "R14": {
+    "given": "Network stalled",
+    "when": "Return to local clip",
+    "expect": "Restore user cache values."
+  },
+  "R15": {
+    "given": "Private playback",
+    "when": "Open and close signed URL",
+    "expect": "No history, title request, episode lookup or token leak.",
+    "runtime": [
+      "recovery_smoke.py"
+    ]
+  },
+  "R16": {
+    "given": "Night enabled with external filter",
+    "when": "Switch to Reference",
+    "expect": "Only Neon filter removed.",
+    "runtime": [
+      "signal_smoke.py"
+    ]
+  },
+  "R17": {
+    "given": "No ModernZ loaded",
+    "when": "Right click or keyboard",
+    "expect": "Native Neon menus remain reachable."
+  },
+  "R18": {
+    "given": "Smart off with manual tracks",
+    "when": "Audio switch",
+    "expect": "No automatic writes or learning."
+  },
+  "R19": {
+    "given": "Explicit command-line sid=no",
+    "when": "File load",
+    "expect": "No automatic primary enable.",
+    "runtime": [
+      "e2e_smoke.py"
+    ]
+  },
+  "R20": {
+    "given": "Error in background work",
+    "when": "Shutdown",
+    "expect": "No callback after handle teardown.",
+    "test_prefix": "drop_joins_lanes_"
+  },
+  "P01": {
+    "given": "native 1920x800 letterboxed",
+    "when": "1920x1080 OSD",
+    "expect": "No neural luma. Chroma eligible separately.",
+    "adapter": "picture"
+  },
+  "P02": {
+    "given": "1280x720",
+    "when": "1536x864",
+    "expect": "Reject neural luma at 1.2x.",
+    "adapter": "picture"
+  },
+  "P03": {
+    "given": "1280x720",
+    "when": "1664x936",
+    "expect": "Reject neural luma at exactly 1.3x.",
+    "adapter": "picture"
+  },
+  "P04": {
+    "given": "1280x720 anime",
+    "when": "1920x1080",
+    "expect": "Eligible, no execution claim until pass evidence.",
+    "adapter": "picture"
+  },
+  "P05": {
+    "given": "4:4:4 or RGB or unknown",
+    "when": "Native",
+    "expect": "No automatic CfL.",
+    "adapter": "picture"
+  },
+  "P06": {
+    "given": "4K downscale",
+    "when": "SSim missing",
+    "expect": "Base downscale and matching linear policy.",
+    "adapter": "picture"
+  },
+  "P07": {
+    "given": "17 ms p95 proxy",
+    "when": "60 fps",
+    "expect": "Fail 11.67 ms allowance.",
+    "test_prefix": "slow_tail_blocks_promotion_"
+  },
+  "P08": {
+    "given": "Accepted option with no pass evidence",
+    "when": "Show details",
+    "expect": "Configured, unverified.",
+    "test_prefix": "only_recent_timed_model_"
+  },
+  "P09": {
+    "given": "Timer reports merged pass descriptions",
+    "when": "Calibrate",
+    "expect": "Do not promote individual shader on ambiguous evidence.",
+    "test_prefix": "only_recent_timed_model_"
+  },
+  "P10": {
+    "given": "Stable baseline",
+    "when": "Seek drops or network buffering",
+    "expect": "No downgrade due to transient.",
+    "test_prefix": "ignores_warmup_and_seek_grace_"
+  },
+  "P11": {
+    "given": "High, interpolation on",
+    "when": "Battery then AC",
+    "expect": "Use qualified DC envelope, no blanket Lite cap. Recover only at a safe boundary within previous ceiling.",
+    "test_prefix": "switches_to_lite_on_battery_"
+  },
+  "P12": {
+    "given": "Purist",
+    "when": "Low BPP anime",
+    "expect": "No automatic deband or DN.",
+    "adapter": "picture"
+  },
+  "P13": {
+    "given": "HDR source, target unknown",
+    "when": "Show HUD",
+    "expect": "Never claim HDR output."
+  },
+  "P14": {
+    "given": "Compare held",
+    "when": "Resize then press b then release",
+    "expect": "Base visible until release. Apply latest valid policy once.",
+    "runtime": [
+      "runtime_smoke.py"
+    ]
+  },
+  "P15": {
+    "given": "User shader list",
+    "when": "Compare, file transition, lost key-up",
+    "expect": "User effects preserved. No stale previous-file state."
+  },
+  "P16": {
+    "given": "Known good calibration",
+    "when": "Cancel, power change, invalid sample",
+    "expect": "Last known result intact.",
+    "test_prefix": "schema_two_retains_independent_rates_"
+  },
+  "P17": {
+    "given": "Video rotated 90 degrees",
+    "when": "Unknown crop mapping",
+    "expect": "No speculative neural filter.",
+    "test_prefix": "protect_hdr_rotated_sources_"
+  },
+  "P18": {
+    "given": "AC under sustained pressure",
+    "when": "Drop then regain headroom",
+    "expect": "Respect cooldown and per-file trial limit.",
+    "test_prefix": "bounded_recovery_needs_continuous_"
+  },
+  "J01": {
+    "given": "File association, custom path with spaces",
+    "when": "Open one local movie",
+    "expect": "Same effective config as CLI. No sibling playback."
+  },
+  "J02": {
+    "given": "8 items, third playing at 18m, manually paused",
+    "when": "Reload current",
+    "expect": "Keep item, position, pause, all 8 entries, no false completion.",
+    "runtime": [
+      "queue_smoke.py"
+    ]
+  },
+  "J03": {
+    "given": "Explicit folder queue",
+    "when": "Play 2 then 10",
+    "expect": "Natural order for inferred sequence. No reorder of explicit playlist."
+  },
+  "J04": {
+    "given": "Repeat list with stop-after-current",
+    "when": "Reach EOF",
+    "expect": "Stop once. Clear one-shot intent. Preserve loop preference.",
+    "runtime": [
+      "queue_smoke.py"
+    ]
+  },
+  "J05": {
+    "given": "Private launch, sentinel filename and URL",
+    "when": "Open, crash, restart, inspect files",
+    "expect": "No recording in either history or diagnostics. No lookup.",
+    "runtime": [
+      "history_smoke.py"
+    ]
+  },
+  "J06": {
+    "given": "Two players on different films",
+    "when": "Quit together",
+    "expect": "Both valid recent entries retained or bounded retry visible."
+  },
+  "J07": {
+    "given": "Stereo headphones and 5.1 source",
+    "when": "Switch from reference to Night then back",
+    "expect": "Actual downmix shown. User filters retained. No gain left behind.",
+    "runtime": [
+      "signal_smoke.py"
+    ]
+  },
+  "J08": {
+    "given": "Focused explicit audio device disappears",
+    "when": "System can reroute to speakers",
+    "expect": "Pause if supported. Never unmute. Offer recoverable output."
+  },
+  "J09": {
+    "given": "Strict battery saver explicitly enabled",
+    "when": "Request smooth pans",
+    "expect": "Suspend interpolation until AC. Remember preference."
+  },
+  "J10": {
+    "given": "HDMI bitstream requested",
+    "when": "Select headphone crossfeed",
+    "expect": "Explain incompatibility, preserve bitstream unless explicitly changed."
+  },
+  "J11": {
+    "given": "Broken optional script",
+    "when": "Open safe mode",
+    "expect": "One-off isolated playback with no persistent reset or history."
+  },
+  "J12": {
+    "given": "Personal profile with credentials, URLs and presets",
+    "when": "Export typed settings",
+    "expect": "Only portable pins and selected preset.",
+    "test_prefix": "migrate_edit_export_import_"
+  },
+  "J13": {
+    "given": "Different OS and a conflicting font",
+    "when": "Import preview then cancel",
+    "expect": "Conflict visible, no files changed.",
+    "test_prefix": "migrate_edit_export_import_"
+  },
+  "J14": {
+    "given": "Managed file damaged",
+    "when": "Run repair preview",
+    "expect": "Identify exact owned file and cost. No custom deletion."
+  },
+  "J15": {
+    "given": "Seekable VOD, interrupted transfer for 10 seconds",
+    "when": "User pauses during rebuffer",
+    "expect": "No quality step due to cache. Preserve user pause on recovery.",
+    "runtime": [
+      "recovery_smoke.py"
+    ]
+  },
+  "J16": {
+    "given": "Live source with sliding range",
+    "when": "Seek outside available range",
+    "expect": "No false success. Offer a valid return to live when possible.",
+    "lua": "ui_edge"
+  },
+  "J17": {
+    "given": "8 GiB machine and 40 Mb/s consumption",
+    "when": "Show cache",
+    "expect": "160 MiB theoretical forward cap about 33.6 s. Actual seconds separate.",
+    "lua": "ui_edge"
+  },
+  "J18": {
+    "given": "User overrides a shortcut",
+    "when": "Search action by name and key",
+    "expect": "Show effective key and shadowing source. No duplicate action.",
+    "runtime": [
+      "queue_smoke.py"
+    ]
+  },
+  "J19": {
+    "given": "Multi-edition file",
+    "when": "Change cut during skip lookup",
+    "expect": "Invalidate generation-bound timing. No automatic stale skip.",
+    "runtime": [
+      "edition_smoke.py"
+    ]
+  },
+  "J20": {
+    "given": "Near-complete film with post-credits scene",
+    "when": "Reach credits then seek back",
+    "expect": "No irreversible completion, credits remain available.",
+    "test_prefix": "resume_preserves_credits_"
+  },
+  "J21": {
+    "given": "Screenshot subtitles included",
+    "when": "Take screenshot while menu is visible",
+    "expect": "Capture declared subtitle scope. No unrelated overlay. Check output."
+  },
+  "J22": {
+    "given": "Local loop export with styled subtitles",
+    "when": "Interrupt FFmpeg",
+    "expect": "Do not overwrite existing file. Remove owned temporary only."
+  },
+  "J23": {
+    "given": "TV to laptop, power, track and queue changes",
+    "when": "Run eight-moment session script",
+    "expect": "No cross-file state, repeated prompts, stale labels or lost intent."
+  },
+  "J24": {
+    "given": "Decoder drops with healthy cache",
+    "when": "Open diagnostics",
+    "expect": "Decoder explanation or unknown. No unwarranted network blame.",
+    "test_prefix": "measured_pressure_distinguishes_"
+  },
+  "X01": {
+    "task": "N02",
+    "given": "Schema 2 UTF-8 BOM and CRLF with trailing comments",
+    "when": "Edit one subtitle key through CLI then Notepad",
+    "expect": "Only the target leaf changes. No rewrite on next two launches",
+    "test_prefix": "u03_and_x01_"
+  },
+  "X02": {
+    "task": "N02",
+    "given": "Editor saves new file between preview and commit",
+    "when": "Manager attempts apply",
+    "expect": "Detect changed digest and abort stale write"
+  },
+  "X03": {
+    "task": "N04",
+    "given": "Partial TOML save and prior good release",
+    "when": "Open local media",
+    "expect": "No corruption, located warning, no optional sharing or history",
+    "test_prefix": "managed_open_tracks_user_input_"
+  },
+  "X04": {
+    "task": "N04",
+    "given": "Managed mpv.conf changed outside Neon",
+    "when": "Stage upgrade",
+    "expect": "Preview drift and preserve recoverable original",
+    "test_prefix": "output_edits_survive_recompile_"
+  },
+  "X05": {
+    "task": "N03",
+    "given": "User lacks profile or permissions",
+    "when": "Install via redirected PowerShell",
+    "expect": "No read of piped shell text as answers. No implicit lookups"
+  },
+  "X06": {
+    "task": "N03",
+    "given": "Brand-new terminal",
+    "when": "Press Enter once",
+    "expect": "Show recipients and optional fields before acceptance. Playable before calibration"
+  },
+  "X07": {
+    "task": "N03",
+    "given": "Existing Neon with no metadata receipt",
+    "when": "Upgrade to current version",
+    "expect": "No new metadata requests and no acceptance inferred from upgrade"
+  },
+  "X08": {
+    "task": "N03",
+    "given": "Foreign mpv folder and PATH entries",
+    "when": "Choose same directory",
+    "expect": "No import, deletion or association change"
+  },
+  "X09": {
+    "task": "N09",
+    "given": "Idle quick test",
+    "when": "Open file during second sample",
+    "expect": "Cancel promptly. Incomplete result never promoted"
+  },
+  "X10": {
+    "task": "N13",
+    "given": "Update available during movie",
+    "when": "Open two windows",
+    "expect": "One check and one idle notice. No forced install"
+  },
+  "X11": {
+    "task": "N13",
+    "given": "Beta artifacts staged",
+    "when": "Checks pass without promotion approval",
+    "expect": "No tag or public channel movement"
+  },
+  "X12": {
+    "task": "N13",
+    "given": "Stable latest installed",
+    "when": "Newer alpha and beta appear",
+    "expect": "No stable notification. No prerelease implicit switch"
+  },
+  "X13": {
+    "task": "N04A",
+    "given": "Seekable remote item 3 of 8, 1.35x Dual",
+    "when": "Drop connection until cache empties",
+    "expect": "Same held entry. No played flag or next audio",
+    "runtime": [
+      "recovery_smoke.py"
+    ]
+  },
+  "X14": {
+    "task": "N04A",
+    "given": "Network offline for two minutes",
+    "when": "Restore connectivity",
+    "expect": "One debounced wake. Restore playback at last confirmed position",
+    "runtime": [
+      "recovery_smoke.py"
+    ]
+  },
+  "X15": {
+    "task": "N04A",
+    "given": "Paused by user while draining",
+    "when": "Connection returns",
+    "expect": "Still paused at correct point"
+  },
+  "X16": {
+    "task": "N04A",
+    "given": "Retry timer pending",
+    "when": "Select next item or quit",
+    "expect": "No stale event, zombie, second sound or window",
+    "lua": "ui_edge"
+  },
+  "X17": {
+    "task": "N04A",
+    "given": "Access denied or permanently gone",
+    "when": "Origin 403 or 410",
+    "expect": "No automatic retry loop. User action appropriate to evidence",
+    "runtime": [
+      "recovery_smoke.py"
+    ],
+    "test_prefix": "x17_x18_x25_"
+  },
+  "X18": {
+    "task": "N04A",
+    "given": "Busy origin",
+    "when": "503 or 429 with Retry-After",
+    "expect": "Never issue earlier request. Finite total attempts",
+    "runtime": [
+      "disk_smoke.py"
+    ],
+    "test_prefix": "x17_x18_x25_"
+  },
+  "X19": {
+    "task": "N04A",
+    "given": "Unknown native failure",
+    "when": "Reconnect unsuccessful",
+    "expect": "No invented status or expired diagnosis. Keep retry affordance"
+  },
+  "X20": {
+    "task": "N04A",
+    "given": "Replacement title same, other cut",
+    "when": "Paste new signed URL",
+    "expect": "Fresh store. No silent timestamp transfer or secret persistence"
+  },
+  "X21": {
+    "task": "N04A",
+    "given": "Known-duration file near 96 percent",
+    "when": "Network error before final scene",
+    "expect": "No completion, autoplay or progress loss"
+  },
+  "X22": {
+    "task": "N04A",
+    "given": "Live stream with moving DVR window",
+    "when": "Sleep then wake",
+    "expect": "No stale VOD seek, respect current range"
+  },
+  "X23": {
+    "task": "N10",
+    "given": "Partial request resumed",
+    "when": "Wrong Content-Range start",
+    "expect": "Reject bytes and never combine",
+    "test_prefix": "x23_x24_"
+  },
+  "X24": {
+    "task": "N10",
+    "given": "If-Range in flight",
+    "when": "Validator changes and full 200 arrives",
+    "expect": "Invalidate old representation, no splice",
+    "runtime": [
+      "disk_smoke.py"
+    ],
+    "test_prefix": "x23_x24_"
+  },
+  "X25": {
+    "task": "N10",
+    "given": "Advertised ranges ignored",
+    "when": "Seek results in 200",
+    "expect": "No fake seekability or whole-file retry loop",
+    "test_prefix": "x17_x18_x25_"
+  },
+  "X26": {
+    "task": "N10",
+    "given": "Tiny file, unknown size or duration",
+    "when": "Play to end",
+    "expect": "No divide by zero, no infinite re-open"
+  },
+  "X27": {
+    "task": "N10",
+    "given": "Reader blocked on network",
+    "when": "Cancel or unload core",
+    "expect": "All waiters released. No callback into destroyed plugin"
+  },
+  "X28": {
+    "task": "N10",
+    "given": "Two players sharing volume",
+    "when": "Simulate near-full disk and dead lease",
+    "expect": "No overcommit, respect active owners, reclaim only proven orphans"
+  },
+  "X29": {
+    "task": "N10",
+    "given": "Slow HDD under contention",
+    "when": "Seek twice during disk backlog",
+    "expect": "Demand first. No stale writes, queue bounded"
+  },
+  "X30": {
+    "task": "N10",
+    "given": "60 GB file on 8 GB device",
+    "when": "Play, seek, loop and close",
+    "expect": "Fixed disk high water, no linear RAM growth, session files removed",
+    "runtime": [
+      "disk_smoke.py"
+    ]
+  },
+  "X31": {
+    "task": "N10",
+    "given": "OS changes cost hint midstream",
+    "when": "Near limit detected",
+    "expect": "Stop speculation only. Preserve playback and manual override",
+    "runtime": [
+      "disk_smoke.py"
+    ]
+  },
+  "X32": {
+    "task": "N10",
+    "given": "Healthy link becomes slow",
+    "when": "Next episode prefetch outstanding",
+    "expect": "Abort before it can compete. Demand reads first"
+  },
+  "X33": {
+    "task": "N12A",
+    "given": "410569 Intro then OP",
+    "when": "Time reaches 100 s then 180 s",
+    "expect": "No first pill. Click at 180 seeks once to 266.933",
+    "test_prefix": "chapter_410569_"
+  },
+  "X34": {
+    "task": "N12A",
+    "given": "410569 ending followed by Part C",
+    "when": "Click ending",
+    "expect": "Stop at 1429.845. No countdown through story",
+    "test_prefix": "chapter_410569_"
+  },
+  "X35": {
+    "task": "N12A",
+    "given": "1281265 Intro / Part A",
+    "when": "Open chapter page",
+    "expect": "First chapter navigable only. Real OP remains eligible"
+  },
+  "X36": {
+    "task": "N12A",
+    "given": "1071265 long Opening then Recap",
+    "when": "Reach recap",
+    "expect": "Separate bounded recap. No combined jump"
+  },
+  "X37": {
+    "task": "N12A",
+    "given": "Local OP but missing ED",
+    "when": "Strong ID and online receipt",
+    "expect": "Use external ED only if validated. Keep OP",
+    "test_prefix": "community_conflicts_and_cut_mismatch_"
+  },
+  "X38": {
+    "task": "N12A",
+    "given": "Matching title but different edition",
+    "when": "Lookup ends after switching cut",
+    "expect": "Discard response. No stale pill",
+    "runtime": [
+      "edition_smoke.py"
+    ]
+  },
+  "X39": {
+    "task": "N12A",
+    "given": "Series with Previous Episode, Opening Arguments, Education and generic titles",
+    "when": "Scan chapter list",
+    "expect": "No substring skip. Protect potential story",
+    "test_prefix": "chapter_prefixes_and_duplicate_"
+  },
+  "X40": {
+    "task": "N12A",
+    "given": "Signed listing contains S01E05.EPISODE.05 and DUAL",
+    "when": "Build identity",
+    "expect": "Index 5 once, no role prediction or secrets",
+    "test_prefix": "release_names_retain_titles_"
+  },
+  "X41": {
+    "task": "N12A",
+    "given": "Folder with E2, E10, E2v2, OVA and E02-E03",
+    "when": "Infer next",
+    "expect": "Group alternatives, numeric order, no guessed jump across gaps",
+    "runtime": [
+      "discovery_smoke.py"
+    ],
+    "test_prefix": "ambiguous_releases_end_the_batch"
+  },
+  "X42": {
+    "task": "N12A",
+    "given": "Episode mislabeled, manual correction current only",
+    "when": "Refetch metadata then move to next",
+    "expect": "Corrected search now, no unrelated inheritance"
+  },
+  "X43": {
+    "task": "N12B",
+    "given": "Unknown-language role and generic English results",
+    "when": "Open finder",
+    "expect": "Distinct role labels, no invented CC or download",
+    "test_prefix": "slot_ranking_keeps_release_"
+  },
+  "X44": {
+    "task": "N12B",
+    "given": "Provider reports SDH and no dub evidence",
+    "when": "Rank against explicit matching dubtitle",
+    "expect": "No false dub certification",
+    "test_prefix": "slot_ranking_keeps_release_"
+  },
+  "X45": {
+    "task": "N12B",
+    "given": "Manual selection after async search starts",
+    "when": "Result returns with better score",
+    "expect": "Keep selected tracks unchanged"
+  },
+  "X46": {
+    "task": "N12B",
+    "given": "Archive traversal, too many entries or binary",
+    "when": "Import subtitle result",
+    "expect": "No extraction outside store, no activation or leftovers"
+  },
+  "X47": {
+    "task": "N12B",
+    "given": "Unstable sync anchors",
+    "when": "Preview drift correction",
+    "expect": "Retain manual delay. No destructive file change",
+    "lua": "ui_edge"
+  },
+  "X48": {
+    "task": "N07",
+    "given": "Positioned ASS plus two-line CC at bottom",
+    "when": "Open OSC and resize",
+    "expect": "Original artwork stays positioned. No compounded margin"
+  },
+  "X49": {
+    "task": "N11",
+    "given": "Controls locked during playback",
+    "when": "Click video, wheel, double click and drag OSC",
+    "expect": "No skip, pause, seek or volume change",
+    "lua": "ui_edge"
+  },
+  "X50": {
+    "task": "N11",
+    "given": "Lock active",
+    "when": "Hold Esc briefly, blur, then hold Esc for the full interval",
+    "expect": "Partial hold cancels. Release the lock once. No click-through",
+    "lua": "ui_edge"
+  },
+  "X51": {
+    "task": "N11",
+    "given": "Signed one-use URL",
+    "when": "Rapid scrub preview",
+    "expect": "Time only. No second fetch or URL in child args",
+    "lua": "preview_smoke"
+  },
+  "X52": {
+    "task": "N11",
+    "given": "Qualified unmetered direct file",
+    "when": "Hover A then B, result A arrives last",
+    "expect": "Only B frame or time. No playback seek",
+    "runtime": [
+      "preview_capture.py"
+    ]
+  },
+  "X53": {
+    "task": "N11",
+    "given": "RTL UI with Japanese and Bengali titles at 640x360",
+    "when": "Enlarge text and navigate",
+    "expect": "No clipped controls or broken focus. Full labels recoverable"
+  },
+  "X54": {
+    "task": "N11",
+    "given": "1.35x remembered",
+    "when": "Toggle z twice then reopen",
+    "expect": "1x then 1.35x. Memory retained"
+  },
+  "X55": {
+    "task": "N10",
+    "given": "Verified DC workload and no drops",
+    "when": "Unplug then restore AC",
+    "expect": "No automatic Lite cap or quality flash",
+    "test_prefix": "ac_return_restores_drop_"
+  },
+  "X56": {
+    "task": "N10",
+    "given": "Shader switch that interrupts playback",
+    "when": "Headroom returns for 90 seconds",
+    "expect": "Defer visible promotion to safe boundary",
+    "test_prefix": "bounded_recovery_needs_continuous_"
+  },
+  "X57": {
+    "task": "N04C",
+    "given": "IEM exclusive request with shared fallback",
+    "when": "Device busy",
+    "expect": "No surprise gain change, no bit-perfect claim"
+  },
+  "X58": {
+    "task": "N04C",
+    "given": "Headphones unplug during private scene",
+    "when": "OS route event available",
+    "expect": "Pause on credible loss. Do not auto-resume to speaker"
+  },
+  "X59": {
+    "task": "N04B",
+    "given": "Private open via desktop",
+    "when": "Search, skip and helper work normally enabled",
+    "expect": "No optional lookup, watch-later, history, telemetry or persistent cache",
+    "runtime": [
+      "history_smoke.py",
+      "recovery_smoke.py"
+    ]
+  },
+  "X60": {
+    "task": "N12C",
+    "given": "Reporter includes query, path, device ID and pasted URL",
+    "when": "Preview issue bundle",
+    "expect": "Active allowlist only, no private fields, no auto-send"
+  }
+}

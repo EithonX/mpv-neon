@@ -143,6 +143,129 @@ local function discover(generation, kind, value, slot)
     mp.commandv("script-message", "neon-find", string.format("%.0f", generation), kind, value or "", slot or "")
 end
 
+local undo, pending_clear
+
+local function signature(list)
+    local ids={}
+    for i,e in ipairs(list) do
+        if not e.id then return end
+        ids[i]=tostring(e.id)
+    end
+    local current=list[mp.get_property_number("playlist-pos",-1)+1]
+    if current then return current.id..":"..table.concat(ids,",") end
+end
+
+local function move(from,to)
+    return mp.commandv("playlist-move",from-1,to>from and to or to-1)
+end
+
+local function changed()
+    mp.osd_message(T("Playlist changed"),1400)
+end
+
+function M.reset_queue()
+    undo,pending_clear,M.queue_item=nil,nil,nil
+end
+
+local function remember(change)
+    change.after=signature(mp.get_property_native("playlist") or {})
+    undo=change
+end
+
+function M.undo_queue()
+    local list=mp.get_property_native("playlist") or {}
+    local op=undo
+    undo=nil
+    if not op or not op.after or op.after~=signature(list) then return changed() end
+    if op.from then
+        if not move(op.to,op.from) then changed() end
+        return
+    end
+    for i,path in ipairs(op.paths) do
+        if not mp.commandv("loadfile",path,"append") then return changed() end
+        local n=#list+i
+        local at=op.index+i-1
+        if n~=at and not move(n,at) then return changed() end
+    end
+end
+
+local function edit(id,action,expected)
+    local list=mp.get_property_native("playlist") or {}
+    local pos=mp.get_property_number("playlist-pos",-1)+1
+    if not expected or expected~=signature(list) then return changed() end
+    local at
+    for i,e in ipairs(list) do if e.id==id then at=i break end end
+    if not at or at==pos then return changed() end
+    if action=="remove" then
+        if not list[at].filename or not mp.commandv("playlist-remove",at-1) then return changed() end
+        remember({index=at,paths={list[at].filename}})
+    else
+        local to=action=="last" and #list or (at<pos and pos or pos+1)
+        if at==to then return end
+        if not move(at,to) then return changed() end
+        remember({from=at,to=to})
+    end
+end
+
+local function clear_upcoming(expected)
+    local list=mp.get_property_native("playlist") or {}
+    if not expected or signature(list)~=expected then return changed() end
+    local pos=mp.get_property_number("playlist-pos",-1)+1
+    local paths={}
+    for i=#list,pos+1,-1 do
+        if not list[i].filename or mp.get_property_native("playlist/"..(i-1).."/id")~=list[i].id
+            or not mp.commandv("playlist-remove",i-1) then
+            changed()
+            break
+        end
+        table.insert(paths,1,list[i].filename)
+    end
+    if #paths>0 then remember({index=#list-#paths+1,paths=paths}) end
+end
+
+local function item_page()
+    local id=M.queue_item
+    local list=mp.get_property_native("playlist") or {}
+    local expected=signature(list)
+    local pos=mp.get_property_number("playlist-pos",-1)+1
+    local items={}
+    local title=T("Playlist")
+    for i,e in ipairs(list) do
+        if e.id==id and expected then
+            title=playlist_label(e,i)
+            if i~=pos then
+                items[#items+1]={label=T("Play now"),action=function() play_entry(id) end}
+                if i~=pos+1 then
+                    items[#items+1]={label=T("Play next"),action=function() edit(id,"next",expected) end}
+                end
+                if i<#list then
+                    items[#items+1]={label=T("Move to end"),action=function() edit(id,"last",expected) end}
+                end
+                items[#items+1]={label=T("Remove from playlist"),action=function() edit(id,"remove",expected) end}
+            end
+            if pos<#list and #list-pos<=200 then
+                items[#items+1]={label=T("Clear upcoming"),submenu="clear_upcoming",snapshot=expected}
+            end
+            break
+        end
+    end
+    if undo and expected==undo.after then items[#items+1]={label=T("Undo playlist edit"),action=M.undo_queue} end
+    if #items==0 then items[1]={label=T("Playlist changed"),disabled=true} end
+    return {title=title,items=items,width=330}
+end
+
+function M.confirm_clear(snapshot)
+    pending_clear=snapshot
+end
+
+local function clear_page()
+    local expected=pending_clear
+    return {title=T("Clear upcoming"),width=300,items={
+        {label=T("Cancel"),action=function() end},
+        {label=T("Remove upcoming items"),action=function() clear_upcoming(expected) end}
+    }}
+end
+
 local function build_playlist(state)
     local items = {}
     local pl = mp.get_property_native("playlist") or {}
@@ -151,6 +274,8 @@ local function build_playlist(state)
         local idx, id, filename = i-1, entry.id, entry.filename
         items[#items + 1] = {
             label = playlist_label(entry, i),
+            queue_id = #pl>1 and id or nil,
+            value = #pl>1 and id and "…" or nil,
             pill = (idx == pos) and "NOW" or nil,
             pill_active = (idx == pos),
             action = function() play_entry(id, idx, filename) end,
@@ -159,6 +284,11 @@ local function build_playlist(state)
     local offset = add_find(items, pos, T("Find in playlist"))
     if #items > 0 then
         items[#items + 1] = { kind = "separator" }
+    end
+    if undo then
+        if undo.after and signature(pl)==undo.after then
+            items[#items+1]={label=T("Undo playlist edit"),action=M.undo_queue}
+        else undo=nil end
     end
     local data = catalog(state)
     if #pl == 1 and has_input and data and data.episodes then
@@ -991,7 +1121,7 @@ local function build_playback()
             },
         },
     }
-    local saved=tonumber(mp.get_property_native("user-data/neon/resume"))
+    local saved=tonumber(mp.get_property_native("user-data/neon/resume") or "")
     local id=active_entry()
     if id and live_target() then
         table.insert(page.items,2,{label=T("Go live"),action=function()
@@ -1135,6 +1265,7 @@ local function video_signal()
         detail(T("Frame budget"),fps and fps>0 and speed and speed>0 and string.format("%.2f ms",1000/(fps*speed))),
         detail(T("Render passes"),cost),
         detail(T("Decoder drops"),reading("decoder-frame-drop-count")),
+        detail(T("Software threads"),(not decoder or decoder=="no") and (reading("vd-lavc-threads")==0 and T("Auto") or reading("vd-lavc-threads")) or "–"),
         detail(T("Output drops"),reading("frame-drop-count")),
         detail(T("Configured"),type(list)=="table" and (#names>0 and table.concat(names," + ") or T("None"))),
     }}
@@ -1186,6 +1317,13 @@ local function buffer_page(state)
             row(T("At current rate"), rate and rate>0 and media and media>0 and speed and speed>0 and string.format("%.2f× demand",rate*8/1000000/media/speed)),
         },
     }
+    if cache.active and forward and media and media>0 and speed and speed>0 then
+        table.insert(page.items,6,row(T("Estimated capacity"),string.format("%.1f s",forward*8/1000000/media/speed)))
+    end
+    local mode=mp.get_property_native("user-data/neon/disk-mode")
+    if not disk and (mode=="bypass" or mode=="fallback") and mp.get_property_bool("demuxer-via-network") then
+        table.insert(page.items,4,row(T("Disk buffer"),mode=="bypass" and T("Bypassed") or T("RAM only")))
+    end
     if disk then
         local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or disk.slow and T("Reduced") or T("Active")
         table.insert(page.items,4,row(T("Disk buffer"),status))
@@ -1386,6 +1524,8 @@ local function build_tools(state)
 end
 
 function M.build_page(id, state)
+    if id=="queue_item" then return item_page() end
+    if id=="clear_upcoming" then return clear_page() end
     if id=="recent" then return recent_actions() end
     if id=="clear_history" then
         return {title=T("Clear Neon history"),width=320,items={

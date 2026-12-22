@@ -85,7 +85,7 @@ props["demuxer-cache-duration"]=1
 observers["demuxer-cache-duration"]()
 assert(jobs[6].cancelled)
 props["demuxer-cache-duration"]=18
-for _,url in ipairs({"https://cdn.example/a.mp4?sig=a","https://u:p@cdn.example/a.mkv"}) do
+for _,url in ipairs({"https://cdn.example/p/"..string.rep("x",128).."/a.mp4","https://cdn.example/a.mp4?sig=a","https://u:p@cdn.example/a.mkv"}) do
     events["end-file"]()
     props.path=url
     events["file-loaded"]()

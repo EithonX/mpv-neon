@@ -179,3 +179,13 @@ Run `python3 scripts/disk_smoke.py` after building the workspace to exercise the
 On Linux, run `python3 scripts/reader_probe/check.py` with mpv 0.42, Rust, Cargo and FFmpeg. It builds a separate example plugin and plays synthetic MKV and MP4 files against a loopback HTTP server. The reader starts with a 64 KiB range and coalesces sequential reads up to 256 KiB. It checks each range and strong ETag before caching data in a 256 KiB temporary disk ring. The default player uses RAM. Tests cover interrupted reads, changed files, ignored ranges and access errors. Normal builds and releases exclude this experiment.
 
 Run `python3 scripts/signal_smoke.py` for tagged SDR, PQ and HLG playback with stereo, 5.1 and 7.1 PCM. Run `python3 scripts/recovery_smoke.py` for a seven-second stall, a truncated response, a failed reconnect in a queue and normal advance after recovery. Both use null outputs. Physical display and audio-device checks remain separate.
+
+### Editing the playlist
+
+Click the ellipsis, right-click a row or press Right to open its actions. Choose **Play next**, move the item to the end or remove it. The current item offers a confirmation to clear up to 200 upcoming entries. **Undo playlist edit** reverses the last change while the same item is playing and the list still matches. Restoring removed files brings back their paths. Per-entry playback options may be lost.
+
+### Laptop playback
+
+With up to 8 GiB of detected RAM and at least six available logical processors, Neon sets five software decoder threads for a single 4K HEVC video at 20–30.1 fps including playback speed at open. A positive thread count in `user.conf` or an explicit command-line value takes priority. Use `--vd-lavc-threads=0` to test mpv's automatic choice. Calibration can use an 854×480 pattern on smaller displays.
+
+For direct streams, buffer capacity estimates how much time could fit at the average bitrate. Actual buffered time varies. Disk buffering skips long token-like directories and needs a strong validator to resume separate byte ranges safely. Playback can still use mpv's RAM cache.

@@ -25,3 +25,9 @@ Run `cargo build --locked --workspace` first. CI runs the following scripts agai
 | `recovery_smoke.py` | Interrupted stream, denied reconnect, queue recovery and private history. |
 
 The Linux runtime checks use null video and audio outputs. They cannot establish driver performance, display fidelity or physical audio output. Pre-release beta readers are outside the supported update path.
+
+## Acceptance inventory
+
+Run `python3 scripts/acceptance.py` on Linux with the smoke-test prerequisites. Set `NEON_LUA` to choose a Lua executable. The runner compares fresh production adapter outputs, checks the Rust test references, executes the linked runtime and Lua suites, then renders three views through libass. It writes `target/neon-evidence/acceptance.json` only after all checks succeed.
+
+The index covers 48 track selections, 16 chapter timelines and 142 scenarios. A related test may exercise just one part of a scenario. Entries marked `review_required` have no mapped check. The legacy beta bridge is excluded. The separate [playback comparison](benchmarks.md) gives the test conditions and raw trial data.

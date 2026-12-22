@@ -90,6 +90,8 @@ def exercise(root, plugin, clip, mode):
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/{clip.name}"
+        if mode == "opaque":
+            url=url.replace("/"+clip.name,"/p/"+("a"*128)+"/"+clip.name)
         if mode == "signed":
             url += "?sig=fixture"
         try:
@@ -188,6 +190,7 @@ def main():
             "changed",
             "private",
             "signed",
+            "opaque",
             "weak",
             "metered",
             "headers",

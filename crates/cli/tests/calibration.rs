@@ -322,6 +322,34 @@ fn clamped_window_leaves_previous_calibration_untouched() {
 }
 
 #[test]
+fn smaller_window_retries_with_a_distinct_source_and_preserves_scaling() {
+    let f = Fixture::new("compact-session");
+    f.shaders();
+    let dir = f.0.join("install");
+    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
+    let normal = "balanced 5 0 40 1200 675 gpu-next vulkan 1 854 480 9 0 7\nlite 2 0 40 1200 675 gpu-next vulkan 1 854 480 3 0 4";
+    f.mpv_result(&format!(
+        r#"if grep -q 'source_width,source_height=854,480' "$script"; then
+printf '{normal}\nfast\n{normal}\n' > "$out"
+else
+printf 'window 1200 675 1\n' > "$out"
+fi"#
+    ));
+    let result = f.run("calibrate");
+    assert!(result.status.success(), "{result:?}");
+    let profile = neon_core::workload::Workload::load(&dir).unwrap();
+    assert_eq!(profile.source, [854, 480]);
+    assert_eq!(
+        profile.limit([854, 480], [1200, 675], 24., "vulkan"),
+        Some(profile.cinema)
+    );
+    assert_eq!(
+        profile.limit([1920, 1080], [1920, 1080], 24., "vulkan"),
+        Some(neon_core::config::HardwareTier::Lite)
+    );
+}
+
+#[test]
 fn schema_two_retains_independent_rates_across_apply_and_interrupted_retest() {
     let f = Fixture::new("workload-record");
     f.shaders();

@@ -160,6 +160,13 @@ impl PluginRuntime {
             mpv.set_automatic("video-sync", "audio");
         }
         let system_ram_mib = power::probe_total_ram_mib();
+        let constrained = (1..=8192).contains(&system_ram_mib)
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 6)
+            && config_error.is_none();
+        let _ = mpv.set_property_string(
+            "user-data/neon/low-memory-decode",
+            if constrained { "yes" } else { "no" },
+        );
         let opted_out = config_dir
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join("user.conf")).ok())

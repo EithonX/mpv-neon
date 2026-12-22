@@ -1034,9 +1034,26 @@ pub fn select_subtitles_with_options(
         };
     }
 
+    let fallback = evaluated.first().filter(|(_, t, ev)| {
+        evaluated.len() == 1
+            && audio_lang.is_some()
+            && t.default
+            && t.forced
+            && t.title.trim().is_empty()
+            && !t.external
+            && !ev.is_commentary
+            && matches!(
+                t.codec.as_str(),
+                "dvd_subtitle" | "hdmv_pgs_subtitle" | "dvdsub" | "pgssub"
+            )
+            && ev
+                .lang
+                .as_ref()
+                .is_some_and(|lang| preferred.iter().any(|p| lang.matches(p)))
+    });
     SubSelection {
         mode,
-        primary_sid: None,
+        primary_sid: fallback.map(|(_, t, _)| t.id),
         secondary_sid: None,
     }
 }
@@ -1067,6 +1084,32 @@ mod tests {
             sidecar_suffix: String::new(),
             selected: false,
         }
+    }
+
+    #[test]
+    fn foreign_disc_preserves_sole_unlabelled_default_forced_bitmap() {
+        let mut dvd = sub(1, "eng", "", "dvd_subtitle");
+        dvd.default = true;
+        dvd.forced = true;
+        let pick = |tracks: &[SubTrack]| {
+            select_subtitles(
+                SubtitleMode::Primary,
+                Some(&audio("tur", "Surround")),
+                tracks,
+                None,
+                None,
+                &SessionSubLearner::default(),
+                &["en".into()],
+            )
+            .primary_sid
+        };
+        assert_eq!(pick(std::slice::from_ref(&dvd)), Some(1));
+        assert_eq!(
+            pick(&[dvd.clone(), sub(2, "eng", "Full Dialogue", "ass")]),
+            Some(2)
+        );
+        dvd.title = "Signs and Songs".into();
+        assert_eq!(pick(&[dvd]), None);
     }
 
     #[test]

@@ -5,12 +5,18 @@ use std::path::Path;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
+    #[serde(default = "standard_source")]
+    pub source: [u64; 2],
     pub cinema: HardwareTier,
     pub fast: HardwareTier,
     pub width: u32,
     pub height: u32,
     pub api: String,
     pub shaders: String,
+}
+
+fn standard_source() -> [u64; 2] {
+    [1280, 720]
 }
 
 impl Workload {
@@ -50,8 +56,9 @@ impl Workload {
             return None;
         }
         let data: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        (data.width > 1664
-            && data.height > 936
+        (matches!(data.source, [1280, 720] | [854, 480])
+            && u64::from(data.width) > data.source[0] * 13 / 10
+            && u64::from(data.height) > data.source[1] * 13 / 10
             && data.width <= 32768
             && data.height <= 32768
             && data.fast <= data.cinema
@@ -76,7 +83,7 @@ impl Workload {
         }
         let pixels = |[w, h]: [u32; 2]| f64::from(w) * f64::from(h);
         let load = hz
-            * (pixels(input) / (1280. * 720.))
+            * (pixels(input) / (self.source[0] * self.source[1]) as f64)
                 .max(pixels(output) / pixels([self.width, self.height]))
                 .max(1.);
         Some(if load <= 25.0 {
@@ -96,6 +103,7 @@ mod tests {
     #[test]
     fn uses_active_picture_and_rate_and_rejects_wrong_backend() {
         let w = Workload {
+            source: [1280, 720],
             cinema: High,
             fast: Balanced,
             width: 1920,

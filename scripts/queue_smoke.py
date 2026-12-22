@@ -64,6 +64,36 @@ local function check()
     elseif step==5 and loads==3 then
         assert(index==3 and mp.get_property("loop-playlist")=="inf")
         assert(mp.get_property("loop-file")=="inf" and mp.get_property("keep-open")=="yes")
+        local function click(label, id)
+            pages.queue_item=id
+            for _,row in ipairs(pages.build_page("queue_item",{}).items) do
+                if row.label==label then
+                    if row.snapshot then
+                        pages.confirm_clear(row.snapshot)
+                        pages.build_page("clear_upcoming",{}).items[2].action()
+                    else row.action() end
+                    return
+                end
+            end
+            error("Missing action "..label)
+        end
+        local function item(i) return mp.get_property_number("playlist/"..(i-1).."/id") end
+        click("Play next",ids[8])
+        assert(item(5)==ids[8] and item(4)==ids[4])
+        pages.undo_queue()
+        queue()
+        click("Move to end",ids[2])
+        assert(item(8)==ids[2])
+        pages.undo_queue()
+        queue()
+        click("Remove from playlist",ids[6])
+        assert(item(6)==ids[7] and not item(8))
+        pages.undo_queue()
+        assert(item(6)~=ids[6] and item(7)==ids[7] and item(8)==ids[8])
+        click("Clear upcoming",ids[4])
+        assert(not item(5) and item(4)==ids[4])
+        pages.undo_queue()
+        assert(item(8) and item(4)==ids[4] and mp.get_property_number("playlist-pos")==3)
         print("QUEUE_OK")
         mp.commandv("quit","0")
     end

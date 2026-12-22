@@ -159,8 +159,8 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     local all = (show_history and type(entries) == "table" and entries) or {}
 
     local pad = R.scaled(30, scale)
-    local row_h = R.scaled(64, scale)
-    local title_h = R.scaled(56, scale)
+    local row_h = R.scaled(68, scale)
+    local title_h = R.scaled(68, scale)
     local actions_h = R.scaled(62, scale)
     local max_rows = math.max(0, math.floor((osd_h - R.scaled(96, scale) - title_h - actions_h) / row_h))
     local count = math.min(#all, math.max(1, math.min(6, max_rows)))
@@ -178,7 +178,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "00", R.TOKENS.border, 1),
         R.draw_text(x + pad, y + R.scaled(24, scale), count > 0 and T("Continue watching") or T("Open a file"), {
             font = R.FONT_UI,
-            size = R.scaled(21, scale),
+            size = R.scaled(24, scale),
             color = R.TOKENS.text,
             bold = true,
         }),
@@ -188,7 +188,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         local font = R.scaled(14, scale)
         local msg = T("Update available · neon update")
         local width = R.estimate_width(msg, font)
-        if width < w - pad * 2 and y + h + R.scaled(42, scale) < osd_h then
+        if width < w - pad * 2 and y + h + R.scaled(40, scale) < osd_h then
             lines[#lines + 1] = R.draw_text(x + pad, y + h + R.scaled(10, scale), msg,
                 {font = R.FONT_UI, size = font, color = R.TOKENS.muted})
         end
@@ -198,7 +198,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         lines[#lines + 1] = R.draw_text(x + pad, y + title_h + R.scaled(6, scale),
             T("Drop a file anywhere."), {
                 font = R.FONT_UI,
-                size = R.scaled(15, scale),
+                size = R.scaled(18, scale),
                 color = R.TOKENS.muted,
             })
     end
@@ -215,17 +215,18 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
                 R.scaled(3, scale), row_h - R.scaled(22, scale), 1, accent, "00", accent, 0)
         end
         local remaining = format_remaining(e)
-        local reserve = remaining and (R.estimate_width(remaining, R.scaled(12, scale)) + R.scaled(24, scale)) or 0
+        local accent = resolve_accent(telemetry)
+        local reserve = remaining and (R.estimate_width(remaining, R.scaled(16, scale)) + R.scaled(24, scale)) or 0
         local more = R.scaled(38,scale)
         if reserve + more > w - pad * 2 - R.scaled(75,scale) then remaining,reserve=nil,0 end
         local title_w = math.max(0, w - pad * 2 - reserve - more)
         lines[#lines + 1] = R.draw_text(x + w - pad, ry + R.scaled(5, scale), "…", {
-            size=R.scaled(18,scale), color=sel and R.TOKENS.text or R.TOKENS.muted, align=9,
+            size=R.scaled(24,scale), color=sel and R.TOKENS.text or R.TOKENS.muted, align=9,
         })
         lines[#lines + 1] = R.draw_text(x + pad, ry + R.scaled(6, scale),
-            R.fit_text((type(e) == "table" and (e.title or e.path)) or "", R.scaled(16, scale), title_w), {
+            R.fit_text((type(e) == "table" and (e.title or e.path)) or "", R.scaled(20, scale), title_w), {
                 font = R.FONT_UI,
-                size = R.scaled(16, scale),
+                size = R.scaled(20, scale),
                 color = R.TOKENS.text,
                 bold = sel,
                 clip = { x + pad, ry, x + pad + title_w, ry + row_h },
@@ -233,20 +234,21 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         if remaining then
             lines[#lines + 1] = R.draw_text(x + w - pad - more, ry + R.scaled(9, scale), remaining, {
                 font = R.FONT_MONO,
-                size = R.scaled(12, scale),
+                size = R.scaled(16, scale),
                 color = R.TOKENS.muted,
                 align = 9,
             })
         end
-        local bar_w = w - pad * 2
+        local bar_w = w - pad * 2 - more
         local raw_pct = (type(e) == "table" and type(e.progress) == "number") and e.progress or 0
         if raw_pct ~= raw_pct then raw_pct = 0 end
         local pct = math.max(0, math.min(1, raw_pct))
-        local bar_y = ry + R.scaled(42, scale)
-        lines[#lines + 1] = R.draw_round_rect(x + pad, bar_y, bar_w, 3, 1, R.TOKENS.border, "00", R.TOKENS.border, 0)
-        if pct > 0.01 then
-            lines[#lines + 1] = R.draw_round_rect(x + pad, bar_y, math.floor(bar_w * pct), 3, 1,
-                R.TOKENS.text, "00", R.TOKENS.text, 0)
+        local bar_y = ry + R.scaled(40, scale)
+        if pct > 0 then
+            local ink = sel and accent or R.TOKENS.value
+            lines[#lines + 1] = R.draw_round_rect(x + pad, bar_y, bar_w, 3, 1, R.TOKENS.border, "00", R.TOKENS.border, 0)
+            lines[#lines + 1] = R.draw_round_rect(x + pad, bar_y, math.max(3,math.floor(bar_w * pct)), 3, 1,
+                ink, "00", ink, 0)
         end
         hit_rows[#hit_rows + 1] = {
             x = x + R.scaled(14, scale), y = ry - R.scaled(4, scale),
@@ -276,7 +278,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         { label = T("Open file"), action = open_file_action },
         { label = T("Play from clipboard"), action = clipboard_action },
     }
-    local action_font = R.scaled(15, scale)
+    local action_font = R.scaled(18, scale)
     local gap = R.scaled(18, scale)
     local button_pad = R.scaled(20, scale)
     local total_action_w = R.estimate_width(actions[1].label, action_font)
@@ -287,15 +289,17 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     local ax = x + pad
     for i, act in ipairs(actions) do
         local sel = (selected_idx == count + i)
-        local label = R.fit_text(act.label, action_font, math.max(0, x + w - pad - ax))
-        local aw = R.estimate_width(label, action_font) + button_pad
+        local space = math.max(0, x + w - pad - ax)
+        local limit = i==1 and math.max(0, math.floor(space*0.46)-button_pad) or space
+        local label = R.fit_text(act.label, action_font, limit)
+        local aw = math.min(space + button_pad, R.estimate_width(label, action_font) + button_pad)
         if sel then
             lines[#lines + 1] = R.draw_round_rect(ax - R.scaled(10, scale), text_y - R.scaled(6, scale),
                 aw, R.scaled(34, scale), 6, R.TOKENS.surface, "00", R.TOKENS.surface, 0)
         end
         lines[#lines + 1] = R.draw_text(ax, text_y, label, {
             font = R.FONT_UI,
-            size = R.scaled(15, scale),
+            size = R.scaled(18, scale),
             color = sel and R.TOKENS.text or R.TOKENS.muted,
             bold = sel,
         })

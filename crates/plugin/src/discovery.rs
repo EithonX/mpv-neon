@@ -32,6 +32,26 @@ fn movie_hint(name: &str) -> Option<String> {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
+    let cleaned;
+    let stem = if stem.contains('@') {
+        let (first, rest) = stem.split_once('.')?;
+        let (alias, tail) = rest.split_once('.')?;
+        if first.len() < 3
+            || !first.chars().all(char::is_alphabetic)
+            || !alias.replace('@', "a").eq_ignore_ascii_case(first)
+            || !tail
+                .split('.')
+                .next()?
+                .parse::<u32>()
+                .is_ok_and(|y| (1888..=2100).contains(&y))
+        {
+            return None;
+        }
+        cleaned = format!("{first}.{tail}");
+        &cleaned
+    } else {
+        stem
+    };
     if stem.contains(['@', '?', '%', '#', '=', ':', '/', '\\']) || stem.len() > 240 {
         return None;
     }
@@ -589,6 +609,37 @@ mod tests {
         ] {
             assert!(run(Job::Local(PathBuf::from(value))).is_err());
         }
+    }
+
+    #[test]
+    fn release_names_retain_titles_without_credentials_or_release_flags() {
+        for (release, title) in [
+            (
+                "Interstellar.2014.UHD.BluRay.2160p.DTS-HD.MA.5.1.DV.HEVC.HYBRID.REMUX-FraMeSToR.mkv",
+                "Interstellar",
+            ),
+            ("Dabbe.D@bbe.2006.DVDRip.x264.mkv", "Dabbe"),
+            ("1917.2019.1080p.BluRay.mkv", "1917"),
+            (
+                "2001.A.Space.Odyssey.1968.REMUX.mkv",
+                "2001 A Space Odyssey",
+            ),
+        ] {
+            assert_eq!(movie_hint(release).as_deref(), Some(title));
+        }
+        for s in [
+            "hello.user@example.org.2006.mkv",
+            "Dabbe.D@bbe.token.mkv",
+            "a@b.mkv",
+        ] {
+            assert!(movie_hint(s).is_none());
+        }
+        let file = "Miss.Kobayashis.Dragon.Maid.S01E01.Dub.The.Strongest.Maid.in.History.Tohru.Well.She.is.a.Dragon.1080p.DSNP.WEB-DL.AAC2.0.x264-AndreMor.mkv";
+        let e = parse_anime_episode(file).unwrap();
+        assert_eq!(
+            (e.title.as_str(), e.season, e.episode),
+            ("Miss Kobayashis Dragon Maid", Some(1), 1)
+        );
     }
 
     #[test]

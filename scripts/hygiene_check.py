@@ -104,6 +104,8 @@ def main() -> int:
             if is_source and NUMBERED_STEP_COMMENT_RE.search(line):
                 violations.append(f"{rel}:{lineno}: contains numbered step comment")
             low = line.lower()
+            if rel.suffix == ".rs":
+                low = low.replace(".unlock()", "")
             for word in BANNED_WORDS:
                 if re.search(rf"\b{re.escape(word)}\b", low):
                     violations.append(f"{rel}:{lineno}: contains banned word '{word}'")

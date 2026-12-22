@@ -263,31 +263,33 @@ impl Search {
 }
 pub(super) fn role_hint(file: &str, version: &str) -> String {
     let stem = file.rsplit_once('.').map_or("", |(s, _)| s);
-    let mut words = vec![];
-    let parts = stem
-        .split_once(['.', '_', '-'])
-        .map_or("", |(_, s)| s)
-        .rsplit(['.', '_', '-'])
-        .take(3);
-    for p in parts.chain(version.split_whitespace()) {
-        let term = p
-            .trim_matches(['[', ']', '(', ')', ' '])
-            .to_ascii_lowercase();
-        if matches!(
-            term.as_str(),
-            "sdh"
-                | "cc"
-                | "forced"
-                | "dubtitles"
-                | "dubtitle"
-                | "signs"
-                | "signs and songs"
-                | "full"
-                | "songs"
-                | "dialogue"
-        ) {
-            words.push(term)
+    let mut words = Vec::new();
+    let suffix = stem.split_once(['.', '_', '-']).map_or("", |(_, s)| s);
+    for raw in [suffix, version] {
+        let lower = raw.to_ascii_lowercase();
+        let parts: Vec<_> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut tags = Vec::new();
+        for &part in parts.iter().rev().take(8) {
+            match part {
+                "sdh" | "cc" | "forced" | "dubtitles" | "dubtitle" | "signs" | "full" | "songs"
+                | "dialogue" | "commentary" => tags.push(part.to_owned()),
+                "english" | "eng" | "en" | "and" | "srt" | "ass" | "vtt" | "sub" | "subs"
+                | "subtitles" | "hi" => {}
+                "closed" if tags.last().is_some_and(|s| s == "captions") => {
+                    tags.pop();
+                    tags.push("cc".into());
+                }
+                "captions" => tags.push(part.to_owned()),
+                _ => break,
+            }
         }
+        if tags.iter().any(|t| t == "signs") && tags.iter().any(|t| t == "songs") {
+            tags.retain(|t| t != "songs");
+        }
+        words.extend(tags.into_iter().rev().filter(|word| word != "captions"));
     }
     words.join(" ")
 }
@@ -422,6 +424,22 @@ mod tests {
         let tracks = rows(run(*task).expect("subtitle list"));
         assert!(!tracks.is_empty());
         eprintln!("{} · {term} · {} tracks", source.name(), tracks.len());
+    }
+
+    #[test]
+    fn suffixes_distinguish_accessibility_from_release_titles() {
+        for (file, expected) in [
+            ("Show.S01E02.en.[Signs & Songs].ass", "signs"),
+            ("Show - English (Dubtitles) [CC].srt", "dubtitles cc"),
+            ("Film.1080p.WEB-DL.en.Closed-Captions.vtt", "cc"),
+            ("Film.en.SDH.srt", "sdh"),
+            ("Film.en.commentary.srt", "commentary"),
+            ("Signs.2002.1080p.en.srt", ""),
+            ("A.Full.House.S01E02.en.srt", ""),
+            ("Show.Dub.1080p.srt", ""),
+        ] {
+            assert_eq!(role_hint(file, ""), expected, "{file}");
+        }
     }
 
     #[test]

@@ -414,7 +414,15 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn lock(root: &Path) -> Result<fs::File, String> {
+pub struct ManagerLock(fs::File);
+
+impl Drop for ManagerLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock(root: &Path) -> Result<ManagerLock, String> {
     fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -424,7 +432,7 @@ pub fn lock(root: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("open {}: {e}", root.join(".neon-manager").display()))?;
     file.try_lock()
         .map_err(|e| format!("Another Neon command may be running: {e}"))?;
-    Ok(file)
+    Ok(ManagerLock(file))
 }
 
 fn valid_config_destination(config: &Path, path: &Path) -> bool {
@@ -1521,6 +1529,18 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_releases_lock_while_a_duplicate_handle_survives() {
+        let dir = staging(&std::env::temp_dir()).unwrap();
+        let held = lock(&dir).unwrap();
+        let duplicate = held.0.try_clone().unwrap();
+        assert!(lock(&dir).is_err());
+        drop(held);
+        drop(lock(&dir).unwrap());
+        drop(duplicate);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn later_failure_reverts_prior_renames() {

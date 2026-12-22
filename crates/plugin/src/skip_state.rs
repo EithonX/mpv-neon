@@ -202,6 +202,34 @@ impl SkipState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chapter_410569_preserves_intro_and_part_c() {
+        let chapters = [
+            (0., "Intro"),
+            (177.010, "OP"),
+            (266.933, "Part A"),
+            (784.867, "Part B"),
+            (1339.880, "ED"),
+            (1429.845, "Part C"),
+            (1449.907, "Preview"),
+        ]
+        .map(|(start_secs, title)| neon_core::skip::Chapter {
+            start_secs,
+            title: title.into(),
+        });
+        let mut s = SkipState::default();
+        s.load_chapters(&chapters, 1460.);
+        assert_eq!(s.poll(100., false), SkipAction::None);
+        for (pos, end) in [(180., 266.933), (1350., 1429.845)] {
+            assert!(matches!(s.poll(pos,false),SkipAction::Show{end_secs,..} if end_secs==end));
+            assert_eq!(s.active_at(pos).unwrap().end_secs, end);
+            assert_eq!(s.poll(pos + 1., false), SkipAction::None);
+            assert_eq!(s.poll(end, false), SkipAction::Hide);
+            assert!(s.active_at(end).is_none());
+        }
+        assert_eq!(s.poll(1435., true), SkipAction::None);
+    }
+
     fn state() -> SkipState {
         let mut s = SkipState::default();
         s.set_intervals(vec![SkipInterval {

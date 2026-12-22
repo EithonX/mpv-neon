@@ -20,7 +20,7 @@ jobs:
       - name: Install Rust, mpv, and ffmpeg
         run: |
           pacman -Sy --noconfirm --needed archlinux-keyring
-          pacman -Syu --noconfirm --needed base-devel cmake nasm perl rust mpv ffmpeg python
+          pacman -Syu --noconfirm --needed base-devel cmake nasm perl rust mpv ffmpeg python ttf-dejavu
           MPV_VER="$(mpv --version | head -n1 | sed -n 's/^mpv v\{0,1\}\([0-9][0-9.]*\).*/\1/p')"
           python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split('.') if x.isdigit()); sys.exit(0 if v >= (0, 42) else 1)" "$MPV_VER" || { echo "mpv >= 0.42 required, found: $(mpv --version | head -n1)" >&2; exit 1; }
       - name: Build workspace
@@ -33,12 +33,16 @@ jobs:
         run: python3 scripts/queue_smoke.py
       - name: History visibility and deletion
         run: python3 scripts/history_smoke.py
+      - name: Render player overlays
+        run: python3 scripts/render_ui.py
       - name: Matroska edition switch
         run: python3 scripts/edition_smoke.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: neon-runtime
-          path: target/neon-runtime/runtime.json
+          path: |
+            target/neon-runtime/runtime.json
+            target/neon-ui/*.png
           if-no-files-found: error
       - name: Recovery smoke
         run: python3 scripts/recovery_smoke.py

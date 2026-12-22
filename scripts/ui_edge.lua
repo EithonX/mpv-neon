@@ -1015,6 +1015,15 @@ do
     advance(1)
     check("short escape keeps guard",keys["neon-release-lock"]~=nil)
     keys["neon-release-lock"]({event="down"})
+    advance(0.3)
+    observers.focused("focused",false)
+    advance(1)
+    check("blur cancels release",keys["neon-release-lock"]~=nil)
+    observers.focused("focused",true)
+    for _,i in ipairs({1,2,6,7}) do
+        check("guard captures pointer "..i,keys["neon-guard-"..i]~=nil)
+    end
+    keys["neon-release-lock"]({event="down"})
     advance(1)
     check("long escape releases guard",keys["neon-guard-1"]==nil and keys["neon-release-lock"]==nil)
     local mp=package.loaded.mp
@@ -1188,6 +1197,19 @@ do
     recent.items[4].action()
     check("remove uses identity and position",commands[#commands][3]=="/a b.mkv" and commands[#commands][4]=="11")
     check("clear defaults to cancel",Pages.build_page("clear_history",{}).items[1].label=="Cancel")
+end
+do
+    props["demuxer-max-bytes"]=160*1048576
+    props["demuxer-cache-duration"],props.speed=11,1
+    props["user-data/neon/disk-mode"]="bypass"
+    props["demuxer-via-network"]=true
+    props["user-data/neon/disk"]=nil
+    local rows={}
+    for _,r in ipairs(Pages.build_page("buffer",{cache={active=true,bitrate_mbps=40}}).items) do
+        if r.label then rows[r.label]=r.value end
+    end
+    check("J17 separates capacity from observed",rows["Estimated capacity"]=="33.6 s" and rows.Playback=="11.0 s ahead")
+    check("buffer bypass visible",rows["Disk buffer"]=="Bypassed")
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

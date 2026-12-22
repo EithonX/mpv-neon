@@ -1983,7 +1983,7 @@ fn uninstall_plan(
 fn run_uninstall(
     paths: &InstallPaths,
     purge_user: bool,
-    guard: Option<std::fs::File>,
+    guard: Option<atomic::ManagerLock>,
     touch_host_integration: bool,
 ) -> Result<(), String> {
     paths.validate_target_dir()?;
@@ -2297,7 +2297,7 @@ fn run_uninstall(
 fn cmd_uninstall(
     paths: &InstallPaths,
     purge_user: bool,
-    guard: Option<std::fs::File>,
+    guard: Option<atomic::ManagerLock>,
     touch_host_integration: bool,
 ) -> Result<(), String> {
     run_uninstall(paths, purge_user, guard, touch_host_integration)

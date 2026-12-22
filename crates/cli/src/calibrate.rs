@@ -16,6 +16,8 @@ const BENCH_WARMUP_FRAMES: u64 = 30;
 const BENCH_LAST_SAMPLE_FRAME: u64 = 90;
 const MIN_BENCH_SAMPLES: u64 = 20;
 const MAX_BENCH_SAMPLES: u64 = BENCH_LAST_SAMPLE_FRAME - BENCH_WARMUP_FRAMES;
+const NORMAL: [u64; 2] = [SOURCE_WIDTH, SOURCE_HEIGHT];
+const COMPACT: [u64; 2] = [854, 480];
 const SOURCE_WIDTH: u64 = 1280;
 const SOURCE_HEIGHT: u64 = 720;
 const MIN_BENCH_WIDTH: u64 = SOURCE_WIDTH * 13 / 10 + 1;
@@ -171,13 +173,13 @@ pub fn run_calibration(
     let sample_path = temp_dir.join("pattern_720p.mkv");
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    ui::subtitle("GPU test: up to 60 seconds in one bordered 1920x1080 window.");
+    ui::subtitle("GPU test · up to 60 seconds. Small displays may use a second, smaller sample.");
     ui::subtitle(
         "Click the test window, then press Esc to cancel, or press Ctrl+C here. Closing the window also cancels and leaves settings unchanged.",
     );
     ui::status_live("Calibration", "generating sample...");
     let sample_deadline = deadline.min(Instant::now() + SAMPLE_TIMEOUT);
-    match generate_test_pattern(&ffmpeg_bin, &sample_path, sample_deadline) {
+    match generate_test_pattern(&ffmpeg_bin, &sample_path, sample_deadline, NORMAL) {
         ChildOutcome::Cancelled => return Ok(cancelled_outcome()),
         ChildOutcome::TimedOut => return Ok(CalibrationOutcome::TimedOut),
         ChildOutcome::Success if valid_sample(&sample_path) => {}
@@ -196,22 +198,51 @@ pub fn run_calibration(
         return Ok(cancelled_outcome());
     }
 
-    ui::status_live("Calibration", "benchmarking in one window...");
+    ui::status_live("Calibration", "measuring playback...");
     let power = crate::power_source::probe_power_source();
     let fingerprint = neon_core::workload::Workload::fingerprint(&paths.config_dir)
         .ok_or("Cannot read benchmark shaders")?;
-    let outcome = match benchmark_mpv(
-        &paths.mpv_bin,
-        &sample_path,
-        TargetOs::current(),
-        &balanced_shaders,
-        &high_shaders,
-        heuristic == HardwareTier::High,
-        &shader_cache_dir,
-        &temp_dir.join("bench-session.lua"),
-        &temp_dir.join("cal-session.txt"),
-        deadline,
-    ) {
+    let run = |source| {
+        benchmark_mpv(
+            &paths.mpv_bin,
+            &sample_path,
+            TargetOs::current(),
+            &balanced_shaders,
+            &high_shaders,
+            heuristic == HardwareTier::High,
+            &shader_cache_dir,
+            &temp_dir.join("bench-session.lua"),
+            &temp_dir.join("cal-session.txt"),
+            deadline,
+            source,
+        )
+    };
+    let mut source = NORMAL;
+    let mut result = run(source);
+    if let Err(BenchReject::Window(w, h, true)) = &result
+        && *w > COMPACT[0] * 13 / 10
+        && *h > COMPACT[1] * 13 / 10
+        && (*w < MIN_BENCH_WIDTH || *h < MIN_BENCH_HEIGHT)
+    {
+        ui::status_live("Calibration", "measuring a smaller sample...");
+        source = COMPACT;
+        match generate_test_pattern(
+            &ffmpeg_bin,
+            &sample_path,
+            deadline.min(Instant::now() + SAMPLE_TIMEOUT),
+            source,
+        ) {
+            ChildOutcome::Cancelled => return Ok(cancelled_outcome()),
+            ChildOutcome::TimedOut => return Ok(CalibrationOutcome::TimedOut),
+            ChildOutcome::Success if valid_sample(&sample_path) => result = run(source),
+            _ => {
+                return Ok(CalibrationOutcome::Incomplete(
+                    "Small sample unavailable".into(),
+                ));
+            }
+        }
+    }
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(BenchReject::Aborted) => return Ok(cancelled_outcome()),
         Err(BenchReject::TimedOut) => return Ok(CalibrationOutcome::TimedOut),
@@ -293,6 +324,7 @@ pub fn run_calibration(
         battery: power == neon_core::governor::PowerSource::Battery,
         profile: outcome.geometry.zip(outcome.fast).map(|((w, h), fast)| {
             neon_core::workload::Workload {
+                source,
                 cinema: chosen_tier,
                 shaders: fingerprint,
                 fast: fast.min(chosen_tier),
@@ -483,7 +515,12 @@ fn bounded_child(cmd: &mut Command, deadline: Instant) -> ChildOutcome {
     }
 }
 
-fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path, deadline: Instant) -> ChildOutcome {
+fn generate_test_pattern(
+    ffmpeg_bin: &Path,
+    out: &Path,
+    deadline: Instant,
+    [w, h]: [u64; 2],
+) -> ChildOutcome {
     for encoder in ["libx264", "mpeg4"] {
         let mut cmd = Command::new(ffmpeg_bin);
         cmd.args([
@@ -494,7 +531,7 @@ fn generate_test_pattern(ffmpeg_bin: &Path, out: &Path, deadline: Instant) -> Ch
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=1280x720:rate=24:duration=6.0",
+            &format!("testsrc2=size={w}x{h}:rate=24:duration=6.0"),
             "-an",
             "-sn",
             "-dn",
@@ -582,9 +619,10 @@ fn build_bench_lua(
     balanced_shaders: &Option<Vec<String>>,
     high_shaders: &Option<Vec<String>>,
     heuristic_high: bool,
+    [w, h]: [u64; 2],
 ) -> String {
     let header = format!(
-        "local out_path = {}\nlocal warmup = {}\nlocal last_sample = {}\nlocal probe_max = {}\nlocal heuristic_high = {}\nlocal balanced_shaders = {}\nlocal high_shaders = {}\n",
+        "local source_width,source_height={w},{h}\nlocal out_path = {}\nlocal warmup = {}\nlocal last_sample = {}\nlocal probe_max = {}\nlocal heuristic_high = {}\nlocal balanced_shaders = {}\nlocal high_shaders = {}\n",
         lua_long_string(&result_path.to_string_lossy()),
         BENCH_WARMUP_FRAMES,
         BENCH_LAST_SAMPLE_FRAME,
@@ -743,7 +781,7 @@ mp.add_periodic_timer(0.008, function()
         began = mp.get_time()
         baseline_drops = mp.get_property_number("frame-drop-count", 0)
         win_w, win_h = image_size()
-        if win_w <= 1664 or win_h <= 936 then
+        if win_w*10 <= source_width*13 or win_h*10 <= source_height*13 then
             write_lines(string.format("window %d %d %d", win_w, win_h, window_stable))
             return
         end
@@ -798,7 +836,7 @@ mp.register_event("file-loaded", function()
     if tier_idx == 0 then
         local source_w = mp.get_property_number("dwidth", 0)
         local source_h = mp.get_property_number("dheight", 0)
-        if source_w ~= 0 and (source_w ~= 1280 or source_h ~= 720) then
+        if source_w ~= 0 and (source_w ~= source_width or source_h ~= source_height) then
             write_lines("invalid")
             return
         end
@@ -874,12 +912,20 @@ fn build_mpv_benchmark_args(
     args
 }
 
+#[cfg(test)]
 fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchReject> {
+    parse_session(raw, expected_api, NORMAL)
+}
+fn parse_session(
+    raw: &str,
+    expected_api: &str,
+    source: [u64; 2],
+) -> Result<SessionOutcome, BenchReject> {
     let normalized = raw.replace("\r\n", "\n");
     let mut runs = normalized.split("\nfast\n");
-    let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api)?;
+    let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api, source)?;
     if let Some(raw_fast) = runs.next() {
-        let fast = parse_run(raw_fast, expected_api)?;
+        let fast = parse_run(raw_fast, expected_api, source)?;
         if fast.shader_failed && fast.balanced.is_none() && fast.high.is_none() {
             return Err(BenchReject::Incomplete(
                 "60 fps shader passes could not be confirmed".into(),
@@ -899,7 +945,11 @@ fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcom
     }
     Ok(normal)
 }
-fn parse_run(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchReject> {
+fn parse_run(
+    raw: &str,
+    expected_api: &str,
+    source: [u64; 2],
+) -> Result<SessionOutcome, BenchReject> {
     let mut outcome = SessionOutcome::default();
     let mut passes: [Option<u64>; 3] = [None, None, None];
     let mut last_rank: Option<usize> = None;
@@ -959,7 +1009,7 @@ fn parse_run(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchRejec
         if width > 32768 || height > 32768 {
             return Err(BenchReject::Invalid);
         }
-        if width < MIN_BENCH_WIDTH || height < MIN_BENCH_HEIGHT || !stable {
+        if width * 10 <= source[0] * 13 || height * 10 <= source[1] * 13 || !stable {
             return Err(BenchReject::Window(width, height, stable));
         }
         if geometry
@@ -981,8 +1031,8 @@ fn parse_run(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchRejec
             || ms_per_frame <= 0.0
             || parts[6] != "gpu-next"
             || parts[7] != expected_api
-            || source_width != SOURCE_WIDTH
-            || source_height != SOURCE_HEIGHT
+            || source_width != source[0]
+            || source_height != source[1]
             || pass_count == 0
         {
             return Err(BenchReject::Invalid);
@@ -1068,6 +1118,7 @@ fn benchmark_mpv(
     script_path: &Path,
     result_path: &Path,
     deadline: Instant,
+    source: [u64; 2],
 ) -> Result<SessionOutcome, BenchReject> {
     match std::fs::remove_file(result_path) {
         Ok(()) => {}
@@ -1080,7 +1131,13 @@ fn benchmark_mpv(
     }
     std::fs::write(
         script_path,
-        build_bench_lua(result_path, balanced_shaders, high_shaders, heuristic_high),
+        build_bench_lua(
+            result_path,
+            balanced_shaders,
+            high_shaders,
+            heuristic_high,
+            source,
+        ),
     )
     .map_err(|_| BenchReject::Incomplete("benchmark script could not be written".to_string()))?;
     let args = build_mpv_benchmark_args(sample, os, shader_cache_dir, script_path);
@@ -1120,7 +1177,7 @@ fn benchmark_mpv(
             "benchmark stopped before it finished".to_string(),
         ));
     }
-    parse_benchmark_result(&raw, gpu_api(os))
+    parse_session(&raw, gpu_api(os), source)
 }
 
 #[cfg(test)]
@@ -1258,6 +1315,7 @@ mod tests {
                 "/tmp/a;b/ArtCNN.glsl".to_string(),
             ]),
             false,
+            NORMAL,
         );
         assert!(lua.contains("balanced_shaders = nil"));
         assert!(
@@ -1545,6 +1603,14 @@ mod tests {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+    #[test]
+    fn compact_sessions_require_real_upscale_and_expected_source() {
+        let run = "balanced 5 0 40 1280 680 gpu-next vulkan 1 854 480 9 0 9\nlite 3 0 40 1280 680 gpu-next vulkan 1 854 480 3 0 4";
+        assert!(parse_session(run, "vulkan", COMPACT).is_ok());
+        assert!(parse_session(run, "vulkan", NORMAL).is_err());
+        assert!(parse_session(&run.replace("680", "620"), "vulkan", COMPACT).is_err());
+    }
+
     #[test]
     fn rates_are_independent_and_incomplete_runs_rejected() {
         let run = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 9\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4";

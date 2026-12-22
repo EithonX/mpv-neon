@@ -30,6 +30,10 @@ fn eligible(url: &str) -> bool {
     };
     matches!(uri.scheme_str(), Some("https" | "http"))
         && uri.host().is_some()
+        && !uri
+            .path()
+            .rsplit_once('/')
+            .is_some_and(|(dirs, _)| dirs.split('/').any(|s| s.len() >= 96))
         && uri.path().rsplit_once('.').is_some_and(|(_, ext)| {
             ext.eq_ignore_ascii_case("mkv") || ext.eq_ignore_ascii_case("mp4")
         })
@@ -119,9 +123,11 @@ impl Reader {
                 ""
             },
         );
+        let _ = mpv.set_property_string("user-data/neon/disk-mode", "bypass");
         let Some(url) = candidate(mpv) else {
             return self.api.resume(id);
         };
+        let _ = mpv.set_property_string("user-data/neon/disk-mode", "checking");
         let (tx, rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -132,6 +138,7 @@ impl Reader {
             })
             .is_err()
         {
+            let _ = mpv.set_property_string("user-data/neon/disk-mode", "fallback");
             return self.api.resume(id);
         }
         self.pending = Some(Pending {
@@ -167,6 +174,14 @@ impl Reader {
                 }
                 _ => p.stop.store(true, Ordering::Release),
             }
+            let _ = mpv.set_property_string(
+                "user-data/neon/disk-mode",
+                if self.active.upgrade().is_some() {
+                    "active"
+                } else {
+                    "fallback"
+                },
+            );
             self.api.resume(p.hook);
         }
         if self
@@ -241,6 +256,14 @@ mod tests {
     #[test]
     fn direct_files_only() {
         assert!(eligible("https://cdn.example/movie.MKV"));
+        assert!(!eligible(&format!(
+            "https://cdn.example/p/{}/movie.mkv",
+            "a".repeat(100)
+        )));
+        assert!(eligible(&format!(
+            "https://cdn.example/media/{}.mkv",
+            "a".repeat(114)
+        )));
         for path in [
             "https://example/movie.mp4?sig=123",
             "https://u:p@example/a.mkv",

@@ -99,7 +99,7 @@ local function selected_needs_marquee()
         return false
     end
     return item._label_width ~= nil
-        and R.estimate_width(item.label, R.scaled(17, p.scale)) > item._label_width
+        and R.estimate_width(item.label, R.scaled(19, p.scale)) > item._label_width
 end
 
 local function remove_hub_keys()
@@ -457,16 +457,16 @@ end
 local function open_child_submenu(parent_idx, item_idx)
     local parent = panels[parent_idx]
     local item = parent and parent.items[item_idx]
-    if not item or not item.submenu then
-        return
-    end
+    if not item or not (item.submenu or item.queue_id) then return end
+    if item.queue_id then Pages.queue_item=item.queue_id end
+    if item.snapshot then Pages.confirm_clear(item.snapshot) end
     while #panels > parent_idx do
         table.remove(panels)
     end
     local osd_w = osd_dims()
     local child_x = parent.x + parent.w + 4
     local row_y = parent.y + parent.pad + parent.header_h + ((item_idx - parent.scroll) * parent.row_h)
-    local child = layout_panel(item.submenu, child_x, row_y)
+    local child = layout_panel(item.submenu or "queue_item", child_x, row_y)
     if child_x + child.w > osd_w - 12 then
         child.x = math.max(12, parent.x - child.w - 4)
     end
@@ -486,7 +486,7 @@ local function rebuild_panels()
             local occurrence = 0
             for j = 1, math.min(old.selected, #old.items) do
                 local it = old.items[j]
-                if it.label == old_item.label and it.submenu == old_item.submenu
+                if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
                     and it.kind == old_item.kind then
                     occurrence = occurrence + 1
                 end
@@ -494,7 +494,7 @@ local function rebuild_panels()
             local seen = 0
             for j = 1, #fresh.items do
                 local it = fresh.items[j]
-                if it.label == old_item.label and it.submenu == old_item.submenu
+                if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
                     and it.kind == old_item.kind and not it.disabled then
                     seen = seen + 1
                     sel = sel or j
@@ -687,7 +687,7 @@ local function handle_menu_click(ev)
                 end
                 return
             end
-            if item.submenu then
+            if item.submenu or (item.queue_id and mx>=p.x+p.w-R.scaled(60,p.scale)) then
                 open_child_submenu(pi, row)
                 return
             end
@@ -763,7 +763,7 @@ local function open_menu(page_id, at_mouse)
             item.on_slider(cur <= 1 and math.min(1, cur + step) or math.min(2, cur + step))
             rebuild_panels()
             render_menus()
-        elseif item and item.submenu then
+        elseif item and (item.submenu or item.queue_id) then
             open_child_submenu(#panels, p.selected)
         end
     end, { complex = true, repeatable = true })
@@ -783,7 +783,14 @@ local function open_menu(page_id, at_mouse)
         end
     end)
     mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click, { complex = true })
-    mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", close_menu)
+    mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", function()
+        local p=panels[#panels]
+        local row=p and row_at(p,mp.get_mouse_pos())
+        if row and p.items[row] and p.items[row].queue_id then
+            p.selected=row
+            open_child_submenu(#panels,row)
+        else close_menu() end
+    end)
     local function wheel_scroll(delta)
         cancel_hover_switch()
         clear_hover()
@@ -1328,6 +1335,7 @@ mp.observe_property("osd-dimensions", "native", function()
 end)
 
 local function reset_file_ui()
+    Pages.reset_queue()
     Pages.reset_output()
     end_compare()
     if rclick_timer then rclick_timer:kill() end
@@ -1743,6 +1751,27 @@ mp.register_event("end-file", function(e)
     end
 end)
 if mp.add_hook then
+    mp.add_hook("on_preloaded",50,function()
+        if mp.get_property_native("user-data/neon/low-memory-decode")~="yes"
+            or mp.get_property_number("vd-lavc-threads")~=0
+            or mp.get_property_bool("option-info/vd-lavc-threads/set-from-commandline")
+            or mp.get_property_bool("option-info/vd-lavc-threads/set-locally") then return end
+        local candidate
+        for _,t in ipairs(mp.get_property_native("track-list",{})) do
+            if t.type=="video" and not t.albumart and not t.image then
+                if candidate then return end
+                candidate=t
+            end
+        end
+        local t=candidate
+        if not t or t.codec~="hevc" then return end
+        local w,h=t["demux-w"] or 0,t["demux-h"] or 0
+        if w<3840 or w>4096 or h<1600 or h>2304 then return end
+        local rate=(t["demux-fps"] or 0)*mp.get_property_number("speed",1)
+        if rate>=20 and rate<=30.1 then
+            mp.set_property_number("file-local-options/vd-lavc-threads",5)
+        end
+    end)
     mp.add_hook("on_after_end_file", 50, function()
         local s = stream
         if not s or not s.ended or s.loading or mp.get_property_number("playlist-count", 0) < 2 then return end

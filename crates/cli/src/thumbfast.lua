@@ -43,6 +43,14 @@ local function clear()
     end
 end
 
+local function opaque_route(url)
+    local dirs=url:match("^https?://[^/]+/(.*)/[^/]*$")
+    if dirs then
+        for part in dirs:gmatch("[^/]+") do if #part>=96 then return true end end
+    end
+    return false
+end
+
 local function eligible()
     local pressure = mp.get_property_native("user-data/neon/pressure")
     local paused = pressure == "Waiting" and mp.get_property_bool("pause")
@@ -52,7 +60,7 @@ local function eligible()
         or (pressure ~= "Stable" and not paused)
         or mp.get_property_number("demuxer-cache-duration",0) < 8 * mp.get_property_number("speed",1)
         or not mp.get_property("stream-open-filename",""):match("^neonbuf://")
-        or not path:match("^https?://[%w%.:%-_%[%]/~%%]+$") then return false end
+        or opaque_route(path) or not path:match("^https?://[%w%.:%-_%[%]/~%%]+$") then return false end
     local disk = utils.parse_json(mp.get_property_native("user-data/neon/disk",""))
     return type(disk) == "table" and disk.metered == false and not disk.slow and not disk.failed and not disk.retrying
         and not disk.ram_only and disk.ahead and disk.ahead >= 1048576

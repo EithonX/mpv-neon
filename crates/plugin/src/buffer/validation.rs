@@ -93,3 +93,53 @@ pub fn validate(
         len as usize,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ureq::http::HeaderValue;
+
+    #[test]
+    fn x23_x24_reject_wrong_offsets_duplicate_or_changed_validators() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-length", "32".parse().unwrap());
+        headers.insert("content-range", "bytes 32-63/128".parse().unwrap());
+        assert!(validate(&headers, 32, None, 32).is_err());
+        headers.insert("etag", r#""first""#.parse().unwrap());
+        let (first, len) = validate(&headers, 32, None, 32).unwrap();
+        assert_eq!(len, 32);
+        assert!(validate(&headers, 0, Some(&first), 32).is_err());
+        let mut duplicate = headers.clone();
+        duplicate.append("content-range", "bytes 32-63/128".parse().unwrap());
+        assert!(validate(&duplicate, 32, Some(&first), 32).is_err());
+        for (key, bad) in [
+            ("content-length", "31"),
+            ("etag", r#""changed""#),
+            ("etag", r#"W/"first""#),
+            ("content-range", "bytes 32-63/129"),
+            ("content-encoding", "gzip"),
+        ] {
+            let mut next = headers.clone();
+            next.insert(key, bad.parse().unwrap());
+            assert!(validate(&next, 32, Some(&first), 32).is_err());
+        }
+    }
+
+    #[test]
+    fn x17_x18_x25_bound_retries_and_reject_full_body_on_seek() {
+        let delay = HeaderValue::from_static("3");
+        assert_eq!(failure(503, Some(&delay)), Failure::Busy(3));
+        for status in [401, 403, 404, 410, 429, 200] {
+            assert!(matches!(
+                failure(status, Some(&delay)),
+                Failure::Denied | Failure::Gone | Failure::Limited | Failure::Invalid
+            ));
+        }
+        for text in ["6", "-1", "not-a-date"] {
+            assert_eq!(
+                failure(503, Some(&HeaderValue::from_str(text).unwrap())),
+                Failure::Limited
+            );
+        }
+    }
+}
