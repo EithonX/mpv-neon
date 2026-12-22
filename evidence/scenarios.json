@@ -50,7 +50,8 @@
   "U09": {
     "given": "Same release digest, changed user input or broken shader",
     "when": "Update",
-    "expect": "No false clean early exit. Repair only required content."
+    "expect": "No false clean early exit. Repair only required content.",
+    "test_prefix": "u09_"
   },
   "U10": {
     "given": "B current pins and history",
@@ -73,7 +74,8 @@
   "U13": {
     "given": "Calibration valid",
     "when": "New font then changed driver",
-    "expect": "First reuse. Then mark affected evidence stale. No TOML mutation."
+    "expect": "First reuse. Then mark affected evidence stale. No TOML mutation.",
+    "test_prefix": "u13_"
   },
   "U14": {
     "given": "Running player has DLL open",
@@ -113,7 +115,8 @@
   "U20": {
     "given": "Missing existing preference file",
     "when": "Normal update",
-    "expect": "Offer recovery. Never silently reset."
+    "expect": "Offer recovery. Never silently reset.",
+    "test_prefix": "u20_"
   },
   "R01": {
     "given": "Dual selected on signs and CC",
@@ -174,7 +177,8 @@
   "R09": {
     "given": "A search pending",
     "when": "B loads with same query and sid",
-    "expect": "Discard A results."
+    "expect": "Discard A results.",
+    "test_prefix": "r09_"
   },
   "R10": {
     "given": "Submenu keyboard focus",
@@ -185,7 +189,8 @@
   "R11": {
     "given": "Menu open from OSC",
     "when": "Esc held",
-    "expect": "Dismiss once. Never quit."
+    "expect": "Dismiss once. Never quit.",
+    "lua": "ui_edge"
   },
   "R12": {
     "given": "PotPlayer first right click",
@@ -196,7 +201,8 @@
   "R13": {
     "given": "Visible skip button",
     "when": "Click button then seek back",
-    "expect": "Exactly one seek, no pause, no repeat auto-skip."
+    "expect": "Exactly one seek, no pause, no repeat auto-skip.",
+    "test_prefix": "r13_"
   },
   "R14": {
     "given": "Network stalled",
@@ -388,7 +394,8 @@
   "J06": {
     "given": "Two players on different films",
     "when": "Quit together",
-    "expect": "Both valid recent entries retained or bounded retry visible."
+    "expect": "Both valid recent entries retained or bounded retry visible.",
+    "test_prefix": "j06_"
   },
   "J07": {
     "given": "Stereo headphones and 5.1 source",
@@ -406,12 +413,14 @@
   "J09": {
     "given": "Strict battery saver explicitly enabled",
     "when": "Request smooth pans",
-    "expect": "Suspend interpolation until AC. Remember preference."
+    "expect": "Suspend interpolation until AC. Remember preference.",
+    "test_prefix": "j09_"
   },
   "J10": {
     "given": "HDMI bitstream requested",
     "when": "Select headphone crossfeed",
-    "expect": "Explain incompatibility, preserve bitstream unless explicitly changed."
+    "expect": "Explain incompatibility, preserve bitstream unless explicitly changed.",
+    "test_prefix": "j10_"
   },
   "J11": {
     "given": "Broken optional script",
@@ -509,7 +518,8 @@
     "task": "N02",
     "given": "Editor saves new file between preview and commit",
     "when": "Manager attempts apply",
-    "expect": "Detect changed digest and abort stale write"
+    "expect": "Detect changed digest and abort stale write",
+    "test_prefix": "x02_"
   },
   "X03": {
     "task": "N04",
@@ -541,13 +551,15 @@
     "task": "N03",
     "given": "Existing Neon with no metadata receipt",
     "when": "Upgrade to current version",
-    "expect": "No new metadata requests and no acceptance inferred from upgrade"
+    "expect": "No new metadata requests and no acceptance inferred from upgrade",
+    "test_prefix": "x07_"
   },
   "X08": {
     "task": "N03",
     "given": "Foreign mpv folder and PATH entries",
     "when": "Choose same directory",
-    "expect": "No import, deletion or association change"
+    "expect": "No import, deletion or association change",
+    "test_prefix": "x08_"
   },
   "X09": {
     "task": "N09",
@@ -816,7 +828,8 @@
     "task": "N12B",
     "given": "Archive traversal, too many entries or binary",
     "when": "Import subtitle result",
-    "expect": "No extraction outside store, no activation or leftovers"
+    "expect": "No extraction outside store, no activation or leftovers",
+    "test_prefix": "x46_"
   },
   "X47": {
     "task": "N12B",
@@ -871,7 +884,8 @@
     "task": "N11",
     "given": "1.35x remembered",
     "when": "Toggle z twice then reopen",
-    "expect": "1x then 1.35x. Memory retained"
+    "expect": "1x then 1.35x. Memory retained",
+    "test_prefix": "x54_"
   },
   "X55": {
     "task": "N10",
@@ -913,6 +927,7 @@
     "task": "N12C",
     "given": "Reporter includes query, path, device ID and pasted URL",
     "when": "Preview issue bundle",
-    "expect": "Active allowlist only, no private fields, no auto-send"
+    "expect": "Active allowlist only, no private fields, no auto-send",
+    "test_prefix": "x60_"
   }
 }

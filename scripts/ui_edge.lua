@@ -1222,6 +1222,32 @@ do
     keys["neon-esc-swallow"]({event="up"})
     check("R11 up releases swallow", keys["neon-esc-swallow"] == nil)
 end
+do
+    local mp=package.loaded.mp
+    props["playlist-count"],props["playlist/0/id"],props["playlist-pos"]=1,91,0
+    props.path,props.duration,props.seekable="https://example.invalid/curl.mkv",3600,true
+    props.speed,props["time-pos"],props.idle=1,120,"no"
+    local before=#commands
+    events["start-file"]({playlist_entry_id=91})
+    events["file-loaded"]()
+    events["log-message"]({prefix="curl",text="HTTP error 403\n"})
+    events["end-file"]({reason="error"})
+    advance(5)
+    local reloaded=false
+    for i=before+1,#commands do if commands[i][1]=="loadfile" then reloaded=true end end
+    check("X17 curl HTTP 403 stops retry", not reloaded)
+    events["start-file"]({playlist_entry_id=91})
+    events["file-loaded"]()
+    local before410=#commands
+    events["log-message"]({prefix="curl",text="HTTP error 410\n"})
+    events["end-file"]({reason="error"})
+    advance(5)
+    local reloaded410=false
+    for i=before410+1,#commands do if commands[i][1]=="loadfile" then reloaded410=true end end
+    check("X17 curl HTTP 410 stops retry", not reloaded410)
+    events["start-file"]({playlist_entry_id=91})
+    events["end-file"]({reason="stop"})
+end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

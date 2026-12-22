@@ -560,6 +560,35 @@ fn resolve_ffmpeg(mpv_dir: Option<&Path>) -> PathBuf {
     PathBuf::from(bin_name)
 }
 
+fn publish_clip_no_clobber(src: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dest_w: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(src, dest)
+    }
+}
+
 fn export_ab_clip(
     media_path: &str,
     start_secs: f64,
@@ -654,7 +683,7 @@ fn export_ab_clip(
             format!("{base_name}_{index}.mkv")
         };
         let dest = out_dir.join(name);
-        match std::fs::hard_link(&partial.0, &dest) {
+        match publish_clip_no_clobber(&partial.0, &dest) {
             Ok(()) => return Ok(dest),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Could not publish clip: {e}")),
@@ -666,6 +695,27 @@ fn export_ab_clip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_clip_no_clobber_preserves_existing_and_moves_to_free_dest() {
+        let dir =
+            std::env::temp_dir().join(format!("neon-export-noclobber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let src = dir.join("staged.mkv");
+        let existing = dir.join("clip_0-1.mkv");
+        let next = dir.join("clip_0-1_2.mkv");
+        std::fs::write(&src, "new").unwrap();
+        std::fs::write(&existing, "prior").unwrap();
+        let err = publish_clip_no_clobber(&src, &existing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "prior");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "new");
+        publish_clip_no_clobber(&src, &next).unwrap();
+        assert_eq!(std::fs::read_to_string(&next).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "prior");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

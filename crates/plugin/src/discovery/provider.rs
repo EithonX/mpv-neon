@@ -422,4 +422,35 @@ mod tests {
         drop(f);
         assert!(!path.exists())
     }
+
+    #[test]
+    fn x46_store_rejects_archive_binary_oversized_and_traversal_payloads() {
+        let oversized_line = format!("1\n00:00:00,000 --> 00:00:01,000\n{}\n", "a".repeat(16385));
+        let oversized_body = format!(
+            "1\n00:00:00,000 --> 00:00:01,000\n{}\n",
+            "line\n".repeat(450_000)
+        );
+        for bad in [
+            "PK\x03\x04\x14\x00\x00\x00../../evil.srt",
+            "Rar!\x1a\x07\x00archive",
+            "../../etc/passwd",
+            "[Script Info]\nTitle: test\n[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi",
+            oversized_line.as_str(),
+            oversized_body.as_str(),
+        ] {
+            assert!(store(bad, "../../evil.srt".into(), "en".into()).is_err());
+        }
+        let f = store(
+            "1\n00:00:00,000 --> 00:00:01,000\nSafe",
+            "../../evil.srt".into(),
+            "en".into(),
+        )
+        .unwrap();
+        let file_name = f.path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!file_name.contains(".."));
+        assert!(file_name.ends_with(".srt"));
+        let path = f.path.clone();
+        drop(f);
+        assert!(!path.exists());
+    }
 }

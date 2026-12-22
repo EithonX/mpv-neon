@@ -3208,4 +3208,68 @@ echo neon-compiled-v1
         assert!(!atomic::ownership_path(&paths.config_dir).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn u09_same_release_detects_corrupt_shader_missing_script_opts_and_drifted_input() {
+        let base = std::env::temp_dir().join(format!("neon-u09-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(paths.config_dir.join("scripts/neon_ui")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("shaders")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("script-opts")).unwrap();
+        std::fs::write(
+            paths.config_dir.join("scripts").join(paths.plugin_filename),
+            "plugin",
+        )
+        .unwrap();
+        std::fs::write(paths.config_dir.join("scripts/neon_ui/main.lua"), "ui").unwrap();
+        std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "good").unwrap();
+        for name in launch::REQUIRED_SCRIPT_OPTS {
+            std::fs::write(paths.config_dir.join("script-opts").join(name), "k=v\n").unwrap();
+        }
+        assert!(launch::script_opts_intact(&paths.config_dir));
+        let mut versions = provision::Versions::default();
+        versions.record_install().unwrap();
+        let _ = versions;
+        let plugin_key = format!("scripts/{}", paths.plugin_filename);
+        let hash = settings::content_sha256("plugin");
+        let ui_hash = settings::content_sha256("ui");
+        let shader_hash = settings::content_sha256("good");
+        let json = serde_json::json!({
+            "files": {
+                plugin_key: ["src", hash],
+                "scripts/neon_ui/main.lua": ["src", ui_hash],
+                "shaders/CfL.glsl": ["src", shader_hash],
+            }
+        });
+        std::fs::write(
+            paths.config_dir.join("installed-versions.json"),
+            json.to_string(),
+        )
+        .unwrap();
+        assert!(provision::Versions::load(&paths, false).intact(&paths));
+        std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "corrupt").unwrap();
+        assert!(!provision::Versions::load(&paths, false).intact(&paths));
+        std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "good").unwrap();
+        std::fs::remove_file(paths.config_dir.join("script-opts/modernz.conf")).unwrap();
+        assert!(!launch::script_opts_intact(&paths.config_dir));
+        let input_path = paths.config_dir.join("input.conf");
+        std::fs::write(&input_path, "# user edit\n").unwrap();
+        assert!(launch::drifted(&input_path));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn x07_missing_versions_metadata_never_skips_or_enables_aniskip() {
+        let base = std::env::temp_dir().join(format!("neon-x07-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let versions = provision::Versions::load(&paths, false);
+        assert!(versions.source("neon").is_none());
+        assert!(!versions.intact(&paths));
+        let cfg = NeonConfig::from_install("schema_version = 1\n", &paths.config_dir).unwrap();
+        assert!(!cfg.skip.aniskip);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

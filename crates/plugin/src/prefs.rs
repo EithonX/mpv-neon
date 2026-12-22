@@ -253,6 +253,22 @@ mod tests {
     }
 
     #[test]
+    fn x54_toggle_speed_preserves_custom_rate_across_reload() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-x54-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = PrefsStore::load(&dir);
+        assert!((store.toggle_speed(1.35) - 1.0).abs() < 0.001);
+        assert!((store.toggle_speed(1.0) - 1.35).abs() < 0.001);
+        store.flush_now();
+
+        let mut reloaded = PrefsStore::load(&dir);
+        assert!((reloaded.toggle_speed(1.0) - 1.35).abs() < 0.001);
+        assert!((reloaded.toggle_speed(1.35) - 1.0).abs() < 0.001);
+        assert!((reloaded.toggle_speed(1.0) - 1.35).abs() < 0.001);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn in_memory_store_tracks_state_without_disk_writes() {
         let mut store = PrefsStore::in_memory();
         store.set_volume(65.0);

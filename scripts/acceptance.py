@@ -48,6 +48,24 @@ def git_info():
     }
 
 
+def is_platform_gated_test(prefix):
+    fn_pattern = re.compile(r"fn\s+" + re.escape(prefix))
+    cfg_fn_pattern = re.compile(
+        r"#\[cfg\((?:unix|target_os\s*=\s*\"linux\")\)\]\s*(?:#\[[^\]]+\]\s*)*fn\s+"
+        + re.escape(prefix)
+    )
+    file_cfg_pattern = re.compile(
+        r"^\s*#!\[cfg\((?:unix|target_os\s*=\s*\"linux\")\)\]"
+    )
+    for path in (ROOT / "crates").rglob("*.rs"):
+        text = path.read_text(encoding="utf-8")
+        if cfg_fn_pattern.search(text):
+            return True
+        if file_cfg_pattern.search(text) and fn_pattern.search(text):
+            return True
+    return False
+
+
 def check_negative_control(baseline):
     tampered = json.loads(json.dumps(baseline))
     first_sel = next(iter(tampered["selection"]))
@@ -180,8 +198,17 @@ def run(args):
                 t for t in tests if t.split("::")[-1].startswith(case["test_prefix"])
             ]
             if not matched:
-                raise SystemExit(f"Missing Rust evidence for {key}")
-            observed["related_tests"] = matched
+                if (
+                    sys.platform not in ("linux", "darwin")
+                    and is_platform_gated_test(case["test_prefix"])
+                ):
+                    blocked = True
+                    observed["related_tests"] = []
+                    observed["blocked_reason"] = "unix_or_linux_only_test"
+                else:
+                    raise SystemExit(f"Missing Rust evidence for {key}")
+            else:
+                observed["related_tests"] = matched
         if case.get("adapter") == "picture":
             has_mapping = True
             matches = [k for k in results["picture"] if k.startswith(key)]
@@ -195,7 +222,9 @@ def run(args):
             observed.setdefault("related_checks", {})[case["lua"] + ".lua"] = (
                 lua_results.get(case["lua"], "unmeasured")
             )
-            if lua_results.get(case["lua"]) == "blocked":
+            if lua_results.get(case["lua"]) == "failed":
+                failed = True
+            elif lua_results.get(case["lua"]) == "blocked":
                 blocked = True
         if not has_mapping:
             observed["status"] = "unmeasured"

@@ -16,8 +16,20 @@ local mp = {
     end,
     command_native_async=function(request,cb)
         assert(not table.concat(request.args," "):find("cdn.example",1,true))
-        assert(request.stdin_data:find(props.path,1,true))
-        jobs[#jobs+1]={cb=cb}
+        local manifest
+        if request.stdin_data then
+            assert(request.stdin_data:find(props.path,1,true))
+        else
+            for i=1,#request.args-1 do
+                if request.args[i]=="-i" then manifest=request.args[i+1] end
+            end
+            assert(manifest and manifest~="pipe:0")
+            local f=assert(io.open(manifest,"rb"))
+            local content=f:read("*a")
+            f:close()
+            assert(content:find(props.path,1,true))
+        end
+        jobs[#jobs+1]={cb=cb,manifest=manifest}
         return #jobs
     end,
     abort_async_command=function(id) jobs[id].cancelled=true end,
@@ -34,7 +46,10 @@ local mp = {
 package.loaded.mp=mp
 package.loaded["mp.utils"]={parse_json=function(v) return v end,format_json=function(v) return v end}
 local original_env,original_dofile=os.getenv,dofile
-os.getenv=function(k) if k=="NEON_ONLINE_PREVIEWS" then return "1" end end
+os.getenv=function(k)
+    if k=="NEON_ONLINE_PREVIEWS" then return "1" end
+    if k=="TEMP" or k=="TMP" then return original_env(k) end
+end
 local delegated=false
 dofile=function(file)
     assert(file=="fixture")
@@ -54,6 +69,8 @@ assert(jobs[1].cancelled)
 local frame={status=0,stdout=string.rep("x",256*144*4)}
 jobs[2].cb(true,frame)
 jobs[1].cb(true,frame)
+if jobs[1].manifest then assert(not io.open(jobs[1].manifest,"rb")) end
+if jobs[2].manifest then assert(not io.open(jobs[2].manifest,"rb")) end
 assert(#painted==1 and painted[1]==2)
 hover(3)
 props["paused-for-cache"]=true

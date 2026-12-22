@@ -525,6 +525,11 @@ end)
                 return 1
             dest.write_bytes(body)
 
+        if sys.platform == "win32" and not (install_dir / "mpv.exe").is_file():
+            mpv_src = shutil.which("mpv")
+            if mpv_src:
+                shutil.copy2(mpv_src, install_dir / "mpv.exe")
+
         doc_res = run([str(cli_bin), "--dir", str(install_dir), "doctor"])
         print(doc_res.stdout)
         if doc_res.returncode != 0:

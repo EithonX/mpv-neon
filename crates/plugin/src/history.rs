@@ -330,6 +330,47 @@ mod tests {
     }
 
     #[test]
+    fn j06_concurrent_history_writers_preserve_both_entries() {
+        let dir = std::env::temp_dir().join(format!("neon-history-j06-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let dir = dir.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut state = HistoryState::new(true);
+                state.track(TrackedMedia {
+                    path: format!("/movies/item-{idx}.mkv"),
+                    title: format!("Item {idx}"),
+                    time_pos: 40.0 + f64::from(idx),
+                    duration: 120.0,
+                });
+                barrier.wait();
+                state.persist(Some(&dir));
+                assert!(state.current.is_none());
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let text = std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap();
+        let entries = parse_watch_history(&text, 10);
+        assert_eq!(entries.len(), 2);
+        let paths: std::collections::HashSet<_> = entries.into_iter().map(|e| e.path).collect();
+        assert!(paths.contains("/movies/item-0.mkv"));
+        assert!(paths.contains("/movies/item-1.mkv"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn read_tail_utf8_no_newline_tail_is_empty_not_failure() {
         let dir = std::env::temp_dir().join(format!("neon-plugin-tail2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

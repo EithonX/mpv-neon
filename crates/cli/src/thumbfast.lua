@@ -24,16 +24,31 @@ mp.observe_property = observe
 mp.register_script_message = register
 if not upstream.thumb or not upstream.clear then return end
 
+local is_windows = package.config:sub(1,1) == "\\"
 local width, height, overlay = 256, 144, 61
 local serial, active, remote, failed = 0, false, false, false
 local job, pending, image, path, cooldown
 local frames, failures = {}, 0
+local function remove_file(name)
+    if name then os.remove(name) end
+end
+local function temp_path()
+    local ok, name = pcall(os.tmpname)
+    if not ok or not name then return nil end
+    if is_windows and name:sub(1,1) == "\\" then
+        local dir = os.getenv("TEMP") or os.getenv("TMP")
+        if not dir then return nil end
+        name = dir .. name
+    end
+    return name
+end
 local function clear()
     serial = serial + 1
     if pending then pending:kill() pending = nil end
     if job then
         job.timeout:kill()
         mp.abort_async_command(job.id)
+        remove_file(job.manifest)
         job = nil
     end
     if image then
@@ -86,13 +101,8 @@ register("thumbfast-info",function(raw)
 end)
 
 local function paint(data, x, y)
-    local ok, name = pcall(os.tmpname)
-    if not ok or not name then return false end
-    if package.config:sub(1,1) == "\\" and name:sub(1,1) == "\\" then
-        local dir = os.getenv("TEMP")
-        if not dir then return false end
-        name = dir .. name
-    end
+    local name = temp_path()
+    if not name then return false end
     local f = io.open(name,"wb")
     if not f then os.remove(name) return false end
     local written = f:write(data)
@@ -125,18 +135,33 @@ end
 local function capture(token, sec, x, y, bucket)
     pending = nil
     if token ~= serial or not eligible() then return end
+    local body = string.format("ffconcat version 1.0\nfile '%s'\noption format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm\ninpoint %.3f\n",path,sec)
+    local manifest
+    local input = "pipe:0"
+    local whitelist = "pipe,http,https,tcp,tls"
+    if is_windows then
+        manifest = temp_path()
+        if not manifest then backoff() return end
+        local f = io.open(manifest,"wb")
+        if not f then remove_file(manifest) backoff() return end
+        local written = f:write(body)
+        if not f:close() or not written then remove_file(manifest) backoff() return end
+        input = manifest
+        whitelist = "file,http,https,tcp,tls"
+    end
     local filter = "scale=256:144:force_original_aspect_ratio=decrease,pad=256:144:(ow-iw)/2:(oh-ih)/2"
     local args = {os.getenv("NEON_PREVIEW_FFMPEG") or "ffmpeg","-nostdin","-loglevel","error",
-        "-protocol_whitelist","pipe,http,https,tcp,tls","-threads","1","-filter_threads","1",
-        "-f","concat","-safe","0","-i","pipe:0","-an","-sn","-dn","-vf",filter,
+        "-protocol_whitelist",whitelist,"-threads","1","-filter_threads","1",
+        "-f","concat","-safe","0","-i",input,"-an","-sn","-dn","-vf",filter,
         "-frames:v","1","-threads","1","-pix_fmt","bgra","-f","rawvideo","pipe:1"}
     local size = width*height*4
     local request = {name="subprocess",args=args,playback_only=true,capture_stdout=true,
-        capture_stderr=true,capture_size=size+4096,
-        stdin_data=string.format("ffconcat version 1.0\nfile '%s'\noption format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm\ninpoint %.3f\n",path,sec)}
-    local work = {}
+        capture_stderr=true,capture_size=size+4096}
+    if not manifest then request.stdin_data = body end
+    local work = {manifest=manifest}
     job = work
     work.id = mp.command_native_async(request,function(ok,result)
+        remove_file(work.manifest)
         if job ~= work or serial ~= token then return end
         work.timeout:kill()
         job = nil
@@ -150,6 +175,12 @@ local function capture(token, sec, x, y, bucket)
         frames[#frames+1] = {bucket=bucket, data=result.stdout}
         if #frames > 6 then table.remove(frames,1) end
     end)
+    if not work.id then
+        remove_file(work.manifest)
+        job = nil
+        backoff()
+        return
+    end
     work.timeout = mp.add_timeout(3,function()
         if job == work then backoff() end
     end)

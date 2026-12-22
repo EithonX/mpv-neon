@@ -666,15 +666,17 @@ mod tests {
     #[test]
     fn parses_platform_gpu_probes_with_display_and_vram() {
         let windows = parse_windows_gpus(
-            "Intel UHD Graphics|1073741824|\nNVIDIA GeForce RTX 4060|4293918720|1920\n",
+            "Intel UHD Graphics|1073741824||31.0.101.4000\nNVIDIA GeForce RTX 4060|4293918720|1920|551.86\n",
         );
         assert_eq!(windows.len(), 2);
         assert!(windows[1].display);
         assert_eq!(windows[1].vram_mib, Some(4095));
-        let (name, _, vram, known, _) = summarize_gpus(&windows, "windows");
+        assert_eq!(windows[1].driver.as_deref(), Some("551.86"));
+        let (name, _, vram, known, driver) = summarize_gpus(&windows, "windows");
         assert_eq!(name, "NVIDIA GeForce RTX 4060");
         assert_eq!(vram, Some(4095));
         assert!(known);
+        assert_eq!(driver.as_deref(), Some("551.86"));
 
         let linux = parse_lspci_gpus(
             "00:02.0 VGA compatible controller: Intel Corporation UHD Graphics [8086:9a60]\n01:00.0 3D controller: NVIDIA Corporation GA106 [GeForce RTX 3060] [10de:2504] (rev a1)\n",

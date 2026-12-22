@@ -1936,6 +1936,22 @@ mod tests {
     }
 
     #[test]
+    fn r09_stale_subtitle_search_reply_after_file_switch_is_ignored() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[("sid", "1")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.search.select("sid", 1);
+        let stale_gen = rt.search.generation();
+        assert!(rt.search.begin("hero".into(), Instant::now()));
+        rt.on_end_file(mock.handle());
+        rt.search.select("sid", 1);
+        assert_ne!(rt.search.generation(), stale_gen);
+        assert!(rt.search.begin("hero".into(), Instant::now()));
+        let active_gen = rt.search.generation();
+        assert!(!(rt.search.generation() == stale_gen && rt.search.current(Some(1))));
+        assert!(rt.search.generation() == active_gen && rt.search.current(Some(1)));
+    }
+
+    #[test]
     fn j10_headphone_crossfeed_preserves_bitstream_passthrough() {
         let mock = mpv_abi::test_support::MockMpv::new(&[("audio-out-params/format", "spdif-ac3")]);
         let mut rt = PluginRuntime::new(mock.handle());

@@ -1452,8 +1452,16 @@ end
 
 mp.register_event("log-message", function(e)
     local s = stream
-    if not s or not s.listening or e.prefix ~= "ffmpeg" then return end
-    local code = tonumber((e.text or ""):match("^https?: HTTP error (%d%d%d)%s"))
+    if not s or not s.listening then return end
+    local text = e.text or ""
+    local code
+    if e.prefix == "ffmpeg" then
+        code = tonumber(text:match("^https?: HTTP error (%d%d%d)%s"))
+    elseif e.prefix == "curl" then
+        code = tonumber(text:match("^HTTP error (%d%d%d)%s?"))
+    else
+        return
+    end
     if code == 401 or code == 403 then s.failure = T("Access denied")
     elseif code == 404 or code == 410 then s.failure = T("File unavailable")
     elseif code == 429 then s.failure = T("Rate limited") end
