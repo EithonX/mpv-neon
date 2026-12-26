@@ -2,7 +2,7 @@ NEON · RUST DEPENDENCY NOTICES
 Generated from the normal dependency graphs for all supported release targets.
 This inventory includes platform-specific crates; a particular binary may use a subset.
 Upstream media binaries and downloaded assets retain their own upstream licenses.
-Cargo.lock SHA-256: 6f134730afa43be3fbc872c7548fa7f95111ff5508f4bde9620bbe4c329fa6fa
+Cargo.lock SHA-256: 1de8795e9b835ba57e703069a74dff0d36b7e8b4be9011cf7dd84bd24f5e046d
 
 COMPONENTS
 

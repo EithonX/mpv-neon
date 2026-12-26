@@ -54,7 +54,7 @@ mp.add_periodic_timer(.025,function()
         mp.add_timeout(.9,function() mp.commandv("keyup","ESC") end)
     elseif step==9 and wait(1.1) then
         if binding("neon-search-esc") or not mp.get_property_bool("pause") then fail("held search escape"); return end
-        next_step(); mp.set_property_number("volume",47); mp.set_property_number("speed",1.35); key("z")
+        next_step(); mp.set_property_number("volume",147.25); mp.set_property_number("speed",1.35); key("z")
     elseif step==10 and wait(.4) then
         if math.abs(mp.get_property_number("speed",0)-1)>.001 then fail("speed toggle"); return end
         next_step(); ok()
@@ -67,9 +67,18 @@ mp.add_periodic_timer(.025,function()
     local s=state()
     if not s or s.generation==0 then return end
     if step==1 then
-        if mp.get_property_number("volume")~=47 then fail("volume not restored"); return end
+        if mp.get_property_number("volume")~=147.25 then fail("volume not restored"); return end
         next_step(); mp.commandv("keypress","z")
     elseif mp.get_property_number("speed",0)>1.34 and mp.get_property_number("speed",0)<1.36 then ok() end
+end)
+"""
+CAPPED_PREFS = r"""
+mp.add_periodic_timer(.025,function()
+    if mp.get_time()-start>5 then fail("volume cap restore"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if mp.get_property_number("volume") ~= 100 then fail("explicit volume cap ignored"); return end
+    ok()
 end)
 """
 IDLE = r"""
@@ -203,13 +212,13 @@ def main():
         subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
         shutil.copytree(ROOT / "ui/neon_ui", cfg / "scripts/neon_ui", dirs_exist_ok=True)
 
-        def run(name, script, *paths, private=False):
+        def run(name, script, *paths, private=False, extra_args=()):
             driver = root / f"{name}.lua"
             driver.write_text(COMMON + script)
             result = subprocess.run([
                 "mpv", f"--config-dir={cfg}", f"--script={plugin}", f"--script={driver}",
                 "--vo=null", "--ao=null", "--hwdec=no", "--pause", "--sub-auto=no", "--idle=yes",
-                "--input-doubleclick-time=300", "--term-status-msg=", "--ytdl=no", *map(str, paths)
+                "--input-doubleclick-time=300", "--term-status-msg=", "--ytdl=no", *extra_args, *map(str, paths)
             ], cwd=cfg, capture_output=True, text=True, timeout=20,
                 env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE=str(int(private)),
                          NEON_OPEN_FIXTURE=str(fixture), NEON_LANGUAGE="en"))
@@ -220,8 +229,10 @@ def main():
 
         run("controls_and_preferences", MEDIA, fixture)
         prefs = json.loads((cfg / "neon-state.json").read_text())
-        assert prefs["volume"] == 47 and abs(prefs["saved_speed"]-1.35) < .001, prefs
+        assert prefs["volume"] == 147.25 and abs(prefs["saved_speed"]-1.35) < .001, prefs
         run("portable_preferences_restore", PREFS, fixture)
+        run("preferences_with_explicit_volume_cap", CAPPED_PREFS, fixture, extra_args=("--volume-max=100",))
+        assert json.loads((cfg / "neon-state.json").read_text())["volume"] == 147.25
         run("idle_path_with_spaces", IDLE, private=True)
         run("audio_profiles_and_external_filter_change", AUDIO, fixture, private=True)
         text += "[input]\npreset='potplayer'\n"

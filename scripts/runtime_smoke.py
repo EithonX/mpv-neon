@@ -1,5 +1,6 @@
 """Exercise track changes across files with the built plugin and a real mpv event loop."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -121,6 +122,9 @@ def main():
             raise SystemExit("Missing runtime observations")
         if [row["position"] for row in observations] != [0,1,1,1,1,2,2,2,2,2,2,3]:
             raise SystemExit("Wrong playlist order")
+        for row, source in ((observations[0], "estimated"), (observations[9], "manual")):
+            workload = row["picture"]["workload"]
+            assert workload["source"] == source and workload.get("limit") is None, workload
         if any(row["picture"]["applied"]!="bypassed" or row["deband"] for row in observations[6:8]):
             raise SystemExit("Compare did not preserve base picture")
         report=Path(__file__).resolve().parents[1]/"target/neon-runtime"
@@ -238,6 +242,74 @@ def picture_clip_journey():
         print("Confirmed comparison, external override, stale search rejection, offline lookup, and collision-free keyframe clip export passed")
 
 
+WORKLOAD_DRIVER = r"""
+local mp=require "mp"
+local utils=require "mp.utils"
+local loaded_generation=nil
+local start=mp.get_time()
+mp.add_periodic_timer(.05,function()
+    local state=utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
+    if mp.get_time()-start>5 then
+        print("WORKLOAD_TIMEOUT",utils.format_json(state or {}))
+        mp.commandv("quit","1")
+        return
+    end
+    local workload=state and state.picture and state.picture.workload
+    if not state then return end
+    if not loaded_generation and state.generation>0 and mp.get_property_number("time-pos") then
+        if not workload or workload.limit~="lite" or workload.source~="unmatched" or state.tier~="lite" then
+            print("WORKLOAD_WRONG",utils.format_json(state))
+            mp.commandv("quit","1")
+            return
+        end
+        loaded_generation=state.generation
+        mp.commandv("stop")
+    elseif loaded_generation and state.generation>loaded_generation and mp.get_property_bool("idle-active") then
+        if workload or mp.get_property_native("user-data/neon/workload","")~="" then
+            print("WORKLOAD_STALE",utils.format_json(state))
+            mp.commandv("quit","1")
+        else
+            print("WORKLOAD_OK")
+            mp.commandv("quit","0")
+        end
+    end
+end)
+"""
+
+
+def workload_provenance_journey():
+    _, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory(prefix="neon-workload-") as tmp:
+        root = Path(tmp)
+        (root / "neon.toml").write_text("schema_version=2\n")
+        fingerprint = hashlib.sha256()
+        for name in ("ArtCNN_C4F16.glsl", "ArtCNN_C4F32.glsl", "CfL_Prediction_Lite.glsl",
+                     "CfL_Prediction.glsl"):
+            fingerprint.update(name.encode("ascii"))
+            fingerprint.update(b"\x00")
+        (root / "neon-calibration.json").write_text(json.dumps({
+            "source": [1280, 720], "cinema": "high", "fast": "balanced",
+            "width": 1920, "height": 1080, "api": "vulkan",
+            "shaders": fingerprint.hexdigest(),
+        }))
+        clip = root / "workload.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=size=160x90:duration=3", "-c:v", "mpeg4", str(clip)],
+                       check=True, timeout=20)
+        driver = root / "workload.lua"
+        driver.write_text(WORKLOAD_DRIVER)
+        result = subprocess.run([
+            "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
+            "--vo=null", "--ao=null", "--gpu-api=opengl", "--pause", "--idle=yes",
+            "--term-status-msg=", str(clip)
+        ], env=dict(os.environ, NEON_PRIVATE="1", NEON_OFFLINE="1"),
+            text=True, capture_output=True, timeout=15)
+        if result.returncode or "WORKLOAD_OK" not in result.stdout:
+            raise SystemExit(result.stdout + result.stderr)
+        print("Unmatched calibration reports Lite safety cap and clears on stop")
+
+
 if __name__ == "__main__":
     main()
     picture_clip_journey()
+    workload_provenance_journey()

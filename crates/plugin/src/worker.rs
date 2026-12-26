@@ -62,7 +62,7 @@ pub enum WorkerResult {
     },
     AniSkip {
         gen_id: u64,
-        intervals: Vec<SkipInterval>,
+        result: Result<Vec<SkipInterval>, &'static str>,
     },
     SubtitlesReady {
         gen_id: u64,
@@ -196,6 +196,7 @@ fn spawn_lane(
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(2)))
             .timeout_global(Some(Duration::from_secs(3)))
+            .http_status_as_error(false)
             .build()
             .new_agent();
 
@@ -235,17 +236,22 @@ fn spawn_lane(
                     episode,
                     duration_secs,
                 } => {
-                    let resolved_mal = mal_id.or_else(|| {
-                        anime_title.as_deref().and_then(|t| {
-                            resolve_mal_id_cached(&agent, t, season, &mut mal_id_cache)
-                        })
-                    });
-                    let intervals = resolved_mal
-                        .map(|id| fetch_aniskip(&agent, id, episode, duration_secs))
-                        .unwrap_or_default();
+                    let result = (|| {
+                        let id = match mal_id {
+                            Some(id) => id,
+                            None => resolve_mal_id_cached(
+                                anime_title.as_deref().unwrap_or_default(),
+                                season,
+                                &mut mal_id_cache,
+                                |title, season| fetch_jikan_mal_id(&agent, title, season),
+                            )?
+                            .ok_or("Anime title not verified")?,
+                        };
+                        fetch_aniskip(&agent, id, episode, duration_secs)
+                    })();
                     send_result(
                         &res_tx,
-                        WorkerResult::AniSkip { gen_id, intervals },
+                        WorkerResult::AniSkip { gen_id, result },
                         &stop,
                         &dropped,
                         Duration::from_secs(2),
@@ -354,25 +360,29 @@ impl MalCache {
 }
 
 fn resolve_mal_id_cached(
-    agent: &ureq::Agent,
     title: &str,
     season: Option<u32>,
     cache: &mut MalCache,
-) -> Option<u64> {
+    lookup: impl FnOnce(&str, Option<u32>) -> Result<Option<u64>, &'static str>,
+) -> Result<Option<u64>, &'static str> {
     let normalized = title.trim().to_ascii_lowercase();
     if normalized.is_empty() {
-        return None;
+        return Ok(None);
     }
     let key = format!("{}:{normalized}", season.unwrap_or(1));
     if let Some(cached) = cache.get(&key, Instant::now()) {
-        return cached;
+        return Ok(cached);
     }
-    let resolved = fetch_jikan_mal_id(agent, title, season);
+    let resolved = lookup(title, season)?;
     cache.insert(key, resolved, Instant::now());
-    resolved
+    Ok(resolved)
 }
 
-fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str, season: Option<u32>) -> Option<u64> {
+fn fetch_jikan_mal_id(
+    agent: &ureq::Agent,
+    title: &str,
+    season: Option<u32>,
+) -> Result<Option<u64>, &'static str> {
     let encoded = percent_encode_query(title.trim());
     let url = format!("https://api.jikan.moe/v4/anime?q={encoded}&limit=10");
 
@@ -380,9 +390,20 @@ fn fetch_jikan_mal_id(agent: &ureq::Agent, title: &str, season: Option<u32>) -> 
         .get(&url)
         .header("User-Agent", "neon-plugin/0.1")
         .call()
-        .ok()?;
-    let body = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY)?;
-    select_mal_candidate(title, season, &parse_jikan_candidates(&body))
+        .map_err(|_| "Anime index unavailable")?;
+    if resp.status() == 429 {
+        return Err("Anime index rate limited; try again");
+    }
+    if !resp.status().is_success() {
+        return Err("Anime index unavailable");
+    }
+    let body = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY)
+        .ok_or("Anime index returned invalid data")?;
+    Ok(select_mal_candidate(
+        title,
+        season,
+        &parse_jikan_candidates(&body)?,
+    ))
 }
 
 fn read_bounded_body(reader: impl Read, max_bytes: u64) -> Option<String> {
@@ -407,16 +428,18 @@ fn fetch_aniskip(
     mal_id: u64,
     episode: u32,
     duration_secs: f64,
-) -> Vec<SkipInterval> {
+) -> Result<Vec<SkipInterval>, &'static str> {
     let url = aniskip_url(mal_id, episode, duration_secs);
-
-    let Ok(mut resp) = agent.get(&url).call() else {
-        return Vec::new();
+    let mut resp = agent.get(&url).call().map_err(|_| "AniSkip unavailable")?;
+    let found = match resp.status().as_u16() {
+        200 => true,
+        404 => false,
+        429 => return Err("AniSkip rate limited; try again"),
+        _ => return Err("AniSkip unavailable"),
     };
-    let Some(body) = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY) else {
-        return Vec::new();
-    };
-    aniskip_for_duration(&body, Some(duration_secs))
+    let body = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY)
+        .ok_or("AniSkip returned invalid data")?;
+    aniskip_for_duration(&body, Some(duration_secs), Some(found))
 }
 
 fn aniskip_url(mal_id: u64, episode: u32, duration_secs: f64) -> String {
@@ -855,6 +878,38 @@ mod tests {
             cache.insert(format!("1:show {i}"), Some(i as u64), t0);
         }
         assert!(cache.entries.len() <= MAL_CACHE_CAP);
+    }
+
+    #[test]
+    fn transient_lookup_errors_are_not_cached_as_missing_titles() {
+        let mut cache = MalCache::default();
+        assert_eq!(
+            resolve_mal_id_cached("Show", None, &mut cache, |_, _| Err(
+                "Anime index unavailable"
+            )),
+            Err("Anime index unavailable")
+        );
+        assert!(cache.entries.is_empty());
+        assert_eq!(
+            resolve_mal_id_cached("Show", None, &mut cache, |_, _| Ok(Some(123))),
+            Ok(Some(123))
+        );
+        assert_eq!(
+            resolve_mal_id_cached("Show", None, &mut cache, |_, _| panic!(
+                "known title was not cached"
+            )),
+            Ok(Some(123))
+        );
+        assert_eq!(
+            resolve_mal_id_cached("Not found", None, &mut cache, |_, _| Ok(None)),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_mal_id_cached("Not found", None, &mut cache, |_, _| panic!(
+                "confirmed absence was not cached"
+            )),
+            Ok(None)
+        );
     }
 
     #[test]

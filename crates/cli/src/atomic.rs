@@ -792,9 +792,18 @@ fn validate_journal(
         let is_path_marker = home_manager
             .as_ref()
             .is_some_and(|(_, manager)| dst == &manager.with_file_name(PATH_MANAGER_MARKER));
+        let is_user_scaffold = dst == &config.join("user.conf")
+            && !entry.had_existing
+            && entry.installed_new
+            && entry.installed_digest.as_deref()
+                == Some(crate::settings::content_sha256("").as_str())
+            && regular_file_metadata(&entry.backup)
+                .map_err(|_| invalid())?
+                .is_none();
         if !is_root_file
             && !is_path_manager
             && !is_path_marker
+            && !is_user_scaffold
             && !valid_config_destination(config, dst)
         {
             return Err(invalid());
@@ -1559,6 +1568,20 @@ fn commit(
         }
     }
 
+    let user_scaffold = stage.join("user.conf");
+    let personal_config = config.join("user.conf");
+    if !restore
+        && regular_file_metadata(&personal_config)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        && let Some(metadata) = regular_file_metadata(&user_scaffold).map_err(|e| e.to_string())?
+    {
+        if metadata.len() != 0 {
+            return Err("Refusing to install nonempty staged personal configuration.".into());
+        }
+        plan.push((Some(user_scaffold), personal_config));
+    }
+
     let receipt = OwnershipReceipt {
         schema_version: 1,
         config_files: new_config_files.into_iter().collect(),
@@ -1701,6 +1724,13 @@ fn swap_with_journal(
             let had_existing = regular_file_metadata(dst)
                 .map_err(|e| format!("stat {}: {e}", dst.display()))?
                 .is_some();
+            let user_scaffold = dst == &config.join("user.conf");
+            if user_scaffold && (had_existing || src_opt.is_none()) {
+                return Err(
+                    "Personal configuration appeared during apply. Retry without replacing it."
+                        .into(),
+                );
+            }
             let installed_new = if let Some(src) = src_opt {
                 copy_recursive(src, &new_path)?;
                 #[cfg(unix)]
@@ -1733,6 +1763,11 @@ fn swap_with_journal(
             } else {
                 None
             };
+            if user_scaffold
+                && installed_digest.as_deref() != Some(crate::settings::content_sha256("").as_str())
+            {
+                return Err("Refusing to install nonempty personal configuration.".into());
+            }
             sync_dir(&work);
             sync_dir(parent);
             staged_new.push(if installed_new { Some(new_path) } else { None });
@@ -2217,6 +2252,63 @@ mod tests {
             0o600
         );
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn empty_personal_scaffold_is_created_without_manager_ownership() {
+        let base = std::env::temp_dir().join(format!("neon-scaffold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("portable_config");
+        let stage = base.join("staging");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("user.conf"), "").unwrap();
+        fs::write(stage.join("mpv.conf"), "managed").unwrap();
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        let personal = cfg.join("user.conf");
+        assert_eq!(fs::read_to_string(&personal).unwrap(), "");
+        assert!(
+            !load_ownership(&cfg)
+                .unwrap()
+                .unwrap()
+                .config_files
+                .iter()
+                .any(|f| f == "user.conf")
+        );
+        fs::write(&personal, "volume=42").unwrap();
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert_eq!(fs::read_to_string(&personal).unwrap(), "volume=42");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn personal_scaffold_rolls_back_on_failure_and_never_replaces_user_data() {
+        let base =
+            std::env::temp_dir().join(format!("neon-scaffold-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("portable_config");
+        let stage = base.join("staging");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let personal = cfg.join("user.conf");
+        let toml = cfg.join("neon.toml");
+        fs::write(stage.join("user.conf"), "").unwrap();
+        fs::write(&toml, "original").unwrap();
+        fs::write(stage.join("neon.toml"), "replacement").unwrap();
+        let plan = [
+            (Some(stage.join("user.conf")), personal.clone()),
+            (Some(stage.join("neon.toml")), toml.clone()),
+        ];
+        assert!(swap_with_journal(&base, &cfg, &plan, Some((&toml, &"0".repeat(64)))).is_err());
+        assert!(!personal.exists());
+        assert_eq!(fs::read_to_string(&toml).unwrap(), "original");
+        assert!(!base.join(JOURNAL_FILE).exists());
+        fs::write(&personal, "volume=42").unwrap();
+        let expected = crate::settings::content_sha256("original");
+        assert!(swap_with_journal(&base, &cfg, &plan, Some((&toml, &expected))).is_err());
+        assert_eq!(fs::read_to_string(&personal).unwrap(), "volume=42");
+        assert_eq!(fs::read_to_string(&toml).unwrap(), "original");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

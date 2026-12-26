@@ -154,6 +154,51 @@ mp.add_periodic_timer(.05,function()
     elseif step==6 and not mp.get_property_bool("pause") then ok() end
 end)
 """
+MANUAL_SKIP = r"""
+local function skip()
+    return utils.parse_json(mp.get_property_native("user-data/neon/skip","") or "")
+end
+local function at(position)
+    return math.abs(mp.get_property_number("time-pos",0)-position)<.2 and not mp.get_property_bool("seeking")
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then
+        print("SKIP_STATE",mp.get_property("time-pos"),mp.get_property("user-data/neon/skip"),
+            utils.format_json(mp.get_property_native("chapter-list")))
+        fail("chapter skip/undo"); return
+    end
+    local s,k=state(),skip()
+    if not s or s.generation==0 then return end
+    if step==1 and mp.get_property_number("duration",0)>30 then
+        next_step(); mp.commandv("seek","5","absolute+exact")
+    elseif step==2 and at(5) and k and k.active and k.label=="Skip Opening" then
+        next_step(); mp.commandv("keypress","TAB")
+    elseif step==3 and at(20) and k and not k.active then
+        next_step(); mp.commandv("keypress","Ctrl+z")
+    elseif step==4 and at(5) and k and k.active then
+        next_step(); mp.commandv("seek","25","absolute+exact")
+    elseif step==5 and at(25) and k and not k.active then
+        next_step(); mp.commandv("keypress","TAB"); mp.commandv("keypress","Ctrl+z")
+    elseif step==6 and mp.get_time()-start>.3 then
+        if not at(25) then fail("skip or consumed undo moved outside segment"); return end
+        ok()
+    end
+end)
+"""
+AUTO_SKIP = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("automatic chapter skip"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local position=mp.get_property_number("time-pos",0)
+    if step==1 and math.abs(position-20)<.2 and not mp.get_property_bool("seeking") then
+        next_step(); mp.commandv("keypress","Ctrl+z")
+    elseif step==2 and position<1 and mp.get_time()-start>.8 then
+        if mp.get_property_bool("seeking") then return end
+        ok()
+    end
+end)
+"""
 HISTORY = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("history"); return end
@@ -240,6 +285,18 @@ def main():
                 raise SystemExit(f"{name}:\n{result.stdout}\n{result.stderr[-2000:]}")
             print(f"{name}: passed")
 
+        chapters = root / "chapters.ffmeta"
+        chapters.write_text(
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=20000\ntitle=Opening\n"
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=20000\nEND=40000\ntitle=Story\n"
+        )
+        chapter_media = root / "chapters.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-i", chapters, "-map", "0",
+                        "-map_chapters", "1", "-c", "copy", chapter_media], check=True, timeout=30)
+        run("manual_chapter_skip_and_undo", MANUAL_SKIP,
+            profile("skip_manual", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n"), chapter_media)
+        run("automatic_skip_undo_does_not_repeat", AUTO_SKIP,
+            profile("skip_auto", "[skip]\nenabled=true\naniskip=false\nauto_skip=true\n"), chapter_media)
         next_media = root / "next.mkv"
         shutil.copyfile(clip, next_media)
         os.environ["NEON_NEXT"] = str(next_media)

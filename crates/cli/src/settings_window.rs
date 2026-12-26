@@ -300,6 +300,7 @@ struct App {
     notice: Option<(String, bool)>,
     notice_at: std::time::Instant,
     dialog: Option<Dialog>,
+    dialog_error: Option<String>,
     language: Option<LanguageEdit>,
     font_input: String,
     font_db: Option<fontdb::Database>,
@@ -327,6 +328,7 @@ impl App {
             notice: None,
             notice_at: std::time::Instant::now(),
             dialog: None,
+            dialog_error: None,
             language: None,
             font_input: String::new(),
             font_db: None,
@@ -371,6 +373,7 @@ impl App {
         if self.preview_font.as_deref() == Some(family) {
             return egui::FontFamily::Name("subtitle-preview".into());
         }
+        self.preview_font = None;
         self.load_fonts();
         let Some(db) = &self.font_db else {
             return egui::FontFamily::Proportional;
@@ -379,7 +382,6 @@ impl App {
             families: &[fontdb::Family::Name(family)],
             ..Default::default()
         }) else {
-            self.preview_font = None;
             return egui::FontFamily::Proportional;
         };
         let Some(Some(data)) = db.with_face_data(id, |bytes, index| {
@@ -447,6 +449,19 @@ impl App {
         self.checking = Some(receiver);
     }
 
+    fn refresh_local(&mut self, ctx: &egui::Context) {
+        self.checking = None;
+        self.report = None;
+        self.versions = None;
+        self.player = None;
+        self.check(false, ctx);
+    }
+
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.dialog_error = None;
+    }
+
     fn result(&mut self, result: Result<(), String>, success: &str) {
         self.notice_at = std::time::Instant::now();
         self.notice = Some(match result {
@@ -462,17 +477,24 @@ impl App {
         }
     }
 
-    fn apply(&mut self) -> bool {
-        let result = self.draft.apply();
-        let ok = result.is_ok();
+    fn apply(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.draft.apply()?;
+        self.refresh_local(ctx);
         self.result(
-            result,
+            Ok(()),
             "Preferences saved. Reopen the player for startup-only changes.",
         );
-        if ok {
-            self.report = None;
+        Ok(())
+    }
+
+    fn apply_in_dialog(&mut self, ctx: &egui::Context) -> bool {
+        match self.apply(ctx) {
+            Ok(()) => true,
+            Err(error) => {
+                self.dialog_error = Some(error);
+                false
+            }
         }
-        ok
     }
 
     fn navigate(&mut self, page: Page) {
@@ -611,7 +633,7 @@ impl App {
                     .clicked()
                 {
                     self.font_input = value;
-                    self.dialog = Some(Dialog::Font);
+                    self.open_dialog(Dialog::Font);
                 }
             }
             _ => {
@@ -761,12 +783,12 @@ impl App {
             if ui.button("Import preferences").clicked() {
                 self.transfer_path.clear();
                 self.picked_path = None;
-                self.dialog = Some(Dialog::Transfer { import: true });
+                self.open_dialog(Dialog::Transfer { import: true });
             }
             if ui.button("Export preferences").clicked() {
                 self.transfer_path.clear();
                 self.picked_path = None;
-                self.dialog = Some(Dialog::Transfer { import: false });
+                self.open_dialog(Dialog::Transfer { import: false });
             }
         });
         let path = self.draft.paths.config_dir.display().to_string();
@@ -804,7 +826,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Edit").clicked() {
                             if file.generated() {
-                                self.dialog = Some(Dialog::Generated(file));
+                                self.open_dialog(Dialog::Generated(file));
                             } else {
                                 self.edit_file(file);
                             }
@@ -836,9 +858,10 @@ impl App {
         }
         if ui.button("Review previous preferences").clicked() {
             let result = self.draft.undo();
+            let loaded = result.is_ok();
             self.result(result, "Previous preferences loaded into the draft.");
-            if self.draft.dirty() {
-                self.dialog = Some(Dialog::Review);
+            if loaded && self.draft.dirty() {
+                self.open_dialog(Dialog::Review);
             }
         }
         ui.label(RichText::new("Personal options can be superseded by conditional profiles, launch arguments or session changes. Generated files are backed up if edited before a rebuild.").small().weak());
@@ -867,11 +890,29 @@ impl App {
             {
                 ui.label(format!("Available: {tag}"));
             }
+            if !report.managed_files_verified {
+                ui.label(
+                    RichText::new("Managed files need attention. Run neon doctor.")
+                        .small()
+                        .weak(),
+                );
+            }
+            if !report.configuration_matches {
+                ui.label(
+                    RichText::new("Generated configuration is out of sync. Run neon apply.")
+                        .small()
+                        .weak(),
+                );
+            }
             if let Some(error) = &report.remote_error {
                 ui.label(RichText::new(error).small().weak());
             }
         } else {
-            ui.label("Installed release not yet checked.");
+            ui.label(if self.checking.is_some() {
+                "Checking installation…"
+            } else {
+                "Installed release not yet checked."
+            });
         }
         if ui
             .add_enabled(
@@ -907,7 +948,7 @@ impl App {
             );
             ui.label(RichText::new("Neon").size(35.0).strong());
         });
-        ui.label("mpv, configured properly and kept intact.");
+        ui.label("A curated mpv distribution.");
         ui.hyperlink_to("Created by EithonX", "https://github.com/EithonX");
         ui.add_space(10.0);
         self.release_card(ui);
@@ -1023,7 +1064,7 @@ impl App {
             }
             if ui.button("Rust dependency notices").clicked() {
                 self.notice_page = 0;
-                self.dialog = Some(Dialog::Notices);
+                self.open_dialog(Dialog::Notices);
             }
         });
     }
@@ -1092,8 +1133,11 @@ impl App {
                 edit.codes.swap(a, b);
             }
             ui.separator();
-            ui.text_edit_singleline(&mut edit.query)
-                .on_hover_text("Search by name or ISO code");
+            ui.add(
+                egui::TextEdit::singleline(&mut edit.query)
+                    .hint_text("Search languages or ISO code")
+                    .desired_width(f32::INFINITY),
+            );
             let search = edit.query.trim().to_ascii_lowercase();
             egui::ScrollArea::vertical()
                 .id_salt("available_languages")
@@ -1160,7 +1204,7 @@ impl App {
             match dialog {
                 Dialog::Review => {
                     ui.heading("Review preferences");
-                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 185.0).clamp(100.0, 280.0)).show(ui, |ui| {
                         match self.draft.changes() {
                             Ok(changes) => {
                                 if changes.is_empty() { ui.label("No effective preference changes; only the source document differs."); }
@@ -1176,7 +1220,7 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Keep editing").clicked() { keep = false; }
-                        if ui.add(primary("Apply")).clicked() && self.apply() { keep = false; }
+                        if ui.add(primary("Apply")).clicked() && self.apply_in_dialog(ctx) { keep = false; }
                     });
                 }
                 Dialog::Close | Dialog::Discard => {
@@ -1187,10 +1231,10 @@ impl App {
                         if ui.button("Keep editing").clicked() { keep = false; }
                         if ui.button(if close { "Discard and close" } else { "Discard" }).clicked() {
                             self.draft.discard();
-                                            keep = false;
+                            keep = false;
                             if close { self.close_allowed = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                         }
-                        if close && ui.add(primary("Save and close")).clicked() && self.apply() {
+                        if close && ui.add(primary("Save and close")).clicked() && self.apply_in_dialog(ctx) {
                             keep = false;
                             self.close_allowed = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1201,7 +1245,9 @@ impl App {
                     ui.heading("Subtitle fallback font");
                     ui.label("Enter an installed font family. Embedded ASS and bitmap subtitles can override it.");
                     self.load_fonts();
-                    ui.text_edit_singleline(&mut self.font_input).on_hover_text("Search or enter a font family");
+                    ui.add(egui::TextEdit::singleline(&mut self.font_input)
+                        .hint_text("Search or enter a font family")
+                        .desired_width(f32::INFINITY));
                     let query = self.font_input.to_lowercase();
                     egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
                         for font in &self.font_names {
@@ -1216,7 +1262,7 @@ impl App {
                             let value = Value::String(self.font_input.trim().to_owned()).to_string();
                             match self.draft.edit("subtitles.font", Some(&value)) {
                                 Ok(()) => { self.notice = None; keep = false; }
-                                Err(e) => self.notice = Some((e, true)),
+                                Err(e) => self.dialog_error = Some(e),
                             }
                         }
                     });
@@ -1259,16 +1305,21 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if ui.add_enabled(!self.transfer_path.trim().is_empty(), egui::Button::new(if import { "Load draft" } else { "Export" })).clicked() {
+                        let action = match (import, self.draft.dirty()) {
+                            (true, true) => "Replace draft",
+                            (true, false) => "Load draft",
+                            (false, _) => "Export",
+                        };
+                        if ui.add_enabled(!self.transfer_path.trim().is_empty(), egui::Button::new(action)).clicked() {
                             let path = self.picked_path.clone().unwrap_or_else(|| std::path::PathBuf::from(self.transfer_path.trim()));
                             let result = if import { self.draft.import(&path) } else { self.draft.export(&path) };
                             if result.is_ok() {
                                 keep = false;
                                 self.notice = None;
-                                if import && self.draft.dirty() { self.dialog = Some(Dialog::Review); }
+                                if import && self.draft.dirty() { self.open_dialog(Dialog::Review); }
                                 if !import { self.result(Ok(()), "Portable preferences exported."); }
-                            } else {
-                                self.result(result, "");
+                            } else if let Err(error) = result {
+                                self.dialog_error = Some(error);
                             }
                         }
                     });
@@ -1289,12 +1340,18 @@ impl App {
                     });
                 }
             }
+            if let Some(error) = &self.dialog_error {
+                ui.separator();
+                ui.label(RichText::new(error).color(ui.visuals().error_fg_color).small());
+            }
         });
         if response.should_close() {
             keep = false;
         }
         if keep {
             self.dialog = Some(dialog);
+        } else if self.dialog.is_none() {
+            self.dialog_error = None;
         }
     }
 }
@@ -1335,14 +1392,14 @@ impl App {
             && self.draft.dirty()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog::Close);
+            self.open_dialog(Dialog::Close);
             self.language = None;
         }
 
         if self.dialog.is_none() && self.language.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
                 if self.draft.dirty() {
-                    self.dialog = Some(Dialog::Close);
+                    self.open_dialog(Dialog::Close);
                 } else {
                     self.close_allowed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1351,7 +1408,7 @@ impl App {
             if self.draft.dirty()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
             {
-                self.dialog = Some(Dialog::Review);
+                self.open_dialog(Dialog::Review);
             }
             if !self.search.is_empty()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1386,7 +1443,7 @@ impl App {
                     let result = self.draft.reload_preserving_changes();
                     if result.is_ok() {
                         self.file = None;
-                        self.check(false, ctx);
+                        self.refresh_local(ctx);
                     }
                     self.result(
                         result,
@@ -1472,14 +1529,16 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Unsaved preferences").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(primary("Apply")).clicked() {
-                                self.apply();
+                            if ui.add(primary("Apply")).clicked()
+                                && let Err(error) = self.apply(ctx)
+                            {
+                                self.result(Err(error), "");
                             }
                             if ui.button("Review").clicked() {
-                                self.dialog = Some(Dialog::Review);
+                                self.open_dialog(Dialog::Review);
                             }
                             if ui.button("Discard").clicked() {
-                                self.dialog = Some(Dialog::Discard);
+                                self.open_dialog(Dialog::Discard);
                             }
                         });
                     });
@@ -1601,7 +1660,7 @@ pub fn terminal(paths: &InstallPaths) -> Result<(), String> {
                     continue;
                 };
                 println!(
-                    "{} · {}\nEnter TOML value, 'default' to inherit, or blank to cancel.",
+                    "{} · {}\nEnter TOML value (quote strings), 'default' to inherit, or blank to cancel.",
                     label(key),
                     desc.accepted_values
                 );
@@ -1620,9 +1679,7 @@ pub fn terminal(paths: &InstallPaths) -> Result<(), String> {
                 let result = if value == "default" {
                     draft.edit(key, None)
                 } else {
-                    draft.edit(key, Some(value)).or_else(|_| {
-                        draft.edit(key, Some(&Value::String(value.into()).to_string()))
-                    })
+                    draft.edit(key, Some(value))
                 };
                 if let Err(e) = result {
                     eprintln!("{e}");
@@ -1630,12 +1687,123 @@ pub fn terminal(paths: &InstallPaths) -> Result<(), String> {
             }
         }
     }
+    if draft.dirty() {
+        return Err("Input ended with unsaved preferences. Nothing was saved.".into());
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560.0, 440.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        )
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, label: &str, in_modal: bool) {
+        frame(app, ctx, vec![]);
+        let output = frame(app, ctx, vec![]);
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        let bounds = nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Button && node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .find(|bounds| !in_modal || bounds.y1 < 397.0)
+            .unwrap_or_else(|| panic!("Missing visible button {label}"));
+        assert!(
+            bounds.x0 >= 0.0 && bounds.x1 <= 560.0 && bounds.y0 >= 0.0 && bounds.y1 <= 440.0,
+            "Button {label} outside minimum window: {bounds:?}"
+        );
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn review_conflict_is_visible_and_applying_refreshes_installation_state() {
+        let root =
+            std::env::temp_dir().join(format!("neon-settings-interaction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        let _cleanup = crate::Cleanup(root);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let source = paths.neon_toml_path();
+        std::fs::write(&source, "schema_version = 2\n").unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        app.draft.edit("hardware.tier", Some("\"high\"")).unwrap();
+        click(&mut app, &ctx, "Review", false);
+        assert!(matches!(app.dialog, Some(Dialog::Review)));
+        click(&mut app, &ctx, "Keep editing", true);
+        assert!(app.dialog.is_none() && app.draft.dirty());
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "schema_version = 2\n"
+        );
+
+        click(&mut app, &ctx, "Review", false);
+        let external = "schema_version = 2\n[audio]\ndefault_volume = 35\n";
+        std::fs::write(&source, external).unwrap();
+        click(&mut app, &ctx, "Apply", true);
+        assert!(matches!(app.dialog, Some(Dialog::Review)));
+        assert!(
+            app.dialog_error
+                .as_deref()
+                .is_some_and(|e| e.contains("changed"))
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), external);
+        click(&mut app, &ctx, "Keep editing", true);
+        click(&mut app, &ctx, "Reload", false);
+        assert!(app.draft.dirty());
+        assert!(
+            !app.draft.external_change().unwrap(),
+            "reload did not rebase: {:?}",
+            app.notice
+        );
+
+        let (old_sender, old_receiver) = mpsc::channel();
+        app.checking = Some(old_receiver);
+        click(&mut app, &ctx, "Apply", false);
+        assert!(!app.draft.dirty(), "Apply did not save: {:?}", app.notice);
+        assert!(old_sender.send(Err("stale response".into())).is_err());
+        let committed = std::fs::read_to_string(&source).unwrap();
+        assert!(
+            committed.contains("high") && committed.contains("default_volume = 35"),
+            "{committed}"
+        );
+    }
+
     #[test]
     fn all_preferences_and_dialogs_render_at_desktop_and_minimum_size() {
         let root =

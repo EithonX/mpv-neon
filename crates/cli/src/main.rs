@@ -1496,7 +1496,6 @@ impl Drop for Cleanup {
 }
 
 fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result<(), String> {
-    ensure_user_conf(&paths.config_dir)?;
     let overrides = paths.config_dir.join("user-input.conf");
     match atomic::read_regular_text(&overrides, 1024 * 1024) {
         Ok(text) => atomic::write_atomic(&stage.join("user-input.conf"), text.as_bytes())?,

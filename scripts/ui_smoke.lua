@@ -281,15 +281,15 @@ mock_json = { query = "", status = "loading", results = {} }
 observers["user-data/neon/search_results"]("user-data/neon/search_results", "{}")
 mock_json = nil
 keys["neon-search-unicode"]({ event = "press", key_text = "a" })
-assert(overlays[2].data:find("loading", 1, true), "loading status lost after keystroke")
+assert(overlays[2].data:find("Searching dialogue", 1, true), "loading status lost after keystroke")
 keys["neon-search-bs"]()
-assert(overlays[2].data:find("loading", 1, true), "loading status lost after backspace")
+assert(overlays[2].data:find("Searching dialogue", 1, true), "loading status lost after backspace")
 keys["neon-search-esc"]()
 
 -- Long search queries truncate with leading ellipsis.
 local long_q = string.rep("x", 120)
 local long_ass, _ = Widgets.render_search_overlay(long_q, { status = "ready", results = {} }, 1, 1280, 720, sample_state)
-assert(long_ass:find("Search: …", 1, true) and not long_ass:find(long_q, 1, true), "long search query was not truncated with ellipsis")
+assert(long_ass:find("…", 1, true) and long_ass:find("│", 1, true) and not long_ass:find(long_q, 1, true), "long search query was not truncated with ellipsis")
 
 -- Inspect actual panel layouts without replacing Pages.
 local old_render_panel = R.render_panel

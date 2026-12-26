@@ -56,11 +56,15 @@ pub fn post_credits_scene(chapters: &[Chapter], duration: f64) -> Option<f64> {
 }
 
 pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInterval> {
+    // mpv rebases container timestamps; codec preroll can shift edge chapters slightly outside playback.
+    const EDGE_TOLERANCE: f64 = 0.25;
     if !duration.is_finite()
         || duration <= 0.
-        || chapters
-            .iter()
-            .any(|c| !c.start_secs.is_finite() || c.start_secs < 0. || c.start_secs > duration)
+        || chapters.iter().any(|c| {
+            !c.start_secs.is_finite()
+                || c.start_secs < -EDGE_TOLERANCE
+                || c.start_secs > duration + EDGE_TOLERANCE
+        })
         || chapters
             .windows(2)
             .any(|p| p[1].start_secs < p[0].start_secs)
@@ -70,14 +74,15 @@ pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInte
     let mut timeline: Vec<(f64, String)> = Vec::with_capacity(chapters.len());
     for chapter in chapters {
         let name = chapter_label(&chapter.title);
+        let start = chapter.start_secs.clamp(0., duration);
         if let Some((time, old)) = timeline.last_mut()
-            && *time == chapter.start_secs
+            && *time == start
         {
             if *old != name {
                 old.clear();
             }
         } else {
-            timeline.push((chapter.start_secs, name));
+            timeline.push((start, name));
         }
     }
     timeline
@@ -129,16 +134,20 @@ pub struct MalCandidate {
     pub titles: Vec<String>,
 }
 
-pub fn parse_jikan_candidates(json_str: &str) -> Vec<MalCandidate> {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return Vec::new();
-    };
-    let Some(data) = parsed.get("data").and_then(|d| d.as_array()) else {
-        return Vec::new();
-    };
+pub fn parse_jikan_candidates(json_str: &str) -> Result<Vec<MalCandidate>, &'static str> {
+    const INVALID: &str = "Anime index returned invalid data";
+    let parsed = serde_json::from_str::<serde_json::Value>(json_str).map_err(|_| INVALID)?;
+    let data = parsed
+        .get("data")
+        .and_then(|d| d.as_array())
+        .ok_or(INVALID)?;
     data.iter()
-        .filter_map(|item| {
-            let mal_id = item.get("mal_id").and_then(serde_json::Value::as_u64)?;
+        .map(|item| {
+            let mal_id = item
+                .get("mal_id")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&id| id > 0)
+                .ok_or(INVALID)?;
             let mut titles = Vec::new();
             for key in ["title", "title_english", "title_japanese"] {
                 if let Some(t) = item.get(key).and_then(|v| v.as_str()) {
@@ -159,7 +168,10 @@ pub fn parse_jikan_candidates(json_str: &str) -> Vec<MalCandidate> {
                     }),
                 );
             }
-            (!titles.is_empty()).then_some(MalCandidate { mal_id, titles })
+            titles.retain(|t| !t.trim().is_empty());
+            (!titles.is_empty())
+                .then_some(MalCandidate { mal_id, titles })
+                .ok_or(INVALID)
         })
         .collect()
 }
@@ -467,7 +479,6 @@ fn parse_episode_number(tok: &str) -> Option<u32> {
 #[derive(Debug, Deserialize)]
 struct AniSkipResponse {
     found: bool,
-    #[serde(default)]
     results: Vec<AniSkipResult>,
 }
 
@@ -488,16 +499,24 @@ struct AniSkipInterval {
     end_time: f64,
 }
 
-pub fn parse_aniskip_response(json_str: &str) -> Vec<SkipInterval> {
-    aniskip_for_duration(json_str, None)
+pub fn parse_aniskip_response(json_str: &str) -> Result<Vec<SkipInterval>, &'static str> {
+    aniskip_for_duration(json_str, None, None)
 }
 
-pub fn aniskip_for_duration(json_str: &str, duration: Option<f64>) -> Vec<SkipInterval> {
-    let Ok(resp) = serde_json::from_str::<AniSkipResponse>(json_str) else {
-        return Vec::new();
-    };
+pub fn aniskip_for_duration(
+    json_str: &str,
+    duration: Option<f64>,
+    expected_found: Option<bool>,
+) -> Result<Vec<SkipInterval>, &'static str> {
+    const INVALID: &str = "AniSkip returned invalid data";
+    let resp = serde_json::from_str::<AniSkipResponse>(json_str).map_err(|_| INVALID)?;
+    if resp.found == resp.results.is_empty()
+        || expected_found.is_some_and(|expected| expected != resp.found)
+    {
+        return Err(INVALID);
+    }
     if !resp.found {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut results: Vec<_> = resp
         .results
@@ -545,7 +564,7 @@ pub fn aniskip_for_duration(json_str: &str, duration: Option<f64>) -> Vec<SkipIn
         }
     });
     results.retain(|x| !conflicts.contains(&x.label));
-    results
+    Ok(results)
 }
 
 pub fn active_skip_at(intervals: &[SkipInterval], pos_secs: f64) -> Option<&SkipInterval> {
@@ -557,6 +576,23 @@ pub fn active_skip_at(intervals: &[SkipInterval], pos_secs: f64) -> Option<&Skip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_lookup_payloads_are_not_legitimate_empty_results() {
+        assert!(parse_jikan_candidates("not JSON").is_err());
+        assert!(parse_jikan_candidates(r#"{"status":429,"message":"Rate limited"}"#).is_err());
+        assert!(parse_jikan_candidates(r#"{"data":[{"title":"missing identifier"}]}"#).is_err());
+        assert!(parse_jikan_candidates(r#"{"data":[]}"#).unwrap().is_empty());
+        assert!(parse_aniskip_response("not JSON").is_err());
+        assert!(parse_aniskip_response(r#"{"found":true,"results":[]}"#).is_err());
+        let missing = r#"{"found":false,"results":[]}"#;
+        assert!(
+            aniskip_for_duration(missing, Some(1200.), Some(false))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(aniskip_for_duration(missing, Some(1200.), Some(true)).is_err());
+    }
 
     #[test]
     fn chapter_prefixes_and_duplicate_boundaries() {
@@ -593,8 +629,42 @@ mod tests {
         {"skipType":"op","interval":{"startTime":11,"endTime":101},"episodeLength":1410},
         {"skipType":"ed","interval":{"startTime":1300,"endTime":1390},"episodeLength":1410}
         ]}"#;
-        assert_eq!(aniskip_for_duration(body, Some(1411.)).len(), 1);
-        assert!(aniskip_for_duration(body, Some(1450.)).is_empty());
+        assert_eq!(
+            aniskip_for_duration(body, Some(1411.), Some(true))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            aniskip_for_duration(body, Some(1450.), Some(true))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn small_mux_preroll_is_normalized_without_accepting_invalid_timestamps() {
+        let mut chapters = vec![
+            Chapter {
+                title: "Opening".into(),
+                start_secs: -0.023,
+            },
+            Chapter {
+                title: "Story".into(),
+                start_secs: 19.977,
+            },
+        ];
+        let skips = detect_chapter_skips(&chapters, 40.);
+        assert_eq!(
+            skips,
+            [SkipInterval {
+                label: "Skip Opening".into(),
+                start_secs: 0.,
+                end_secs: 19.977
+            }]
+        );
+        chapters[0].start_secs = -1.;
+        assert!(detect_chapter_skips(&chapters, 40.).is_empty());
     }
 
     #[test]
@@ -657,7 +727,7 @@ mod tests {
                 { "interval": { "startTime": 1300.0, "endTime": 1390.0 }, "skipType": "ed" }
             ]
         }"#;
-        let skips = parse_aniskip_response(json);
+        let skips = parse_aniskip_response(json).unwrap();
         assert_eq!(skips.len(), 2);
         assert_eq!(skips[0].label, "Skip Opening");
         assert_eq!(skips[1].label, "Skip Ending");
@@ -738,7 +808,8 @@ mod tests {
                 {"mal_id":2,"title":"Show Name","title_english":"Show Name"},
                 {"mal_id":3,"title":"Show Name 2nd Season","title_english":"Show Name Season 2"}
             ]}"#,
-        );
+        )
+        .unwrap();
         assert_eq!(candidates.len(), 3);
         assert_eq!(
             select_mal_candidate("Show Name", None, &candidates),

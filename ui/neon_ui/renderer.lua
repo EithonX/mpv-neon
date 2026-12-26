@@ -1,5 +1,6 @@
 local assdraw = require "mp.assdraw"
 local mp = require "mp"
+local T = require "neon_i18n"
 
 local M = {}
 
@@ -332,6 +333,13 @@ function M.draw_check(x, y, size, color_hex)
     return a.text
 end
 
+function M.back_rect(panel)
+    if not panel.back or not panel.title then return nil end
+    local pad = panel.pad or M.scaled(10, panel.scale)
+    local height = panel.header_h or M.scaled(40, panel.scale)
+    return {x=panel.x + pad, y=panel.y + pad, w=M.scaled(32, panel.scale), h=height}
+end
+
 function M.render_panel(panel, accent_hex, marquee_offset)
     local lines = {}
     local scale = panel.scale or 1
@@ -354,6 +362,13 @@ function M.render_panel(panel, accent_hex, marquee_offset)
         end
         local count_w = count_txt and (M.estimate_width(count_txt, font_value) + M.scaled(12, scale)) or 0
         local title_x = x + pad + M.scaled(8, scale)
+        local back = M.back_rect(panel)
+        if back then
+            lines[#lines + 1] = M.draw_text(back.x + M.scaled(14,scale), back.y + M.scaled(1,scale), "‹", {
+                size=M.scaled(26,scale), color=M.TOKENS.text, align=8,
+            })
+            title_x = back.x + back.w + M.scaled(3,scale)
+        end
         local title_w = math.max(0, x + w - pad - M.scaled(8, scale) - count_w - title_x)
         lines[#lines + 1] = M.draw_text(title_x, y + pad + M.scaled(2, scale),
             M.fit_text(panel.title, font_title, title_w), {
@@ -403,16 +418,35 @@ function M.render_panel(panel, accent_hex, marquee_offset)
 
             local checked = item.checked or item.pill_active
             local label_x = rx + M.scaled(16, scale)
-            if checked then
-                lines[#lines + 1] = M.draw_check(label_x, ry + math.floor((rh - font_item) / 2),
-                    font_item, M.TOKENS.text)
-                label_x = label_x + M.scaled(24, scale)
+            local marker_size = M.scaled(12, scale)
+            if item.queue_id then
+                if checked then
+                    lines[#lines + 1] = M.draw_check(label_x, ry + math.floor((rh-marker_size)/2),
+                        marker_size, M.TOKENS.text)
+                end
+                label_x = label_x + M.scaled(20, scale)
             end
 
             local right_x = rx + rw - M.scaled(16, scale)
             local arrow_w = item.submenu and M.scaled(20, scale) or 0
-            local value_x = right_x - arrow_w
-            local value = M.fit_text(item.value, font_value, math.floor(rw * 0.46))
+            local marker_x = right_x - arrow_w
+            local marker_w = 0
+            if item.toggle ~= nil and not item.disabled then
+                local status = item.toggle and T("On") or T("Off")
+                marker_w = math.max(M.estimate_width(T("On"), font_value), M.estimate_width(T("Off"), font_value))
+                    + M.scaled(10, scale)
+                lines[#lines + 1] = M.draw_text(marker_x, ry + math.floor((rh-font_value)/2), status, {
+                    size=font_value, color=item.toggle and M.TOKENS.text or M.TOKENS.muted, align=9,
+                })
+            elseif item.toggle == nil and not item.queue_id and (item.checked ~= nil or item.pill_active ~= nil) then
+                marker_w = marker_size + M.scaled(10,scale)
+                if checked then
+                    lines[#lines + 1] = M.draw_check(marker_x-marker_size, ry + math.floor((rh-marker_size)/2),
+                        marker_size, M.TOKENS.text)
+                end
+            end
+            local value_x = marker_x - marker_w
+            local value = M.fit_text(item.value, font_value, math.max(0, math.floor(rw * 0.46) - marker_w))
             local value_w = value ~= "" and M.estimate_width(value, font_value) + M.scaled(10, scale) or 0
             local track_w = item.kind == "slider" and math.min(M.scaled(120, scale), math.floor(rw * 0.38)) or 0
             local track_x = value_x - value_w - track_w
@@ -439,7 +473,6 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_item) / 2), "›", {
                     font = M.FONT_UI, size = font_item, color = M.TOKENS.muted, align = 9,
                 })
-                right_x = right_x - M.scaled(20, scale)
             end
 
             if item.kind == "slider" then
@@ -457,13 +490,13 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 lines[#lines + 1] = M.draw_round_rect(knob_x - knob_r, track_y - knob_r, knob_r * 2, knob_r * 2,
                     knob_r, M.TOKENS.text, "00", M.TOKENS.text, 0)
                 if value ~= "" then
-                    lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), value, {
+                    lines[#lines + 1] = M.draw_text(value_x, ry + math.floor((rh - font_value) / 2), value, {
                         font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
                         clip = { value_x - value_w, ry, value_x, ry + rh },
                     })
                 end
             elseif value ~= "" then
-                lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_value) / 2), value, {
+                lines[#lines + 1] = M.draw_text(value_x, ry + math.floor((rh - font_value) / 2), value, {
                     font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
                     clip = { value_x - value_w, ry, value_x, ry + rh },
                 })

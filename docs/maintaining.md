@@ -8,7 +8,7 @@ Keep the product in this repository. The three Rust crates are implementation de
 
 The workspace version is the release's base version. Use a new numbered beta (`vX.Y.Z-beta.N`) for each prerelease and `vX.Y.Z` for stable. Keep a published tag and its archives immutable; fixes receive a new version. The manager, plugin, configuration and receipt ship together. Change the configuration schema only when its representation or compatibility requires it, not on every release.
 
-Keep `Cargo.lock`, the upstream asset manifest, and dependency notices in version control. Review dependencies as changes, not as floating downloads. Upstream Sync proposes changes; it does not authorize a release.
+Keep `Cargo.lock`, the upstream asset manifest, and dependency notices in version control. Review dependencies as changes, not as floating downloads. After a lockfile change, regenerate notices with `python3 scripts/dependency_notices.py --write` and review the diff. A Dependabot PR failing this check is not a reason to weaken it. Upstream Sync proposes changes; it does not authorize a release.
 
 ## Review and release
 
@@ -16,6 +16,8 @@ Keep `Cargo.lock`, the upstream asset manifest, and dependency notices in versio
 2. Review the exact commit and upstream manifest. Run the Release workflow from main or push a matching version tag.
 3. Review all four candidate archives, hashes and release notes. Only publish after the verification jobs finish. Never repair an already-published archive in place.
 4. Test a real installation and update on the supported operating systems. Headless playback does not certify hardware decoding, display output or native desktop behavior.
+
+For automatic upstream pull requests, enable **Allow GitHub Actions to create and approve pull requests** in Settings → Actions → General. Otherwise open the verified sync branch as a pull request manually. The workflow does not approve or merge its own PR.
 
 GitHub settings to configure manually: protect main from direct force pushes, require the CI checks, limit workflow token permissions, enable immutable releases, and protect release tags. Configure the beta and stable environments as appropriate for the maintainer's review process. These repository settings are not enforced by committing this document.
 

@@ -62,23 +62,23 @@ impl SkipState {
         items: Vec<SkipInterval>,
         duration: f64,
         chapters: &[neon_core::skip::Chapter],
-        pos: f64,
-    ) {
+    ) -> bool {
         if !duration.is_finite() || duration <= 0. {
-            return;
+            return false;
         }
+        let previous_count = self.intervals.len();
         for x in items {
+            let limits = match x.label.as_str() {
+                "Skip Opening" if x.start_secs < duration / 3. => 15.0..=150.,
+                "Skip Ending" if x.start_secs > duration * 0.66 => 15.0..=150.,
+                "Skip Recap" if x.start_secs < duration / 3. => 8.0..=180.,
+                _ => continue,
+            };
             if !x.start_secs.is_finite()
                 || !x.end_secs.is_finite()
-                || x.end_secs <= pos
+                || x.start_secs < 0.
                 || x.end_secs >= duration
-                || !(15.0..=150.).contains(&(x.end_secs - x.start_secs))
-            {
-                continue;
-            }
-            if !matches!(x.label.as_str(), "Skip Opening" | "Skip Ending")
-                || (x.label == "Skip Opening" && x.start_secs > duration / 3.)
-                || (x.label == "Skip Ending" && x.start_secs < duration * 0.66)
+                || !limits.contains(&(x.end_secs - x.start_secs))
             {
                 continue;
             }
@@ -96,6 +96,7 @@ impl SkipState {
             }
             self.intervals.push(x);
         }
+        self.intervals.len() > previous_count
     }
 
     pub fn replace_remote(
@@ -103,12 +104,10 @@ impl SkipState {
         items: Vec<SkipInterval>,
         duration: f64,
         chapters: &[neon_core::skip::Chapter],
-        pos: f64,
     ) -> bool {
         let mut candidate = Self::default();
         candidate.load_chapters(chapters, duration);
-        candidate.merge(items, duration, chapters, pos);
-        if candidate.intervals.len() <= candidate.local_count {
+        if !candidate.merge(items, duration, chapters) {
             return false;
         }
         self.intervals = candidate.intervals;
@@ -275,14 +274,33 @@ mod tests {
             start_secs: 10.,
             end_secs: 90.,
         };
-        assert!(s.replace_remote(vec![interval.clone()], 1440., &[], 25.));
+        assert!(s.replace_remote(vec![interval.clone()], 1440., &[]));
         assert_eq!(s.active_at(40.), Some(interval.clone()));
-        assert!(!s.replace_remote(vec![], 1440., &[], 40.));
+        assert!(!s.replace_remote(vec![], 1440., &[]));
         assert_eq!(s.active_at(40.), Some(interval));
     }
 
     #[test]
-    fn chapter_410569_preserves_intro_and_part_c() {
+    fn community_recap_is_available_after_seeking_back_and_never_auto_skips() {
+        let mut s = SkipState::default();
+        let recap = SkipInterval {
+            label: "Skip Recap".into(),
+            start_secs: 0.,
+            end_secs: 45.,
+        };
+        assert!(s.merge(vec![recap.clone()], 1440., &[]));
+        assert_eq!(s.poll(100., true), SkipAction::None);
+        assert_eq!(
+            s.poll(10., true),
+            SkipAction::Show {
+                label: recap.label,
+                end_secs: recap.end_secs,
+            }
+        );
+    }
+
+    #[test]
+    fn chapter_skips_preserve_intro_and_post_ending_scene() {
         let chapters = [
             (0., "Intro"),
             (177.010, "OP"),
@@ -327,7 +345,7 @@ mod tests {
             start_secs: 1200.,
             end_secs: 1290.,
         };
-        s.merge(vec![ending.clone()], 1320., &[], 900.);
+        s.merge(vec![ending.clone()], 1320., &[]);
         assert!(matches!(s.poll(1210.,true),SkipAction::Show{label,..} if label=="Skip Ending"));
         s.reset_for_file();
         s.set_intervals(vec![ending]);
@@ -362,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn r13_manual_skip_click_marks_interval_so_seeking_back_never_auto_skips() {
+    fn manual_skip_click_marks_interval_so_seeking_back_never_auto_skips() {
         let mock = crate::mpv_abi::test_support::MockMpv::new(&[]);
         let mut s = state();
         s.accept_at(mock.handle(), 50.0);

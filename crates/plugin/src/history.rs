@@ -76,11 +76,11 @@ impl HistoryState {
         }
     }
 
-    pub fn persist(&mut self, config_dir: Option<&Path>) -> Result<(), &'static str> {
+    pub fn persist(&mut self, config_dir: Option<&Path>) -> Result<bool, &'static str> {
         if !self.save {
             self.current = None;
             self.pending.clear();
-            return Ok(());
+            return Ok(false);
         }
         let eligible = |media: &TrackedMedia| {
             local_path(&media.path).is_some()
@@ -94,7 +94,7 @@ impl HistoryState {
         }
         self.pending.retain(eligible);
         if self.current.is_none() && self.pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let dir = config_dir
             .filter(|dir| valid_state_dir(dir))
@@ -122,7 +122,7 @@ impl HistoryState {
         }
         self.current = None;
         self.pending.clear();
-        Ok(())
+        Ok(true)
     }
 
     fn replace(dir: &Path, updated: &str) -> bool {
@@ -149,7 +149,7 @@ impl HistoryState {
         let Some((target, time, duration)) = item else {
             return crate::state_io::remove_regular(&path).is_ok();
         };
-        let Ok(text) = crate::state_io::read_text(&path, 4 * 1024 * 1024) else {
+        let Ok(text) = read_history(&path) else {
             return false;
         };
         let mut output = String::new();
@@ -169,16 +169,18 @@ impl HistoryState {
         found && Self::replace(dir, &output)
     }
 
-    pub fn resume(dir: &Path, path: &str, duration: f64) -> Option<f64> {
+    pub fn resume(dir: &Path, path: &str, duration: f64) -> Result<Option<f64>, &'static str> {
         if !valid_state_dir(dir) {
-            return None;
+            return Err("History folder unavailable");
         }
-        let text = read_history(&dir.join("neon-history.jsonl")).ok()?;
+        let text = read_history(&dir.join("neon-history.jsonl"))?;
         let item = parse_watch_history(&text, 200)
             .into_iter()
-            .find(|e| e.path == path)?;
-        let pos = resume_pos(item.time_pos, duration);
-        (pos > 0. && (item.duration - duration).abs() < 1.).then_some(pos)
+            .find(|e| e.path == path);
+        Ok(item.and_then(|item| {
+            let pos = resume_pos(item.time_pos, duration);
+            (pos > 0. && (item.duration - duration).abs() < 1.).then_some(pos)
+        }))
     }
 
     pub fn entries(config_dir: Option<&Path>) -> Result<Vec<HistoryEntry>, &'static str> {
@@ -286,15 +288,15 @@ mod tests {
         let a = serialize_history_line("a", "A", 45., 120.);
         let b = serialize_history_line("b", "B", 65., 120.);
         std::fs::write(dir.join("neon-history.jsonl"), format!("{a}\n{b}\n")).unwrap();
-        assert_eq!(HistoryState::resume(&dir, "a", 120.), Some(45.));
-        assert_eq!(HistoryState::resume(&dir, "a", 100.), None);
+        assert_eq!(HistoryState::resume(&dir, "a", 120.), Ok(Some(45.)));
+        assert_eq!(HistoryState::resume(&dir, "a", 100.), Ok(None));
         assert!(!HistoryState::forget(&dir, Some(("a", 23., 120.))));
         let lock = HistoryLock::acquire(&dir).unwrap();
         assert!(!HistoryState::forget(&dir, None));
         drop(lock);
         assert!(HistoryState::forget(&dir, Some(("a", 45., 120.))));
-        assert_eq!(HistoryState::resume(&dir, "a", 120.), None);
-        assert_eq!(HistoryState::resume(&dir, "b", 120.), Some(65.));
+        assert_eq!(HistoryState::resume(&dir, "a", 120.), Ok(None));
+        assert_eq!(HistoryState::resume(&dir, "b", 120.), Ok(Some(65.)));
         assert!(HistoryState::forget(&dir, None));
         assert!(!dir.join("neon-history.jsonl").exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -421,13 +423,13 @@ mod tests {
         state.position(1.); // No current item, e.g. a network stream.
         state.track(media("/b.mkv", 46.));
         state.persist(Some(&dir)).unwrap();
-        assert_eq!(HistoryState::resume(&dir, "/a.mkv", 100.), Some(27.));
-        assert_eq!(HistoryState::resume(&dir, "/b.mkv", 100.), Some(46.));
+        assert_eq!(HistoryState::resume(&dir, "/a.mkv", 100.), Ok(Some(27.)));
+        assert_eq!(HistoryState::resume(&dir, "/b.mkv", 100.), Ok(Some(46.)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn j06_concurrent_history_writers_preserve_both_entries() {
+    fn concurrent_history_writers_preserve_both_entries() {
         let dir = std::env::temp_dir().join(format!("neon-history-j06-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -473,8 +475,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("neon-history.jsonl");
         assert_eq!(read_history(&path).unwrap(), "");
+        assert_eq!(HistoryState::resume(&dir, "/movie.mkv", 100.), Ok(None));
         std::fs::write(&path, "invalid").unwrap();
         assert_eq!(read_history(&path), Err("History contains invalid data"));
+        assert_eq!(
+            HistoryState::resume(&dir, "/movie.mkv", 100.),
+            Err("History contains invalid data")
+        );
         assert_eq!(
             HistoryState::entries(Some(&dir)),
             Err("History contains invalid data")
@@ -482,7 +489,10 @@ mod tests {
         let line = serialize_history_line("/movie.mkv", "Movie", 20.0, 100.0);
         std::fs::write(&path, &line).unwrap();
         assert_eq!(read_history(&path).unwrap(), line);
-        assert_eq!(HistoryState::resume(&dir, "/movie.mkv", 100.0), Some(20.0));
+        assert_eq!(
+            HistoryState::resume(&dir, "/movie.mkv", 100.0),
+            Ok(Some(20.0))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

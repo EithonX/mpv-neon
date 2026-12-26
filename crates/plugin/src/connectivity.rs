@@ -33,17 +33,63 @@ fn probe() -> Option<windows_sys::Win32::Networking::WinSock::NL_NETWORK_CONNECT
 }
 
 #[cfg(windows)]
-pub fn constrained() -> bool {
+fn is_constrained(
+    info: windows_sys::Win32::Networking::WinSock::NL_NETWORK_CONNECTIVITY_HINT,
+) -> bool {
     use windows_sys::Win32::Networking::WinSock::{
         NetworkConnectivityCostHintFixed, NetworkConnectivityCostHintVariable,
     };
-    probe().is_some_and(|info| {
-        info.ApproachingDataLimit
-            || info.OverDataLimit
-            || info.Roaming
-            || info.ConnectivityCost == NetworkConnectivityCostHintFixed
-            || info.ConnectivityCost == NetworkConnectivityCostHintVariable
-    })
+    info.ApproachingDataLimit != 0
+        || info.OverDataLimit != 0
+        || info.Roaming != 0
+        || info.ConnectivityCost == NetworkConnectivityCostHintFixed
+        || info.ConnectivityCost == NetworkConnectivityCostHintVariable
+}
+
+#[cfg(windows)]
+pub fn constrained() -> bool {
+    probe().is_some_and(is_constrained)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use windows_sys::Win32::Networking::WinSock::{
+        NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityCostHintFixed,
+        NetworkConnectivityCostHintUnrestricted, NetworkConnectivityCostHintVariable,
+    };
+
+    #[test]
+    fn every_nonzero_win32_boolean_means_constrained() {
+        let unrestricted = NL_NETWORK_CONNECTIVITY_HINT {
+            ConnectivityCost: NetworkConnectivityCostHintUnrestricted,
+            ..Default::default()
+        };
+        assert!(!is_constrained(unrestricted));
+        for flag in 1..=u8::MAX {
+            assert!(is_constrained(NL_NETWORK_CONNECTIVITY_HINT {
+                ApproachingDataLimit: flag,
+                ..unrestricted
+            }));
+            assert!(is_constrained(NL_NETWORK_CONNECTIVITY_HINT {
+                OverDataLimit: flag,
+                ..unrestricted
+            }));
+            assert!(is_constrained(NL_NETWORK_CONNECTIVITY_HINT {
+                Roaming: flag,
+                ..unrestricted
+            }));
+        }
+        for cost in [
+            NetworkConnectivityCostHintFixed,
+            NetworkConnectivityCostHintVariable,
+        ] {
+            assert!(is_constrained(NL_NETWORK_CONNECTIVITY_HINT {
+                ConnectivityCost: cost,
+                ..unrestricted
+            }));
+        }
+    }
 }
 
 #[cfg(not(windows))]

@@ -1477,6 +1477,86 @@ do
         check("invalid notice duration falls back",commands[#commands][3]==1.5)
     end
 end
+do
+    close_all()
+    stub()
+    set_osd(320,240)
+    p=open_stub(50,50)
+    act(function() keys["neon-menu-right"]() end)
+    check("compact submenu displays only the live page", #panels()==1 and top().id=="child")
+    local child=top()
+    local back_x,back_y=child.x+child.pad+10,child.y+child.pad+10
+    mouse_x,mouse_y=back_x,back_y
+    act(function() keys["neon-menu-click"]({event="down"}) end)
+    check("compact breadcrumb back returns to parent", top().id=="root" and top().selected==3)
+    close_all()
+    p=open_stub(50,50)
+    mouse_x,mouse_y=row_xy(p,3)
+    act(function() keys["neon-menu-move"]({event="press"}) end)
+    advance(.2)
+    check("compact hover never replaces the active page", top().id=="root")
+    local leaves=ran.leaf or 0
+    act(function() keys["neon-menu-click"]({event="down"}) end)
+    check("compact click explicitly opens child", top().id=="child")
+    act(function() keys["neon-menu-click"]({event="up"}) end)
+    act(function() keys["neon-menu-click"]({event="down"}) end)
+    check("same-point double click cannot activate a new page", (ran.leaf or 0)==leaves and keys["neon-menu-esc"]~=nil)
+    close_all()
+    set_osd(1920,1080)
+    p=open_stub(1800,900)
+    act(function() keys["neon-menu-right"]() end)
+    check("wide submenu keeps two visible nonoverlapping panels", #panels()==2 and
+        (panels()[1].x+panels()[1].w<=panels()[2].x or panels()[2].x+panels()[2].w<=panels()[1].x))
+    set_osd(320,240)
+    act(function() observers["osd-dimensions"]("osd-dimensions",nil) end)
+    check("resizing cascade retains active page", #panels()==1 and top().id=="child" and on_screen(top()), #panels().." "..top().id.." "..top().x..","..top().y.." "..top().w.."x"..top().h)
+    set_osd(1920,1080)
+    act(function() observers["osd-dimensions"]("osd-dimensions",nil) end)
+    check("expanding restores nonoverlapping cascade", #panels()==2 and top().id=="child" and on_screen(top()))
+    close_all()
+    Pages.build_page=orig_build
+    set_tracks(1,1,false)
+    props.sid=101
+    props["secondary-sid"]=nil
+    handlers["neon-sub-search-toggle"]()
+    mouse_x,mouse_y=960,220
+    keys["neon-search-click"]()
+    check("clicking search input does not dismiss search", keys["neon-search-esc"]~=nil)
+    close_all()
+    handlers["neon-sub-search-toggle"]()
+    mock_json={query="",status="ready",results=true}
+    check("malformed search response ignored",pcall(observers["user-data/neon/search_results"],"x","{}"))
+    mock_json=nil
+    advance(66)
+    check("unanswered search resolves to unavailable",overlays[2].data:find("did not respond",1,true)~=nil)
+    close_all()
+    local chapter_status=Pages.build_page("chapters",{aniskip_status="AniSkip unavailable"}).items
+    local status_found=false
+    for _,row in ipairs(chapter_status) do
+        if row.label=="AniSkip unavailable" and row.disabled then status_found=true end
+    end
+    check("online lookup failure visible in chapters",status_found)
+    props.speed=1.5
+    act(function() handlers["neon-menu-open-standalone"]("speed") end)
+    check("speed opens on current choice",top().items[top().selected].label=="1.50x")
+    act(function() keys["neon-menu-esc"]() end)
+    local toggle={x=12,y=12,w=280,h=85,items={{label="Mute",toggle=false}},selected=1,max_rows=1,scroll=1,scale=.75}
+    local off=R.render_panel(toggle,"#FF8232")
+    toggle.items[1].toggle=true
+    local on=R.render_panel(toggle,"#FF8232")
+    check("switch labels communicate both states",off:find("Off",1,true) and on:find("On",1,true))
+    props.speed=1
+    local _,valid_history=Widgets.render_idle_hub({false,{title="Missing path"},{title="Good",path="/tmp/a"}},1,640,360,state)
+    check("only valid recent records can be activated",#valid_history==3 and valid_history[1].entry.path=="/tmp/a")
+    local signal=Pages.build_page("video_signal",{picture={workload={limit="lite",source="unmatched"}}}).items
+    check("workload provenance distinguishes conservative Lite from measurement",signal[2].value=="Lite" and signal[3].value=="Signal not measured")
+    signal=Pages.build_page("video_signal",{picture={workload={limit="balanced",source="calibrated"}}}).items
+    check("stored measurement labelled",signal[2].value=="Balanced" and signal[3].value=="Stored measurement")
+    local session=Pages.build_page("session",{preferences_error="Preferences not saved; retrying"}).items
+    check("persistence error visible in Session",session[#session].label=="Preferences not saved; retrying")
+    local loading=Widgets.render_search_overlay("test",{status="loading",results={}},1,960,540,state)
+    check("search displays understandable loading state",loading:find("Searching dialogue",1,true)~=nil)
+end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

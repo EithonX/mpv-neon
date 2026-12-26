@@ -13,9 +13,9 @@ local w=require "widgets"
 local r=require "renderer"
 local pages=require "pages"
 local entries={
-    {title="Interstellar (2014)",time_pos=3980,duration=10144,progress=.39},
-    {title="Miss Kobayashi's Dragon Maid · S01E01 · The Strongest Maid in History",time_pos=581,duration=1428,progress=.41},
-    {title="Dabbe (2006)",time_pos=0,duration=6636,progress=0}
+    {path="/media/interstellar.mkv",title="Interstellar (2014)",time_pos=3980,duration=10144,progress=.39},
+    {path="/media/episode.mkv",title="Miss Kobayashi's Dragon Maid · S01E01 · The Strongest Maid in History",time_pos=581,duration=1428,progress=.41},
+    {path="/media/dabbe.mkv",title="Dabbe (2006)",time_pos=0,duration=6636,progress=0}
 }
 local function save(name,data)
     local out=assert(io.open(os.getenv("PREVIEW").."/"..name,"wb"))

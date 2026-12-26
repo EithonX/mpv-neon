@@ -49,7 +49,8 @@ Configure required reviewers in the GitHub environments named `beta` and `stable
 - Keep decision logic in `neon-core`; isolate mpv, OS and network I/O at the boundaries.
 - Treat missing data, stale data, failure and success as different states. Never report a default or cached result as a fresh measurement.
 - Recovery must be explicit, bounded and visible. Do not replace a failed feature with another implementation silently.
-- Test observable behavior, including invalid input, dependency failure and recovery. A test must fail when the behavior it protects is broken.
+- Reproduce defects before changing code. Test the user-facing entry point and assert observable state or side effects, not merely successful execution. Include invalid input, cancellation, dependency failure and recovery.
+- Review interaction changes at normal and compact sizes, with mouse and keyboard. Verify focus, active selection, loading and error feedback, dismissal, and return navigation. Inspect real rendered frames; a nonempty render does not establish visual correctness.
 - Use comments for constraints the code cannot express, especially FFI safety and platform contracts. Keep rationale in documentation.
 - Lua does not launch external processes. Do not commit build output or runtime state.
 

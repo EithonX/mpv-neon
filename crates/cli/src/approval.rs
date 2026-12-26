@@ -1,6 +1,7 @@
 use crate::ui::{self, InlinePrompt, Line, Tone};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
 pub fn confirm(
     title: &str,
@@ -16,29 +17,7 @@ pub fn confirm(
         return Err("Confirmation required. Nothing was changed. Add --yes to the same command to confirm unattended.".into());
     }
     if purge || !ui::interactive_prompt() {
-        ui::error_line(title);
-        for line in lines {
-            ui::error_line(line);
-        }
-        let prompt = if purge {
-            "Type purge to confirm: "
-        } else {
-            "Continue? [y/N] "
-        };
-        let mut output = io::stderr().lock();
-        write!(output, "{prompt}")
-            .and_then(|()| output.flush())
-            .map_err(|e| e.to_string())?;
-        drop(output);
-        let mut answer = String::new();
-        if io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            return Ok(false);
-        }
-        return Ok(approved_text(&answer, purge));
+        return confirm_text(title, lines, purge);
     }
     let mut prompt = InlinePrompt::open().map_err(|e| format!("Cannot open confirmation: {e}"))?;
     let mut accepted = false;
@@ -72,27 +51,15 @@ pub fn confirm(
                 Tone::Muted,
             ),
         ]);
-        // A very short terminal must still show the target, scope and consent.
-        if frame.len() > InlinePrompt::size().1.saturating_sub(2) {
+        let (width, height) = InlinePrompt::size();
+        if frame.len() > height.saturating_sub(2)
+            || std::iter::once(title)
+                .chain(lines.iter().map(String::as_str))
+                .any(|line| line.contains('\n') || ui::sanitize_text(line).width() >= width)
+            || accept.width() + 3 >= width
+        {
             drop(prompt);
-            ui::error_line(title);
-            for line in lines {
-                ui::error_line(line);
-            }
-            let mut output = io::stderr().lock();
-            write!(output, "Continue? [y/N] ")
-                .and_then(|()| output.flush())
-                .map_err(|e| e.to_string())?;
-            drop(output);
-            let mut answer = String::new();
-            if io::stdin()
-                .read_line(&mut answer)
-                .map_err(|e| e.to_string())?
-                == 0
-            {
-                return Ok(false);
-            }
-            return Ok(approved_text(&answer, false));
+            return confirm_text(title, lines, false);
         }
         prompt.draw(&frame).map_err(|e| e.to_string())?;
         match event::read().map_err(|e| e.to_string())? {
@@ -108,6 +75,32 @@ pub fn confirm(
             _ => {}
         }
     }
+}
+
+fn confirm_text(title: &str, lines: &[String], purge: bool) -> Result<bool, String> {
+    ui::error_line(title);
+    for line in lines {
+        ui::error_line(line);
+    }
+    let prompt = if purge {
+        "Type purge to confirm: "
+    } else {
+        "Continue? [y/N] "
+    };
+    let mut output = io::stderr().lock();
+    write!(output, "{prompt}")
+        .and_then(|()| output.flush())
+        .map_err(|e| e.to_string())?;
+    drop(output);
+    let mut answer = String::new();
+    if io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        return Ok(false);
+    }
+    Ok(approved_text(&answer, purge))
 }
 
 fn approved_text(answer: &str, purge: bool) -> bool {

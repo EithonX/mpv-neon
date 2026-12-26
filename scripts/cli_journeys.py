@@ -26,6 +26,7 @@ def terminal(args, steps, width=96, height=28):
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
         os.execv(BIN, [str(BIN), *args])
     transcript = bytearray()
+    all_output = bytearray()
     deadline = time.monotonic() + 12
     index = 0
     try:
@@ -42,6 +43,7 @@ def terminal(args, steps, width=96, height=28):
             if not chunk:
                 break
             transcript.extend(chunk)
+            all_output.extend(chunk)
             if index < len(steps):
                 expected, key = steps[index]
                 if expected in transcript:
@@ -53,7 +55,7 @@ def terminal(args, steps, width=96, height=28):
         assert index == len(steps), (index, transcript)
         _, status = os.waitpid(pid, 0)
         pid = None
-        return os.waitstatus_to_exitcode(status), bytes(transcript)
+        return os.waitstatus_to_exitcode(status), bytes(all_output)
     finally:
         os.close(fd)
         if pid:
@@ -107,6 +109,30 @@ def main():
         assert denied.returncode != 0 and history.exists()
         subprocess.run([BIN, "--dir", root, "history", "clear", "--yes"], check=True, capture_output=True)
         assert not history.exists() and media.read_bytes() == b"untouched media"
+        # A narrow terminal must show the entire destructive target, not an ellipsis.
+        long_root = base / ("target-" + "x" * 80)
+        long_root.mkdir()
+        (long_root / "neon.toml").write_text("schema_version = 2\n")
+        long_history = long_root / "neon-history.jsonl"
+        long_history.write_text(valid_history)
+        code, output = terminal(["--dir", str(long_root), "history", "clear"], [
+            (b"Continue? [y/N]", b"n\n"),
+        ], width=44, height=28)
+        assert code == 130 and long_history.read_text() == valid_history, output
+        assert str(long_history).encode() in output, output
+        code, output = terminal(["--dir", str(long_root), "history", "clear"], [
+            (b"Continue? [y/N]", b"y\n"),
+        ], width=44, height=28)
+        assert code == 0 and not long_history.exists(), output
+        assert str(long_history).encode() in output, output
+        # EOF is not consent to discard a dirty preference draft.
+        code, output = terminal(["--dir", str(root), "settings", "--terminal"], [
+            (b"settings >", b"audio.default_volume\n"),
+            (b"Enter TOML value", b"93\n"),
+            (b"settings * >", b"\x04"),
+        ])
+        assert code != 0 and b"unsaved" in output.lower(), output
+        assert (root / "neon.toml").read_text() == "schema_version = 2\n"
         archive = root / ".neon-release"
         archive.write_bytes(b"cached release")
         hash_value = hashlib.sha256(archive.read_bytes()).hexdigest()

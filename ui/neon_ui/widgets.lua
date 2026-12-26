@@ -30,7 +30,7 @@ function M.render_hud(state, osd_w, osd_h)
             bold = true,
         })
     elseif state.hud_visible then
-        local shader_txt = "none"
+        local shader_txt = "–"
         if type(state.shaders) == "table" and #state.shaders > 0 then
             local names = {}
             for _, name in ipairs(state.shaders) do
@@ -53,16 +53,16 @@ function M.render_hud(state, osd_w, osd_h)
         local bpp = type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp
             and state.effective_bpp or nil
         local bpp_txt = bpp and string.format("BPP %.2f", bpp) or "BPP n/a"
-        local drops = type(state.drops) == "number" and state.drops == state.drops
-            and math.floor(state.drops) or 0
+        local drops = type(state.drops) == "number" and state.drops >= 0 and state.drops < math.huge
+            and tostring(math.floor(state.drops)) or "–"
         local text = string.format(
-            "%s | %s | %s | %s | %d drops | %s",
-            tostring(state.hwdec or "sw"),
-            tostring(state.resolution or "0x0"),
+            "%s | %s | %s | %s | %s drops | %s",
+            tostring(state.hwdec or "–"),
+            tostring(state.resolution or "–"),
             shader_txt,
             bpp_txt,
             drops,
-            tostring(state.power or "AC")
+            tostring(state.power or "–")
         )
         local max_text_w = math.max(80, osd_w - 56)
         while R.estimate_width(text, font) > max_text_w and #text > 8 do
@@ -119,7 +119,9 @@ end
 local function format_remaining(entry)
     if type(entry) ~= "table" or type(entry.duration) ~= "number"
         or type(entry.time_pos) ~= "number"
-        or entry.duration ~= entry.duration or entry.time_pos ~= entry.time_pos then
+        or entry.duration ~= entry.duration or entry.time_pos ~= entry.time_pos
+        or entry.duration <= 0 or entry.duration == math.huge
+        or entry.time_pos < 0 or entry.time_pos == math.huge then
         return nil
     end
     local left = entry.duration - entry.time_pos
@@ -150,7 +152,14 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     end
     local scale = R.scale_for(osd_h)
     local show_history = not (telemetry and telemetry.hub_history == false)
-    local all = (show_history and type(entries) == "table" and entries) or {}
+    local all = {}
+    if show_history and type(entries) == "table" then
+        for _, entry in ipairs(entries) do
+            if type(entry)=="table" and type(entry.path)=="string" and entry.path~="" then
+                all[#all+1] = entry
+            end
+        end
+    end
 
     local pad = R.scaled(30, scale)
     local row_h = R.scaled(68, scale)
@@ -218,7 +227,8 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
             size=R.scaled(24,scale), color=sel and R.TOKENS.text or R.TOKENS.muted, align=9,
         })
         lines[#lines + 1] = R.draw_text(x + pad, ry + R.scaled(6, scale),
-            R.fit_text((type(e) == "table" and (e.title or e.path)) or "", R.scaled(20, scale), title_w), {
+            R.fit_text(type(e.title)=="string" and e.title~="" and e.title or e.path:match("([^/\\]+)$") or e.path,
+                R.scaled(20, scale), title_w), {
                 font = R.FONT_UI,
                 size = R.scaled(20, scale),
                 color = R.TOKENS.text,
@@ -235,7 +245,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         end
         local bar_w = w - pad * 2 - more
         local raw_pct = (type(e) == "table" and type(e.progress) == "number") and e.progress or 0
-        if raw_pct ~= raw_pct then raw_pct = 0 end
+        if raw_pct ~= raw_pct or raw_pct == math.huge or raw_pct == -math.huge then raw_pct = 0 end
         local pct = math.max(0, math.min(1, raw_pct))
         local bar_y = ry + R.scaled(40, scale)
         if pct > 0 then
@@ -250,15 +260,16 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
             entry = e, options_x = x + w - pad - more,
             action = function()
                 if type(e) ~= "table" or type(e.path) ~= "string" or e.path == "" then return end
-                if type(e.time_pos) == "number" and e.time_pos == e.time_pos and e.time_pos > 5 then
-                    mp.command_native({
+                if type(e.time_pos) == "number" and e.time_pos > 5 and e.time_pos < math.huge then
+                    local _, err = mp.command_native({
                         name = "loadfile",
                         url = e.path,
                         flags = "replace",
                         options = { start = string.format("%.2f", e.time_pos) },
                     })
-                else
-                    mp.commandv("loadfile", e.path, "replace")
+                    if err then R.notice(T("Could not open file"), 1.6) end
+                elseif not mp.commandv("loadfile", e.path, "replace") then
+                    R.notice(T("Could not open file"), 1.6)
                 end
             end,
         }
@@ -317,60 +328,78 @@ end
 
 function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry, slot)
     local scale = R.scale_for(osd_h)
-    local w = math.min(R.scaled(740, scale), math.max(160, osd_w - R.scaled(32, scale)))
+    local pad = R.scaled(16, scale)
+    local w = math.min(R.scaled(740, scale), math.max(160, osd_w - pad * 2))
     local results = (search_state and type(search_state.results) == "table" and search_state.results) or {}
     local row_h = R.scaled(46, scale)
-    local max_rows = math.max(1, math.min(10, math.floor((osd_h * 0.62) / row_h)))
+    local header_h = R.scaled(32, scale)
+    local input_h = R.scaled(54, scale)
+    local footer_h = R.scaled(30, scale)
+    local chrome = pad * 2 + header_h + input_h + footer_h
+    local max_rows = math.max(1, math.min(10, math.floor((osd_h - 32 - chrome) / row_h)))
     local rows = math.min(max_rows, #results)
-    local input_h = R.scaled(56, scale)
-    local h = input_h + R.scaled(28, scale) + (math.max(1, rows) * row_h) + R.scaled(14, scale)
+    local body_y = header_h + input_h
+    local h = chrome + math.max(1, rows) * row_h
     local x = math.floor((osd_w - w) / 2)
-    local y = math.max(R.scaled(32, scale), math.floor(osd_h * 0.16))
-    if y + h > osd_h - 16 then y = math.max(16, osd_h - h - 16) end
+    local y = math.max(12, math.min(math.floor(osd_h * 0.16), osd_h - h - 12))
 
-    local input_font = R.scaled(16, scale)
-    local count_font = R.scaled(12, scale)
-    local count_txt = #results > 0 and (tostring(#results) .. (#results == 1 and " line" or " lines")) or ""
-    local count_w = count_txt ~= "" and R.estimate_width(count_txt, count_font) + R.scaled(18, scale) or 0
-    local input_x = x + R.scaled(32, scale)
-    local input_right = x + w - R.scaled(32, scale) - count_w
-    local label = "Search: "
+    local font = R.scaled(18, scale)
+    local small = R.scaled(14, scale)
+    local count_txt = #results > 0 and string.format(#results==1 and T("%d line") or T("%d lines"), #results) or ""
+    local count_w = count_txt ~= "" and R.estimate_width(count_txt, small) + pad or 0
+    local left, right = x + pad * 2, x + w - pad * 2
+    local player_title = T("Search Dialogue")
+    local query_hint = ""
     if slot and mp.get_property_number("secondary-sid", 0) > 0 then
-        label = slot == "sid" and "Primary · Tab   " or "Secondary · Tab   "
+        query_hint = (slot == "sid" and T("Primary Track") or T("Secondary Track")) .. " · Tab"
     end
     if search_state and search_state.status == "played" then
-        label = label == "Search: " and "Played   " or "Played · " .. label
+        player_title = T("Played dialogue")
     end
-    local display_q = R.fit_text(query, input_font,
-        input_right - input_x - R.estimate_width(label .. "_", input_font), true)
-
+    query_hint = R.fit_text(query_hint,small,math.floor((right-left)*0.38))
+    local hint_w = query_hint~="" and (R.estimate_width(query_hint,small)+pad) or 0
+    local input_right = right - hint_w
+    local display_q = query == "" and T("Type to search dialogue")
+        or (R.fit_text(query, font, input_right - left - R.estimate_width("│", font), true) .. "│")
+    local input_top = y + pad + header_h
+    local text_y = input_top + R.scaled(10,scale)
+    local footer_y = y + h - footer_h - pad
     local lines = {
         R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
-        R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "10", R.TOKENS.border, 1),
-        R.draw_round_rect(x + R.scaled(16, scale), y + R.scaled(14, scale), w - R.scaled(32, scale),
-            R.scaled(44, scale), 8, R.TOKENS.surface, "00", R.TOKENS.border, 1),
-        R.draw_text(input_x, y + R.scaled(25, scale), label .. display_q .. "_", {
-            font = R.FONT_UI,
-            size = input_font,
-            color = R.TOKENS.text,
-            clip = { input_x, y, input_right, y + input_h },
+        R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "00", R.TOKENS.border, 1),
+        R.draw_text(left, y+pad, R.fit_text(player_title, font, right-left-count_w),
+            {size=font,color=R.TOKENS.text,bold=true}),
+        R.draw_round_rect(x + pad, input_top, w - 2*pad, R.scaled(42,scale),
+            6, R.TOKENS.surface, "00", R.TOKENS.border, 1),
+        R.draw_text(left, text_y, R.fit_text(display_q,font,input_right-left,true), {
+            font=R.FONT_UI,size=font,color=query=="" and R.TOKENS.muted or R.TOKENS.text,
+            clip={left,input_top,input_right,input_top+input_h},
+        }),
+        R.draw_text(right, footer_y + R.scaled(8,scale), T("Esc · Close"), {
+            font=R.FONT_UI,size=small,color=R.TOKENS.muted,align=9,
         }),
     }
-    if #results > 0 then
-        lines[#lines + 1] = R.draw_text(x + w - R.scaled(32, scale), y + R.scaled(28, scale), count_txt, {
-            font = R.FONT_MONO,
-            size = R.scaled(12, scale),
-            color = R.TOKENS.muted,
-            align = 9,
-        })
+    if count_txt ~= "" then
+        lines[#lines+1] = R.draw_text(right, y+pad+R.scaled(3,scale),count_txt,
+            {font=R.FONT_MONO,size=small,color=R.TOKENS.muted,align=9})
+        lines[#lines+1] = R.draw_text(left,footer_y+R.scaled(8,scale),T("Enter · Jump"),
+            {size=small,color=R.TOKENS.muted})
+    end
+    if query_hint ~= "" then
+        lines[#lines+1] = R.draw_text(right,text_y+R.scaled(3,scale),query_hint,
+            {size=small,color=R.TOKENS.muted,align=9})
     end
 
     local hit_rows = {}
     if #results == 0 then
-        local status = (search_state and search_state.status) or T("Type to search dialogue")
+        local status = (search_state and search_state.status) or ""
         if status == "played" then status = query == "" and T("Search lines already played") or T("No match in played lines") end
-        if status == "ready" then status = T("No matching lines") end
-        lines[#lines + 1] = R.draw_text(x + R.scaled(32, scale), y + input_h + R.scaled(24, scale),
+        if status == "ready" then status = query == "" and "" or T("No matching lines") end
+        if status == "loading" then status = T("Searching dialogue…") end
+        if status == "No active subtitle track" then status = T("No active subtitle track") end
+        if status == "Bitmap subtitles cannot be searched" then status = T("Bitmap subtitles cannot be searched") end
+        if status == "Subtitle search timed out, try again" then status = T("Subtitle search timed out, try again") end
+        lines[#lines + 1] = R.draw_text(left, y + pad + body_y + R.scaled(8, scale),
             R.fit_text(status, R.scaled(15, scale), w - R.scaled(64, scale)), {
             font = R.FONT_UI,
             size = R.scaled(15, scale),
@@ -381,7 +410,7 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
         local start_idx = math.max(1, math.min(sel - math.floor(rows / 2), #results - rows + 1))
         for i = start_idx, start_idx + rows - 1 do
             local r = type(results[i]) == "table" and results[i] or {}
-            local ry = y + input_h + R.scaled(20, scale) + ((i - start_idx) * row_h)
+            local ry = y + pad + body_y + ((i - start_idx) * row_h)
             local is_sel = (i == sel)
             if is_sel then
                 lines[#lines + 1] = R.draw_round_rect(x + R.scaled(10, scale), ry - R.scaled(3, scale),
@@ -391,17 +420,17 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
                 lines[#lines + 1] = R.draw_round_rect(x + R.scaled(12, scale), ry + R.scaled(5, scale),
                     R.scaled(3, scale), row_h - R.scaled(20, scale), 1, accent, "00", accent, 0)
             end
-            local snippet_x = x + R.scaled(118, scale)
-            local ts_x = x + R.scaled(28, scale)
+            local ts_x = left
+            local snippet_x = ts_x + math.min(R.scaled(90,scale), math.floor((right-left)*0.32))
             lines[#lines + 1] = R.draw_text(ts_x, ry + R.scaled(8, scale),
-                R.fit_text(r.timestamp_str or "00:00", R.scaled(13, scale),
+                R.fit_text(type(r.timestamp_str)=="string" and r.timestamp_str or "–", R.scaled(13, scale),
                     snippet_x - ts_x - R.scaled(8, scale)), {
                     font = R.FONT_MONO,
                     size = R.scaled(13, scale),
                     color = R.TOKENS.muted,
                     clip = { ts_x, ry, snippet_x - R.scaled(8, scale), ry + row_h },
                 })
-            local snippet_right = x + w - R.scaled(32, scale)
+            local snippet_right = right
             lines[#lines + 1] = R.draw_text(snippet_x, ry + R.scaled(7, scale),
                 R.fit_text(r.snippet, R.scaled(15, scale), snippet_right - snippet_x), {
                     font = R.FONT_UI,
@@ -419,7 +448,7 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
         end
     end
 
-    return table.concat(lines, "\n"), hit_rows
+    return table.concat(lines, "\n"), hit_rows, {x=x,y=y,w=w,h=h}
 end
 
 return M

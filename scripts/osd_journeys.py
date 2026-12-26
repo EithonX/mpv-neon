@@ -52,21 +52,24 @@ class Player:
             self.api = C.create_string_buffer(b"sw")
             self.check(self.rcreate(C.byref(self.context), self.handle,
                                     (Param * 2)(Param(1, C.cast(self.api, P)), Param(0, None))), "software render")
-            self.size = (C.c_int * 2)(W, H)
-            self.format = C.create_string_buffer(b"rgb0")
-            self.stride = C.c_size_t(W * 4)
-            self.surface = C.create_string_buffer(W * H * 4 + 64)
-            self.pixels = (C.addressof(self.surface) + 63) & ~63
-            self.nonblock = C.c_int(0)
-            # mpv/render.h: SW_SIZE, SW_FORMAT, SW_STRIDE, SW_POINTER, BLOCK_FOR_TARGET_TIME.
-            self.params = (Param * 6)(
-                Param(17, C.cast(self.size, P)), Param(18, C.cast(self.format, P)),
-                Param(19, C.cast(C.byref(self.stride), P)), Param(20, self.pixels),
-                Param(12, C.cast(C.byref(self.nonblock), P)), Param(0, None),
-            )
+            self.resize(W, H)
         except BaseException:
             self.close()
             raise
+
+    def resize(self, width, height):
+        self.width, self.height = width, height
+        self.size = (C.c_int * 2)(width, height)
+        self.format = C.create_string_buffer(b"rgb0")
+        self.stride = C.c_size_t(width * 4)
+        self.surface = C.create_string_buffer(width * height * 4 + 64)
+        self.pixels = (C.addressof(self.surface) + 63) & ~63
+        self.nonblock = C.c_int(0)
+        self.params = (Param * 6)(
+            Param(17, C.cast(self.size, P)), Param(18, C.cast(self.format, P)),
+            Param(19, C.cast(C.byref(self.stride), P)), Param(20, self.pixels),
+            Param(12, C.cast(C.byref(self.nonblock), P)), Param(0, None),
+        )
 
     def fn(self, name, restype, *args):
         func = getattr(self.lib, name)
@@ -91,14 +94,34 @@ class Player:
         finally:
             self.free(value)
 
-    def frame(self):
+    def pixels_rgb0(self):
         self.wait(self.handle, 0)
         self.update(self.context)
         self.check(self.render(self.context, self.params), "render")
-        data = C.string_at(self.pixels, W * H * 4)
+        return C.string_at(self.pixels, self.width * self.height * 4)
+
+    def frame(self):
+        data = self.pixels_rgb0()
         # The fourth byte is undefined in rgb0; compare RGB only.
         return sum(1 for i in range(0, len(data), 4) if
                    data[i] > 120 and data[i + 1] > 120 and data[i + 2] > 120)
+
+    def snapshot(self, name):
+        data = self.pixels_rgb0()
+        out = ROOT / "target/neon-ui"
+        out.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb0",
+             "-video_size", f"{self.width}x{self.height}", "-i", "-", "-frames:v", "1",
+             "-threads", "1", out / f"{name}.png"],
+            input=data, check=True, timeout=10,
+        )
+        return data
+
+    def panel_pixels(self, data, box):
+        x0, y0, x1, y1 = box
+        return sum(max(data[i:i+3]) > 10 for y in range(y0, y1) for x in range(x0, x1)
+                   for i in ((y*self.width+x)*4,))
 
     def until(self, predicate, seconds, context):
         deadline = time.monotonic() + seconds
@@ -188,8 +211,48 @@ end)
             p.until(lambda n: n > 200, 2, "menu did not render")
             p.command("keypress", "q")
             p.until(lambda n: n < 10, 2, "menu did not clear")
+            # Render real compact menus; the parent must not stay visible under a drill-down.
+            p.resize(320, 240)
+            p.until(lambda n: p.prop("osd-width") == "320", 3, "compact viewport not configured")
+            message("neon-menu-open-standalone", "playback")
+            p.settle(.3)
+            for key in ("s", "p", "e"):
+                p.command("keypress", key)
+            p.settle(.2)
+            parent = p.snapshot("playback-compact")
+            parent_strip = (229, 60, 260, 190)
+            assert p.panel_pixels(parent, parent_strip) > 3000, "playback parent missing"
+            p.command("keypress", "RIGHT")
+            p.settle(.4)
+            child = p.snapshot("speed-compact")
+            assert p.panel_pixels(child, parent_strip) < 30, "parent leaked beneath compact submenu"
+            assert p.panel_pixels(child, (40, 60, 180, 190)) > 10000, "child did not render"
+            p.command("mouse", 60, 38, 0)
+            p.settle(.35)
+            back = p.snapshot("playback-compact-back")
+            assert p.panel_pixels(back, parent_strip) > 3000, "back arrow did not restore parent"
+            p.command("keypress", "ESC")
+            p.until(lambda n: n < 10, 2, "compact menu did not close")
+            p.resize(W, H)
+            p.until(lambda n: p.prop("osd-width") == str(W), 3, "wide viewport not configured")
+            message("neon-menu-open-standalone", "playback")
+            p.settle(.2)
+            for key in ("s", "p", "e"):
+                p.command("keypress", key)
+            p.command("keypress", "RIGHT")
+            p.settle(.4)
+            p.snapshot("speed-cascade")
+            p.command("keypress", "q")
+            p.until(lambda n: n < 10, 2, "wide menu did not close")
             message("neon-sub-search-toggle")
             p.until(lambda n: n > 35, 2, "search did not render")
+            p.command("mouse", 200, 110, 0)
+            p.settle(.35)
+            assert p.frame() > 35, "clicking search input dismissed overlay"
+            p.command("keypress", "x")
+            p.settle(.2)
+            assert p.frame() > 35, "typing after input click dismissed overlay"
+            p.snapshot("search-input")
             p.command("keypress", "ESC")
             p.until(lambda n: n < 10, 2, "search did not clear")
             message("neon-hud-toggle")

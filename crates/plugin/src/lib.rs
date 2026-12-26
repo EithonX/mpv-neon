@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use neon_core::acoustics;
 use neon_core::cache::CacheDecision;
-use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode};
+use neon_core::config::{AcousticsMode, NeonConfig, ShaderMode, SubtitleMode, TierSetting};
 use neon_core::governor::{Governor, GovernorAction};
 use neon_core::quality::{ContentKind, QualityPlan};
 use neon_core::skip::parse_anime_episode;
@@ -46,7 +46,7 @@ use crate::skip_state::SkipState;
 use crate::state::{
     CapabilityFlags, Epochs, FilterEvidence, LiveTelemetry, PictureProtocolState,
     STATE_SCHEMA_VERSION, SearchTelemetry, SkipTelemetry, StatePublisher, SubtitleProtocolState,
-    power_label, publish, resolution_label, shader_names,
+    WorkloadEvidence, power_label, publish, resolution_label, shader_names,
 };
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
@@ -61,6 +61,7 @@ struct PluginRuntime {
     pending_ac: Option<neon_core::config::HardwareTier>,
     battery_workload: Option<neon_core::workload::Workload>,
     workload: Option<neon_core::workload::Workload>,
+    workload_evidence: Option<WorkloadEvidence>,
     config_dir: Option<PathBuf>,
     settings_child: Option<std::process::Child>,
     volume_initialized: bool,
@@ -84,6 +85,7 @@ struct PluginRuntime {
     finder: discovery::Finder,
     gen_id: u64,
     skip_request: Option<SkipRequest>,
+    aniskip_status: Option<&'static str>,
     clip_export: Option<(u64, Instant)>,
     epochs: Epochs,
     state_publisher: RefCell<StatePublisher>,
@@ -91,8 +93,6 @@ struct PluginRuntime {
     sub_write: Option<subs_ctrl::SubtitleWrite>,
     sub_audio: Option<i64>,
     sub_inventory: Vec<neon_core::subs::scorer::SubTrack>,
-    transitions: RefCell<state::TransitionLog>,
-    clock: state::SystemClock,
     search: SubSearchState,
     played: Option<[search_state::PlayedLines; 2]>,
 
@@ -156,13 +156,19 @@ impl PluginRuntime {
             .as_deref()
             .filter(|_| !private)
             .map_or_else(PrefsStore::in_memory, PrefsStore::load);
+        if let Some(error) = prefs.error() {
+            mpv.show_text(error, 2500);
+        }
         if let Some(vol) = prefs.volume()
             && mpv.get_property_flag("option-info/volume/set-from-commandline") != Some(true)
             && mpv
                 .get_property_f64("volume")
                 .is_some_and(|cur| (cur - f64::from(cfg.audio.default_volume)).abs() < 1e-6)
+            && let Some(max) = mpv
+                .get_property_f64("volume-max")
+                .filter(|v| v.is_finite() && *v >= 0.)
         {
-            let _ = mpv.set_property_string("volume", &format!("{:.0}", vol.min(100.)));
+            let _ = mpv.set_property_string("volume", &vol.min(max).to_string());
         }
 
         let last_osd_dims = (
@@ -221,6 +227,7 @@ impl PluginRuntime {
             });
         let mut rt = Self {
             workload,
+            workload_evidence: None,
             pending_ac: None,
             battery_workload: config_dir
                 .as_deref()
@@ -257,6 +264,7 @@ impl PluginRuntime {
             cache_readjust: cache_ctrl::CacheController::default(),
             gen_id: 0,
             skip_request: None,
+            aniskip_status: None,
             clip_export: None,
             epochs: Epochs::default(),
             state_publisher: RefCell::new(StatePublisher::default()),
@@ -264,8 +272,6 @@ impl PluginRuntime {
             sub_write: None,
             sub_audio: None,
             sub_inventory: Vec::new(),
-            transitions: Default::default(),
-            clock: Default::default(),
             search: SubSearchState::default(),
             played: None,
             manual_deband: None,
@@ -295,6 +301,7 @@ impl PluginRuntime {
         self.subs_ready_for_file = false;
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
+        self.aniskip_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         self.sub_write = None;
         self.sub_audio = None;
@@ -322,17 +329,27 @@ impl PluginRuntime {
         self.resume_ac(mpv);
 
         let path = mpv.get_property_string("path").unwrap_or_default();
-        let resume = self
-            .config_dir
-            .as_deref()
-            .filter(|_| self.history.save && mpv.get_property_i64("editions").unwrap_or(0) <= 1)
-            .and_then(|dir| {
-                HistoryState::resume(
-                    dir,
-                    &history::local_path(&path)?,
-                    mpv.get_property_f64("duration")?,
-                )
-            });
+        let resume = match (
+            self.config_dir.as_deref().filter(|_| {
+                self.history.save && mpv.get_property_i64("editions").unwrap_or(0) <= 1
+            }),
+            history::local_path(&path),
+            mpv.get_property_f64("duration"),
+        ) {
+            (Some(dir), Some(local), Some(duration)) => {
+                match HistoryState::resume(dir, &local, duration) {
+                    Ok(position) => {
+                        self.observe_history_read(mpv, None);
+                        position
+                    }
+                    Err(error) => {
+                        self.observe_history_read(mpv, Some(error));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let _ = mpv.set_property_string(
             "user-data/neon/resume",
             &resume.unwrap_or_default().to_string(),
@@ -522,6 +539,7 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/resume", "");
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
+        self.aniskip_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         self.sub_write = None;
         self.sub_audio = None;
@@ -533,6 +551,8 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/search_results", "");
         self.played = None;
         self.active_plan = None;
+        self.workload_evidence = None;
+        let _ = mpv.set_property_string("user-data/neon/workload", "");
         self.pending_resize_at = None;
         self.dual_available = false;
         self.subs_ready_for_file = false;
@@ -587,28 +607,31 @@ impl PluginRuntime {
         let auto = self.shader_mode == ShaderMode::Auto;
         let dc = self.governor.power_source() == neon_core::governor::PowerSource::Battery
             && self.cfg.hardware.battery_guard;
-        let limit = if dc {
-            self.battery_workload
-                .as_ref()
-                .filter(|_| auto)
-                .and_then(measure)
+        let profile = if dc {
+            self.battery_workload.as_ref()
         } else {
-            self.workload
-                .as_ref()
-                .filter(|_| auto)
-                .map(|w| measure(w).unwrap_or(neon_core::config::HardwareTier::Lite))
-        };
+            self.workload.as_ref()
+        }
+        .filter(|_| auto);
+        let mut evidence = WorkloadEvidence::from_measurement(
+            profile.and_then(measure),
+            profile.is_some(),
+            dc,
+            !auto || self.cfg.hardware.tier != TierSetting::Auto,
+        );
         self.governor
-            .set_battery_limit(if dc { limit } else { None });
-        let limit = match (self.pending_ac, limit) {
-            (Some(cap), Some(l)) => Some(cap.min(l)),
-            (Some(cap), None) => Some(cap),
-            (_, l) => l,
-        };
-        self.governor.set_workload(if dc { None } else { limit });
+            .set_battery_limit(if dc { evidence.limit } else { None });
+        if let Some(cap) = self.pending_ac {
+            evidence.hold_at(cap);
+        }
+        self.governor
+            .set_workload(if dc { None } else { evidence.limit });
+        self.workload_evidence = self.file_loaded_at.is_some().then_some(evidence);
         let _ = mpv.set_property_string(
             "user-data/neon/workload",
-            limit.map_or("", |tier| tier.as_str()),
+            self.workload_evidence
+                .and_then(|workload| workload.limit)
+                .map_or("", |tier| tier.as_str()),
         );
         self.plan_since = Instant::now();
         self.active_plan = Some(quality_ctrl::build_and_apply(
@@ -822,6 +845,9 @@ impl PluginRuntime {
             || !(1..=4999).contains(&episode)
             || mal_id == Some(0)
         {
+            if manual {
+                mpv.show_text("AniSkip unavailable for this file", 1500);
+            }
             return;
         }
         let gen_id = self.epochs.next_request();
@@ -839,12 +865,53 @@ impl PluginRuntime {
                 duration: duration_secs,
                 started: Instant::now(),
             });
-            if manual {
-                mpv.show_text("Checking AniSkip", 1200);
-            }
+            self.set_aniskip_status(mpv, "Checking AniSkip", manual);
+        } else if self.skip_request.is_none() {
+            self.set_aniskip_status(mpv, "AniSkip lookup busy", manual);
         } else if manual {
-            mpv.show_text("Lookup busy", 1400);
+            mpv.show_text("AniSkip lookup busy", 1400);
         }
+    }
+
+    fn set_aniskip_status(&mut self, mpv: &MpvHandle, status: &'static str, announce: bool) {
+        self.aniskip_status = Some(status);
+        if announce {
+            mpv.show_text(status, 1800);
+        }
+        self.publish_telemetry(mpv);
+    }
+
+    fn finish_aniskip(
+        &mut self,
+        mpv: &MpvHandle,
+        request: &SkipRequest,
+        result: Result<Vec<neon_core::skip::SkipInterval>, &'static str>,
+    ) {
+        let status = match result {
+            Err(error) => {
+                eprintln!("neon: {error}");
+                error
+            }
+            Ok(intervals) => {
+                let duration = mpv.get_property_f64("duration").unwrap_or_default();
+                if !duration.is_finite() || (duration - request.duration).abs() > 1. {
+                    "Media changed; AniSkip lookup discarded"
+                } else {
+                    let chapters = quality_ctrl::parse_chapters(mpv);
+                    let updated = if request.manual {
+                        self.skip.replace_remote(intervals, duration, &chapters)
+                    } else {
+                        self.skip.merge(intervals, duration, &chapters)
+                    };
+                    if updated {
+                        "Skip times updated"
+                    } else {
+                        "No usable skip times"
+                    }
+                }
+            }
+        };
+        self.set_aniskip_status(mpv, status, request.manual);
     }
 
     fn select_sub(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
@@ -1442,36 +1509,14 @@ impl PluginRuntime {
                     let _ = mpv.set_property_string("force-media-title", &title);
                     self.history.retitle(title);
                 }
-                WorkerResult::AniSkip { gen_id, intervals }
+                WorkerResult::AniSkip { gen_id, result }
                     if self
                         .skip_request
                         .as_ref()
                         .is_some_and(|request| request.id == gen_id) =>
                 {
-                    let request = self.skip_request.take().unwrap();
-                    let duration = mpv.get_property_f64("duration").unwrap_or_default();
-                    if !duration.is_finite() || (duration - request.duration).abs() > 1. {
-                        if request.manual {
-                            mpv.show_text("Media changed: lookup discarded", 1500);
-                        }
-                        continue;
-                    }
-                    let chapters = quality_ctrl::parse_chapters(mpv);
-                    let pos = mpv.get_property_f64("time-pos").unwrap_or_default();
-                    if request.manual {
-                        let updated = self
-                            .skip
-                            .replace_remote(intervals, duration, &chapters, pos);
-                        mpv.show_text(
-                            if updated {
-                                "Skip times updated"
-                            } else {
-                                "No usable skip times; previous times kept"
-                            },
-                            1600,
-                        );
-                    } else {
-                        self.skip.merge(intervals, duration, &chapters, pos);
+                    if let Some(request) = self.skip_request.take() {
+                        self.finish_aniskip(mpv, &request, result);
                     }
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
@@ -1588,12 +1633,9 @@ impl PluginRuntime {
             .skip_request
             .as_ref()
             .is_some_and(|request| request.started.elapsed() >= Duration::from_secs(45))
-            && self
-                .skip_request
-                .take()
-                .is_some_and(|request| request.manual)
+            && let Some(request) = self.skip_request.take()
         {
-            mpv.show_text("AniSkip lookup timed out; previous times kept", 1800);
+            self.set_aniskip_status(mpv, "AniSkip lookup timed out", request.manual);
         }
         if self
             .clip_export
@@ -1622,7 +1664,14 @@ impl PluginRuntime {
             );
             self.publish_telemetry(mpv);
         }
+        let previous_error = self.prefs.error();
         self.prefs.flush_if_due();
+        if self.prefs.error() != previous_error {
+            if let Some(error) = self.prefs.error() {
+                mpv.show_text(error, 2500);
+            }
+            self.publish_telemetry(mpv);
+        }
         self.skip
             .check(mpv, self.cfg.skip.enabled, self.cfg.skip.auto_skip);
 
@@ -1816,8 +1865,11 @@ impl PluginRuntime {
     }
 
     fn persist_current_history(&mut self, mpv: &MpvHandle) {
-        let error = self.history.persist(self.config_dir.as_deref()).err();
-        self.set_history_error(mpv, error);
+        match self.history.persist(self.config_dir.as_deref()) {
+            Ok(true) => self.set_history_error(mpv, None),
+            Ok(false) => {}
+            Err(error) => self.set_history_error(mpv, Some(error)),
+        }
     }
 
     fn set_history_error(&mut self, mpv: &MpvHandle, error: Option<&'static str>) {
@@ -1827,27 +1879,37 @@ impl PluginRuntime {
                 mpv.show_text(error, 2500);
             }
             self.history_error = error;
+            self.publish_telemetry(mpv);
+        }
+    }
+
+    fn observe_history_read(&mut self, mpv: &MpvHandle, error: Option<&'static str>) {
+        if error.is_some()
+            || matches!(
+                self.history_error,
+                Some("Cannot read history" | "History contains invalid data")
+            )
+        {
+            self.set_history_error(mpv, error);
         }
     }
 
     fn refresh_history(&mut self, mpv: &MpvHandle) {
-        let result = HistoryState::entries(
-            self.config_dir
-                .as_deref()
-                .filter(|_| self.history.save && self.cfg.ui.show_recent),
-        );
-        match result {
+        if !self.history.save || !self.cfg.ui.show_recent {
+            publish(
+                mpv,
+                "user-data/neon/history",
+                &Vec::<neon_core::history::HistoryEntry>::new(),
+            );
+            return;
+        }
+        match HistoryState::entries(self.config_dir.as_deref()) {
             Ok(entries) => {
-                if matches!(
-                    self.history_error,
-                    Some("Cannot read history" | "History contains invalid data")
-                ) {
-                    self.set_history_error(mpv, None);
-                }
+                self.observe_history_read(mpv, None);
                 publish(mpv, "user-data/neon/history", &entries);
             }
             Err(error) => {
-                self.set_history_error(mpv, Some(error));
+                self.observe_history_read(mpv, Some(error));
                 publish(
                     mpv,
                     "user-data/neon/history",
@@ -2043,6 +2105,7 @@ impl PluginRuntime {
                 pressure: self.pressure_label.into(),
                 pending_ac: self.pending_ac.is_some(),
                 power: power_str.to_string(),
+                workload: self.workload_evidence,
             },
             capabilities: CapabilityFlags {
                 seekable,
@@ -2075,41 +2138,18 @@ impl PluginRuntime {
             cache: self.active_cache.clone(),
             config_error: None,
             history_error: self.history_error.map(str::to_owned),
+            preferences_error: self.prefs.error().map(str::to_owned),
+            aniskip_status: self.aniskip_status.map(str::to_owned),
             property_failures: mpv.property_failures(),
             last_property_failure: mpv.last_property_failure(),
             worker_drops: self.worker.dropped(),
             overridden_properties: mpv.overridden_properties(),
         };
-        if self
-            .state_publisher
+        self.state_publisher
             .borrow_mut()
             .send(&mut telemetry, |json| {
                 mpv.set_property_string("user-data/neon/state", json) >= 0
-            })
-            .is_some()
-        {
-            let sub = telemetry.subtitles;
-            let mut log = self.transitions.borrow_mut();
-            if log.entries().back().is_none_or(|last| {
-                last.generation != telemetry.generation
-                    || last.requested != sub.requested
-                    || last.decided != sub.decided
-                    || last.applied != sub.applied
-                    || last.reason != sub.reason
-            }) {
-                log.record(state::TransitionEntry {
-                    rel_ms: state::Clock::now_ms(&self.clock),
-                    generation: telemetry.generation,
-                    revision: telemetry.revision,
-                    action_id: telemetry.action_id,
-                    domain: "subtitles".into(),
-                    requested: sub.requested,
-                    decided: sub.decided,
-                    applied: sub.applied,
-                    reason: sub.reason,
-                });
-            }
-        }
+            });
     }
 }
 
@@ -2479,7 +2519,7 @@ mod tests {
     }
 
     #[test]
-    fn j09_battery_saver_suspends_smooth_pans_toggle_and_remembers_preference() {
+    fn battery_saver_suspends_smooth_pans_toggle_and_remembers_preference() {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("interpolation", "no"),
             ("video-sync", "audio"),
@@ -2534,7 +2574,7 @@ mod tests {
     }
 
     #[test]
-    fn r09_stale_subtitle_search_reply_after_file_switch_is_ignored() {
+    fn stale_subtitle_search_reply_after_file_switch_is_ignored() {
         let mock = mpv_abi::test_support::MockMpv::new(&[("sid", "1")]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.search.select("sid", 1);
@@ -2550,7 +2590,7 @@ mod tests {
     }
 
     #[test]
-    fn p15_ab_bypass_preserves_user_shaders_and_resets_on_end_file() {
+    fn ab_bypass_preserves_user_shaders_and_resets_on_end_file() {
         let mut mock = mpv_abi::test_support::MockMpv::new(&[
             ("glsl-shaders", "~~/shaders/user.glsl"),
             ("deband", "no"),
@@ -2644,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn r07_audio_switch_resolves_only_unlocked_subtitle_slots() {
+    fn audio_switch_resolves_only_unlocked_subtitle_slots() {
         let mut mock = mpv_abi::test_support::MockMpv::new(&[
             ("sid", "1"),
             ("secondary-sid", "2"),
@@ -2686,7 +2726,7 @@ mod tests {
     }
 
     #[test]
-    fn r08_delayed_setter_echo_does_not_relearn_or_unpin() {
+    fn delayed_setter_echo_does_not_relearn_or_unpin() {
         let mut mock = mpv_abi::test_support::MockMpv::new(&[
             ("sid", "2"),
             ("secondary-sid", "no"),
@@ -2718,7 +2758,7 @@ mod tests {
     }
 
     #[test]
-    fn r14_end_file_restores_user_cache_after_network_stall() {
+    fn end_file_restores_user_cache_after_network_stall() {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("cache-on-disk", "no"),
             ("demuxer-max-bytes", "33554432"),
@@ -2753,7 +2793,83 @@ mod tests {
     }
 
     #[test]
-    fn x42_manual_episode_lookup_rejects_stale_generation_and_resets_on_end_file() {
+    fn unmatched_calibration_reports_lite_as_safety_cap_until_file_ends() {
+        use neon_core::config::HardwareTier;
+        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.workload = Some(neon_core::workload::Workload {
+            source: [1280, 720],
+            cinema: HardwareTier::High,
+            fast: HardwareTier::Balanced,
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: String::new(),
+            gpu: None,
+            driver: None,
+        });
+        rt.apply_quality_plan(mock.handle());
+        rt.publish_telemetry(mock.handle());
+        let read = || {
+            serde_json::from_str::<serde_json::Value>(&mock.prop("user-data/neon/state").unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            read()["picture"]["workload"],
+            serde_json::json!({
+                "limit": "lite", "source": "unmatched"
+            })
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        rt.on_end_file(mock.handle());
+        assert!(read()["picture"]["workload"].is_null());
+    }
+
+    #[test]
+    fn hiding_recent_history_does_not_clear_a_real_read_or_save_error() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.history.save = true;
+        rt.cfg.ui.show_recent = false;
+        rt.set_history_error(mock.handle(), Some("History contains invalid data"));
+        rt.refresh_history(mock.handle());
+        rt.persist_current_history(mock.handle());
+        let telemetry: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
+        assert_eq!(telemetry["history_error"], "History contains invalid data");
+    }
+
+    #[test]
+    fn failed_aniskip_lookup_preserves_chapters_and_publishes_the_failure() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        let chapter = neon_core::skip::SkipInterval {
+            label: "Skip Opening".into(),
+            start_secs: 10.,
+            end_secs: 90.,
+        };
+        rt.skip.set_intervals(vec![chapter.clone()]);
+        rt.finish_aniskip(
+            mock.handle(),
+            &SkipRequest {
+                id: 1,
+                manual: false,
+                duration: 1440.,
+                started: Instant::now(),
+            },
+            Err("AniSkip unavailable"),
+        );
+        let telemetry: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
+        assert_eq!(telemetry["aniskip_status"], "AniSkip unavailable");
+        assert_eq!(rt.skip.active_at(20.), Some(chapter));
+        rt.on_end_file(mock.handle());
+        assert!(rt.aniskip_status.is_none());
+    }
+
+    #[test]
+    fn manual_episode_lookup_rejects_stale_generation_and_resets_on_end_file() {
         let mock = mpv_abi::test_support::MockMpv::new(&[("duration", "1440")]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.gen_id = 5;
@@ -2779,7 +2895,7 @@ mod tests {
     }
 
     #[test]
-    fn r18_smart_subs_off_skips_writes_and_learning_on_audio_switch() {
+    fn smart_subs_off_skips_writes_and_learning_on_audio_switch() {
         let mut mock = mpv_abi::test_support::MockMpv::new(&[
             ("sid", "2"),
             ("secondary-sid", "no"),
@@ -2809,7 +2925,7 @@ mod tests {
     }
 
     #[test]
-    fn j10_headphone_crossfeed_preserves_bitstream_passthrough() {
+    fn headphone_crossfeed_preserves_bitstream_passthrough() {
         let mock = mpv_abi::test_support::MockMpv::new(&[("audio-out-params/format", "spdif-ac3")]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.handle_client_message(

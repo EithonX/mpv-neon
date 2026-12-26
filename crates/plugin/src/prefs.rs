@@ -10,12 +10,11 @@ pub struct PersistedPrefs {
 }
 
 impl PersistedPrefs {
-    fn sanitize(&mut self) {
-        self.volume = self
-            .volume
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 200.0));
+    fn sanitize(&mut self) -> bool {
+        let previous = (self.volume, self.saved_speed);
+        self.volume = self.volume.filter(|v| (0.0..=200.0).contains(v));
         self.saved_speed = self.saved_speed.filter(|v| valid_speed(*v));
+        previous != (self.volume, self.saved_speed)
     }
 }
 
@@ -39,8 +38,43 @@ fn preserve_corrupt_state(path: &Path) -> Option<PathBuf> {
     None
 }
 
+const READ_ERROR: &str = "Cannot read saved preferences";
+const RECOVERED: &str = "Malformed preferences preserved; defaults used";
+const INVALID_VALUES: &str = "Invalid saved preferences ignored";
+const SAVE_ERROR: &str = "Preferences not saved; retrying";
+
+enum ReadError {
+    Io(std::io::Error),
+    Malformed(serde_json::Error),
+}
+
+fn read_preferences(path: &Path) -> Result<PersistedPrefs, ReadError> {
+    match crate::state_io::read_text(path, 64 * 1024) {
+        Ok(text) => serde_json::from_str(&text).map_err(ReadError::Malformed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedPrefs::default()),
+        Err(e) => Err(ReadError::Io(e)),
+    }
+}
+
+fn read_under_lock(path: &Path) -> std::io::Result<(PersistedPrefs, Option<&'static str>)> {
+    match read_preferences(path) {
+        Ok(state) => Ok((state, None)),
+        Err(ReadError::Malformed(e)) => {
+            let backup = preserve_corrupt_state(path)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            eprintln!(
+                "neon: malformed preferences preserved as {}",
+                backup.display()
+            );
+            Ok((PersistedPrefs::default(), Some(RECOVERED)))
+        }
+        Err(ReadError::Io(e)) => Err(e),
+    }
+}
+
 pub struct PrefsStore {
     path: Option<PathBuf>,
+    error: Option<&'static str>,
     state: PersistedPrefs,
     dirty: [bool; 2],
     last_change: Option<Instant>,
@@ -49,54 +83,34 @@ pub struct PrefsStore {
 impl PrefsStore {
     pub fn load(config_dir: &Path) -> Self {
         if !crate::history::valid_state_dir(config_dir) {
-            return Self::in_memory();
+            return Self {
+                error: Some("Preferences folder unavailable"),
+                ..Self::in_memory()
+            };
         }
         let path = config_dir.join("neon-state.json");
-        let (mut state, writable) = match crate::state_io::read_text(&path, 64 * 1024) {
-            Ok(text) => match serde_json::from_str::<PersistedPrefs>(&text) {
-                Ok(state) => (state, true),
-                Err(e) => {
-                    match crate::state_io::lock(
-                        &config_dir.join("neon-state.json.lock"),
-                        std::time::Duration::from_millis(150),
-                    ) {
-                        Ok(_lock) => match crate::state_io::read_text(&path, 64 * 1024) {
-                            Ok(latest) => match serde_json::from_str::<PersistedPrefs>(&latest) {
-                                Ok(state) => (state, true),
-                                Err(_) => {
-                                    let backup = preserve_corrupt_state(&path);
-                                    if let Some(ref backup) = backup {
-                                        eprintln!(
-                                            "neon: corrupt neon-state.json ({e}); preserved as {}",
-                                            backup.display()
-                                        );
-                                    }
-                                    (PersistedPrefs::default(), backup.is_some())
-                                }
-                            },
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                (PersistedPrefs::default(), true)
-                            }
-                            Err(_) => (PersistedPrefs::default(), false),
-                        },
-                        // A busy player may be replacing its state. Retry only
-                        // when a preference really changes, under the usual lock.
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            (PersistedPrefs::default(), true)
-                        }
-                        Err(_) => (PersistedPrefs::default(), false),
-                    }
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (PersistedPrefs::default(), true),
+        let loaded = match read_preferences(&path) {
+            Ok(state) => Ok((state, None)),
+            Err(ReadError::Io(e)) => Err(e),
+            Err(ReadError::Malformed(_)) => crate::state_io::lock(
+                &config_dir.join("neon-state.json.lock"),
+                std::time::Duration::from_millis(150),
+            )
+            .and_then(|_lock| read_under_lock(&path)),
+        };
+        let (mut state, mut error) = match loaded {
+            Ok(loaded) => loaded,
             Err(e) => {
-                eprintln!("neon: could not read neon-state.json ({e}); preferences kept in memory");
-                (PersistedPrefs::default(), false)
+                eprintln!("neon: could not read neon-state.json ({e})");
+                (PersistedPrefs::default(), Some(READ_ERROR))
             }
         };
-        state.sanitize();
+        if state.sanitize() {
+            error = Some(INVALID_VALUES);
+        }
         Self {
-            path: writable.then_some(path),
+            path: Some(path),
+            error,
             state,
             dirty: [false; 2],
             last_change: None,
@@ -106,10 +120,15 @@ impl PrefsStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
+            error: None,
             state: PersistedPrefs::default(),
             dirty: [false; 2],
             last_change: None,
         }
+    }
+
+    pub fn error(&self) -> Option<&'static str> {
+        self.error
     }
 
     pub fn volume(&self) -> Option<f64> {
@@ -181,6 +200,7 @@ impl PrefsStore {
             return;
         };
         let mut merged = None;
+        let mut warning = None;
         let result = (|| -> std::io::Result<()> {
             let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
             std::fs::create_dir_all(parent)?;
@@ -190,19 +210,11 @@ impl PrefsStore {
             )?;
             // Each player only owns the fields it changed. Do not overwrite a
             // speed preference from another window merely to save this one's volume.
-            let mut latest = match crate::state_io::read_text(path, 64 * 1024) {
-                Ok(raw) => match serde_json::from_str::<PersistedPrefs>(&raw) {
-                    Ok(state) => state,
-                    Err(e) if preserve_corrupt_state(path).is_some() => {
-                        eprintln!("Neon preserved malformed preferences: {e}");
-                        PersistedPrefs::default()
-                    }
-                    Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedPrefs::default(),
-                Err(e) => return Err(e),
-            };
-            latest.sanitize();
+            let (mut latest, recovered) = read_under_lock(path)?;
+            warning = recovered;
+            if latest.sanitize() {
+                warning = Some(INVALID_VALUES);
+            }
             if self.dirty[0] {
                 latest.volume = self.state.volume;
             }
@@ -221,8 +233,12 @@ impl PrefsStore {
         })();
         if let Err(e) = result {
             self.last_change = Some(Instant::now());
-            eprintln!("Neon preferences pending: {e}");
+            if self.error != Some(SAVE_ERROR) {
+                eprintln!("Neon preferences pending: {e}");
+            }
+            self.error = Some(SAVE_ERROR);
         } else {
+            self.error = warning;
             if let Some(latest) = merged {
                 self.state = latest;
             }
@@ -279,17 +295,17 @@ mod tests {
             volume: Some(f64::NAN),
             saved_speed: Some(f64::INFINITY),
         };
-        loaded.sanitize();
+        assert!(loaded.sanitize());
         assert_eq!(loaded.volume, None);
         assert_eq!(loaded.saved_speed, None);
 
-        let mut clamped = PersistedPrefs {
+        let mut out_of_range = PersistedPrefs {
             volume: Some(999.0),
             saved_speed: Some(50.0),
         };
-        clamped.sanitize();
-        assert_eq!(clamped.volume, Some(200.0));
-        assert_eq!(clamped.saved_speed, None);
+        assert!(out_of_range.sanitize());
+        assert_eq!(out_of_range.volume, None);
+        assert_eq!(out_of_range.saved_speed, None);
     }
 
     #[test]
@@ -301,6 +317,7 @@ mod tests {
         std::fs::write(dir.join("neon-state.json.corrupt"), "older backup").unwrap();
         let mut store = PrefsStore::load(&dir);
         assert_eq!(store.volume(), None);
+        assert_eq!(store.error(), Some(RECOVERED));
         assert_eq!(
             std::fs::read_to_string(dir.join("neon-state.json.corrupt")).unwrap(),
             "older backup"
@@ -344,7 +361,26 @@ mod tests {
     }
 
     #[test]
-    fn x54_toggle_speed_preserves_custom_rate_across_reload() {
+    fn temporarily_unreadable_preferences_can_save_after_repair() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("neon-state.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut store = PrefsStore::load(&dir);
+        assert_eq!(store.error(), Some(READ_ERROR));
+        store.set_volume(61.25);
+        store.flush_now();
+        assert_eq!(store.error(), Some(SAVE_ERROR));
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        store.flush_now();
+        assert_eq!(store.error(), None);
+        assert_eq!(PrefsStore::load(&dir).volume(), Some(61.25));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn toggle_speed_preserves_custom_rate_across_reload() {
         let dir = std::env::temp_dir().join(format!("neon-prefs-x54-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = PrefsStore::load(&dir);

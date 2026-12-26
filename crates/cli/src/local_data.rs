@@ -90,6 +90,10 @@ pub fn history(
             if !approval::confirm(
                 "Clear Neon history?",
                 &[
+                    format!(
+                        "Target: {}",
+                        paths.config_dir.join("neon-history.jsonl").display()
+                    ),
                     invalid.map_or_else(
                         || format!("{} local history entries", all.len()),
                         |line| format!("History file contains invalid data at line {line}"),
@@ -244,6 +248,7 @@ pub fn cache(
             if !approval::confirm(
                 "Clear release download cache?",
                 &[
+                    format!("Target: {}", paths.root_dir.join(".neon-release").display()),
                     format!(
                         "Free {} of verified cached release data.",
                         provision::format_size(*size)

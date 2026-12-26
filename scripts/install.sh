@@ -310,14 +310,23 @@ fi
 
 BUNDLE_DIR="${TMP_DIR}/bundle"
 mkdir -p "$BUNDLE_DIR"
+archive_entries="$TMP_DIR/archive.entries"
+archive_modes="$TMP_DIR/archive.modes"
+tar -tzf "${TMP_DIR}/${ARCHIVE}" > "$archive_entries" || die "could not list ${ARCHIVE}"
+[[ -s "$archive_entries" ]] || die "release archive is empty"
 while IFS= read -r entry; do
     case "$entry" in
-        /*|../*|*/../*|*/..)
+        ""|/*|..|../*|*/../*|*/..)
             die "unsafe path in release archive: $entry" ;;
     esac
-done < <(tar -tzf "${TMP_DIR}/${ARCHIVE}") || die "could not list ${ARCHIVE}"
-if grep -q '^[lh]' < <(tar -tvzf "${TMP_DIR}/${ARCHIVE}"); then
+done < "$archive_entries"
+tar -tvzf "${TMP_DIR}/${ARCHIVE}" > "$archive_modes" || die "could not inspect ${ARCHIVE}"
+[[ -s "$archive_modes" ]] || die "release archive inspection returned no entries"
+if grep -Eq '^[lh]| link to ' "$archive_modes"; then
     die "release archive contains a link entry; refusing to extract"
+fi
+if grep -q '^[^d-]' "$archive_modes"; then
+    die "release archive contains an unsupported entry; refusing to extract"
 fi
 tar --no-same-owner -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
 for required in neon "$PLUGIN" manifest.json ui/neon_ui/main.lua ui/neon_ui/pages.lua ui/neon_ui/renderer.lua ui/neon_ui/widgets.lua ui/neon_ui/neon_i18n.lua; do

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import platform
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -18,7 +19,12 @@ PLUGIN = "libneon.so" if platform.system() == "Linux" else "libneon.dylib"
 ARCHIVE = f"neon-{TARGET}.tar.gz"
 
 
-def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existing=False, update=False, no_path=False, beta=False, missing_ui=False, unsafe_tar=False, spaced_dir=False, large_listing=False, foreign=False, unrelated=False, missing_handoff=False, foreign_update=False):
+def run_case(
+    name, *, manager_exit=0, bad_hash=False, failed_download=False,
+    existing=False, update=False, no_path=False, beta=False, missing_ui=False,
+    archive_fault=None, spaced_dir=False, foreign=False, unrelated=False,
+    missing_handoff=False, foreign_update=False, symlinked_dir=False,
+):
     with tempfile.TemporaryDirectory(prefix="neon-bootstrap-") as tmp:
         root = Path(tmp)
         home = root / "home"
@@ -52,7 +58,7 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         archive = release / ARCHIVE
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(bundle, arcname=".")
-            if unsafe_tar:
+            if archive_fault in ("symlink", "large_symlink"):
                 external = root / "external"
                 external.mkdir()
                 link = tarfile.TarInfo("link")
@@ -63,9 +69,25 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
                 evil = tarfile.TarInfo("link/evil.txt")
                 evil.size = len(payload)
                 tar.addfile(evil, io.BytesIO(payload))
-                if large_listing:
+                if archive_fault == "large_symlink":
                     for index in range(8000):
                         tar.addfile(tarfile.TarInfo(f"filler/{index:04d}-{'x' * 40}.txt"))
+            elif archive_fault == "hardlink":
+                link = tarfile.TarInfo("linked-manager")
+                link.type = tarfile.LNKTYPE
+                link.linkname = "./neon"
+                tar.addfile(link)
+            elif archive_fault == "fifo":
+                fifo = tarfile.TarInfo("unexpected-pipe")
+                fifo.type = tarfile.FIFOTYPE
+                tar.addfile(fifo)
+            elif archive_fault == "traversal":
+                payload = b"unexpected"
+                entry = tarfile.TarInfo("../outside.txt")
+                entry.size = len(payload)
+                tar.addfile(entry, io.BytesIO(payload))
+        if archive_fault == "truncated":
+            archive.write_bytes(archive.read_bytes()[:-8])
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (release / "SHA256SUMS.txt").write_text(f"{'0' * 64 if bad_hash else digest}  {ARCHIVE}\n")
         (release / "releases.json").write_text(json.dumps([
@@ -93,7 +115,22 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
             'cp "$RELEASE/${url##*/}" "$out"\n'
         )
         curl.chmod(0o755)
+        tar_wrapper = tools / "tar"
+        tar_wrapper.write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\n" "$1" >> "$TAR_LOG"\n'
+            'if [ "$ARCHIVE_FAULT" = verbose_failure ] && [ "$1" = -tvzf ]; then\n'
+            '  "$REAL_TAR" "$@" || exit $?\n'
+            '  exit 3\n'
+            'fi\n'
+            'exec "$REAL_TAR" "$@"\n'
+        )
+        tar_wrapper.chmod(0o755)
         install_dir = home / ("mpv config ü" if spaced_dir else "mpv")
+        if symlinked_dir:
+            alias = root / "home-alias"
+            alias.symlink_to(home, target_is_directory=True)
+            install_dir = alias / "mpv"
         binary = home / ".local/bin/neon"
         profile = home / ".bashrc"
         if platform.system() == "Darwin":
@@ -124,14 +161,16 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / "cache"),
                    XDG_CONFIG_HOME=str(home / "config"), SHELL="/bin/bash",
                    PATH=f"{tools}:{os.environ['PATH']}", RELEASE=str(release),
-                   FAIL_DOWNLOAD=str(int(failed_download)), NO_COLOR="1")
+                   FAIL_DOWNLOAD=str(int(failed_download)), NO_COLOR="1",
+                   TAR_LOG=str(root / "tar.log"), REAL_TAR=shutil.which("tar"),
+                   ARCHIVE_FAULT=archive_fault or "")
         env.pop("NEON_CHANNEL", None)
         env.pop("NEON_DIR", None)
         args = ["bash", SCRIPT, "--channel", "beta" if beta else "stable", "--dir", install_dir]
         if no_path:
             args.append("--no-path")
         result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=15)
-        success = not (manager_exit or bad_hash or failed_download or missing_ui or unsafe_tar or missing_handoff or foreign_update)
+        success = not (manager_exit or bad_hash or failed_download or missing_ui or archive_fault or missing_handoff or foreign_update)
         assert (result.returncode == 0) == success, (name, result)
         assert profile.exists() == (success and not no_path and not foreign and not unrelated), (name, "unexpected PATH state", result)
         marker = binary.parent / ".neon-manager-owner"
@@ -143,7 +182,7 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         elif success:
             assert binary.read_bytes() == manager.read_bytes(), name
             assert marker.read_text() == (
-                f"schema=1\ninstall_root={install_dir}\n"
+                f"schema=1\ninstall_root={install_dir.resolve()}\n"
                 f"manager_sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}\n"
             ), (name, "PATH manager ownership marker missing or wrong")
         elif previous is not None:
@@ -159,8 +198,18 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         if beta:
             urls = (release / "urls.log").read_text()
             assert "download/v0.2.0-beta.10/" in urls, (name, urls)
-        if unsafe_tar:
-            assert "release archive contains a link entry" in result.stderr, (name, result)
+        if archive_fault:
+            expected = {
+                "symlink": "release archive contains a link entry",
+                "large_symlink": "release archive contains a link entry",
+                "hardlink": "release archive contains a link entry",
+                "fifo": "release archive contains an unsupported entry",
+                "traversal": "unsafe path in release archive",
+                "truncated": "could not list",
+                "verbose_failure": "could not inspect",
+            }[archive_fault]
+            assert expected in result.stderr, (name, result)
+            assert "-xzf" not in (root / "tar.log").read_text().splitlines(), (name, "extraction attempted")
             assert not (root / "external" / "evil.txt").exists(), name
         print(f"{name}: passed")
 
@@ -176,9 +225,15 @@ if __name__ == "__main__":
     run_case("failed update without PATH mutation", manager_exit=3, existing=True, update=True)
     run_case("beta picks highest version", beta=True)
     run_case("incomplete bundle rejected", missing_ui=True)
-    run_case("unsafe tar link rejected", unsafe_tar=True)
-    run_case("unsafe tar link in large archive rejected", unsafe_tar=True, large_listing=True)
+    run_case("unsafe tar link rejected", archive_fault="symlink")
+    run_case("unsafe tar link in large archive rejected", archive_fault="large_symlink")
+    run_case("hardlink rejected before extraction", archive_fault="hardlink")
+    run_case("FIFO rejected before extraction", archive_fault="fifo")
+    run_case("path traversal rejected before extraction", archive_fault="traversal")
+    run_case("truncated archive rejected before extraction", archive_fault="truncated")
+    run_case("failed verbose inspection rejected", archive_fault="verbose_failure")
     run_case("spaced non-ascii install dir", spaced_dir=True)
+    run_case("symlinked install parent records the canonical root", symlinked_dir=True)
     run_case("foreign PATH manager preserved on current release", foreign=True)
     run_case("successful manager exit without a handoff fails", missing_handoff=True)
     run_case("unrelated manager never used for an update", foreign_update=True)

@@ -141,6 +141,12 @@ pub fn script_opts_intact(dir: &Path) -> bool {
 pub fn generated_matches(paths: &InstallPaths, cfg: &NeonConfig) -> Result<bool, String> {
     let dir = &paths.config_dir;
     let bindings = optional(&dir.join("user-input.conf"))?;
+    if crate::atomic::regular_file_metadata(&dir.join("user.conf"))
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Ok(false);
+    }
     let expected = neon_core::config::compiler::compile_all(
         cfg,
         neon_core::config::TargetOs::current(),
@@ -212,6 +218,9 @@ pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
             .is_some_and(|text| text.lines().next() == Some(expected.as_str()))
             && optional(&dir.join("input.conf"))?.is_some_and(|text| !text.is_empty())
             && script_opts_intact(dir)
+            && atomic::regular_file_metadata(&dir.join("user.conf"))
+                .map_err(|e| SyncError::Update(e.to_string()))?
+                .is_some()
         {
             return Ok(false);
         }

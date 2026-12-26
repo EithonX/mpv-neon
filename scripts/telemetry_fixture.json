@@ -36,7 +36,8 @@
     "pressure": "Stable",
     "pending_ac": false,
     "downscale": {"status": "inactive", "asset": null, "reason": null},
-    "power": "AC"
+    "power": "AC",
+    "workload": {"limit": "high", "source": "calibrated"}
   },
   "capabilities": {
     "seekable": true,
@@ -74,6 +75,8 @@
   },
   "config_error": null,
   "history_error": null,
+  "preferences_error": null,
+  "aniskip_status": null,
   "property_failures": 0,
   "last_property_failure": null,
   "worker_drops": 0,

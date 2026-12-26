@@ -1,7 +1,5 @@
-use std::collections::VecDeque;
-use std::time::Instant;
-
 use neon_core::cache::CacheDecision;
+use neon_core::config::HardwareTier;
 use neon_core::governor::PowerSource;
 use neon_core::subs::search::SearchMatch;
 use serde::{Deserialize, Serialize};
@@ -9,18 +7,15 @@ use serde::{Deserialize, Serialize};
 use crate::mpv_abi::MpvHandle;
 
 pub const STATE_SCHEMA_VERSION: u32 = 2;
-pub const TRANSITION_LOG_CAPACITY: usize = 32;
-
 /// Monotonic epochs isolating load, seek, and asynchronous worker operations.
 /// A stale worker tagged with an earlier `load` epoch cannot mutate a newer file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct Epochs {
     pub load: u64,
     pub seek: u64,
     pub request: u64,
 }
 
-#[allow(dead_code)]
 impl Epochs {
     pub fn next_load(&mut self) -> u64 {
         self.load = self.load.saturating_add(1);
@@ -36,76 +31,6 @@ impl Epochs {
     pub fn next_request(&mut self) -> u64 {
         self.request = self.request.saturating_add(1);
         self.request
-    }
-
-    pub fn is_current_load(self, load_epoch: u64) -> bool {
-        self.load == load_epoch
-    }
-}
-
-/// Abstract monotonic time source for deterministic transition log replay.
-#[allow(dead_code)]
-pub trait Clock {
-    fn now_ms(&self) -> u64;
-}
-
-#[derive(Debug)]
-#[allow(dead_code)]
-pub struct SystemClock {
-    origin: Instant,
-}
-
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransitionEntry {
-    pub rel_ms: u64,
-    pub generation: u64,
-    pub revision: u64,
-    pub action_id: Option<String>,
-    pub domain: String,
-    pub requested: String,
-    pub decided: String,
-    pub applied: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TransitionLog {
-    entries: VecDeque<TransitionEntry>,
-}
-
-#[allow(dead_code)]
-impl TransitionLog {
-    pub fn record(&mut self, entry: TransitionEntry) {
-        if self.entries.len() >= TRANSITION_LOG_CAPACITY {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(entry);
-    }
-
-    pub fn entries(&self) -> &VecDeque<TransitionEntry> {
-        &self.entries
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -133,6 +58,48 @@ pub struct FilterEvidence {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadSource {
+    Calibrated,
+    Unmatched,
+    Estimated,
+    Manual,
+    BatteryGuard,
+    PowerTransition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadEvidence {
+    pub limit: Option<HardwareTier>,
+    pub source: WorkloadSource,
+}
+
+impl WorkloadEvidence {
+    pub fn from_measurement(
+        measured: Option<HardwareTier>,
+        has_profile: bool,
+        battery_guard: bool,
+        manual: bool,
+    ) -> Self {
+        let (limit, source) = match measured {
+            Some(tier) => (Some(tier), WorkloadSource::Calibrated),
+            None if has_profile => (Some(HardwareTier::Lite), WorkloadSource::Unmatched),
+            None if battery_guard => (Some(HardwareTier::Lite), WorkloadSource::BatteryGuard),
+            None if manual => (None, WorkloadSource::Manual),
+            None => (None, WorkloadSource::Estimated),
+        };
+        Self { limit, source }
+    }
+
+    pub fn hold_at(&mut self, cap: HardwareTier) {
+        if self.limit.is_none_or(|limit| cap < limit) {
+            self.limit = Some(cap);
+            self.source = WorkloadSource::PowerTransition;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PictureProtocolState {
     pub requested: String,
@@ -145,6 +112,8 @@ pub struct PictureProtocolState {
     pub pressure: String,
     pub pending_ac: bool,
     pub power: String,
+    #[serde(default)]
+    pub workload: Option<WorkloadEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +163,10 @@ pub struct LiveTelemetry {
     pub config_error: Option<String>,
     #[serde(default)]
     pub history_error: Option<String>,
+    #[serde(default)]
+    pub preferences_error: Option<String>,
+    #[serde(default)]
+    pub aniskip_status: Option<String>,
     pub property_failures: u64,
     pub last_property_failure: Option<String>,
     pub worker_drops: u64,
@@ -209,29 +182,22 @@ pub struct StatePublisher {
 }
 
 impl StatePublisher {
-    pub fn send(
-        &mut self,
-        telemetry: &mut LiveTelemetry,
-        write: impl FnOnce(&str) -> bool,
-    ) -> Option<String> {
+    pub fn send(&mut self, telemetry: &mut LiveTelemetry, write: impl FnOnce(&str) -> bool) {
         telemetry.revision = 0;
-        let fingerprint = serde_json::to_string(telemetry).ok()?;
+        let Ok(fingerprint) = serde_json::to_string(telemetry) else {
+            return;
+        };
         if self.last_fingerprint.as_deref() == Some(fingerprint.as_str()) {
-            return None;
+            return;
         }
         telemetry.revision = self.revision.saturating_add(1);
-        let json = serde_json::to_string(telemetry).ok()?;
-        if !write(&json) {
-            return None;
+        let Ok(json) = serde_json::to_string(telemetry) else {
+            return;
+        };
+        if write(&json) {
+            self.revision = telemetry.revision;
+            self.last_fingerprint = Some(fingerprint);
         }
-        self.revision = telemetry.revision;
-        self.last_fingerprint = Some(fingerprint);
-        Some(json)
-    }
-
-    #[allow(dead_code)]
-    pub fn current_revision(&self) -> u64 {
-        self.revision
     }
 }
 
@@ -286,27 +252,7 @@ pub fn publish<T: Serialize>(mpv: &MpvHandle, key: &str, value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use std::collections::BTreeSet;
-
-    struct FakeClock {
-        ms: Cell<u64>,
-    }
-
-    impl FakeClock {
-        fn new(ms: u64) -> Self {
-            Self { ms: Cell::new(ms) }
-        }
-        fn advance(&self, delta: u64) {
-            self.ms.set(self.ms.get() + delta);
-        }
-    }
-
-    impl Clock for FakeClock {
-        fn now_ms(&self) -> u64 {
-            self.ms.get()
-        }
-    }
 
     fn keys(value: &serde_json::Value) -> BTreeSet<String> {
         value.as_object().expect("object").keys().cloned().collect()
@@ -356,6 +302,10 @@ mod tests {
                     reason: None,
                 },
                 power: "AC".into(),
+                workload: Some(WorkloadEvidence {
+                    limit: Some(HardwareTier::High),
+                    source: WorkloadSource::Calibrated,
+                }),
             },
             capabilities: CapabilityFlags {
                 seekable: Some(true),
@@ -393,11 +343,71 @@ mod tests {
             },
             config_error: None,
             history_error: None,
+            preferences_error: None,
+            aniskip_status: None,
             property_failures: 0,
             last_property_failure: None,
             worker_drops: 0,
             overridden_properties: Vec::new(),
         }
+    }
+
+    #[test]
+    fn workload_limit_distinguishes_calibrated_and_unmatched_lite() {
+        use HardwareTier::*;
+        use WorkloadSource::*;
+        let measured = WorkloadEvidence::from_measurement(Some(Lite), true, false, false);
+        let unmatched = WorkloadEvidence::from_measurement(None, true, false, false);
+        assert_eq!(measured.limit, Some(Lite));
+        assert_eq!(unmatched.limit, Some(Lite));
+        assert_eq!(measured.source, Calibrated);
+        assert_eq!(unmatched.source, Unmatched);
+        assert_eq!(
+            serde_json::to_value(unmatched).unwrap(),
+            serde_json::json!({"limit": "lite", "source": "unmatched"})
+        );
+    }
+
+    #[test]
+    fn workload_limit_reports_estimates_manual_and_battery_hold_without_retuning() {
+        use HardwareTier::*;
+        use WorkloadSource::*;
+        let estimate = WorkloadEvidence::from_measurement(None, false, false, false);
+        assert_eq!(
+            estimate,
+            WorkloadEvidence {
+                limit: None,
+                source: Estimated
+            }
+        );
+        let manual = WorkloadEvidence::from_measurement(None, false, false, true);
+        assert_eq!(
+            manual,
+            WorkloadEvidence {
+                limit: None,
+                source: Manual
+            }
+        );
+        let battery = WorkloadEvidence::from_measurement(None, false, true, false);
+        assert_eq!(
+            battery,
+            WorkloadEvidence {
+                limit: Some(Lite),
+                source: BatteryGuard
+            }
+        );
+        let mut measured = WorkloadEvidence::from_measurement(Some(High), true, false, false);
+        measured.hold_at(Lite);
+        assert_eq!(
+            measured,
+            WorkloadEvidence {
+                limit: Some(Lite),
+                source: PowerTransition
+            }
+        );
+        let mut matched = WorkloadEvidence::from_measurement(Some(Lite), true, false, false);
+        matched.hold_at(High);
+        assert_eq!(matched.source, Calibrated);
     }
 
     #[test]
@@ -441,71 +451,57 @@ mod tests {
     }
 
     #[test]
-    fn epochs_reject_stale_load_and_reset_seek_on_new_file() {
+    fn epochs_advance_and_reset_seek_on_new_file() {
         let mut epochs = Epochs::default();
         let g1 = epochs.next_load();
         assert_eq!(g1, 1);
         assert_eq!(epochs.next_seek(), 1);
         assert_eq!(epochs.next_request(), 1);
-        assert!(epochs.is_current_load(g1));
 
         let g2 = epochs.next_load();
         assert_eq!(g2, 2);
         assert_eq!(epochs.seek, 0);
-        assert!(!epochs.is_current_load(g1));
-        assert!(epochs.is_current_load(g2));
+        assert_eq!(epochs.load, g2);
+        assert_eq!(epochs.request, 1);
     }
 
     #[test]
-    fn state_publisher_suppresses_hot_loop_writes_for_unchanged_state() {
+    fn state_publisher_retries_rejected_writes_and_deduplicates_only_written_state() {
         let mut publisher = StatePublisher::default();
         let mut first = sample_telemetry();
-        assert!(publisher.send(&mut first, |_| false).is_none());
-        assert_eq!(publisher.current_revision(), 0);
-        let json1 = publisher.send(&mut first, |_| true).expect("first publish");
-        assert_eq!(first.revision, 1);
-        assert!(json1.contains("\"revision\":1"));
+        let mut attempts = 0;
+        publisher.send(&mut first, |_| {
+            attempts += 1;
+            false
+        });
+        assert_eq!(attempts, 1);
+
+        let mut observed = Vec::new();
+        publisher.send(&mut first, |json| {
+            observed.push(serde_json::from_str::<serde_json::Value>(json).unwrap());
+            true
+        });
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0]["revision"], 1);
 
         let mut duplicate = sample_telemetry();
-        assert!(
-            publisher.send(&mut duplicate, |_| true).is_none(),
-            "identical state must not emit a duplicate write"
-        );
-        assert_eq!(publisher.current_revision(), 1);
+        publisher.send(&mut duplicate, |_| {
+            panic!("identical state emitted a duplicate write")
+        });
 
         let mut changed = sample_telemetry();
         changed.subtitles.status = "partial_failure".into();
         changed.subtitles.observed_ids = [Some(1), None];
-        let json2 = publisher
-            .send(&mut changed, |_| true)
-            .expect("changed publish");
-        assert_eq!(changed.revision, 2);
-        assert!(json2.contains("\"partial_failure\""));
-    }
-
-    #[test]
-    fn transition_log_is_bounded_and_uses_injected_clock() {
-        let clock = FakeClock::new(100);
-        let mut log = TransitionLog::default();
-        for i in 0..(TRANSITION_LOG_CAPACITY + 5) {
-            clock.advance(10);
-            log.record(TransitionEntry {
-                rel_ms: clock.now_ms(),
-                generation: 1,
-                revision: i as u64 + 1,
-                action_id: Some("subtitles.mode_cycle".into()),
-                domain: "subtitles".into(),
-                requested: "dual".into(),
-                decided: "signs_only".into(),
-                applied: "signs_only".into(),
-                reason: "no_compatible_caption".into(),
-            });
-        }
-        assert_eq!(log.len(), TRANSITION_LOG_CAPACITY);
-        assert_eq!(log.entries().front().unwrap().revision, 6);
+        publisher.send(&mut changed, |json| {
+            observed.push(serde_json::from_str::<serde_json::Value>(json).unwrap());
+            true
+        });
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[1]["revision"], 2);
+        assert_eq!(observed[1]["subtitles"]["status"], "partial_failure");
         assert_eq!(
-            log.entries().back().unwrap().revision,
-            (TRANSITION_LOG_CAPACITY + 5) as u64
+            observed[1]["subtitles"]["observed_ids"],
+            serde_json::json!([1, null])
         );
     }
 }

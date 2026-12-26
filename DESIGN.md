@@ -31,11 +31,12 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 
 - **UI labels and dialogue search:** Inter (`v4.1`).
 - **Telemetry HUD, timecodes, pills, and BPP metrics:** JetBrains Mono (`v2.304`) with tabular numerals.
-- **Scale:** 1080p design sizes (menu rows 44 px, items 17 px, values 15 px, HUD 13 px), scaled by `clamp(osd_h / 1080, 0.75, 1.6)`.
+- **Scale:** 1080p design sizes (menu rows 44 px, items 19 px, values 17 px, HUD 13 px), scaled by `clamp(osd_h / 1080, 0.75, 1.6)`.
 
 ## Interface Rules
 
 - **Transient overlays:** Nothing stays visible during normal viewing except skip pills (auto-dismissed after 6 seconds) or an explicitly toggled Render HUD.
+- **Navigation:** Context menus cascade only when every visible panel fits. Narrow windows use a single drill-down page with a clickable back affordance; hovering cannot replace the current page. Choices open on their active value; toggles show both states without shifting labels.
 - **Direct property binding:** Every menu row, toggle, and widget button maps to a real mpv property or `neon` plugin command.
 - **Bounded text and redraws:** Long titles and subtitle lines truncate on UTF-8 boundaries or scroll via a bounded width cache (4096 entries); the marquee timer only redraws when the selected row overflows.
 - **No Lua subprocesses:** Network requests, subtitle extraction, and clip export run on separate Rust worker threads. Lua renders `user-data/neon/*` state and dispatches user actions via `script-message`.

@@ -16,6 +16,31 @@ local loaded, checkpoint, resumed = 0, 0, false
 local searched, finishing = false, false
 local queued = os.getenv("NEON_TEST_QUEUE") == "1"
 local entry
+local initial_selected = false
+local manual = os.getenv("NEON_TEST_MANUAL") == "1"
+local interrupted_at, manual_dispatched, manual_started
+if manual then
+    local function schedule_retry()
+        if loaded~=1 or interrupted_at then return end
+        interrupted_at=mp.get_time()
+        mp.add_timeout(.75,function()
+            if loaded~=1 then return end
+            manual_dispatched=true
+            mp.commandv("keypress","Ctrl+Shift+r")
+        end)
+    end
+    mp.observe_property("eof-reached","bool",function(_,eof)
+        if eof then schedule_retry() end
+    end)
+    mp.register_event("end-file",function(e)
+        if e.reason=="error" or e.reason=="eof" then schedule_retry() end
+    end)
+    mp.register_event("start-file",function()
+        if manual_dispatched and not manual_started then
+            manual_started=mp.get_time()-interrupted_at
+        end
+    end)
+end
 if os.getenv("NEON_TEST_DENIED") == "1" then
     mp.register_event("end-file",function(e)
         if e.reason=="error" then
@@ -65,9 +90,16 @@ end)
 mp.add_periodic_timer(0.2,function()
     if finishing then return end
     local pos=mp.get_property_number("time-pos",0)
+    if loaded==1 and not initial_selected then
+        local raw=mp.get_property_native("user-data/neon/state")
+        local state=raw and require("mp.utils").parse_json(raw)
+        if mp.get_property_number("sid")~=2 or not state or state.subtitles.scope~="file" then return end
+        initial_selected=true
+        mp.set_property_bool("pause",false)
+    end
     if loaded==1 and pos>0 then checkpoint=pos end
     if loaded==2 and pos>0 and not resumed then
-        if checkpoint < 1 or math.abs(pos-checkpoint)>1 then
+        if not initial_selected or checkpoint < 1 or math.abs(pos-checkpoint)>1 then
             print("Incorrect seek",checkpoint,pos)
             mp.commandv("quit","2")
         end
@@ -93,7 +125,15 @@ mp.add_periodic_timer(0.2,function()
             finishing=true
             return mp.commandv("seek","28","absolute+exact")
         end
-        print("RECOVERED")
+        if manual then
+            if not manual_started or manual_started>=1.8 then
+                print("Manual retry did not preempt automatic delay",manual_started)
+                return mp.commandv("quit","7")
+            end
+            print("MANUAL_RETRY_RECOVERED")
+        else
+            print("RECOVERED")
+        end
         mp.commandv("quit")
     end
 end)
@@ -226,14 +266,15 @@ def main():
                     files = ["--playlist-start=1", clip, url, clip] if queued else [url]
                     run = subprocess.run([
                         "mpv", f"--config-dir={cfg}", f"--script={helper}",
-                        "--vo=null", "--ao=null", "--hwdec=no", "--ytdl=no",
+                        "--vo=null", "--ao=null", "--hwdec=no", "--ytdl=no", "--pause",
                         "--stream-lavf-o=reconnect=0", "--cache-pause=no", "--term-status-msg=",
                         *files,
                     ], env={**os.environ, "NEON_PRIVATE": "1", "NEON_TEST_QUEUE": str(int(queued)),
-                            "NEON_TEST_DENIED": str(int(denied))},
+                            "NEON_TEST_DENIED": str(int(denied)),
+                            "NEON_TEST_MANUAL": str(int(not queued))},
                         timeout=30, capture_output=True, text=True)
                     output = run.stdout + run.stderr
-                    marker = "QUEUE_RECOVERED" if queued else "RECOVERED"
+                    marker = "QUEUE_RECOVERED" if queued else "MANUAL_RETRY_RECOVERED"
                     if denied:
                         marker = "DENIED_HELD"
                         if len(starts) != 2:

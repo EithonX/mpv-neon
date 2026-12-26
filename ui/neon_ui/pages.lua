@@ -429,7 +429,7 @@ local function build_playlist(state)
         action = function() mp.commandv("playlist-next", "weak") end,
     }
     items[#items + 1] = {
-        label = T("Loop Playlist"),
+        label = T("Loop Playlist"), toggle = (loop_pl ~= "no"),
         pill = (loop_pl ~= "no") and "ON" or nil,
         pill_active = (loop_pl ~= "no"),
         keep_open = true,
@@ -448,7 +448,28 @@ local function build_playlist(state)
     return { title = T("Playlist"), focus = pos >= 0 and pos+1+offset or nil, width = 400, items = items }
 end
 
-local function build_chapters()
+local aniskip_labels = {
+    ["Checking AniSkip"] = T("Checking AniSkip"),
+    ["Skip times updated"] = T("Skip times updated"),
+    ["No usable skip times"] = T("No usable skip times"),
+    ["Media changed; AniSkip lookup discarded"] = T("Media changed; AniSkip lookup discarded"),
+    ["AniSkip lookup busy"] = T("AniSkip lookup busy"),
+    ["AniSkip lookup timed out"] = T("AniSkip lookup timed out"),
+    ["Anime title not verified"] = T("Anime title not verified"),
+    ["Anime index unavailable"] = T("Anime index unavailable"),
+    ["Anime index rate limited; try again"] = T("Anime index rate limited; try again"),
+    ["Anime index returned invalid data"] = T("Anime index returned invalid data"),
+    ["AniSkip unavailable"] = T("AniSkip unavailable"),
+    ["AniSkip rate limited; try again"] = T("AniSkip rate limited; try again"),
+    ["AniSkip returned invalid data"] = T("AniSkip returned invalid data"),
+}
+
+local function aniskip_row(state)
+    local status = type(state)=="table" and aniskip_labels[state.aniskip_status]
+    return status and {label=status, disabled=true, key="aniskip_status"} or nil
+end
+
+local function build_chapters(state)
     local items = {}
     local chaps = mp.get_property_native("chapter-list") or {}
     local cur = mp.get_property_number("chapter", -1)
@@ -478,6 +499,8 @@ local function build_chapters()
         items[#items + 1] = { label = T("No chapters"), disabled = true }
     end
     local offset = add_find(items, cur, T("Find chapter"))
+    local status = aniskip_row(state)
+    if status then items[#items+1] = status end
     local generation = (mp.get_property_native("user-data/neon/lookup") or "")
     if has_input and generation:match("^%d+$") then
         items[#items+1] = {
@@ -685,7 +708,7 @@ local function build_audio(state)
     }
     local muted = mp.get_property_bool("mute", false)
     items[#items + 1] = {
-        label = T("Mute"),
+        label = T("Mute"), toggle = (muted),
         pill = muted and "ON" or nil,
         pill_active = muted,
         keep_open = true,
@@ -959,7 +982,7 @@ local function build_sub_tracks(is_secondary, state)
         local delay = mp.get_property_number(prefix .. "delay", 0)
         local visible = mp.get_property_bool(prefix .. "visibility", true)
         items[#items + 1] = {
-            label = T("Visible"), pill = visible and "ON" or "OFF", pill_active = visible, keep_open = true,
+            label = T("Visible"), toggle = (visible), pill = visible and "ON" or "OFF", pill_active = visible, keep_open = true,
             action = function() mp.commandv("cycle", prefix .. "visibility") end,
         }
         if anchors[prop] then
@@ -1003,7 +1026,7 @@ local function build_sub_tracks(is_secondary, state)
 end
 
 local function build_subtitles(state)
-    local mode = (state and state.sub_mode) or "primary"
+    local mode = state and state.sub_mode
     local vis = mp.get_property_bool("sub-visibility", true)
     local sub = state and state.subtitles or {}
     local disabled = not state or sub.automation_enabled == false
@@ -1042,7 +1065,7 @@ local function build_subtitles(state)
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "off") end,
             },
             {
-                label = T("Full dialogue"),
+                label = T("Full dialogue"), toggle = (sub.always_dialogue == true),
                 pill = sub.always_dialogue and "ON" or nil,
                 pill_active = sub.always_dialogue == true,
                 disabled = disabled or delegated,
@@ -1059,7 +1082,7 @@ local function build_subtitles(state)
             },
             { kind = "separator" },
             {
-                label = T("Visibility"),
+                label = T("Visibility"), toggle = (vis),
                 pill = vis and "ON" or nil,
                 pill_active = vis,
                 keep_open = true,
@@ -1171,7 +1194,7 @@ local function build_video(state)
                 submenu = "shader_modes",
             },
             {
-                label = T("Deband"),
+                label = T("Deband"), toggle = (deband),
                 disabled = not state,
                 value = bpp_str,
                 pill = deband and "ON" or nil,
@@ -1180,7 +1203,7 @@ local function build_video(state)
                 action = function() mp.commandv("script-message", "neon-deband-toggle") end,
             },
             {
-                label = T("Smooth Pans"),
+                label = T("Smooth Pans"), toggle = (smooth),
                 value = smooth and not smooth_applied and
                     ((state.power=="BAT" or (state.picture and state.picture.pending_ac)) and T("Suspended") or T("Not applied")) or nil,
                 disabled = not state,
@@ -1279,7 +1302,7 @@ local function build_playback()
                 action = function() mp.commandv("ab-loop") end,
             },
             {
-                label = T("Loop File"),
+                label = T("Loop File"), toggle = (loop_f ~= "no"),
                 pill = (loop_f ~= "no") and "ON" or nil,
                 pill_active = (loop_f ~= "no"),
                 keep_open = true,
@@ -1291,7 +1314,7 @@ local function build_playback()
                 action = function() mp.commandv("script-message", "neon-reload-current") end,
             },
             {
-                label = T("Stop after this video"),
+                label = T("Stop after this video"), toggle = (M.stop_after ~= nil),
                 pill = M.stop_after and "ON" or nil,
                 pill_active = M.stop_after ~= nil,
                 disabled = mp.get_property_bool("idle-active") or mp.get_property_bool("eof-reached"),
@@ -1330,28 +1353,28 @@ local function build_window()
         width = 300,
         items = {
             {
-                label = T("Fullscreen"),
+                label = T("Fullscreen"), toggle = (fs),
                 pill = fs and "ON" or nil,
                 pill_active = fs,
                 keep_open = true,
                 action = function() mp.commandv("cycle", "fullscreen") end,
             },
             {
-                label = T("Always On Top"),
+                label = T("Always On Top"), toggle = (ontop),
                 pill = ontop and "ON" or nil,
                 pill_active = ontop,
                 keep_open = true,
                 action = function() mp.commandv("cycle", "ontop") end,
             },
             {
-                label = T("Window Border"),
+                label = T("Window Border"), toggle = (border),
                 pill = border and "ON" or nil,
                 pill_active = border,
                 keep_open = true,
                 action = function() mp.commandv("cycle", "border") end,
             },
             {
-                label = T("Title Bar"),
+                label = T("Title Bar"), toggle = (tbar),
                 pill = tbar and "ON" or nil,
                 pill_active = tbar,
                 keep_open = true,
@@ -1408,7 +1431,20 @@ local function audio_signal()
     }}
 end
 
-local function video_signal()
+local workload_sources = {
+    calibrated=T("Stored measurement"),
+    unmatched=T("Signal not measured"),
+    estimated=T("Hardware estimate"),
+    manual=T("Manual profile"),
+    battery_guard=T("Battery guard"),
+    power_transition=T("Power transition"),
+}
+local workload_limits = {purist="Purist",lite="Lite",balanced="Balanced",high="High"}
+
+local function video_signal(state)
+    local picture = state and state.picture
+    local workload = type(picture)=="table" and picture.workload
+    if type(workload)~="table" then workload={} end
     local decoder=mp.get_property("hwdec-current")
     local fps=reading("container-fps")
     local speed=reading("speed")
@@ -1435,7 +1471,8 @@ local function video_signal()
     end
     return {title=T("Video signal"),width=480,items={
         detail(T("Playback"),mp.get_property_native("user-data/neon/pressure")),
-        detail(T("Workload limit"),(mp.get_property_native("user-data/neon/workload") or ""):match("%S+")),
+        detail(T("Workload limit"),workload_limits[workload.limit]),
+        detail(T("Workload basis"),workload_sources[workload.source]),
         detail(T("Decoder"),decoder=="no" and "Software" or decoder),
         detail(T("Pixel format"),mp.get_property("video-params/hw-pixelformat") or mp.get_property("video-params/pixelformat")),
         detail(T("Transfer"),mp.get_property("video-params/gamma")),
@@ -1525,6 +1562,14 @@ local session_labels = {
     high="High", balanced="Balanced", lite="Lite",
 }
 
+local preference_errors = {
+    ["Preferences folder unavailable"] = T("Preferences folder unavailable"),
+    ["Cannot read saved preferences"] = T("Cannot read saved preferences"),
+    ["Malformed preferences preserved; defaults used"] = T("Malformed preferences preserved; defaults used"),
+    ["Invalid saved preferences ignored"] = T("Invalid saved preferences ignored"),
+    ["Preferences not saved; retrying"] = T("Preferences not saved; retrying"),
+}
+
 local function session_page(state)
     local function object(v) return type(v) == "table" and v or {} end
     local function code(v) return session_labels[v] or "–" end
@@ -1549,7 +1594,7 @@ local function session_page(state)
         }}
     end
     local sub, picture = object(state.subtitles), object(state.picture)
-    return {title=T("Session"), width=510, items={
+    local items = {
         detail(T("Subtitles"), selection(sub.requested, sub.applied)),
         detail(T("Status"), code(sub.reason or sub.status)),
         detail(T("Video"), selection(picture.requested, picture.decided)),
@@ -1563,8 +1608,16 @@ local function session_page(state)
         detail(T("Overrides"), type(state.overridden_properties) == "table" and tostring(#state.overridden_properties)),
         detail(T("Write failures"), count(state.property_failures)),
         detail(T("Worker drops"), count(state.worker_drops)),
-        type(state.history_error) == "string" and detail(T("History"), state.history_error) or nil,
-    }}
+    }
+    if type(state.history_error) == "string" then
+        items[#items+1] = detail(T("History"), state.history_error)
+    end
+    if type(state.preferences_error) == "string" then
+        items[#items+1] = {label=preference_errors[state.preferences_error] or T("Preferences unavailable"), disabled=true}
+    end
+    local status = aniskip_row(state)
+    if status then items[#items+1] = status end
+    return {title=T("Session"), width=510, items=items}
 end
 
 local function binding_message(cmd)
@@ -1677,7 +1730,7 @@ local function build_tools(state)
                 action = function() mp.commandv("script-message", "neon-export-ab-clip", string.format("%.0f", state.generation)) end,
             },
             {
-                label = T("Render HUD"),
+                label = T("Render HUD"), toggle = (hud),
                 disabled = not state,
                 pill = hud and "ON" or nil,
                 pill_active = hud,
@@ -1730,11 +1783,11 @@ function M.build_page(id, state)
     if id == "audio_sync" then return audio_sync() end
     if id == "audio_signal" then return audio_signal() end
     if id == "editions" then return editions_page() end
-    if id == "video_signal" then return video_signal() end
+    if id == "video_signal" then return video_signal(state) end
     if id == "buffer" then return buffer_page(state) end
     if id == "root" then return build_root(state) end
     if id == "playlist" then return build_playlist(state) end
-    if id == "chapters" then return build_chapters() end
+    if id == "chapters" then return build_chapters(state) end
     if id == "audio" then return build_audio(state) end
     if id == "audio_devices" then return build_audio_devices() end
     if id == "acoustics" then return build_acoustics(state) end

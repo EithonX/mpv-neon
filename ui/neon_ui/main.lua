@@ -26,6 +26,8 @@ local search_query = ""
 local search_slot, search_id = "sid", 0
 local search_selected = 1
 local search_hits = {}
+local search_rect
+local search_wait_timer
 local hub_selected = 1
 local hub_hits = {}
 local skip_rect = nil
@@ -42,6 +44,7 @@ local typeahead_until = 0
 local ui_generation = 0
 local esc_release_timer
 local pointer_suppress_until = 0
+local menu_entry_guard
 
 local function note_keyboard_input()
     mouse_anchor_x, mouse_anchor_y = mp.get_mouse_pos()
@@ -129,7 +132,7 @@ local function selected_needs_marquee()
     if not item or not item.label then
         return false
     end
-    return item._label_width ~= nil
+    return item._label_width ~= nil and item._label_width > 0
         and R.estimate_width(item.label, R.scaled(19, p.scale)) > item._label_width
 end
 
@@ -222,15 +225,22 @@ local function layout_panel(page_id, anchor_x, anchor_y)
     local h = (pad * 2) + header_h + (max_rows * row_h)
     local x = math.max(12, math.min(anchor_x, osd_w - w - 12))
     local y = math.max(12, math.min(anchor_y, osd_h - h - 12))
-    local first_sel = 0
-    for i = 1, #page.items do
-        if page.items[i].kind ~= "separator" and not page.items[i].disabled then
-            first_sel = i
-            break
+    local first_sel, active_sel = 0, nil
+    local function selectable(item)
+        return item and item.kind ~= "separator" and not item.disabled
+    end
+    for i, item in ipairs(page.items) do
+        if selectable(item) then
+            if first_sel == 0 then first_sel = i end
+            if not active_sel and item.toggle == nil and (item.checked or item.pill_active) then
+                active_sel = i
+            end
         end
     end
-    if page.focus and page.items[page.focus] and not page.items[page.focus].disabled then
+    if page.focus and selectable(page.items[page.focus]) then
         first_sel = page.focus
+    elseif active_sel then
+        first_sel = active_sel
     end
     local scroll = math.max(1, math.min(first_sel - math.floor(max_rows/2), #page.items-max_rows+1))
     return {
@@ -258,6 +268,7 @@ render_widgets = function()
     skip_rect = nil
     hub_hits = {}
     search_hits = {}
+    search_rect = nil
     local hub_visible = false
 
     local hud = Widgets.render_hud(telemetry, osd_w, osd_h)
@@ -266,9 +277,9 @@ render_widgets = function()
     end
 
     if search_open then
-        local txt, hits = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry, search_slot)
+        local txt, hits, rect = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry, search_slot)
         parts[#parts + 1] = txt
-        search_hits = hits
+        search_hits, search_rect = hits, rect
     elseif not menu_open and not locked and not Pages.input_active() then
         local idle = mp.get_property_bool("idle-active", false)
         if idle and idle_hub_enabled() then
@@ -306,6 +317,40 @@ end
 
 Pages.on_input_change = render_widgets
 
+local function visible_start(last)
+    for i = last or #panels, 2, -1 do
+        if panels[i].stacked then return i end
+    end
+    return 1
+end
+
+local function position_child(parent_idx, item_idx, child)
+    local parent = panels[parent_idx]
+    local osd_w, osd_h = osd_dims()
+    local gap = 4
+    local row = math.max(0, math.min(item_idx - parent.scroll, parent.max_rows - 1))
+    local row_y = parent.y + parent.pad + parent.header_h + row * parent.row_h
+    child.y = math.max(12, math.min(row_y, osd_h - child.h - 12))
+    child.back = true
+    child.stacked = false
+    for _, x in ipairs({parent.x + parent.w + gap, parent.x - child.w - gap}) do
+        local clear = x >= 12 and x + child.w <= osd_w - 12
+        for i = visible_start(parent_idx), parent_idx do
+            local other = panels[i]
+            if x < other.x + other.w + gap and x + child.w + gap > other.x then
+                clear = false
+            end
+        end
+        if clear then
+            child.x = x
+            return
+        end
+    end
+    child.stacked = true
+    child.x = math.max(12, math.min(parent.x, osd_w - child.w - 12))
+    child.y = math.max(12, math.min(parent.y, osd_h - child.h - 12))
+end
+
 local function render_menus()
     local osd_w, osd_h = osd_dims()
     menu_ov.res_x = osd_w
@@ -317,7 +362,7 @@ local function render_menus()
     end
     local accent = current_accent()
     local parts = {}
-    for i = 1, #panels do
+    for i = visible_start(), #panels do
         parts[#parts + 1] = R.render_panel(panels[i], i == #panels and accent or nil, marquee_offset)
     end
     menu_ov.data = table.concat(parts, "\n")
@@ -364,6 +409,7 @@ local function close_menu()
     menu_open = false
     panels = {}
     slider_drag = nil
+    menu_entry_guard = nil
     if hover_timer then
         hover_timer:kill()
         hover_timer = nil
@@ -398,6 +444,7 @@ local function close_search()
     end
     ui_generation = ui_generation + 1
     search_open = false
+    if search_wait_timer then search_wait_timer:kill(); search_wait_timer = nil end
     remove_search_keys()
     render_widgets()
 end
@@ -509,24 +556,51 @@ local function typeahead(char)
     end
 end
 
-local function open_child_submenu(parent_idx, item_idx)
+local function open_child_submenu(parent_idx, item_idx, origin)
     local parent = panels[parent_idx]
     local item = parent and parent.items[item_idx]
     if not item or not (item.submenu or item.queue_id) then return end
-    if item.queue_id then Pages.queue_item=item.queue_id end
-    if item.snapshot then Pages.confirm_clear(item.snapshot) end
+    if item.queue_id then Pages.queue_item = item.queue_id end
+    local child = layout_panel(item.submenu or "queue_item", parent.x, parent.y)
+    position_child(parent_idx, item_idx, child)
+    if origin == "hover" and child.stacked then
+        while #panels > parent_idx do table.remove(panels) end
+        render_menus()
+        return
+    end
+    if item.snapshot then
+        Pages.confirm_clear(item.snapshot)
+        child = layout_panel(item.submenu, parent.x, parent.y)
+        position_child(parent_idx, item_idx, child)
+    end
     while #panels > parent_idx do
         table.remove(panels)
     end
-    local osd_w = osd_dims()
-    local child_x = parent.x + parent.w + 4
-    local row_y = parent.y + parent.pad + parent.header_h + ((item_idx - parent.scroll) * parent.row_h)
-    local child = layout_panel(item.submenu or "queue_item", child_x, row_y)
-    if child_x + child.w > osd_w - 12 then
-        child.x = math.max(12, parent.x - child.w - 4)
-    end
     child.parent_key = item.key or item.submenu or item.queue_id
     panels[#panels + 1] = child
+    typeahead_buffer, typeahead_until = "", 0
+    if child.stacked then
+        if origin == "pointer" then
+            local mx, my = mp.get_mouse_pos()
+            menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
+        end
+        note_keyboard_input()
+    end
+    marquee_offset = 0
+    render_menus()
+end
+
+local function pop_panel(from_pointer)
+    if #panels <= 1 then return end
+    local was_stacked = panels[#panels].stacked
+    table.remove(panels)
+    typeahead_buffer, typeahead_until = "", 0
+    menu_entry_guard = nil
+    if from_pointer and was_stacked then
+        local mx, my = mp.get_mouse_pos()
+        menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
+        note_keyboard_input()
+    end
     marquee_offset = 0
     render_menus()
 end
@@ -535,15 +609,16 @@ local function rebuild_panels()
     cancel_hover_switch()
     for i = 1, #panels do
         local old = panels[i]
+        local parent_row
         if i > 1 and old.parent_key then
             local parent = panels[i-1]
-            local found = false
-            for _,item in ipairs(parent.items) do
+            for j,item in ipairs(parent.items) do
                 if not item.disabled and (item.key or item.submenu or item.queue_id) == old.parent_key then
-                    found = true; break
+                    parent_row = j
+                    break
                 end
             end
-            if not found then
+            if not parent_row then
                 while #panels >= i do table.remove(panels) end
                 slider_drag = nil
                 break
@@ -551,6 +626,7 @@ local function rebuild_panels()
         end
         local fresh = layout_panel(old.id, old.x, old.y)
         fresh.parent_key = old.parent_key
+        if parent_row then position_child(i-1, parent_row, fresh) end
         local old_item = old.items[old.selected]
         local sel = nil
         if old_item and old_item.key then
@@ -672,7 +748,7 @@ local function handle_menu_mouse_move()
         end
         return
     end
-    for pi = #panels, 1, -1 do
+    for pi = #panels, visible_start(), -1 do
         local p = panels[pi]
         local row = row_at(p, mx, my)
         if row then
@@ -708,7 +784,7 @@ local function handle_menu_mouse_move()
                             return
                         end
                         if it.submenu then
-                            open_child_submenu(pending.panel, pending.row)
+                            open_child_submenu(pending.panel, pending.row, "hover")
                         elseif pending.panel < #panels then
                             while #panels > pending.panel do
                                 table.remove(panels)
@@ -741,9 +817,20 @@ local function handle_menu_click(ev)
         slider_drag = nil
         return
     end
+    if menu_entry_guard then
+        local g = menu_entry_guard
+        if mp.get_time() < g.until_time and math.abs(mx-g.x) <= 4 and math.abs(my-g.y) <= 4 then
+            return
+        end
+        menu_entry_guard = nil
+    end
     cancel_hover_switch()
-    for pi = #panels, 1, -1 do
+    for pi = #panels, visible_start(), -1 do
         local p = panels[pi]
+        if pi == #panels and R.point_in_rect(mx, my, R.back_rect(p)) then
+            pop_panel(true)
+            return
+        end
         local row = row_at(p, mx, my)
         if row then
             local item = p.items[row]
@@ -763,7 +850,7 @@ local function handle_menu_click(ev)
                 return
             end
             if item.submenu or (item.queue_id and mx>=p.x+p.w-R.scaled(60,p.scale)) then
-                open_child_submenu(pi, row)
+                open_child_submenu(pi, row, "pointer")
                 return
             end
             while #panels > pi do
@@ -823,9 +910,7 @@ local function open_menu(page_id, at_mouse)
             rebuild_panels()
             render_menus()
         elseif #panels > 1 then
-            table.remove(panels)
-            marquee_offset = 0
-            render_menus()
+            pop_panel(false)
         end
     end, { complex = true, repeatable = true })
     mp.add_forced_key_binding("RIGHT", "neon-menu-right", function(ev)
@@ -861,9 +946,7 @@ local function open_menu(page_id, at_mouse)
         clear_hover()
         note_keyboard_input()
         if #panels > 1 then
-            table.remove(panels)
-            marquee_offset = 0
-            render_menus()
+            pop_panel(false)
         else
             close_menu()
             if ev and ev.event == "down" then swallow_esc() end
@@ -875,14 +958,14 @@ local function open_menu(page_id, at_mouse)
         local row=p and row_at(p,mp.get_mouse_pos())
         if row and p.items[row] and p.items[row].queue_id then
             p.selected=row
-            open_child_submenu(#panels,row)
+            open_child_submenu(#panels,row,"pointer")
         else close_menu() end
     end)
     local function wheel_scroll(delta)
         cancel_hover_switch()
         clear_hover()
         local mx, my = mp.get_mouse_pos()
-        for pi = #panels, 1, -1 do
+        for pi = #panels, visible_start(), -1 do
             local p = panels[pi]
             if R.point_in_rect(mx, my, p) then
                 local max_scroll = math.max(1, #p.items - p.max_rows + 1)
@@ -969,6 +1052,16 @@ local function request_search()
     search_id = mp.get_property_number(search_slot, 0)
     search_identity = subtitle_identity(search_slot)
     search_ticket = search_ticket + 1
+    search_state = { status = "loading", results = {} }
+    if search_wait_timer then search_wait_timer:kill() end
+    local ticket = search_ticket
+    search_wait_timer = mp.add_timeout(telemetry and not telemetry.config_error and 65 or 3, function()
+        search_wait_timer = nil
+        if search_open and search_ticket == ticket and search_state.status == "loading" then
+            search_state = {status=T("Subtitle search did not respond"),results={}}
+            render_widgets()
+        end
+    end)
     if telemetry and type(telemetry.generation)=="number" then
         mp.commandv("script-message", "neon-sub-search", search_query, search_slot,
             string.format("%.0f", telemetry.generation), tostring(search_id > 0 and search_id or -1),
@@ -1028,11 +1121,6 @@ local function open_search()
         if #search_query + #ch > 512 then
             return
         end
-        if search_state and search_state.status == "loading" then
-            search_state = { status = "loading", results = {} }
-        else
-            search_state = nil
-        end
         search_query = search_query .. ch
         search_selected = 1
         request_search()
@@ -1060,11 +1148,6 @@ local function open_search()
             local chars = R.utf8_chars(search_query)
             table.remove(chars)
             search_query = table.concat(chars)
-            if search_state and search_state.status == "loading" then
-                search_state = { status = "loading", results = {} }
-            else
-                search_state = nil
-            end
             search_selected = 1
             request_search()
             render_widgets()
@@ -1174,6 +1257,7 @@ local function open_search()
                 return
             end
         end
+        if R.point_in_rect(mx, my, search_rect) then return end
         pointer_suppress_until = mp.get_time() + doubleclick_window()
         close_search()
     end)
@@ -1415,13 +1499,18 @@ end)
 
 mp.observe_property("user-data/neon/search_results", "native", function(_, val)
     local next_state = parse_json_prop(val)
-    if not search_open or not next_state or next_state.query ~= search_query then
+    if not search_open or not next_state or next_state.query ~= search_query
+        or type(next_state.status) ~= "string" or type(next_state.results) ~= "table" then
         return
     end
     if (next_state.slot or "sid") ~= search_slot then return end
     if next_state.request ~= nil and next_state.request ~= search_ticket then return end
     if next_state.track_id ~= nil and next_state.track_id ~= (search_id > 0 and search_id or -1) then return end
     if next_state.generation ~= nil and (not telemetry or next_state.generation ~= telemetry.generation) then return end
+    if next_state.status ~= "loading" and search_wait_timer then
+        search_wait_timer:kill()
+        search_wait_timer = nil
+    end
     search_state = next_state
     local count = (next_state.results and #next_state.results) or 0
     search_selected = math.max(1, math.min(search_selected, math.max(1, count)))
