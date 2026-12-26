@@ -282,10 +282,13 @@ download() {
 acquire_lock
 
 if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
-    if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then
-        "$BIN_DIR/neon" --dir "$INSTALL_DIR" update --channel "$CHANNEL"
+    update_args=(--dir "$INSTALL_DIR" update)
+    if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then update_args+=(--channel "$CHANNEL"); fi
+    if [[ -t 1 && -t 2 && -z "${CI:-}" && -z "${NEON_NONINTERACTIVE:-}" ]] && { exec 3</dev/tty; } 2>/dev/null; then
+        "$BIN_DIR/neon" "${update_args[@]}" <&3 3<&-
+        exec 3<&-
     else
-        "$BIN_DIR/neon" --dir "$INSTALL_DIR" update
+        "$BIN_DIR/neon" "${update_args[@]}" </dev/null
     fi
     ensure_unix_path
     write_path_manager_marker
@@ -305,7 +308,7 @@ fi
 
 TMP_DIR="$(mktemp -d)" || die "could not create a temporary directory"
 
-if [[ "$IS_TTY" -eq 1 ]]; then printf 'Downloading Neon...' >&2; DOWNLOADING=1; fi
+if [[ "$IS_TTY" -eq 1 ]]; then printf 'Preparing Neon...' >&2; DOWNLOADING=1; fi
 download "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
 download "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 [[ -s "${TMP_DIR}/${ARCHIVE}" ]] || { die "downloaded ${ARCHIVE} is empty"; }
@@ -329,7 +332,6 @@ if [[ "$ACTUAL" != "$EXPECTED" ]]; then
 fi
 
 BUNDLE_DIR="${TMP_DIR}/bundle"
-mkdir -p "$INSTALL_DIR" || die "cannot create install directory $INSTALL_DIR"
 mkdir -p "$BUNDLE_DIR"
 while IFS= read -r entry; do
     case "$entry" in
@@ -346,20 +348,35 @@ for required in neon "$PLUGIN" manifest.json ui/neon_ui/main.lua ui/neon_ui/page
         die "incomplete release archive: missing or empty ${required}"
     fi
 done
-MANAGER_STAGE="$(mktemp -d "$INSTALL_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in $INSTALL_DIR"
+MANAGER_STAGE="$(mktemp -d "$TMP_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in temporary storage"
 install -m 0755 "$BUNDLE_DIR/neon" "$MANAGER_STAGE/neon" || die "could not stage neon in $INSTALL_DIR"
 export NEON_BUNDLE_SHA256="$ACTUAL"
 export NEON_BUNDLE_TAG="${BETA_TAG:-}"
 export NEON_RELEASE_SUMMARY="$ARCHIVE (sha256 ${ACTUAL:0:12})"
 export NEON_BOOTSTRAP_PATH_MANAGER=1
+export NEON_BOOTSTRAP_HANDOFF=1
 if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K' >&2; DOWNLOADING=0; fi
 install_args=(--dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR")
 if [[ -t 1 && -z "${CI:-}" && -z "${NEON_NONINTERACTIVE:-}" ]] && { exec 3</dev/tty; } 2>/dev/null; then
-    "$MANAGER_STAGE/neon" "${install_args[@]}" <&3 3<&- || die "setup stopped; review the output before retrying (shell PATH unchanged)"
+    if "$MANAGER_STAGE/neon" "${install_args[@]}" <&3 3<&-; then
+        :
+    else
+        status=$?
+        [[ "$status" -ne 130 ]] || exit 130
+        die "setup stopped; review the output before retrying (shell PATH unchanged)"
+    fi
     exec 3<&-
 else
-    "$MANAGER_STAGE/neon" "${install_args[@]}" </dev/null || die "setup failed; review the output before retrying (shell PATH unchanged)"
+    if "$MANAGER_STAGE/neon" "${install_args[@]}" </dev/null; then
+        :
+    else
+        status=$?
+        [[ "$status" -ne 130 ]] || exit 130
+        die "setup failed; review the output before retrying (shell PATH unchanged)"
+    fi
 fi
+
+mkdir -p "$INSTALL_DIR" || die "cannot create install directory $INSTALL_DIR"
 
 if path_manager_usable; then
     # The release manager installed both the executable and marker atomically.
@@ -383,3 +400,5 @@ else
     printf 'PATH  kept the existing shared manager; use %s/neon --dir %s for this legacy installation\n' "$INSTALL_DIR" "$INSTALL_DIR" >&2
 fi
 if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi
+
+printf "\nNeon is installed. Open Neon from your app launcher or run the installed manager.\n" >&2

@@ -10,8 +10,19 @@ pub enum Action {
         #[arg(long)]
         apply: bool,
     },
-    Path,
-    Edit,
+    /// Print the resolved path of a configuration file.
+    Path {
+        #[arg(value_enum, default_value = "neon.toml")]
+        file: ConfigFile,
+    },
+    /// Open a configuration file in your preferred editor.
+    Edit {
+        #[arg(value_enum, default_value = "neon.toml")]
+        file: ConfigFile,
+        /// Confirm editing generated output noninteractively.
+        #[arg(long)]
+        yes: bool,
+    },
     Reference,
     /// Show effective settings and where they came from without changing files.
     Preview {
@@ -44,6 +55,109 @@ pub enum Action {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ConfigFile {
+    #[value(name = "neon.toml")]
+    Neon,
+    #[value(name = "user.conf")]
+    User,
+    #[value(name = "user-input.conf")]
+    UserInput,
+    #[value(name = "mpv.conf")]
+    Mpv,
+    #[value(name = "input.conf")]
+    Input,
+}
+impl ConfigFile {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Neon => "neon.toml",
+            Self::User => "user.conf",
+            Self::UserInput => "user-input.conf",
+            Self::Mpv => "mpv.conf",
+            Self::Input => "input.conf",
+        }
+    }
+    fn generated(self) -> bool {
+        matches!(self, Self::Mpv | Self::Input)
+    }
+}
+
+pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitCode, String>> {
+    let (target, edit, yes) = match action {
+        Action::Path { file } => (*file, false, false),
+        Action::Edit { file, yes } => (*file, true, *yes),
+        _ => return None,
+    };
+    Some((|| {
+        let path = paths.config_dir.join(target.filename());
+        atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+        let metadata = atomic::regular_file_metadata(&path).map_err(|e| e.to_string())?;
+        if !edit {
+            println!("{}", path.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        if !paths.config_dir.is_dir()
+            || (!matches!(target, ConfigFile::User | ConfigFile::UserInput) && metadata.is_none())
+        {
+            return Err(format!("Configuration file not found: {}", path.display()));
+        }
+        if target.generated() {
+            let before = provision::digest(&path)?;
+            let preferred = if matches!(target, ConfigFile::Mpv) {
+                "user.conf"
+            } else {
+                "user-input.conf"
+            };
+            if !approval::confirm(
+                "Edit generated configuration?",
+                &[
+                    format!("File: {}", path.display()),
+                    format!("Persistent custom edits belong in {preferred}."),
+                    "Neon preserves a backup of modified generated output when rebuilding.".into(),
+                ],
+                "Open generated file",
+                yes,
+                false,
+            )? {
+                ui::error_line("Cancelled. Nothing was changed.");
+                return Ok(ExitCode::from(130));
+            }
+            atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+            if provision::digest(&path)? != before {
+                return Err("The configuration changed during review. Retry.".into());
+            }
+        }
+        let editor = std::env::var_os("EDITOR").unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad.exe"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            }
+            .into()
+        });
+        Command::new(editor)
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Open editor: {e}"))?;
+        if target.generated() {
+            println!(
+                "Generated configuration opened. Persistent overrides belong in {}.",
+                if matches!(target, ConfigFile::Mpv) {
+                    "user.conf"
+                } else {
+                    "user-input.conf"
+                }
+            );
+        } else {
+            println!("After saving, run neon apply.");
+        }
+        Ok(ExitCode::SUCCESS)
+    })())
 }
 
 pub fn read(file: &Path) -> Result<String, String> {
@@ -219,23 +333,8 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
                 );
             }
         }
-        Action::Path => println!("{}", file.display()),
-        Action::Edit => {
-            let editor = std::env::var_os("EDITOR").unwrap_or_else(|| {
-                if cfg!(windows) {
-                    "notepad.exe"
-                } else if cfg!(target_os = "macos") {
-                    "open"
-                } else {
-                    "xdg-open"
-                }
-                .into()
-            });
-            Command::new(editor)
-                .arg(file)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            println!("After saving, run neon apply");
+        Action::Path { .. } | Action::Edit { .. } => {
+            unreachable!("file actions are handled before locking")
         }
         Action::Reference => print!("{}", render_settings_reference(&NeonConfig::default())),
         Action::Show => print!(

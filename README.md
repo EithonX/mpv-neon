@@ -28,7 +28,7 @@ $env:NEON_CHANNEL = "beta"; irm https://raw.githubusercontent.com/EithonX/mpv-ne
 curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash -s -- --beta
 ```
 
-For stable releases (once published), omit the beta option. During setup, press `Enter` for defaults, `C` to customize, `L` for local-only chapters, or `Q` to quit. Set `NEON_LANGUAGE` to `es`, `bn`, or `hi` for translated menus.
+For stable releases (once published), omit the beta option. During setup, review the recommended preferences and use Up/Down and Enter to customize or install. Escape goes back; Ctrl+C cancels. Online chapter lookup is optional and off by default. Set `NEON_LANGUAGE` to `es`, `bn`, or `hi` for translated menus.
 
 ## Usage
 

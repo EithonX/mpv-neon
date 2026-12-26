@@ -160,6 +160,7 @@ try {
         } else {
             & $ExePath --dir $Dir update
         }
+        if ($LASTEXITCODE -eq 130) { return }
         if ($LASTEXITCODE -ne 0) { throw "Neon update failed ($LASTEXITCODE)." }
         if (-not $NoPath) {
             Add-UserPathEntry -TargetDir $Dir
@@ -181,7 +182,7 @@ try {
 
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
-    if ($InteractiveTerminal) { Write-Host "Downloading Neon..." -NoNewline; $Downloading = $true }
+    if ($InteractiveTerminal) { Write-Host "Preparing Neon..." -NoNewline; $Downloading = $true }
     Get-ReleaseFile -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Get-ReleaseFile -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
@@ -204,18 +205,19 @@ try {
             throw "Incomplete release archive: missing or empty $Required; refusing to install."
         }
     }
-    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     if (Test-Path -LiteralPath $ExePath) {
         $Existing = [System.IO.File]::Open($ExePath, "Open", "Write", "None")
         $Existing.Dispose()
     }
-    $StagedExe = Join-Path $Dir (".neon-install-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
+    $StagedExe = Join-Path $Tmp (".neon-install-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline; $Downloading = $false }
     $PreviousDigest = $env:NEON_BUNDLE_SHA256
     $PreviousTag = $env:NEON_BUNDLE_TAG
+    $PreviousHandoff = $env:NEON_BOOTSTRAP_HANDOFF
     try {
+        $env:NEON_BOOTSTRAP_HANDOFF = "1"
         $env:NEON_BUNDLE_SHA256 = $Actual
         $env:NEON_BUNDLE_TAG = if ($Channel -eq "beta") { $BetaTag } else { $null }
         $InstallArgs = @("--dir", $Dir, "install", "--bundle-dir", $BundleDir)
@@ -226,8 +228,11 @@ try {
     } finally {
         $env:NEON_BUNDLE_SHA256 = $PreviousDigest
         $env:NEON_BUNDLE_TAG = $PreviousTag
+        $env:NEON_BOOTSTRAP_HANDOFF = $PreviousHandoff
     }
+    if ($LASTEXITCODE -eq 130) { return }
     if ($LASTEXITCODE -ne 0) { throw "Neon setup stopped ($LASTEXITCODE). Review the output above before retrying; PATH was not changed." }
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
     # Older releases still rely on the bootstrap to place the manager.
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf) -or
         (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash) {
@@ -237,6 +242,7 @@ try {
         Add-UserPathEntry -TargetDir $Dir
         if ($env:NEON_PATH_SUMMARY) { Write-Host "PATH  $env:NEON_PATH_SUMMARY" }
     }
+    Write-Host "Neon is installed. Open Neon from your app launcher or run the installed manager."
 } finally {
     if ($Downloading) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
     if ($StagedExe) { Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue }

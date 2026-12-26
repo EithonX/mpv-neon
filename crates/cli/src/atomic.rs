@@ -31,7 +31,7 @@ pub(crate) const PATH_MANAGER_MARKER: &str = ".neon-manager-owner";
 pub(crate) const PATH_MANAGER_LOCK: &str = ".neon-path-manager.lock";
 const MAX_SNAPSHOTS: usize = 3;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipReceipt {
     pub schema_version: u32,
     pub config_files: Vec<String>,
@@ -96,6 +96,7 @@ pub(crate) fn managed_path_manager(root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct PathManagerStatus {
     pub manager: PathBuf,
     pub marker: PathBuf,
@@ -1061,17 +1062,19 @@ fn stamp() -> u128 {
         .as_nanos()
 }
 
-pub fn staging(root: &Path) -> Result<PathBuf, String> {
-    let path = root.join(format!(".neon-stage-{}-{}", stamp(), std::process::id()));
-    let mut options = fs::DirBuilder::new();
+fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
-    options
-        .create(&path)
-        .map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+pub fn staging(root: &Path) -> Result<PathBuf, String> {
+    let path = root.join(format!(".neon-stage-{}-{}", stamp(), std::process::id()));
+    create_private_dir(&path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -1335,15 +1338,7 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     fs::create_dir_all(&snaps_dir).map_err(|e| format!("create snapshots dir: {e}"))?;
 
     let snap_dir = snaps_dir.join(format!("snap-{}-{}", stamp(), std::process::id()));
-    let mut options = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
-    }
-    options
-        .create(&snap_dir)
-        .map_err(|e| format!("create snapshot dir: {e}"))?;
+    create_private_dir(&snap_dir).map_err(|e| format!("create snapshot dir: {e}"))?;
     for tool in TOOLS {
         let src = root_dir.join(tool);
         if src
@@ -1697,15 +1692,7 @@ fn swap_with_journal(
             let parent = dst.parent().ok_or("Missing destination parent")?;
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             let work = parent.join(format!(".neon-swap-{id}-{index}"));
-            let mut options = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                options.mode(0o700);
-            }
-            options
-                .create(&work)
-                .map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+            create_private_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
             scratch.push(work.clone());
             let new_path = work.join("new");
             let backup_path = work.join("old");
@@ -1984,11 +1971,9 @@ pub fn list_snapshots(root_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn rollback(
+pub(crate) fn select_rollback_snapshot(
     root_dir: &Path,
-    config_dir: &Path,
     target_name: Option<&str>,
-    prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let snaps = list_snapshots(root_dir);
     let chosen = if let Some(name) = target_name {
@@ -2011,9 +1996,6 @@ pub fn rollback(
             }
         }
         if let Some(chosen) = verified {
-            for failure in &failures {
-                crate::ui::phase_warn("Snapshot", &format!("skipped {failure}"));
-            }
             chosen
         } else if failures.is_empty() {
             return Err("No snapshots available to roll back".into());
@@ -2021,6 +2003,16 @@ pub fn rollback(
             return Err(format!("No usable snapshot. {}", failures.join("; ")));
         }
     };
+    Ok(chosen)
+}
+
+pub fn rollback(
+    root_dir: &Path,
+    config_dir: &Path,
+    target_name: Option<&str>,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let chosen = select_rollback_snapshot(root_dir, target_name)?;
     let stage = staging(root_dir)?;
     let _cleanup = crate::Cleanup(stage.clone());
     copy_recursive(&chosen, &stage)?;

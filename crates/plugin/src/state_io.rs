@@ -207,11 +207,9 @@ pub fn lock(path: &Path, wait: Duration) -> io::Result<File> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
     #[test]
     fn refuses_pipe_and_symlink_and_creates_private_state() {
         use std::os::unix::{

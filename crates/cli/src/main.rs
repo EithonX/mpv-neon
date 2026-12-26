@@ -1,5 +1,7 @@
+mod approval;
 mod atomic;
 mod calibrate;
+mod check;
 mod doctor;
 mod hardware;
 mod launch;
@@ -10,6 +12,7 @@ mod power_source;
 mod proc;
 mod provision;
 mod settings;
+mod setup;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -31,6 +34,19 @@ struct Cli {
     /// Override installation root directory.
     #[arg(long, global = true)]
     dir: Option<PathBuf>,
+
+    /// Control terminal color.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: ui::Color,
+    /// Disable live activity and download progress.
+    #[arg(long, global = true)]
+    no_progress: bool,
+    /// Use accessible text prompts and output without cursor movement.
+    #[arg(long, global = true)]
+    plain: bool,
+    /// Show technical details.
+    #[arg(long, short, global = true)]
+    verbose: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -65,6 +81,7 @@ struct InstallOpts {
     skip_binaries: bool,
     skip_calibrate: bool,
     no_header: bool,
+    setup: Option<setup::Profile>,
 }
 
 #[derive(Subcommand)]
@@ -92,13 +109,25 @@ enum Commands {
         no_header: bool,
     },
     /// Check the selected release channel without installing anything.
-    Check,
+    Check {
+        /// Emit a structured update and integrity report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the local installation without contacting release servers.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Update Neon binary, plugin, UI, assets, and recompile configs.
     Update {
         #[arg(long, value_enum, conflicts_with = "offline")]
         channel: Option<CliChannel>,
         #[arg(long, conflicts_with = "offline")]
         force: bool,
+        /// Confirm a deliberate channel change or downgrade.
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         offline: bool,
         #[arg(long, hide = true)]
@@ -131,6 +160,9 @@ enum Commands {
     Rollback {
         /// Optional snapshot directory name.
         snapshot: Option<String>,
+        /// Confirm restoring the selected snapshot noninteractively.
+        #[arg(long)]
+        yes: bool,
     },
     /// Measure shader limits for the current power source.
     Calibrate,
@@ -157,11 +189,26 @@ enum Commands {
     Uninstall {
         #[arg(long)]
         purge_user: bool,
+        /// Confirm removal without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    ui::configure(ui::Options {
+        color: cli.color,
+        no_progress: cli.no_progress,
+        plain: cli.plain,
+        verbose: cli.verbose,
+        machine: matches!(
+            &cli.command,
+            Commands::Check { json: true }
+                | Commands::Status { json: true }
+                | Commands::Doctor { json: true, .. }
+        ),
+    });
     if let Commands::CompileBundle { stage } = &cli.command {
         let result = std::fs::read_to_string(stage.join("target-settings.toml"))
             .map_err(|e| e.to_string())
@@ -249,21 +296,106 @@ fn main() -> ExitCode {
         ));
         return ExitCode::FAILURE;
     }
-    if matches!(cli.command, Commands::Check) {
+    if let Commands::Config { action } = &cli.command
+        && let Some(result) = settings::file_action(&paths, action)
+    {
+        return match result {
+            Ok(code) => code,
+            Err(e) => {
+                ui::error_line(&e);
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Commands::Check { json } | Commands::Status { json } = &cli.command {
+        let remote = matches!(&cli.command, Commands::Check { .. });
         if atomic::has_transaction_journal(&paths.root_dir) {
             ui::error_line(
-                "error: An update is incomplete. Run neon doctor to inspect or neon update to recover.",
+                "An update is incomplete. Run neon doctor to inspect or neon update to recover.",
             );
             return ExitCode::FAILURE;
         }
-        return match check_update(&paths) {
-            Ok(()) => ExitCode::SUCCESS,
+        return match check::run(&paths, remote, *json) {
+            Ok(code) => code,
             Err(e) => {
                 ui::error_line(&format!("error: {e}"));
                 ExitCode::FAILURE
             }
         };
     }
+
+    let mut install_setup = None;
+    if let Commands::Install {
+        tier,
+        preset,
+        channel,
+        bundle_dir,
+        offline,
+        skip_binaries,
+        skip_calibrate,
+        no_header,
+    } = &cli.command
+        && !*offline
+        && !*no_header
+        && ui::can_prompt()
+        && !paths.neon_toml_path().exists()
+        && !atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+        && !atomic::has_transaction_journal(&paths.root_dir)
+    {
+        let opts = InstallOpts {
+            tier: *tier,
+            preset: *preset,
+            channel: *channel,
+            bundle_dir: bundle_dir.clone(),
+            offline: *offline,
+            skip_binaries: *skip_binaries,
+            skip_calibrate: *skip_calibrate,
+            no_header: *no_header,
+            setup: None,
+        };
+        if foreign_mpv_install(&paths, &opts) {
+            ui::error_line(
+                "Existing non-Neon mpv configuration found. Choose another directory with --dir.",
+            );
+            return ExitCode::FAILURE;
+        }
+        let mut cfg = NeonConfig::default();
+        apply_install_flags(&mut cfg, *tier, *preset, *channel);
+        match setup::run(
+            cfg,
+            &paths.root_dir,
+            setup::Locked {
+                tier: tier.is_some(),
+                preset: preset.is_some(),
+            },
+        ) {
+            Ok(Some(profile)) => install_setup = Some(profile),
+            Ok(None) => {
+                ui::error_line("Setup cancelled. Nothing was installed.");
+                return ExitCode::from(130);
+            }
+            Err(e) => {
+                ui::error_line(&e);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // Destructive actions have a read-only review before taking the mutating
+    // manager lock or recovering/pruning anything. Revalidate the accepted plan
+    // after acquiring the lock.
+    let mutation = match mutation_review(&paths, &mut cli.command, explicit_dir) {
+        Ok(Some(ReviewDecision::Cancelled)) => {
+            ui::error_line("Cancelled. Nothing was changed.");
+            return ExitCode::from(130);
+        }
+        Ok(Some(ReviewDecision::Approved(plan))) => Some(*plan),
+        Ok(None) => None,
+        Err(e) => {
+            ui::error_line(&e);
+            return ExitCode::FAILURE;
+        }
+    };
     let mut guard = match atomic::lock(&paths.root_dir) {
         Ok(file) => Some(file),
         Err(e) => {
@@ -271,11 +403,26 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = atomic::recover_interrupted_transaction(&paths.root_dir) {
+    if install_setup.is_some()
+        && (atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+            || atomic::has_transaction_journal(&paths.root_dir)
+            || paths.neon_toml_path().exists())
+    {
+        ui::error_line("Installation appeared during setup. Retry to review it.");
+        return ExitCode::FAILURE;
+    }
+    if let Some(plan) = &mutation {
+        if let Err(e) = plan.revalidate(&paths, explicit_dir) {
+            ui::error_line(&e);
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(e) = atomic::recover_interrupted_transaction(&paths.root_dir) {
         ui::error_line(&format!("error: {e}"));
         return ExitCode::FAILURE;
     }
-    if let Err(e) = atomic::cleanup_removable_swaps(&paths.root_dir, &paths.config_dir) {
+    if (mutation.is_none() || matches!(&mutation, Some(MutationPlan::Update { .. })))
+        && let Err(e) = atomic::cleanup_removable_swaps(&paths.root_dir, &paths.config_dir)
+    {
         ui::phase_warn("Cleanup", &e);
     }
     let res = match cli.command {
@@ -299,20 +446,33 @@ fn main() -> ExitCode {
                 skip_binaries,
                 skip_calibrate,
                 no_header,
+                setup: install_setup,
             },
         ),
-        Commands::Check => unreachable!("read-only check handled above"),
+        Commands::Check { .. } | Commands::Status { .. } => {
+            unreachable!("read-only check handled above")
+        }
         Commands::Update {
             channel,
             offline,
             force,
+            yes,
             no_header,
-        } => cmd_update(&paths, explicit_dir, channel, offline, force, no_header),
+        } => cmd_update_reviewed(
+            &paths,
+            explicit_dir,
+            channel,
+            offline,
+            force,
+            no_header,
+            yes,
+            mutation.as_ref(),
+        ),
         Commands::Config { action } => settings::run(&paths, action),
         Commands::ProbeUpdate | Commands::Open { .. } | Commands::CompileBundle { .. } => {
             unreachable!()
         }
-        Commands::Rollback { snapshot } => cmd_rollback(&paths, snapshot.as_deref()),
+        Commands::Rollback { snapshot, .. } => cmd_rollback(&paths, snapshot.as_deref()),
         Commands::Calibrate => match cmd_calibrate(&paths) {
             Ok(code) => return code,
             Err(e) => Err(e),
@@ -325,7 +485,7 @@ fn main() -> ExitCode {
             share,
         } => return cmd_doctor(&paths, markdown, json, share),
         Commands::Register => cmd_register(&paths),
-        Commands::Uninstall { purge_user } => {
+        Commands::Uninstall { purge_user, .. } => {
             let touch_host = !explicit_dir || platform::is_registered_install(&paths.root_dir);
             cmd_uninstall(&paths, purge_user, guard.take(), touch_host)
         }
@@ -899,177 +1059,27 @@ fn missing_offline_requirements(
     missing
 }
 
-fn setup(cfg: &mut NeonConfig, preset_locked: bool) -> Result<Vec<&'static str>, String> {
-    ui::phase_info(
-        "Playback",
-        "Source audio · smart subtitles · online playback via yt-dlp and Deno",
-    );
-    ui::phase_info(
-        "Updates",
-        "Check GitHub on idle launches · install manually",
-    );
-    ui::phase_info("History", "Remember local files on this device");
-    ui::phase_info(
-        "Chapters",
-        "Optional: send title and episode to Jikan and AniSkip for missing timings",
-    );
-    setup_choices(cfg, preset_locked, |prompt| {
-        use std::io::Write;
-        print!("  {prompt}  ");
-        std::io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        if std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            return Err("Setup cancelled".into());
-        }
-        Ok(line)
-    })
-}
-
-fn setup_choices(
+fn apply_install_flags(
     cfg: &mut NeonConfig,
-    preset_locked: bool,
-    mut input: impl FnMut(&str) -> Result<String, String>,
-) -> Result<Vec<&'static str>, String> {
-    fn ask(
-        input: &mut impl FnMut(&str) -> Result<String, String>,
-        prompt: &str,
-        choices: &[&str],
-    ) -> Result<String, String> {
-        loop {
-            let key = input(prompt)?.trim().to_ascii_lowercase();
-            if key == "q" {
-                return Err("Setup cancelled".into());
-            }
-            if key.is_empty() || choices.contains(&key.as_str()) {
-                return Ok(key);
-            }
-        }
+    tier: Option<CliTier>,
+    preset: Option<CliPreset>,
+    channel: Option<CliChannel>,
+) {
+    if let Some(tier) = tier {
+        cfg.hardware.tier = match tier {
+            CliTier::Auto => TierSetting::Auto,
+            CliTier::Lite => TierSetting::Lite,
+            CliTier::Balanced => TierSetting::Balanced,
+            CliTier::High => TierSetting::High,
+        };
     }
-    loop {
-        let mut next = cfg.clone();
-        let mut keys = vec!["skip.aniskip"];
-        let choice = ask(
-            &mut input,
-            "Enter  Install    C  Customize    L  Local chapters    Q  Quit",
-            &["a", "c", "l"],
-        )?;
-        next.skip.aniskip = choice != "l";
-        if matches!(choice.as_str(), "a" | "c") {
-            let ch = ask(
-                &mut input,
-                "Look up missing chapters? [Y/n] (Esc back)",
-                &["y", "n", "\x1b", "b"],
-            )?;
-            if matches!(ch.as_str(), "\x1b" | "b") {
-                continue;
-            }
-            next.skip.aniskip = ch != "n";
-            let hist = ask(
-                &mut input,
-                "Remember local files? [Y/n] (Esc back)",
-                &["y", "n", "\x1b", "b"],
-            )?;
-            if matches!(hist.as_str(), "\x1b" | "b") {
-                continue;
-            }
-            if hist == "n" {
-                next.ui.hub_history = false;
-                keys.push("ui.hub_history");
-            }
-            let mut go_back = false;
-            for (key, langs, prompt) in [
-                (
-                    "audio.alang",
-                    &mut next.audio.alang,
-                    "Audio language [en, ja]",
-                ),
-                (
-                    "subtitles.slang",
-                    &mut next.subtitles.slang,
-                    "Subtitle language [en]",
-                ),
-            ] {
-                loop {
-                    let value = input(prompt)?.trim().to_ascii_lowercase();
-                    if value == "q" {
-                        return Err("Setup cancelled".into());
-                    }
-                    if matches!(value.as_str(), "\x1b" | "b") {
-                        go_back = true;
-                        break;
-                    }
-                    if value.is_empty() {
-                        break;
-                    }
-                    let parts: Vec<_> = value.split(',').map(|s| s.trim().to_owned()).collect();
-                    if parts.len() <= 6
-                        && parts.iter().all(|s| {
-                            (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
-                        })
-                    {
-                        *langs = parts;
-                        keys.push(key);
-                        break;
-                    }
-                    ui::phase_warn(
-                        "Language",
-                        "Use two or three letters per language, e.g. en, ja",
-                    );
-                }
-                if go_back {
-                    break;
-                }
-            }
-            if go_back {
-                continue;
-            }
-            let dual = ask(
-                &mut input,
-                "Pair signs with available captions? [y/N] (Esc back)",
-                &["y", "n", "\x1b", "b"],
-            )?;
-            if matches!(dual.as_str(), "\x1b" | "b") {
-                continue;
-            }
-            if dual == "y" {
-                next.subtitles.default_mode = neon_core::config::SubtitleMode::Dual;
-                keys.push("subtitles.default_mode");
-            }
-            if !preset_locked {
-                let preset = ask(
-                    &mut input,
-                    "Controls    Enter  Standard    P  PotPlayer (Esc back)",
-                    &["p", "\x1b", "b"],
-                )?;
-                if matches!(preset.as_str(), "\x1b" | "b") {
-                    continue;
-                }
-                if preset == "p" {
-                    next.input.preset = InputPreset::Potplayer;
-                    keys.push("input.preset");
-                }
-            }
-            let review = format!(
-                "Audio {} · Subtitles {} ({:?}) · {:?} controls\n  Chapters {} · History {}\n  Enter  Install    B  Back    Q  Quit",
-                next.audio.alang.join(", "),
-                next.subtitles.slang.join(", "),
-                next.subtitles.default_mode,
-                next.input.preset,
-                if next.skip.aniskip { "online" } else { "local" },
-                if next.ui.hub_history { "on" } else { "off" }
-            );
-            let confirm = ask(&mut input, &review, &["b", "\x1b"])?;
-            if matches!(confirm.as_str(), "b" | "\x1b") {
-                continue;
-            }
-        }
-        *cfg = next;
-        return Ok(keys);
+    if let Some(preset) = preset {
+        cfg.input.preset = match preset {
+            CliPreset::Default => InputPreset::Default,
+            CliPreset::Potplayer => InputPreset::Potplayer,
+        };
     }
+    cfg.updates.channel = selected_channel(channel, cfg.updates.channel);
 }
 
 fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
@@ -1117,51 +1127,26 @@ fn cmd_install_with_manifest(
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
-    if let Some(t) = opts.tier {
-        cfg.hardware.tier = match t {
-            CliTier::Auto => TierSetting::Auto,
-            CliTier::Lite => TierSetting::Lite,
-            CliTier::Balanced => TierSetting::Balanced,
-            CliTier::High => TierSetting::High,
-        };
-    }
-    if let Some(p) = opts.preset {
-        cfg.input.preset = match p {
-            CliPreset::Default => InputPreset::Default,
-            CliPreset::Potplayer => InputPreset::Potplayer,
-        };
-    }
-    if let Some(ch) = opts.channel {
-        cfg.updates.channel = match ch {
-            CliChannel::Stable => UpdateChannel::Stable,
-            CliChannel::Beta => UpdateChannel::Beta,
-        };
+    apply_install_flags(&mut cfg, opts.tier, opts.preset, opts.channel);
+    let mut profile_keys = Vec::new();
+    if let Some(profile) = opts.setup.clone() {
+        if !created_new {
+            return Err(
+                "Installation appeared during setup. Retry to review the current installation."
+                    .into(),
+            );
+        }
+        profile_keys = profile.apply(&mut cfg);
     }
     let ch_label = match cfg.updates.channel {
         UpdateChannel::Stable => "stable",
         UpdateChannel::Beta => "beta",
     };
     if !suppress_header(opts.no_header) {
-        ui::header(&format!("Neon ({ch_label})"));
-        ui::subtitle(&format!(
-            "{} · {}",
-            provision::current_release_target().0,
-            paths.root_dir.display()
-        ));
+        ui::header("Installing Neon");
+        ui::subtitle(&format!("{} · {}", ch_label, paths.root_dir.display()));
     }
     ui::bootstrap_summaries();
-    let mut profile_keys = Vec::new();
-    if created_new
-        && !opts.offline
-        && !opts.no_header
-        && ui::is_tty()
-        && std::io::IsTerminal::is_terminal(&std::io::stdin())
-        && std::env::var_os("CI").is_none()
-        && std::env::var_os("NEON_NONINTERACTIVE").is_none()
-    {
-        profile_keys = setup(&mut cfg, opts.preset.is_some())?;
-    }
-
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     let mut versions = provision::Versions::load(paths, false);
@@ -1368,6 +1353,8 @@ fn cmd_install_with_manifest(
             ));
         }
         ui::outro("Ready. Run `neon open` to launch Neon.");
+    } else if std::env::var("NEON_BOOTSTRAP_HANDOFF").as_deref() == Ok("1") {
+        ui::outro("Neon installed. Finishing launcher setup.");
     } else if desktop_ready {
         ui::outro("Ready. Open \"Neon\" from your app launcher or run `neon open`.");
     } else {
@@ -1462,91 +1449,7 @@ fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn check_update(paths: &InstallPaths) -> Result<(), String> {
-    let settings = settings::read(&paths.neon_toml_path())?;
-    let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
-    let cfg = load_existing_config(paths)?;
-    let versions = provision::Versions::load(paths, false);
-    let channel = match cfg.updates.channel {
-        UpdateChannel::Stable => "stable",
-        UpdateChannel::Beta => "beta",
-    };
-    println!("Neon manager    {}", env!("CARGO_PKG_VERSION"));
-    println!("Channel         {channel}");
-    println!(
-        "Installed       {}",
-        versions.release_tag().unwrap_or("Unknown release tag")
-    );
-    println!(
-        "Build receipt   {}",
-        versions
-            .source("neon")
-            .filter(|value| value.len() <= 64
-                && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
-            .unwrap_or("Missing or invalid")
-    );
-    let files_ok = install_files_complete(paths)
-        && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
-            .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()));
-    let config_ok = launch::generated_matches(paths, &cfg).unwrap_or(false);
-    println!(
-        "Managed files   {}",
-        if files_ok {
-            "Local SHA-256 matches"
-        } else {
-            "Missing, unverified or modified; run neon doctor"
-        }
-    );
-    println!(
-        "Generated config {}",
-        if config_ok {
-            "Matches settings"
-        } else {
-            "Stale or modified; run neon apply"
-        }
-    );
-    let release = match provision::resolve_release(cfg.updates.channel) {
-        Ok(release) => release,
-        Err(err) => {
-            ui::clear_live();
-            return Err(format!("Unable to check the {channel} channel. {err}"));
-        }
-    };
-    ui::clear_live();
-    if atomic::has_transaction_journal(&paths.root_dir)
-        || provision::Versions::load(paths, false) != versions
-        || settings::read(&paths.neon_toml_path())? != settings
-        || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
-    {
-        return Err("Installation changed during check. Run neon check again.".into());
-    }
-    println!("Available       {}", release.tag);
-    println!("Build checksum  {}", release.expected_hash);
-    if versions.source("neon") == Some(release.expected_hash.as_str()) {
-        if files_ok && config_ok {
-            println!(
-                "Status          Current release installed ({})",
-                release.tag
-            );
-        } else {
-            println!(
-                "Status          Current release; installation or generated files need attention"
-            );
-            println!("Next            neon doctor, then neon update");
-        }
-    } else if !versions
-        .source("neon")
-        .is_some_and(|source| source.len() == 64 && source.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        println!("Status          Installed build is not linked to a verified release archive");
-        println!("Next            neon doctor, then neon update");
-    } else {
-        println!("Status          Different release available on {channel}");
-        println!("Next            neon update");
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 fn cmd_update(
     paths: &InstallPaths,
     explicit_dir: bool,
@@ -1554,6 +1457,29 @@ fn cmd_update(
     offline: bool,
     force: bool,
     no_header: bool,
+) -> Result<(), String> {
+    cmd_update_reviewed(
+        paths,
+        explicit_dir,
+        channel,
+        offline,
+        force,
+        no_header,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_update_reviewed(
+    paths: &InstallPaths,
+    explicit_dir: bool,
+    channel: Option<CliChannel>,
+    offline: bool,
+    force: bool,
+    no_header: bool,
+    yes: bool,
+    mutation: Option<&MutationPlan>,
 ) -> Result<(), String> {
     settings::check_missing_config(paths)?;
     let original = settings::read(&paths.neon_toml_path())?;
@@ -1578,7 +1504,7 @@ fn cmd_update(
         UpdateChannel::Beta => "beta",
     };
     if !suppress_header(no_header) {
-        ui::header(&format!("Neon Update ({ch_label})"));
+        ui::header("Updating Neon");
         ui::subtitle(&format!(
             "{} · {}",
             provision::current_release_target().0,
@@ -1588,8 +1514,22 @@ fn cmd_update(
     ui::bootstrap_summaries();
     let resolved = if offline {
         None
+    } else if let Some(MutationPlan::Update { release, .. }) = mutation {
+        Some(release.clone())
     } else {
-        Some(provision::resolve_release(cfg.updates.channel)?)
+        let release = provision::resolve_release(cfg.updates.channel)?;
+        ui::clear_live();
+        let previous = provision::Versions::load(paths, false);
+        if update_requires_consent(
+            &previous,
+            &release,
+            channel,
+            load_existing_config(paths)?.updates.channel,
+        ) && !yes
+        {
+            return Err("This release change requires confirmation. Run neon update again to review the exact target.".into());
+        }
+        Some(release)
     };
     if let Some(release) = &resolved
         && !force
@@ -2113,12 +2053,309 @@ fn uninstall_outro(purge_user: bool, root_dir: &Path, config_dir: &Path) -> Stri
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct UninstallPlan {
     managed: Vec<PathBuf>,
     user: Vec<PathBuf>,
     internal: Vec<PathBuf>,
     deferred: Vec<PathBuf>,
     prune_dirs: Vec<PathBuf>,
+}
+
+enum ReviewDecision {
+    Cancelled,
+    Approved(Box<MutationPlan>),
+}
+
+enum MutationPlan {
+    Uninstall {
+        purge: bool,
+        receipt: Option<atomic::OwnershipReceipt>,
+        plan: UninstallPlan,
+        host: bool,
+        path_manager: Option<atomic::PathManagerStatus>,
+    },
+    Rollback {
+        chosen: PathBuf,
+        inventory: String,
+        versions: provision::Versions,
+    },
+    Update {
+        release: provision::ReleaseRef,
+        settings: String,
+        inputs: launch::UpdateInputs,
+        versions: provision::Versions,
+    },
+}
+
+fn uninstall_review(
+    paths: &InstallPaths,
+    purge: bool,
+    explicit_dir: bool,
+) -> Result<MutationPlan, String> {
+    if !atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        return Err(format!(
+            "No Neon installation found at {}",
+            paths.root_dir.display()
+        ));
+    }
+    let receipt = atomic::load_ownership(&paths.config_dir)?;
+    let known = if receipt.is_none() {
+        atomic::known_managed_files(&paths.config_dir)
+    } else {
+        Vec::new()
+    };
+    let host = !explicit_dir || platform::is_registered_install(&paths.root_dir);
+    let path_manager = if host {
+        atomic::path_manager_status(&paths.root_dir, receipt.is_some())
+    } else {
+        None
+    };
+    let plan = uninstall_plan(paths, purge, receipt.as_ref(), &known, cfg!(windows));
+    for target in plan
+        .managed
+        .iter()
+        .chain(&plan.user)
+        .chain(&plan.internal)
+        .chain(&plan.deferred)
+    {
+        atomic::validate_destination_ancestors(&paths.root_dir, target)?;
+    }
+    Ok(MutationPlan::Uninstall {
+        purge,
+        receipt,
+        plan,
+        host,
+        path_manager,
+    })
+}
+
+impl MutationPlan {
+    fn revalidate(&self, paths: &InstallPaths, explicit_dir: bool) -> Result<(), String> {
+        if atomic::has_transaction_journal(&paths.root_dir) {
+            return Err("Installation changed or a transaction is pending. Nothing was removed; recover with neon update first.".into());
+        }
+        let same = match self {
+            Self::Uninstall {
+                purge,
+                receipt,
+                plan,
+                host,
+                path_manager,
+            } => {
+                let Self::Uninstall {
+                    receipt: next_receipt,
+                    plan: next_plan,
+                    host: next_host,
+                    path_manager: next_manager,
+                    ..
+                } = uninstall_review(paths, *purge, explicit_dir)?
+                else {
+                    unreachable!()
+                };
+                *receipt == next_receipt
+                    && *plan == next_plan
+                    && *host == next_host
+                    && *path_manager == next_manager
+            }
+            Self::Rollback {
+                chosen,
+                inventory,
+                versions,
+            } => {
+                let name = chosen
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or("Invalid snapshot name")?;
+                atomic::list_snapshots(&paths.root_dir)
+                    .iter()
+                    .any(|candidate| {
+                        candidate == chosen
+                            && candidate.file_name().and_then(|n| n.to_str()) == Some(name)
+                    })
+                    && provision::digest(&chosen.join("complete"))? == *inventory
+                    && provision::Versions::load(paths, false) == *versions
+            }
+            Self::Update {
+                settings: original,
+                inputs,
+                versions,
+                ..
+            } => {
+                settings::read(&paths.neon_toml_path())? == *original
+                    && launch::UpdateInputs::capture(&paths.config_dir)? == *inputs
+                    && provision::Versions::load(paths, false) == *versions
+            }
+        };
+        if same {
+            Ok(())
+        } else {
+            Err("Installation changed during review. Retry to review the new plan; nothing was changed.".into())
+        }
+    }
+}
+
+fn channel_name(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Beta => "beta",
+    }
+}
+
+fn selected_channel(channel: Option<CliChannel>, current: UpdateChannel) -> UpdateChannel {
+    match channel {
+        Some(CliChannel::Stable) => UpdateChannel::Stable,
+        Some(CliChannel::Beta) => UpdateChannel::Beta,
+        None => current,
+    }
+}
+
+fn update_requires_consent(
+    versions: &provision::Versions,
+    release: &provision::ReleaseRef,
+    channel: Option<CliChannel>,
+    current: UpdateChannel,
+) -> bool {
+    selected_channel(channel, current) != current
+        || versions
+            .release_tag()
+            .and_then(|tag| provision::compare_release_tags(tag, &release.tag))
+            == Some(std::cmp::Ordering::Greater)
+}
+
+fn mutation_review(
+    paths: &InstallPaths,
+    command: &mut Commands,
+    explicit_dir: bool,
+) -> Result<Option<ReviewDecision>, String> {
+    let pending = atomic::has_transaction_journal(&paths.root_dir);
+    let approved = |plan| Ok(Some(ReviewDecision::Approved(Box::new(plan))));
+    match command {
+        Commands::Uninstall { purge_user, yes } => {
+            if pending {
+                return Err("An update is incomplete. Run neon doctor or neon update to recover before uninstalling.".into());
+            }
+            let plan = uninstall_review(paths, *purge_user, explicit_dir)?;
+            let mut lines = vec![
+                format!("Target: {}", paths.root_dir.display()),
+                "Remove: Neon-managed components, installation records and snapshots".into(),
+            ];
+            if *purge_user {
+                lines.push("Remove permanently: preferences, overrides and viewing history".into());
+                lines.push("Keep: media files and unrelated data".into());
+            } else {
+                lines.push("Keep: preferences, overrides, viewing history and media files".into());
+            }
+            if let MutationPlan::Uninstall { host: true, .. } = &plan {
+                lines.push("Remove Neon-owned desktop and PATH integration where present".into());
+            }
+            let title = if *purge_user {
+                "Remove Neon and its user data?"
+            } else {
+                "Uninstall Neon?"
+            };
+            if approval::confirm(title, &lines, "Uninstall Neon", *yes, *purge_user)? {
+                approved(plan)
+            } else {
+                Ok(Some(ReviewDecision::Cancelled))
+            }
+        }
+        Commands::Rollback { snapshot, yes } => {
+            if pending {
+                return Err("An update is incomplete. Recover before restoring a snapshot.".into());
+            }
+            let chosen = atomic::select_rollback_snapshot(&paths.root_dir, snapshot.as_deref())?;
+            let name = chosen
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("Invalid snapshot name")?
+                .to_owned();
+            let versions = provision::Versions::load(paths, false);
+            let target_versions =
+                provision::Versions::read_receipt_at(&chosen.join("installed-versions.json"))?;
+            let lines = vec![
+                format!("Target: {}", paths.root_dir.display()),
+                format!("Snapshot: {name}"),
+                format!(
+                    "Release: {} -> {}",
+                    versions.release_tag().unwrap_or("unknown"),
+                    target_versions
+                        .as_ref()
+                        .and_then(provision::Versions::release_tag)
+                        .unwrap_or("unverified tag")
+                ),
+                "Keep: current preferences, user overrides and media files".into(),
+            ];
+            let inventory = provision::digest(&chosen.join("complete"))?;
+            if !approval::confirm(
+                "Restore this snapshot?",
+                &lines,
+                "Restore snapshot",
+                *yes,
+                false,
+            )? {
+                return Ok(Some(ReviewDecision::Cancelled));
+            }
+            *snapshot = Some(name);
+            approved(MutationPlan::Rollback {
+                chosen,
+                inventory,
+                versions,
+            })
+        }
+        Commands::Update {
+            channel,
+            offline: false,
+            yes,
+            ..
+        } if !pending => {
+            let original = settings::read(&paths.neon_toml_path())?;
+            let cfg = load_existing_config(paths)?;
+            let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
+            let versions = provision::Versions::load(paths, false);
+            let target_channel = selected_channel(*channel, cfg.updates.channel);
+            let release = provision::resolve_release(target_channel);
+            ui::clear_live();
+            let release = release?;
+            if update_requires_consent(&versions, &release, *channel, cfg.updates.channel) {
+                let lines = vec![
+                    format!("Target: {}", paths.root_dir.display()),
+                    format!(
+                        "Release: {} -> {}",
+                        versions.release_tag().unwrap_or("unknown"),
+                        release.tag
+                    ),
+                    format!(
+                        "Channel: {} -> {}",
+                        channel_name(cfg.updates.channel),
+                        channel_name(target_channel)
+                    ),
+                    "Replace managed files; preserve preferences and user overrides.".into(),
+                ];
+                if !approval::confirm(
+                    "Change installed release?",
+                    &lines,
+                    "Change release",
+                    *yes,
+                    false,
+                )? {
+                    return Ok(Some(ReviewDecision::Cancelled));
+                }
+            }
+            approved(MutationPlan::Update {
+                release,
+                settings: original,
+                inputs,
+                versions,
+            })
+        }
+        Commands::Update {
+            channel: Some(_), ..
+        } if pending => Err(
+            "An update is incomplete. Run neon update to recover before switching channels.".into(),
+        ),
+        _ => Ok(None),
+    }
 }
 
 fn uninstall_plan(
@@ -2593,44 +2830,6 @@ echo neon-compiled-v1
                 format!("x show-text {active}\ny mute\n")
             );
         }
-    }
-
-    #[test]
-    fn setup_records_only_intent_and_can_cancel_at_review() {
-        let mut cfg = NeonConfig::default();
-        let keys = setup_choices(&mut cfg, false, |_| Ok(String::new())).unwrap();
-        assert_eq!(keys, ["skip.aniskip"]);
-        assert!(cfg.skip.aniskip);
-        setup_choices(&mut cfg, false, |_| Ok("L".into())).unwrap();
-        assert!(!cfg.skip.aniskip);
-        let before = cfg.clone();
-        let mut cancel = ["c", "y", "n", "fr", "en", "y", "p", "q"].into_iter();
-        assert!(setup_choices(&mut cfg, false, |_| Ok(cancel.next().unwrap().into())).is_err());
-        assert_eq!(cfg, before);
-        let mut back = ["c", "\x1b", "l"].into_iter();
-        let keys = setup_choices(&mut cfg, false, |_| Ok(back.next().unwrap().into())).unwrap();
-        assert_eq!(keys, ["skip.aniskip"]);
-        assert!(!cfg.skip.aniskip);
-        cfg = before;
-        let mut advanced = ["c", "n", "n", "../bad", "ja, en", "fr", "y", "p", ""].into_iter();
-        let keys = setup_choices(&mut cfg, false, |_| Ok(advanced.next().unwrap().into())).unwrap();
-        assert_eq!(cfg.audio.alang, ["ja", "en"]);
-        assert_eq!(cfg.subtitles.slang, ["fr"]);
-        assert_eq!(cfg.input.preset, InputPreset::Potplayer);
-        assert!(!cfg.ui.hub_history);
-        assert_eq!(
-            cfg.subtitles.default_mode,
-            neon_core::config::SubtitleMode::Dual
-        );
-        let dir = std::env::temp_dir().join(format!("neon-setup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let paths = InstallPaths::resolve(Some(&dir));
-        settings::stage(&paths, &dir, &cfg, &keys).unwrap();
-        let raw = std::fs::read_to_string(dir.join("neon.toml")).unwrap();
-        let saved = NeonConfig::from_install(&raw, &dir).unwrap();
-        assert_eq!(saved, cfg);
-        assert!(!raw.contains("hardware"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn seed_install(root: &Path, config: &Path) {
@@ -3114,6 +3313,7 @@ echo neon-compiled-v1
             skip_binaries: true,
             skip_calibrate: true,
             no_header: true,
+            setup: None,
         };
         cmd_install_with_manifest(&paths, &opts, &manifest).unwrap();
         let manager = paths.root_dir.join(atomic::manager_filename());
@@ -3170,6 +3370,7 @@ echo neon-compiled-v1
             skip_binaries: true,
             skip_calibrate: true,
             no_header: true,
+            setup: None,
         };
         let result = cmd_install(&paths, &opts);
         let receipt = atomic::load_ownership(&paths.config_dir).unwrap();
@@ -3373,6 +3574,7 @@ echo neon-compiled-v1
             skip_binaries: true,
             skip_calibrate: true,
             no_header: true,
+            setup: None,
         };
         let err = cmd_install_with_manifest(&paths, &opts, &manifest).unwrap_err();
         assert!(err.contains("non-Neon"), "{err}");

@@ -140,7 +140,7 @@ fn rollback_restores_manager_used_on_path() {
     fs::write(root.join("neon-history.jsonl"), "history").unwrap();
     fs::write(root.join("neon-calibration.json"), "\"lite\"").unwrap();
     append_marker(&bin);
-    run(&["rollback"]);
+    run(&["rollback", "--yes"]);
     assert_eq!(
         fs::read_to_string(root.join("neon.toml")).unwrap(),
         settings
@@ -211,7 +211,7 @@ fn rollback_from_root_manager_restores_path_manager_for_default_install() {
     run(&bin, &["update", "--offline"]);
     copy_with_retry(&bin, &root.join("neon"));
     append_marker(&bin);
-    run(&root.join("neon"), &["rollback"]);
+    run(&root.join("neon"), &["rollback", "--yes"]);
     assert!(
         fs::read(&bin).unwrap() == original,
         "PATH manager did not roll back"
@@ -260,7 +260,7 @@ fn uninstall_from_root_manager_removes_path_manager_and_shell_entries() {
         "set -gx EDITOR vim\nfish_add_path \"$HOME/.local/bin\"\n",
     )
     .unwrap();
-    run(&root.join("neon"), &["uninstall"]);
+    run(&root.join("neon"), &["uninstall", "--yes"]);
     assert!(!bin.exists(), "PATH manager was left behind");
     assert_eq!(
         fs::read_to_string(home.join(".bash_profile")).unwrap(),
@@ -287,7 +287,7 @@ fn uninstall_preserves_unrelated_path_manager_and_manual_path_entry() {
     fs::write(&bin, "#!/bin/sh\necho unrelated-tool\n").unwrap();
     let profile = "export EDITOR=vim\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
     fs::write(home.join(".bashrc"), profile).unwrap();
-    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let output = run_neon(&root.join("neon"), &home, &["uninstall", "--yes"]);
     let bin_kept = fs::read_to_string(&bin).unwrap();
     let profile_kept = fs::read_to_string(home.join(".bashrc")).unwrap();
     let text = format!(
@@ -333,7 +333,7 @@ fn uninstall_ignores_forged_receipt_claim_on_path_manager() {
     .unwrap();
     let profile = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
     fs::write(home.join(".bashrc"), profile).unwrap();
-    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let output = run_neon(&root.join("neon"), &home, &["uninstall", "--yes"]);
     let bin_kept = bin.is_file();
     let profile_kept = fs::read_to_string(home.join(".bashrc")).unwrap();
     fs::remove_dir_all(base).unwrap();
@@ -362,7 +362,7 @@ fn uninstall_preserves_symlinked_path_manager() {
     std::os::unix::fs::symlink(root.join("neon"), &bin).unwrap();
     let profile = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
     fs::write(home.join(".bashrc"), profile).unwrap();
-    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let output = run_neon(&root.join("neon"), &home, &["uninstall", "--yes"]);
     let link_kept = fs::symlink_metadata(&bin).is_ok_and(|meta| meta.file_type().is_symlink());
     let profile_kept = fs::read_to_string(home.join(".bashrc")).unwrap();
     fs::remove_dir_all(base).unwrap();
@@ -396,7 +396,7 @@ fn uninstall_preserves_path_manager_recorded_to_another_installation() {
     write_marker(&bin, &other, &fs::read(&bin).unwrap());
     let profile = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
     fs::write(home.join(".bashrc"), profile).unwrap();
-    let output = run_neon(&root.join("neon"), &home, &["uninstall"]);
+    let output = run_neon(&root.join("neon"), &home, &["uninstall", "--yes"]);
     assert!(output.status.success());
     assert!(
         bin.is_file(),
@@ -416,7 +416,7 @@ fn uninstall_preserves_path_manager_recorded_to_another_installation() {
     let output = run_neon(
         &other.join("neon"),
         &home,
-        &["--dir", other.to_str().unwrap(), "uninstall"],
+        &["--dir", other.to_str().unwrap(), "uninstall", "--yes"],
     );
     let bin_removed = !bin.exists();
     let marker_removed = !bin.parent().unwrap().join(".neon-manager-owner").exists();
@@ -481,11 +481,9 @@ fn apply_against_installed_dir_preserves_shared_bin_backup() {
 }
 
 #[test]
-fn n00_characterizes_u07_apply_uses_running_manager_compiler() {
-    // U07 characterization: running manager A always compiles input.conf using A's
-    // embedded compiler even when a different binary exists in install_root/neon.
-    // This establishes the baseline before N03 implements verified target handoff.
-    let base = std::env::temp_dir().join(format!("neon-n00-u07-{}", std::process::id()));
+fn apply_uses_running_manager_compiler() {
+    // Normal apply uses the executing manager, not an unrelated root-local binary.
+    let base = std::env::temp_dir().join(format!("neon-running-manager-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let home = base.join("home");
     let root = home.join("mpv");
@@ -506,7 +504,7 @@ fn n00_characterizes_u07_apply_uses_running_manager_compiler() {
     let input_conf = fs::read_to_string(root.join("input.conf")).unwrap();
     assert!(
         input_conf.contains("MBTN_LEFT script-message neon-primary-click"),
-        "N00 baseline (U07): running manager A wrote A's compiled bindings"
+        "running manager wrote its compiled bindings"
     );
     let _ = fs::remove_dir_all(&base);
 }
@@ -933,4 +931,54 @@ fn interrupted_shared_manager_update_restores_marker_and_executable_together() {
     assert!(!journal.exists());
     assert!(!manager_scratch.exists() && !marker_scratch.exists());
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unconfirmed_destructive_commands_never_create_a_lock_or_modify_files() {
+    use std::process::Stdio;
+    let home = std::env::temp_dir().join(format!("neon-confirmation-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let root = home.join("install");
+    seed_complete_install(&root);
+    fs::write(root.join("user.conf"), "volume=65\n").unwrap();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let dir = root.to_str().unwrap();
+    for args in [
+        vec!["--dir", dir, "uninstall"],
+        vec!["--dir", dir, "uninstall", "--purge-user"],
+        vec!["--dir", dir, "config", "edit", "mpv.conf"],
+    ] {
+        let mut child = Command::new(exe)
+            .env("HOME", &home)
+            .env("NEON_NONINTERACTIVE", "1")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"yes\npurge\n");
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Confirmation required."));
+        assert!(!root.join(".neon-manager").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("user.conf")).unwrap(),
+            "volume=65\n"
+        );
+        assert!(root.join("mpv.conf").is_file());
+        assert!(root.join("neon.toml").is_file());
+    }
+    let out = run_neon(exe, &home, &["--dir", dir, "config", "path", "mpv.conf"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        root.join("mpv.conf").to_str().unwrap()
+    );
+    let out = run_neon(exe, &home, &["--dir", dir, "status", "--json"]);
+    assert!(out.status.success(), "{:?}", out);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["available"], serde_json::Value::Null);
+    assert!(!root.join(".neon-manager").exists());
+    fs::remove_dir_all(home).unwrap();
 }

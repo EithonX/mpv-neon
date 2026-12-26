@@ -1,0 +1,328 @@
+use crate::{
+    InstallPaths, Manifest, install_files_complete, launch, load_existing_config, provision,
+    settings, ui,
+};
+use neon_core::config::UpdateChannel;
+use serde::Serialize;
+use std::process::ExitCode;
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    LocalVerified,
+    LocalAttention,
+    Current,
+    RepairNeeded,
+    ConfigDrift,
+    NewRelease,
+    DifferentBuild,
+    OlderRelease,
+    UnverifiedBuild,
+    RemoteUnavailable,
+}
+
+#[derive(Serialize)]
+struct Report {
+    status: State,
+    manager_version: &'static str,
+    channel: &'static str,
+    installed: Option<String>,
+    available: Option<String>,
+    installed_checksum: Option<String>,
+    available_checksum: Option<String>,
+    managed_files_verified: bool,
+    configuration_matches: bool,
+    quality_profile: String,
+    remote_error: Option<String>,
+}
+
+fn verified_hash(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn classify(
+    installed: Option<&str>,
+    installed_hash: Option<&str>,
+    available_tag: &str,
+    available_hash: &str,
+    files: bool,
+    config: bool,
+) -> State {
+    let Some(hash) = verified_hash(installed_hash) else {
+        return State::UnverifiedBuild;
+    };
+    if hash.eq_ignore_ascii_case(available_hash) {
+        return if !files {
+            State::RepairNeeded
+        } else if !config {
+            State::ConfigDrift
+        } else {
+            State::Current
+        };
+    }
+    match installed.and_then(|tag| provision::compare_release_tags(tag, available_tag)) {
+        Some(std::cmp::Ordering::Less) => State::NewRelease,
+        Some(std::cmp::Ordering::Greater) => State::OlderRelease,
+        _ => State::DifferentBuild,
+    }
+}
+
+impl Report {
+    fn title(&self) -> &'static str {
+        match self.status {
+            State::LocalVerified => "Neon is ready.",
+            State::LocalAttention => "Neon needs attention.",
+            State::Current => "You're up to date.",
+            State::RepairNeeded => "You're on the latest release, but files need repair.",
+            State::ConfigDrift => "You're on the latest release, but configuration is out of sync.",
+            State::NewRelease => "Update available.",
+            State::DifferentBuild => "A different release build is available.",
+            State::OlderRelease => "The selected channel offers an older release.",
+            State::UnverifiedBuild => "Installed release identity could not be verified.",
+            State::RemoteUnavailable => "Couldn't check for updates.",
+        }
+    }
+    fn text(&self, verbose: bool) -> String {
+        let mut out = format!("{}\n", self.title());
+        let installed = self.installed.as_deref().unwrap_or("unknown release");
+        if matches!(
+            self.status,
+            State::NewRelease | State::OlderRelease | State::DifferentBuild
+        ) {
+            out.push_str(&format!(
+                "Neon {installed} {} {} · {}\n",
+                ui::glyph("→", "->"),
+                self.available.as_deref().unwrap_or("unknown"),
+                self.channel
+            ));
+        } else {
+            out.push_str(&format!("Neon {installed} · {}\n", self.channel));
+        }
+        if self.managed_files_verified && self.configuration_matches {
+            out.push_str("Installation verified.\n");
+        } else {
+            if !self.managed_files_verified {
+                out.push_str("Managed files are missing, modified or unverified.\n");
+            }
+            if !self.configuration_matches {
+                out.push_str("Generated configuration is out of sync.\n");
+            }
+        }
+        match self.status {
+            State::Current | State::LocalVerified => {}
+            State::NewRelease | State::DifferentBuild => {
+                out.push_str("\nRun neon update to install the available build.\n")
+            }
+            State::OlderRelease => out.push_str("\nRun neon update to review the downgrade.\n"),
+            State::RemoteUnavailable => {
+                out.push_str("\nRemote release unknown. ");
+                if let Some(error) = &self.remote_error {
+                    out.push_str(&ui::sanitize_text(error));
+                }
+                out.push('\n');
+            }
+            State::ConfigDrift => out.push_str("\nRun neon apply to rebuild configuration.\n"),
+            _ if !self.managed_files_verified || self.status == State::UnverifiedBuild => {
+                out.push_str("\nRun neon doctor to inspect and repair the installation.\n")
+            }
+            _ if !self.configuration_matches => {
+                out.push_str("\nRun neon apply to rebuild configuration.\n")
+            }
+            _ => {}
+        }
+        if self.status == State::LocalVerified || self.status == State::LocalAttention {
+            out.push_str(&format!(
+                "Quality profile: {}\nRemote release: not checked.\n",
+                self.quality_profile
+            ));
+        }
+        if verbose {
+            out.push_str(&format!("\nManager          {}\nInstalled hash   {}\nAvailable hash   {}\nQuality profile  {}\n", self.manager_version, self.installed_checksum.as_deref().unwrap_or("missing or invalid"), self.available_checksum.as_deref().unwrap_or("unknown"), self.quality_profile));
+            if let Some(error) = &self.remote_error {
+                out.push_str(&format!("Remote error     {}\n", ui::sanitize_text(error)));
+            }
+        }
+        out
+    }
+}
+
+pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, String> {
+    let original = settings::read(&paths.neon_toml_path())?;
+    let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
+    let cfg = load_existing_config(paths)?;
+    let versions = provision::Versions::load(paths, false);
+    let channel = match cfg.updates.channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Beta => "beta",
+    };
+    let files = install_files_complete(paths)
+        && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
+            .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()));
+    let config = launch::generated_matches(paths, &cfg).unwrap_or(false);
+    let mut report = Report {
+        status: if files && config {
+            State::LocalVerified
+        } else {
+            State::LocalAttention
+        },
+        manager_version: env!("CARGO_PKG_VERSION"),
+        channel,
+        installed: versions.release_tag().map(str::to_owned),
+        available: None,
+        installed_checksum: verified_hash(versions.source("neon")).map(str::to_owned),
+        available_checksum: None,
+        managed_files_verified: files,
+        configuration_matches: config,
+        quality_profile: cfg.effective_tier().as_str().to_owned(),
+        remote_error: None,
+    };
+    if remote {
+        // Never draw an activity line into a structured-output command.
+        let release = provision::resolve_release(cfg.updates.channel);
+        ui::clear_live();
+        match release {
+            Ok(release) => {
+                report.status = classify(
+                    report.installed.as_deref(),
+                    report.installed_checksum.as_deref(),
+                    &release.tag,
+                    &release.expected_hash,
+                    files,
+                    config,
+                );
+                if matches!(
+                    report.status,
+                    State::Current | State::RepairNeeded | State::ConfigDrift
+                ) {
+                    report.installed = Some(release.tag.clone());
+                }
+                report.available = Some(release.tag);
+                report.available_checksum = Some(release.expected_hash);
+            }
+            Err(error) => {
+                report.status = State::RemoteUnavailable;
+                report.remote_error = Some(error);
+            }
+        }
+    }
+    if crate::atomic::has_transaction_journal(&paths.root_dir)
+        || provision::Versions::load(paths, false) != versions
+        || settings::read(&paths.neon_toml_path())? != original
+        || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
+    {
+        return Err("Installation changed during inspection. Try again.".into());
+    }
+    let code = if report.status == State::RemoteUnavailable {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    if json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        ui::print_text(&format!("{text}\n"));
+    } else {
+        ui::print_text(&report.text(ui::verbose()));
+    }
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compare_stable_and_beta_order() {
+        assert_eq!(
+            provision::compare_release_tags("v0.1.0-beta.10", "v0.1.0"),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            provision::compare_release_tags("v0.1.0-beta.10", "v0.1.0-beta.9"),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(provision::compare_release_tags("nope", "v0.1.0"), None);
+    }
+    #[test]
+    fn release_and_local_integrity_are_independent() {
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let test = |tag, receipt, available, expected, files, config| {
+            classify(tag, receipt, available, expected, files, config)
+        };
+        assert_eq!(
+            test(
+                Some("v0.1.0-beta.10"),
+                Some(&hash),
+                "v0.1.0-beta.10",
+                &hash,
+                true,
+                true
+            ),
+            State::Current
+        );
+        assert_eq!(
+            test(
+                Some("v0.1.0-beta.10"),
+                Some(&hash),
+                "v0.1.0-beta.10",
+                &hash,
+                false,
+                true
+            ),
+            State::RepairNeeded
+        );
+        assert_eq!(
+            test(
+                Some("v0.1.0-beta.10"),
+                Some(&hash),
+                "v0.1.0-beta.10",
+                &hash,
+                true,
+                false
+            ),
+            State::ConfigDrift
+        );
+        assert_eq!(
+            test(
+                Some("v0.1.0-beta.10"),
+                Some(&hash),
+                "v0.1.0-beta.10",
+                &other,
+                true,
+                true
+            ),
+            State::DifferentBuild
+        );
+        assert_eq!(
+            test(
+                Some("v0.1.0-beta.10"),
+                Some(&hash),
+                "v0.1.0",
+                &other,
+                true,
+                true
+            ),
+            State::NewRelease
+        );
+        assert_eq!(
+            test(
+                Some("v0.1.0"),
+                Some(&hash),
+                "v0.1.0-beta.10",
+                &other,
+                true,
+                true
+            ),
+            State::OlderRelease
+        );
+        assert_eq!(
+            test(None, None, "v0.1.0", &other, true, true),
+            State::UnverifiedBuild
+        );
+    }
+
+    #[test]
+    fn hash_validation_rejects_legacy_or_malformed_values() {
+        assert!(verified_hash(Some("legacy")).is_none());
+        assert!(verified_hash(Some(&"f".repeat(64))).is_some());
+    }
+}

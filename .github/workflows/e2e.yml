@@ -59,13 +59,6 @@ jobs:
         run: python3 scripts/render_ui.py
       - name: Matroska edition switch
         run: python3 scripts/edition_smoke.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: neon-runtime
-          path: |
-            target/neon-runtime/runtime.json
-            target/neon-ui/*.png
-          if-no-files-found: error
       - name: Recovery smoke
         run: python3 scripts/recovery_smoke.py
       - name: Remote frame capture and reuse
@@ -76,3 +69,11 @@ jobs:
         run: python3 scripts/signal_smoke.py
       - name: Discovery smoke
         run: python3 scripts/discovery_smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: neon-runtime
+          path: |
+            target/neon-runtime/runtime.json
+            target/neon-ui/*.png
+          if-no-files-found: ignore

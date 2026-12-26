@@ -651,15 +651,14 @@ fn export_ab_clip(
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let staging = out_dir.join(format!(".neon-clip-{}-{serial}", std::process::id()));
-    let mut options = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
-    }
-    options
-        .create(&staging)
-        .map_err(|e| format!("Cannot stage clip: {e}"))?;
+        std::fs::DirBuilder::new().mode(0o700).create(&staging)
+    };
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir(&staging);
+    created.map_err(|e| format!("Cannot stage clip: {e}"))?;
     struct PartialClip(PathBuf);
     impl Drop for PartialClip {
         fn drop(&mut self) {

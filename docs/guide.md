@@ -2,21 +2,21 @@
 
 ## Commands
 
-Pass `--dir <path>` before any subcommand to target a custom install directory.
+Pass `--dir <path>` before any subcommand to target a custom install directory. Use `--color auto|always|never`, `--no-progress`, `--plain` or `--verbose` to adjust output. Destructive uninstall, rollback, channel switches and downgrades require confirmation; noninteractive use requires explicit `--yes`. Interactive purge requires typing `purge`. Refused or cancelled operations do not create a manager lock or recover/prune an installation. An interactive cancellation returns exit code 130.
 
 | Command | Description |
 | :--- | :--- |
 | `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then register desktop launchers |
-| `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
+| `neon update [--channel <stable\|beta>] [--offline\|--force] [--yes]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
 | `neon check` | Compare the selected channel with the installed release; inspect managed files and generated settings without installing anything |
 | `neon open [--private] [--safe] [--disk-buffer] [--online-previews] [paths...]` | Start the player. Private suppresses Neon history, preferences, chapter lookups and title requests. Safe also bypasses scripts and user configuration |
-| `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
+| `neon rollback [snapshot] [--yes]` | Restore the latest or named snapshot without touching user overrides |
 | `neon calibrate` | Run the 60-frame mpv benchmark per available tier and save the machine tier |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown\|--share]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
 | `neon register` | Register Neon as a desktop app (Start Menu shortcut and file associations on Windows, `.desktop` on Linux, `~/Applications/Neon.app` on macOS) |
-| `neon uninstall [--purge-user]` | Remove Neon-managed files, snapshots, caches, Windows runtime binaries, desktop integration, User `PATH` entry, and the `neon` CLI binary (keeps `neon.toml`, user overrides, and history unless `--purge-user` is passed) |
+| `neon uninstall [--purge-user] [--yes]` | Remove Neon-managed files, snapshots, caches, Windows runtime binaries, desktop integration, User `PATH` entry, and the `neon` CLI binary (keeps `neon.toml`, user overrides, and history unless `--purge-user` is passed) |
 
 ## Keybindings
 
@@ -112,7 +112,7 @@ neon config import preferences.toml
 
 Import previews the replacement. Add `--apply` to confirm. Run `neon config reference` for available keys, `neon config show` for effective settings or `neon config edit` to open the file. Set `EDITOR` to an executable path to choose an editor.
 
-Recommended setup enables missing chapter lookup through Jikan and AniSkip. Press L to disable this lookup. Set `NEON_NONINTERACTIVE=1` for unattended setup. Unattended fresh installs leave lookup off. Local playback history excludes URLs, including authenticated streams. Only unfinished local media appears under Continue watching. Private mode does not isolate third-party scripts or conceal playback from a media host.
+First-run setup presents a review with recommended preferences. Use Up/Down and Enter to customize, Escape to go back, and Ctrl+C to cancel before installing. Language selection supports search, Space to toggle and Alt+Up/Down to reorder. Online chapter lookup is off by default in both interactive and unattended setup; opt in to share title and episode with Jikan/AniSkip. Set `NEON_NONINTERACTIVE=1` for unattended setup or `--plain` for numbered prompts. Local playback history excludes URLs, including authenticated streams. Only unfinished local media appears under Continue watching. Private mode does not isolate third-party scripts or conceal playback from a media host.
 
 The Playlist and Chapters menus open at the current item. Lists of 12 or more entries include a search action at the top. Press Home to reach it. Playlist search keeps the original order.
 
@@ -149,6 +149,8 @@ Leave this off for single-use links. A failed range check can cause mpv to open 
 
 - `user.conf` (included before conditional profiles in `mpv.conf`)
 - `user-input.conf` (appended to the end of `input.conf`)
+
+Open any of these files with `neon config edit user.conf`, `neon config edit user-input.conf`, or `neon config edit mpv.conf`. Generated output editing requires confirmation; add `--yes` only for intentional unattended access. `neon config path mpv.conf` prints the resolved file path.
 
 Both override files are preserved across updates and rollbacks. If you edited a generated file directly, `neon doctor` flags the change. Rebuilding saves the previous contents beside that file as `mpv.conf.saved-…` or `input.conf.saved-…`. Older files without a checksum get the same protection. Rollback recompiles your current settings and key bindings with the selected release. If its compiler rejects them, the current installation stays active.
 

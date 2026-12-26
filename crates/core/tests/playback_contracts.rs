@@ -1,12 +1,4 @@
-//! N00 baseline characterization tests.
-//!
-//! These tests use revised subtitle expectations and original non-subtitle behavior
-//! for S01-S08, S24-S26, U01, P02, the 410569 Intro false positive, and the
-//! 60 GB interrupted queue / privacy compiler defaults.
-//!
-//! Each test explicitly documents where current behavior diverges from the target
-//! specification so CI stays green at N00 and assertions can be deliberately
-//! transitioned in the owning N-task (N02, N04A, N04B, N05, N08, N12A).
+//! Cross-feature playback and legacy compatibility regression tests.
 
 use neon_core::config::{DebandMode, HardwareTier, NeonConfig, ShaderMode, SubtitleMode, TargetOs};
 use neon_core::quality::{MediaSignals, VideoMetrics, build_quality_plan};
@@ -55,8 +47,8 @@ fn eval(
 }
 
 #[test]
-fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
-    // S01: Default dub signs (Target: primary=1, secondary=None)
+fn select_subtitles_consistently_across_dub_and_translation_tracks() {
+    // Default dub signs.
     let s01 = eval(
         SubtitleMode::Primary,
         "eng",
@@ -69,7 +61,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s01, (Some(1), None));
 
-    // S02: Actual dub words beat translation (Target: primary=2, secondary=3)
+    // Actual dub words beat translation.
     let s02 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -82,8 +74,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s02, (Some(2), Some(3)));
 
-    // S03: CC fallback (Target: primary=1, secondary=2)
-    // S03 matches target on legacy scorer (CC beats Full Dialogue when CC token is clean).
+    // CC fallback.
     let s03 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -96,8 +87,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s03, (Some(1), Some(2)));
 
-    // S04: No automatic generic dialogue (Target: primary=1, secondary=None)
-    // Transitioned in N05: generic Full Dialogue is never auto-paired as secondary.
+    // No automatic generic dialogue.
     let s04 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -109,8 +99,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s04, (Some(1), None));
 
-    // S05: Translation alone on dub (Target: primary=None, secondary=None)
-    // Transitioned in N05: generic translation alone on English dub abstains.
+    // Translation alone on dub.
     let s05 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -119,7 +108,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s05, (None, None));
 
-    // S06: Only captions remain (Target: primary=1, secondary=None)
+    // Only captions remain.
     let s06 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -136,8 +125,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s06, (Some(1), None));
 
-    // S07: Japanese speech ignores Dual pairing (Target: primary=2, secondary=None)
-    // Transitioned in N05: Japanese audio ignores Dual pairing and selects full translation (2).
+    // Japanese speech ignores Dual pairing.
     let s07 = eval(
         SubtitleMode::Dual,
         "jpn",
@@ -150,8 +138,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s07, (Some(2), None));
 
-    // S08: Japanese and no translation (Target: primary=None, secondary=None)
-    // Transitioned in N05: Japanese audio with no full translation abstains.
+    // Japanese and no translation.
     let s08 = eval(
         SubtitleMode::Dual,
         "jpn",
@@ -163,8 +150,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s08, (None, None));
 
-    // S24: Unflagged role from metadata 807097 (Target: primary=2, secondary=1)
-    // Transitioned in N05: @ attribution split enables Signs@EMBER (2) + CC@FUNI (1).
+    // Unflagged role from metadata 807097.
     let s24 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -176,7 +162,7 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     );
     assert_eq!(s24, (Some(2), Some(1)));
 
-    // S25: Compact role from metadata 1169838 (Target: primary=1, secondary=None)
+    // Compact role from metadata 1169838.
     let s25 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -189,11 +175,10 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
     assert_eq!(
         s25,
         (Some(1), None),
-        "N00 baseline note (S25): track 1 wins only by tie-break, not S&S role recognition"
+        "compact S&S label must select signs without an unrelated translation"
     );
 
-    // S26: Metadata 1298852 with no known dub variant (Target: primary=3, secondary=4)
-    // Transitioned in N05: shared AMZN source pairs Signs (AMZN) (3) with Full Dubtitles (AMZN) (4).
+    // Metadata 1298852 with no known dub variant.
     let s26 = eval(
         SubtitleMode::Dual,
         "eng",
@@ -218,20 +203,18 @@ fn n00_characterizes_s01_to_s08_and_s24_to_s26_baseline_vs_target() {
 }
 
 #[test]
-fn n00_characterizes_u01_materialized_default_shadowing() {
+fn legacy_full_configuration_serializes_explicit_defaults() {
     // U01: A defaults subtitle font_size = 40. In schema v1, NeonConfig::default().to_toml_string()
     // materializes `font_size = 40` into neon.toml, shadowing any future B default of 42.
     let rendered = NeonConfig::default().to_toml_string().unwrap();
     assert!(
         rendered.contains("font_size = 40"),
-        "N00 baseline (U01): v1 materializes font_size = 40 into neon.toml"
+        "legacy full configuration serializes the subtitle font size"
     );
 }
 
 #[test]
-fn p02_rejects_neural_luma_at_1_2x() {
-    // P02: Given 1280x720 source displayed at 1536x864 (1.2x), target must reject neural luma.
-    // Baseline divergence: current quality.rs checks > 1.05x and attaches ArtCNN at 1.2x.
+fn rejects_neural_luma_at_1_2x() {
     let signals = MediaSignals {
         audio_langs: vec!["jpn".to_string()],
         sub_codecs: vec!["ass".to_string()],

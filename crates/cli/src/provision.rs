@@ -331,8 +331,13 @@ fn render_progress(
         ))
         .unwrap_or(100)
         .min(100);
-        let filled = (pct * 16) / 100;
-        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(16 - filled));
+        let filled = (pct * 15) / 100;
+        let bar = format!(
+            "{}{}{}",
+            ui::glyph("━", "=").repeat(filled),
+            ui::glyph("│", "|"),
+            ui::glyph("─", "-").repeat(15 - filled)
+        );
         format!(
             "{label} [{bar}] {:>3}%  {} / {}  {speed}",
             pct,
@@ -1111,6 +1116,17 @@ fn release_version_key(tag: &str) -> (u64, u64, u64, u64, String) {
     )
 }
 
+pub(crate) fn compare_release_tags(installed: &str, available: &str) -> Option<std::cmp::Ordering> {
+    fn key(tag: &str) -> Option<(u64, u64, u64, u64)> {
+        if !valid_release_tag(tag) {
+            return None;
+        }
+        let (a, b, c, beta, _) = release_version_key(tag);
+        Some((a, b, c, if valid_beta(tag) { beta } else { u64::MAX }))
+    }
+    Some(key(installed)?.cmp(&key(available)?))
+}
+
 fn scan_beta_tags(releases_json: &str) -> Result<(Option<String>, usize), String> {
     let list: serde_json::Value = serde_json::from_str(releases_json)
         .map_err(|e| format!("GitHub releases response is not valid JSON: {e}"))?;
@@ -1152,6 +1168,7 @@ fn resolve_latest_beta_tag() -> Result<String, String> {
     beta.ok_or_else(|| "No published beta prerelease found on GitHub".to_owned())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRef {
     pub tag: String,
     base_url: String,

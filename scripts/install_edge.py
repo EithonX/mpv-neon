@@ -28,7 +28,7 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         for directory in (home, tools, bundle / "ui/neon_ui", release):
             directory.mkdir(parents=True)
         manager = bundle / "neon"
-        manager.write_text("#!/bin/sh\n" + ('cp "$0" "$2/neon"\nchmod +x "$2/neon"\n' if root_local else "") + f"exit {manager_exit}\n")
+        manager.write_text("#!/bin/sh\n" + ('mkdir -p "$2"\ncp "$0" "$2/neon"\nchmod +x "$2/neon"\n' if root_local else "") + f"exit {manager_exit}\n")
         manager.chmod(0o755)
         (bundle / PLUGIN).write_text("plugin")
         (bundle / "manifest.json").write_text("{}")
@@ -152,6 +152,7 @@ if __name__ == "__main__":
     run_case("checksum mismatch", bad_hash=True)
     run_case("interrupted download", failed_download=True)
     run_case("first install failure", manager_exit=3)
+    run_case("cancelled setup leaves PATH unchanged", manager_exit=130)
     run_case("existing manager preserved", manager_exit=3, existing=True)
     run_case("successful install")
     run_case("successful install without PATH", no_path=True)
