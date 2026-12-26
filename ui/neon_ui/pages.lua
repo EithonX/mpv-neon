@@ -41,6 +41,26 @@ local function open_preferences(page)
     mp.commandv("script-message", "neon-open-settings", page or "playback")
 end
 
+local function moments_data(state)
+    if not state then return end
+    local raw=mp.get_property_native("user-data/neon/moments")
+    if type(raw)~="string" then return end
+    local ok,data=pcall(require("mp.utils").parse_json,raw)
+    if not ok or type(data)~="table" or data.generation~=state.generation then return end
+    if data.status=="ready" then
+        local editions=mp.get_property_native("edition-list")
+        local count=type(editions)=="table" and #editions or nil
+        local current=count==0 and 0 or mp.get_property_number("current-edition")
+        local duration=mp.get_property_number("duration")
+        if count~=data.editions or current~=data.edition or not duration
+            or math.floor(duration*1000+0.5)~=data.duration_ms then
+            return {status="unavailable",error="Media changed · Reload file"}
+        end
+        if type(data.items)~="table" or type(data.revision)~="string" then return end
+    end
+    return data
+end
+
 local function build_root(state)
     if mp.get_property_bool("idle-active") then
         local items = {
@@ -62,12 +82,15 @@ local function build_root(state)
     if chapters[chapter + 1] then
         chapter_value = string.format("%d/%d", chapter + 1, #chapters)
     end
+    local saved = moments_data(state)
     local page = {
         title = nil,
         width = 370,
         items = {
             { label = T("Playlist"), value = tostring(#playlist), submenu = "playlist" },
             { label = T("Chapters"), value = chapter_value, submenu = "chapters" },
+            { label = T("Saved moments"), value = saved and saved.status=="ready" and tostring(#saved.items) or nil,
+                submenu = "moments" },
             { label = T("Audio"), value = current_track_label("audio", "aid"), submenu = "audio" },
             { label = T("Subtitles"), value = current_track_label("sub", "sid"), submenu = "subtitles" },
             { label = T("Video"), value = (state and state.shader_mode) or T("Unavailable"), submenu = "video" },
@@ -83,14 +106,16 @@ local function build_root(state)
     local video = mp.get_property_native("current-tracks/video")
     local audio_only = mp.get_property("vid")=="no" and mp.get_property_number("aid",0)>0
     if (audio_only or (video and video.albumart)) and #(mp.get_property_native("edition-list") or {})<2 then
-        table.remove(page.items,5)
+        for i,item in ipairs(page.items) do
+            if item.submenu=="video" then table.remove(page.items,i); break end
+        end
     end
     return page
 end
 
 local has_input, input = pcall(require, "mp.input")
 local active_input
-local finder_sequence, pending_finder = 0, nil
+local finder_sequence, pending_finder, online_view = 0, nil, nil
 
 function M.input_active()
     return active_input ~= nil
@@ -134,16 +159,49 @@ function M.open_input(kind, options)
     return true
 end
 
-function M.cancel_find()
+function M.cancel_find(keep_online)
     local pending = pending_finder
-    pending_finder = nil
+    if keep_online and online_view then return end
+    pending_finder, online_view = nil, nil
     if pending then
         mp.commandv("script-message", "neon-find-cancel", pending.ticket)
     end
 end
 
+function M.finder_update(data)
+    local pending = pending_finder
+    if not pending or not pending.online or data.ui_ticket ~= pending.ticket
+        or data.generation ~= pending.generation or data.slot ~= pending.slot
+        or type(data.request) ~= "number" or data.request < 0 or data.request % 1 ~= 0 then return false end
+    if online_view and ((online_view.request and data.request < online_view.request)
+        or (online_view.awaiting and data.request <= online_view.awaiting
+            and not (type(data.outcome)=="table" and data.outcome.invalidated==true))) then return false end
+    local view = {generation=pending.generation,slot=pending.slot,request=data.request,
+        ticket=pending.ticket,provider=data.prompt,query=pending.query,
+        focus_on_query=online_view and online_view.focus_on_query}
+    if type(data.outcome) == "table" then view.outcome = data.outcome end
+    if type(data.items) == "table" and #data.items > 0 and #data.items <= 40
+        and type(data.commits) == "table" and #data.commits == #data.items then
+        view.choices = {}
+        for i,label in ipairs(data.items) do
+            if type(label) ~= "string" or #label > 1024 or type(data.commits[i]) ~= "boolean" then return false end
+            local info = type(data.display)=="table" and data.display[i] or nil
+            view.choices[i] = {label=label,download=data.commits[i],
+                release=type(info)=="table" and info.release or nil,
+                role=type(info)=="table" and info.role or nil,
+                fps=type(info)=="table" and info.fps or nil}
+        end
+    elseif view.outcome then
+        pending_finder = nil
+    elseif data.phase == "titles" or data.phase == "tracks" or data.phase == "download" then
+        view.phase = data.phase
+    else return false end
+    online_view = view
+    return true
+end
+
 function M.finder_result(data)
-    if not pending_finder or data.ui_ticket ~= pending_finder.ticket
+    if not pending_finder or pending_finder.online or data.ui_ticket ~= pending_finder.ticket
         or data.generation ~= pending_finder.generation then return false end
     local pending = pending_finder
     return M.open_input("select", {
@@ -180,6 +238,95 @@ function M.open_file()
             end
         end,
     }) then R.notice(T("Open Clipboard"),1.5) end
+end
+
+local function moment_command(data, action, ...)
+    mp.commandv("script-message","neon-moment",string.format("%.0f",data.generation),
+        action,data.revision or "",...)
+end
+
+local function moment_name(item)
+    return item.label~="" and item.label or T("Moment")
+end
+
+local function moment_time(ms)
+    return format_time(ms/1000)..string.format(".%d",math.floor(ms%1000/100))
+end
+
+local function moments_reason(data)
+    if data and data.status=="private" then return T("Private session") end
+    local reasons={
+        ["Local files only"]=T("Local files only"),
+        ["Seekable local files only"]=T("Seekable local files only"),
+        ["Cannot verify media file"]=T("Cannot verify media file"),
+        ["Media changed · Reload file"]=T("Media changed · Reload file"),
+        ["Media unavailable"]=T("Media unavailable"),
+        ["Duration unavailable"]=T("Duration unavailable"),
+        ["Edition unavailable"]=T("Edition unavailable"),
+        ["Cannot read saved moments"]=T("Cannot read saved moments"),
+        ["Invalid saved moments"]=T("Invalid saved moments"),
+        ["Saved moments folder unavailable"]=T("Saved moments folder unavailable"),
+    }
+    return data and reasons[data.error] or T("Saved moments unavailable")
+end
+
+local function moments_page(state)
+    local page={title=T("Saved moments"),width=340,items={}}
+    local data=moments_data(state)
+    if not data or data.status~="ready" then
+        page.items[1]={label=moments_reason(data),disabled=true}
+        if data and data.can_refresh then
+            page.items[2]={label=T("Refresh"),action=function() moment_command(data,"refresh") end}
+        end
+        return page
+    end
+    page.items[1]={label=T("Save current moment"),value=moment_time(math.floor(mp.get_property_number("time-pos",0)*1000)),
+        action=function() moment_command(data,"add") end}
+    if #data.items==0 then
+        page.items[2]={label=T("No saved moments"),disabled=true}
+    else
+        page.items[2]={kind="separator"}
+        for _,item in ipairs(data.items) do
+            page.items[#page.items+1]={
+                label=moment_name(item),value=moment_time(item.time_ms),
+                submenu="moment:"..item.id,
+            }
+        end
+    end
+    return page
+end
+
+local function moment_page(state, id, confirm)
+    local data=moments_data(state)
+    if data and data.status=="ready" then
+        for _,item in ipairs(data.items) do
+            if item.id==id then
+                local title=moment_name(item).." · "..moment_time(item.time_ms)
+                if confirm then
+                    return {title=title,width=320,items={
+                        {label=T("Cancel"),action=function() end},
+                        {label=T("Delete moment"),action=function()
+                            moment_command(data,"delete-confirmed",id)
+                        end}
+                    }}
+                end
+                return {title=title,width=320,items={
+                    {label=T("Jump to moment"),action=function() moment_command(data,"jump",id) end},
+                    {label=T("Rename moment"),disabled=not has_input,action=function()
+                        M.open_input("get",{
+                            prompt=T("Rename moment"),default_text=moment_name(item),
+                            submit=function(value) moment_command(data,"rename",id,value) end
+                        })
+                    end},
+                    {kind="separator"},
+                    {label=T("Delete moment"),submenu="moment-delete:"..id},
+                }}
+            end
+        end
+    end
+    return {title=T("Saved moments"),width=320,items={
+        {label=T("Saved moment unavailable"),disabled=true}
+    }}
 end
 
 local function safe_label(value)
@@ -257,9 +404,17 @@ end
 local function discover(generation, kind, value, slot)
     M.cancel_find()
     finder_sequence = finder_sequence + 1
-    pending_finder = {ticket=tostring(finder_sequence), generation=generation}
+    local online = kind ~= "local" and kind ~= "episodes"
+    pending_finder = {ticket=tostring(finder_sequence), generation=generation, online=online,
+        query=value, slot=slot}
+    if online then
+        online_view = {generation=generation,slot=slot,ticket=pending_finder.ticket,phase="titles",query=value,focus_on_query=true}
+    end
     mp.commandv("script-message", "neon-find", string.format("%.0f", generation), kind, value or "", slot or "", pending_finder.ticket)
     if kind=="local" then pending_finder=nil end
+    if online then
+        mp.commandv("script-message","neon-menu-open-standalone",slot=="sid" and "sub_primary" or "sub_secondary")
+    end
 end
 
 local undo, pending_clear
@@ -1026,6 +1181,64 @@ function M.adjust_delay(slot, id, seconds)
     return true
 end
 
+local function display_release(release, query)
+    if not release or type(query)~="string" then return release end
+    local season,episode=query:upper():match("S(%d+)E(%d+)%s*|")
+    if not season then return release end
+    local upper=release:upper()
+    local _,last,s,e=upper:find("S(%d+)E(%d+)")
+    if last and tonumber(s)==tonumber(season) and tonumber(e)==tonumber(episode) then
+        local tail=release:sub(last+1):gsub("^[%s%._%-]+","")
+        if #tail>=3 then return tail end
+    end
+    return release
+end
+
+local function online_rows(items,state,prop)
+    local view = online_view
+    if not view or not state or view.generation ~= state.generation or view.slot ~= prop then return end
+    if view.outcome then
+        local outcome = view.outcome
+        items[#items+1]={key="online:outcome",label=outcome.status=="track_ready" and T("Added to subtitle tracks")
+            or safe_label(outcome.error) or T("Subtitle lookup failed"),disabled=true}
+    end
+    if view.phase then
+        local message = view.phase=="download" and T("Downloading subtitle")
+            or view.phase=="tracks" and T("Finding subtitles") or T("Finding titles")
+        items[#items+1]={key="online:status",label=message,value=safe_label(view.provider),disabled=true}
+        items[#items+1]={key="online:cancel",label=T("Cancel lookup"),keep_open=true,action=function()
+            if online_view==view then M.cancel_find() end
+        end}
+    elseif view.choices then
+        items[#items+1]={key="online:status",label=view.choices[1].download and T("Online results") or T("Choose title"),
+            value=safe_label(view.provider),disabled=true}
+        for i,choice in ipairs(view.choices) do
+            local release = safe_label(choice.release)
+            local label = display_release(release,view.query) or safe_label(choice.label)
+            local role = safe_label(choice.role)
+            if role=="Type unknown" then role=nil end
+            local rate=type(choice.fps)=="number" and choice.fps>=10 and choice.fps<=120
+                and string.format("%.3f fps",choice.fps) or nil
+            local detail=role and T(role) or nil
+            if rate then detail=detail and detail.." · "..rate or rate end
+            if label then
+                items[#items+1]={key="online:"..view.request..":"..i,label=label,
+                    label_tail=release~=nil, value=detail,
+                    keep_open=true,action=function()
+                        if online_view~=view or not pending_finder or pending_finder.ticket~=view.ticket then return end
+                        online_view = {generation=view.generation,slot=prop,ticket=view.ticket,query=view.query,
+                            provider=view.provider,phase=choice.download and "download" or "tracks",awaiting=view.request}
+                        mp.commandv("script-message","neon-find",string.format("%.0f",view.generation),
+                            "pick",string.format("%.0f",view.request),tostring(i),view.ticket)
+                    end}
+            end
+        end
+        items[#items+1]={key="online:cancel",label=T("Clear results"),keep_open=true,action=function()
+            if online_view==view then M.cancel_find() end
+        end}
+    end
+end
+
 local function build_sub_tracks(is_secondary, state)
     local data = catalog(state)
     local duplicates = {}
@@ -1059,8 +1272,19 @@ local function build_sub_tracks(is_secondary, state)
             if info then
                 lang = lang or safe_label(info.lang)
                 label = (lang and (lang:upper() .. " · ") or "") .. T(info.role)
-                if name and not name:find("OpenSubtitles", 1, true) and not name:find("^Gestdown ·")
-                    and name:lower() ~= info.role:lower() then
+                if name and type(info.source)=="string" and info.source~="Embedded" and info.source~="External" then
+                    local prefix=info.source.." · "
+                    if name:sub(1,#prefix)==prefix then
+                        name=name:sub(#prefix+1)
+                        for _,role in ipairs({"Dub captions · CC/SDH","Dialogue + signs","Signs / songs",
+                            "CC / SDH","Dub captions","Type unknown","Commentary","Dialogue","Forced","Songs","SDH"}) do
+                            local role_prefix=role.." · "
+                            if name:sub(1,#role_prefix)==role_prefix then name=name:sub(#role_prefix+1); break end
+                            if name==role then name=nil; break end
+                        end
+                    end
+                end
+                if name and name~="" and name:lower() ~= info.role:lower() then
                     label = label .. " · " .. name
                 end
                 local raw_codec = (safe_label(t.codec) or ""):lower()
@@ -1117,17 +1341,29 @@ local function build_sub_tracks(is_secondary, state)
             source(data.stremio, "stremio", "Stremio · Cinemeta + OpenSubtitles")
             source(data.gest, "gest", "Gestdown · TV")
             source(data.keyed, "search", "OpenSubtitles · API")
+            source(data.subdl, "subdl", "SubDL · API")
             local function edit(index)
                 local id = ids[index]
                 if not id then return end
                 M.open_input("get", {
                     prompt = sources[index] .. "   " .. T("Title | language"),
-                    default_text = (safe_label(data.hint) or "") .. " | " .. (data.language or "en"),
+                    default_text = (online_view and online_view.generation==data.generation
+                        and online_view.slot==prop and safe_label(online_view.query))
+                        or ((safe_label(data.hint) or "") .. " | " .. (data.language or "en")),
                     submit = function(text) discover(data.generation, id, text, prop) end,
                 })
             end
+            if online_view and online_view.generation==data.generation and online_view.slot==prop
+                and online_view.focus_on_query then
+                focus = #items + 1
+                online_view.focus_on_query = false
+            end
             items[#items + 1] = {
-                label = T("Find subtitles"), value = (data.language or "en"):upper(),
+                disabled = #sources == 0,
+                key = "online:find", label = T("Find subtitles"), value =
+                    ((online_view and online_view.slot==prop and online_view.generation==data.generation
+                        and type(online_view.query)=="string" and online_view.query:match("|%s*(%a%a)%s*$"))
+                        or data.language or "en"):upper(),
                 action = function()
                     if #sources == 1 then edit(1) else
                         M.open_input("select", {prompt = T("Find subtitles"), items = sources, submit = edit})
@@ -1136,6 +1372,7 @@ local function build_sub_tracks(is_secondary, state)
             }
         end
     end
+    online_rows(items,state,prop)
     if cur > 0 then
         items[#items + 1] = { kind = "separator" }
         local prefix = is_secondary and "secondary-sub-" or "sub-"
@@ -1180,9 +1417,155 @@ local function build_sub_tracks(is_secondary, state)
     end
     return {
         title = is_secondary and T("SECONDARY SUBTITLE") or T("PRIMARY SUBTITLE"),
-        width = 500, focus = focus,
+        width = online_view and online_view.slot==prop and online_view.choices and 620 or 500, focus = focus,
         items = items,
     }
+end
+
+local function finite(n)
+    return type(n)=="number" and n==n and n~=math.huge and n~=-math.huge
+end
+
+local function playing_identity()
+    local pos=mp.get_property_number("playlist-playing-pos",-1)
+    local path=mp.get_property("path")
+    local raw=mp.get_property_native("user-data/neon/state")
+    if pos<0 or type(path)~="string" or path=="" or type(raw)~="string" then return end
+    local id=mp.get_property_native("playlist/"..pos.."/id")
+    local ok,live=pcall(require("mp.utils").parse_json, raw)
+    if not id or not ok or type(live)~="table" or not finite(live.generation) or live.generation<=0
+        or live.config_error then return end
+    return {id=id,path=path,edition=mp.get_property_number("current-edition"),generation=live.generation}
+end
+
+local function same_media(expected)
+    local current=playing_identity()
+    return expected and current and expected.id==current.id and expected.path==current.path
+        and expected.edition==current.edition and expected.generation==current.generation
+end
+
+local function seek_context(state)
+    local identity=playing_identity()
+    if not identity or not state or state.generation~=identity.generation then return end
+    return identity
+end
+
+local function seek_duration()
+    local duration=mp.get_property_number("duration")
+    if mp.get_property_bool("seekable") and not mp.get_property_bool("idle-active")
+        and finite(duration) and duration>0 then return duration end
+end
+
+local text_codecs={ass=true,ssa=true,subrip=true,srt=true,webvtt=true,mov_text=true,text=true}
+
+local function selected_subtitle(slot)
+    local id=mp.get_property_number(slot,0)
+    if id<=0 then return end
+    for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type=="sub" and t.id==id then
+            return {id=id,codec=t.codec,filename=t["external-filename"],index=t["ff-index"]}
+        end
+    end
+end
+
+local function same_subtitle(expected, current)
+    return expected and current and expected.id==current.id and expected.codec==current.codec
+        and expected.filename==current.filename and expected.index==current.index
+end
+
+local function dialogue_target(lines, pos, duration, speed, delay, operation)
+    local active,active_seek,next_line,next_seek,previous,previous_seek
+    local function bounds(line)
+        if type(line)~="table" or type(line.text)~="string" or not line.text:match("%S")
+            or not finite(line.start)
+            or (line["end"]~=nil and (not finite(line["end"]) or line["end"]<=line.start)) then return end
+        local at=line.start*speed+delay
+        if not finite(at) or at<0 or at>=duration then return end
+        local finish=line["end"] and math.min(duration,line["end"]*speed+delay) or duration
+        if finish<=at then return end
+        -- Like mpv's sub-seek, cross the timestamp boundary so the cue is visible on the landed frame.
+        return at,at+math.min(.01,(finish-at)/2),line["end"] and finish
+    end
+    for _,line in ipairs(lines) do
+        local at,seek_at,finish=bounds(line)
+        if at then
+            if at<=pos+0.001 and finish and pos<finish and (not active or at>active) then
+                active,active_seek=at,seek_at
+            end
+            if at>pos+0.001 and (not next_line or at<next_line) then next_line,next_seek=at,seek_at end
+        end
+    end
+    if operation=="replay" then return active_seek end
+    if operation=="next" then return next_seek end
+    local boundary=active or pos
+    for _,line in ipairs(lines) do
+        local at,seek_at=bounds(line)
+        if at and at<boundary-0.001 and (not previous or at>previous) then previous,previous_seek=at,seek_at end
+    end
+    return previous_seek
+end
+
+local function jump_dialogue(context, track, slot, operation)
+    local function notice(text) R.notice(text,1.6) end
+    if not same_media(context) then return notice(T("Playback changed")) end
+    if not same_subtitle(track,selected_subtitle(slot)) then return notice(T("Subtitle track changed")) end
+    local duration=seek_duration()
+    if not duration then return notice(T("Playback is not seekable")) end
+    if mp.get_property_bool("seeking") then return notice(T("Wait for seeking to finish")) end
+    if not text_codecs[track.codec] then return notice(T("Text subtitle required")) end
+    local speed=mp.get_property_number("sub-speed")
+    local delay=mp.get_property_number(delay_key(slot))
+    if not finite(speed) or speed<=0 or not finite(delay)
+        or mp.get_property_number("sub-fps")~=0 or mp.get_property("play-direction")~="forward"
+        or mp.get_property_bool("rebase-start-time")~=true then
+        return notice(T("Subtitle timing unsupported"))
+    end
+    local lines=mp.get_property_native(slot=="sid" and "sub-lines" or "secondary-sub-lines")
+    if type(lines)~="table" or #lines>50000 then return notice(T("Text lines unavailable")) end
+    local pos=mp.get_property_number("time-pos")
+    if not finite(pos) or pos<0 then return notice(T("Subtitle jump unavailable")) end
+    local target=dialogue_target(lines,pos,duration,speed,delay,operation)
+    if not target then
+        if operation=="replay" then return notice(T("No current text line")) end
+        if operation=="previous" then return notice(T("No previous text line in memory")) end
+        return notice(T("No next text line in memory"))
+    end
+    if not same_media(context) then return notice(T("Playback changed")) end
+    if not same_subtitle(track,selected_subtitle(slot)) then return notice(T("Subtitle track changed")) end
+    if mp.get_property_number("sub-speed")~=speed or mp.get_property_number(delay_key(slot))~=delay
+        or mp.get_property_number("sub-fps")~=0 or mp.get_property("play-direction")~="forward"
+        or mp.get_property_bool("rebase-start-time")~=true then
+        return notice(T("Subtitle timing changed"))
+    end
+    if mp.get_property_bool("seeking") then return notice(T("Wait for seeking to finish")) end
+    local current_duration=seek_duration()
+    if not current_duration or target>=current_duration then return notice(T("Subtitle jump unavailable")) end
+    if not mp.commandv("seek",string.format("%.6f",target),"absolute+exact") then
+        notice(T("Subtitle jump unavailable"))
+    end
+end
+
+local function build_dialogue_navigation(state)
+    local items={}
+    local context=seek_context(state)
+    local duration=seek_duration()
+    for i,slot in ipairs({"sid","secondary-sid"}) do
+        if i==2 then items[#items+1]={kind="separator"} end
+        local track=selected_subtitle(slot)
+        local reason=not context and T("Unavailable") or not duration and T("Playback is not seekable")
+            or not track and T("No active subtitle track") or not text_codecs[track.codec] and T("Text subtitle required")
+        items[#items+1]={label=i==1 and T("Primary Track") or T("Secondary Track"),
+            value=reason or current_track_label("sub",slot),disabled=true}
+        for _,option in ipairs({
+            {id="previous",label=T("Previous line")}, {id="replay",label=T("Replay current line")},
+            {id="next",label=T("Next line")},
+        }) do
+            local operation=option.id
+            items[#items+1]={label=option.label,key="dialogue:"..slot..":"..operation,disabled=not not reason,
+                action=function() jump_dialogue(context,track,slot,operation) end}
+        end
+    end
+    return {title=T("Dialogue navigation"),width=400,items=items}
 end
 
 local function build_subtitles(state)
@@ -1240,6 +1623,8 @@ local function build_subtitles(state)
                 value = "Ctrl+F",
                 action = function() mp.commandv("script-message", "neon-sub-search-toggle") end,
             },
+            {label=T("Dialogue navigation"),submenu="dialogue_navigation",
+                disabled=not seek_duration() or not seek_context(state)},
             { kind = "separator" },
             {
                 label = T("Visibility"), toggle = (vis),
@@ -1441,9 +1826,71 @@ local function recent_actions()
     return {title=e and e.title or T("Continue watching"),width=340,items=items}
 end
 
-local function build_playback()
+local function parse_time(input)
+    if type(input)~="string" or #input>32 then return end
+    input=input:match("^%s*(.-)%s*$")
+    local function decimal(text, clock)
+        local whole,fraction=text:match("^(%d+)%.(%d+)$")
+        if not whole then whole=text:match("^(%d+)$") end
+        if not whole or (fraction and #fraction>3) or (clock and #whole~=2) then return end
+        local value=tonumber(text)
+        if finite(value) and value>=0 and (not clock or value<60) then return value end
+    end
+    local h,m,s=input:match("^(%d+):(%d%d):(.+)$")
+    if h then
+        s=decimal(s,true)
+        if tonumber(m)>=60 or not s then return end
+        local total=tonumber(h)*3600+tonumber(m)*60+s
+        if finite(total) then return total end
+        return
+    end
+    m,s=input:match("^(%d+):(.+)$")
+    if m then
+        s=decimal(s,true)
+        if not s then return end
+        local total=tonumber(m)*60+s
+        if finite(total) then return total end
+        return
+    end
+    return decimal(input,false)
+end
+
+local function precise_time(seconds)
+    if not finite(seconds) or seconds<0 or seconds>=1e9 then return "" end
+    local ms=math.floor(seconds*1000+0.5)
+    return string.format("%02d:%02d:%02d.%03d",math.floor(ms/3600000),
+        math.floor(ms/60000)%60,math.floor(ms/1000)%60,ms%1000)
+end
+
+local function open_time_entry(context, draft, prompt)
+    if not same_media(context) then R.notice(T("Playback changed"),1.6); return end
+    if not seek_duration() then R.notice(T("Playback is not seekable"),1.6); return end
+    M.open_input("get",{
+        id="neon-time-entry",
+        prompt=prompt or T("Go to time (hh:mm:ss or seconds)"),
+        default_text=draft or precise_time(mp.get_property_number("time-pos")),
+        submit=function(text)
+            if not same_media(context) then R.notice(T("Playback changed"),1.6); return end
+            local duration=seek_duration()
+            if not duration then R.notice(T("Playback is not seekable"),1.6); return end
+            local target=parse_time(text)
+            if not target or target>=duration then
+                local error=target and T("Time is outside this video") or T("Enter a time like 1:23:45.250")
+                open_time_entry(context,type(text)=="string" and text:sub(1,32):gsub("%c"," ") or "",error)
+                return
+            end
+            if not mp.commandv("seek",string.format("%.6f",target),"absolute+exact") then
+                R.notice(T("Time jump unavailable"),1.8)
+            end
+        end,
+    })
+end
+
+local function build_playback(state)
     local paused = mp.get_property_bool("pause", false)
     local loop_f = mp.get_property("loop-file", "no")
+    local context=seek_context(state)
+    local position=mp.get_property_number("time-pos")
     local page = {
         title = T("Playback"),
         width = 320,
@@ -1452,6 +1899,9 @@ local function build_playback()
                 label = paused and T("Resume") or T("Pause"),
                 action = function() mp.commandv("cycle", "pause") end,
             },
+            {label=T("Go to time…"),value=finite(position) and format_time(position) or nil,
+                disabled=not has_input or not context or not seek_duration(),
+                action=function() open_time_entry(context) end},
             {
                 label = T("Speed"),
                 value = string.format("%.2fx", mp.get_property_number("speed", 1.0)),
@@ -1934,6 +2384,9 @@ function M.build_page(id, state)
     if id=="queue_item" then return item_page() end
     if id=="clear_upcoming" then return clear_page() end
     if id=="recent" then return recent_actions() end
+    if id=="moments" then return moments_page(state) end
+    if id:match("^moment:[0-9a-f]+$") then return moment_page(state,id:sub(8),false) end
+    if id:match("^moment%-delete:[0-9a-f]+$") then return moment_page(state,id:sub(15),true) end
     if id=="clear_history" then
         return {title=T("Clear Neon history"),width=320,items={
             {label=T("Cancel"),action=function() end},
@@ -1956,11 +2409,12 @@ function M.build_page(id, state)
     if id == "audio_devices" then return build_audio_devices() end
     if id == "acoustics" then return build_acoustics(state) end
     if id == "subtitles" then return build_subtitles(state) end
+    if id == "dialogue_navigation" then return build_dialogue_navigation(state) end
     if id == "sub_primary" then return build_sub_tracks(false, state) end
     if id == "sub_secondary" then return build_sub_tracks(true, state) end
     if id == "video" then return build_video(state) end
     if id == "shader_modes" then return build_shader_modes(state) end
-    if id == "playback" then return build_playback() end
+    if id == "playback" then return build_playback(state) end
     if id == "speed" then return build_speed() end
     if id == "window" then return build_window() end
     if id == "session" then return session_page(state) end

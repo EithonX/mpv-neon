@@ -31,6 +31,7 @@ pub(crate) struct Search {
     context: super::MatchContext,
     episode: Option<(u32, u32)>,
 }
+#[derive(Clone)]
 pub(crate) enum Task {
     Titles(Search),
     Tracks(Search, String),
@@ -148,6 +149,7 @@ impl Search {
             choices.push(Choice {
                 label,
                 action: Action::Public(Box::new(Task::Tracks(self.clone(), id.to_owned()))),
+                display: None,
             });
         }
         if choices.is_empty() {
@@ -230,7 +232,7 @@ impl Search {
                 format!(" · {}.{:03} fps", v / 1000, v % 1000)
             });
             let label = format!("{} · {kind} · {name}{fps}", self.lang.to_uppercase());
-            let title = format!("{} · {kind}", self.source.name());
+            let title = format!("{} · {kind} · {name}", self.source.name());
             let task = Task::Fetch {
                 source: self.source,
                 url,
@@ -243,6 +245,11 @@ impl Search {
                 Choice {
                     label,
                     action: Action::Public(Box::new(task)),
+                    display: Some(super::ChoiceDisplay {
+                        release: name.to_owned(),
+                        role: kind,
+                        fps: rate.map(|v| f64::from(v) / 1000.),
+                    }),
                 },
             ));
         }
@@ -316,6 +323,9 @@ fn stremio_file(url: &str) -> bool {
 }
 pub(super) fn start(source: Source, text: &str, context: super::MatchContext) -> Result<Task> {
     let query = provider::query(text)?;
+    if query.episode.is_none() && super::has_episode_marker(&query.title) {
+        return Err("Ambiguous episode · Enter one title and episode");
+    }
     if query.episode.is_some() && query.season.is_none() {
         return Err("Specify the season · Title S01E03 | en");
     }
@@ -343,16 +353,27 @@ pub(super) fn start(source: Source, text: &str, context: super::MatchContext) ->
     }
     Ok(Task::Titles(search))
 }
+fn request_error(error: &ureq::Error) -> &'static str {
+    match error {
+        ureq::Error::StatusCode(401 | 403) => "Source denied access",
+        ureq::Error::StatusCode(404) => "Source resource not found",
+        ureq::Error::StatusCode(423) => "Source preparing subtitles · Try again later",
+        ureq::Error::StatusCode(429) => "Rate limited · Try another source",
+        ureq::Error::Timeout(_) => "Subtitle source timed out",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "Subtitle source secure connection failed",
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => {
+            "Subtitle source redirected the request · Refused"
+        }
+        _ => "Source unavailable · Try another source",
+    }
+}
+
 fn fetch(url: &str) -> Result<String> {
     let response = provider::agent()?
         .get(url)
         .header("User-Agent", provider::AGENT)
         .call()
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(404) => EMPTY,
-            ureq::Error::StatusCode(429) => "Rate limited · Try another source",
-            _ => "Source unavailable · Try another source",
-        })?;
+        .map_err(|e| request_error(&e))?;
     provider::body(response)
 }
 pub(super) fn run(task: Task) -> Result<Answer> {
@@ -394,6 +415,20 @@ mod tests {
         };
         q
     }
+    #[test]
+    fn provider_failures_are_not_empty_results() {
+        for (code, expected) in [
+            (401, "Source denied access"),
+            (404, "Source resource not found"),
+            (423, "Source preparing subtitles · Try again later"),
+            (429, "Rate limited · Try another source"),
+            (503, "Source unavailable · Try another source"),
+        ] {
+            assert_eq!(request_error(&ureq::Error::StatusCode(code)), expected);
+            assert_ne!(expected, EMPTY);
+        }
+    }
+
     fn rows(answer: Answer) -> Vec<Choice> {
         let Answer::Choices(rows) = answer else {
             panic!()

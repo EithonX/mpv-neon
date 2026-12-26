@@ -61,6 +61,8 @@ jobs:
         run: python3 scripts/render_ui.py
       - name: Matroska edition switch
         run: python3 scripts/edition_smoke.py
+      - name: Saved moments and edition identity
+        run: python3 scripts/moments_smoke.py
       - name: Recovery smoke
         run: python3 scripts/recovery_smoke.py
       - name: Remote frame capture and reuse

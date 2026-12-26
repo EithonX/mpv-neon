@@ -13,6 +13,7 @@ const BAD: &str = "Invalid provider response";
 
 pub(super) fn agent() -> Result<ureq::Agent> {
     let mut builder = ureq::Agent::config_builder()
+        .https_only(true)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(4)))
         .timeout_global(Some(Duration::from_secs(5)));
@@ -36,6 +37,12 @@ fn error(e: &ureq::Error) -> &'static str {
     match e {
         ureq::Error::StatusCode(401 | 403) => "OpenSubtitles denied access",
         ureq::Error::StatusCode(406 | 429) => "OpenSubtitles limit reached",
+        ureq::Error::StatusCode(404) => "OpenSubtitles result unavailable",
+        ureq::Error::Timeout(_) => "OpenSubtitles timed out",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "OpenSubtitles secure connection failed",
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => {
+            "OpenSubtitles redirected the request · Refused"
+        }
         _ => "OpenSubtitles unavailable",
     }
 }
@@ -164,9 +171,14 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
                 rank,
                 Choice {
                     label,
+                    display: Some(super::ChoiceDisplay {
+                        release: format!("{detail}{year}"),
+                        role: kind,
+                        fps: a["fps"].as_f64().filter(|v| (10.0..=120.0).contains(v)),
+                    }),
                     action: Action::Download(
                         id,
-                        format!("OpenSubtitles · {kind} · #{id}"),
+                        format!("OpenSubtitles · {kind} · {detail}"),
                         q.lang.clone(),
                     ),
                 },
@@ -181,6 +193,9 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
 }
 pub(super) fn search(text: &str, release: &super::MatchContext) -> Result<Vec<Choice>> {
     let q = query(text)?;
+    if q.episode.is_none() && super::has_episode_marker(&q.title) {
+        return Err("Ambiguous episode · Enter one title and episode");
+    }
     let response = agent()?
         .get(&q.url)
         .header("Api-Key", key()?)

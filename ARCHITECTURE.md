@@ -39,6 +39,8 @@ Compiles to a native mpv C-plugin (`cdylib`) exporting `mpv_open_cplugin`:
 - **Zero-bindgen ABI (`mpv_abi.rs`):** Resolves `mpv_*` symbols via `pfn_mpv_*` function pointers on Windows and `dlsym` on Unix, wrapped in `std::panic::catch_unwind` at the C boundary.
 - **Native probes (`power.rs`):** Reads AC/battery state and total physical RAM directly from OS APIs (`GetSystemPowerStatus` / `GlobalMemoryStatusEx` on Windows, `/sys/class/power_supply` and `/proc/meminfo` on Linux, `pmset` / `sysctl` on macOS).
 - **Debounced preferences (`prefs.rs`):** Persists volume and fast-speed toggle (`z`) via atomic temp-file writes.
+- **Saved moments:** Local file identity, edition and duration gate versioned persistent positions. Explicit edits use a private atomic store; private sessions bypass it.
+- **Subtitle discovery:** Request- and slot-bound title and release candidates stay in the ordinary track selector. Only validated downloads attach; errors retain candidates where selection remains unchanged.
 - **Segment navigation:** A revisioned, source-labelled catalog tracks chapter changes and validated community results for the active media generation. Remote ranges never auto-skip.
 - **Background workers (`worker.rs`):** Independent metadata, subtitle extraction, clip export and discovery queues run off the mpv event thread. URL titles are parsed locally; AniSkip and explicitly requested SkipDB lookups use bounded HTTP requests.
 - **UI state bridge (`state.rs`):** Publishes live telemetry JSON to `user-data/neon/*` properties consumed by `ui/neon_ui/`.

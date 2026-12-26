@@ -1060,12 +1060,43 @@ pub(crate) mod test_support {
             0
         }
         unsafe extern "C" fn get_property(
-            _: *mut c_void,
-            _: *const c_char,
-            _: c_int,
-            _: *mut c_void,
+            raw: *mut c_void,
+            name: *const c_char,
+            format: c_int,
+            out: *mut c_void,
         ) -> c_int {
-            -1
+            if raw.is_null() || name.is_null() || out.is_null() {
+                return -1;
+            }
+            // SAFETY: the test handle supplies a MockHost, property name and typed out pointer.
+            let (host, key) = unsafe { (&*raw.cast::<MockHost>(), CStr::from_ptr(name)) };
+            let Some(value) = key.to_str().ok().and_then(|k| host.props.get(k)) else {
+                return -1;
+            };
+            match format {
+                MPV_FORMAT_INT64 => {
+                    let Ok(value) = value.parse::<i64>() else {
+                        return -1;
+                    };
+                    unsafe { out.cast::<i64>().write(value) };
+                }
+                MPV_FORMAT_DOUBLE => {
+                    let Ok(value) = value.parse::<f64>() else {
+                        return -1;
+                    };
+                    unsafe { out.cast::<f64>().write(value) };
+                }
+                MPV_FORMAT_FLAG => {
+                    let value: c_int = match value.as_str() {
+                        "yes" => 1,
+                        "no" => 0,
+                        _ => return -1,
+                    };
+                    unsafe { out.cast::<c_int>().write(value) };
+                }
+                _ => return -1,
+            }
+            0
         }
         unsafe extern "C" fn observe_property(
             _: *mut c_void,

@@ -28,8 +28,8 @@ Prefer to inspect the installer first? [PowerShell](scripts/install.ps1) · [She
 ## Watch your way
 
 - Adaptive picture processing with measured GPU limits.
-- Language-aware subtitles, signs and dialogue, with manual control.
-- Local playback history, source-labelled skip segments and dialogue search.
+- Language-aware subtitles, inline online search and manual control.
+- Local history, saved moments, source-labelled skips and dialogue navigation.
 - Native preferences, diagnostic tools and reversible updates.
 
 Right-click in the player to explore. Run `neon settings` to make it yours.

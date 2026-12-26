@@ -2381,10 +2381,16 @@ fn mutation_review(
                 "Remove: Neon-managed components, installation records and snapshots".into(),
             ];
             if *purge_user {
-                lines.push("Remove permanently: preferences, overrides and viewing history".into());
+                lines.push(
+                    "Remove permanently: preferences, overrides, viewing history and saved moments"
+                        .into(),
+                );
                 lines.push("Keep: media files and unrelated data".into());
             } else {
-                lines.push("Keep: preferences, overrides, viewing history and media files".into());
+                lines.push(
+                    "Keep: preferences, overrides, viewing history, saved moments and media files"
+                        .into(),
+                );
             }
             if let MutationPlan::Uninstall { host: true, .. } = &plan {
                 lines.push("Remove Neon-owned desktop and PATH integration where present".into());
@@ -2592,6 +2598,8 @@ fn uninstall_plan(
             "neon-state.json.lock",
             "neon-history.jsonl",
             "neon-history.jsonl.lock",
+            "neon-moments.json",
+            "neon-moments.json.lock",
             "watch-history",
             "watch_later",
         ]
@@ -2793,7 +2801,8 @@ fn run_uninstall(
                 let is_neon_tmp = p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
                     name.ends_with(".tmp")
                         && (name.starts_with("neon-state.json.")
-                            || name.starts_with("neon-history.jsonl."))
+                            || name.starts_with("neon-history.jsonl.")
+                            || name.starts_with("neon-moments.json."))
                 });
                 if is_neon_tmp {
                     remove_path(&p, &mut failures);
@@ -2854,6 +2863,7 @@ fn run_uninstall(
             "user-input.conf",
             "neon-state.json",
             "neon-history.jsonl",
+            "neon-moments.json",
         ]
         .iter()
         .any(|rel| paths.config_dir.join(rel).exists());
@@ -3034,6 +3044,8 @@ echo neon-compiled-v1
         std::fs::write(config.join("user-input.conf"), "# input").unwrap();
         std::fs::write(config.join("neon-state.json"), "{}").unwrap();
         std::fs::write(config.join("neon-history.jsonl"), "{}").unwrap();
+        std::fs::write(config.join("neon-moments.json"), "{}").unwrap();
+        std::fs::write(config.join("neon-moments.json.lock"), "").unwrap();
         std::fs::write(config.join("watch-history"), "hist").unwrap();
         std::fs::write(config.join("scripts/neon_ui/main.lua"), "-- ui").unwrap();
         std::fs::write(config.join("scripts/user_custom.lua"), "-- keep").unwrap();
@@ -3149,8 +3161,13 @@ echo neon-compiled-v1
                 .contains(&paths.config_dir.join("scripts/neon_ui"))
         );
         assert!(plan.managed.contains(&paths.root_dir.join("mpv.exe")));
-        assert_eq!(plan.user.len(), 8);
-        assert!(plan.user.contains(&paths.config_dir.join("watch_later")));
+        assert_eq!(plan.user.len(), 10);
+        for rel in ["watch_later", "neon-moments.json", "neon-moments.json.lock"] {
+            assert!(
+                plan.user.contains(&paths.config_dir.join(rel)),
+                "missing {rel}"
+            );
+        }
         assert_eq!(
             plan.deferred[2],
             paths.config_dir.join("neon.toml"),
@@ -3209,6 +3226,8 @@ echo neon-compiled-v1
             paths.config_dir.join("user-input.conf"),
             paths.config_dir.join("neon-state.json"),
             paths.config_dir.join("neon-history.jsonl"),
+            paths.config_dir.join("neon-moments.json"),
+            paths.config_dir.join("neon-moments.json.lock"),
             paths.config_dir.join("watch-history"),
             paths.config_dir.join("scripts/user_custom.lua"),
             paths.config_dir.join("shaders/user_custom.glsl"),
@@ -3230,6 +3249,7 @@ echo neon-compiled-v1
         std::fs::write(paths.config_dir.join("watch_later/abc"), "start=10").unwrap();
         std::fs::write(paths.config_dir.join("neon-state.json.123.tmp"), "{}").unwrap();
         std::fs::write(paths.config_dir.join("neon-history.jsonl.456.tmp"), "{}").unwrap();
+        std::fs::write(paths.config_dir.join("neon-moments.json.789.tmp"), "{}").unwrap();
 
         let guard = atomic::lock(&paths.root_dir).unwrap();
         run_uninstall(&paths, true, Some(guard), false).unwrap();
@@ -3246,10 +3266,13 @@ echo neon-compiled-v1
             paths.config_dir.join("user-input.conf"),
             paths.config_dir.join("neon-state.json"),
             paths.config_dir.join("neon-history.jsonl"),
+            paths.config_dir.join("neon-moments.json"),
+            paths.config_dir.join("neon-moments.json.lock"),
             paths.config_dir.join("watch-history"),
             paths.config_dir.join("watch_later"),
             paths.config_dir.join("neon-state.json.123.tmp"),
             paths.config_dir.join("neon-history.jsonl.456.tmp"),
+            paths.config_dir.join("neon-moments.json.789.tmp"),
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
         }

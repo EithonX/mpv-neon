@@ -90,6 +90,139 @@ local state = { idle_hub = true, hub_history = true, accent_color = "#FF8232",
     hud_visible = true, shaders = { "A" }, acoustics = "reference", shader_mode = "auto" }
 
 do
+    local saved_props={}
+    for k,v in pairs(props) do saved_props[k]=v end
+    local nav_state={generation=71,subtitles={}}
+    mock_json=nav_state
+    props["user-data/neon/state"]="{}"
+    props["playlist-playing-pos"],props["playlist/0/id"],props.path=0,17,"movie.mkv"
+    props.seekable,props.duration,props["time-pos"],props.pause=true,40,7.6,true
+    props.sid,props["secondary-sid"]=1,2
+    props["track-list"]={{type="sub",id=1,codec="subrip",["ff-index"]=2},
+        {type="sub",id=2,codec="ass",["ff-index"]=3}}
+    props["sub-fps"],props["sub-speed"],props["sub-delay"],props["secondary-sub-delay"]=0,1.1,.5,-.25
+    props["play-direction"],props["rebase-start-time"]="forward",true
+    props["sub-lines"]={{start=2,["end"]=3,text="First"},{start=4,["end"]=4.5,text=" "},
+        {start=5,["end"]=4,text="Invalid"},{start=6,["end"]=8,text="Second"},{start=11,["end"]=12,text="Third"}}
+    props["secondary-sub-lines"]={{start=4,["end"]=5,text="Uno"},{start=9,["end"]=10,text="Dos"}}
+
+    local function row(page,key)
+        for _,item in ipairs(page.items) do
+            if item.key==key or item.label==key then return item end
+        end
+    end
+    local function dialogue(slot,operation)
+        return row(Pages.build_page("dialogue_navigation",nav_state),"dialogue:"..slot..":"..operation)
+    end
+    local function jumped(label, target)
+        local last=commands[#commands]
+        check(label,last[1]=="seek" and tonumber(last[2]) and math.abs(tonumber(last[2])-target)<.000001
+            and last[3]=="absolute+exact",table.concat(last," "))
+    end
+    local function warned(label, text)
+        local last=commands[#commands]
+        check(label,last[1]=="osd" and last[2]==text,last[2])
+    end
+
+    local submenu=row(Pages.build_page("subtitles",nav_state),"Dialogue navigation")
+    check("dialogue navigation in subtitle menu",submenu and submenu.submenu=="dialogue_navigation" and not submenu.disabled)
+    local previous=dialogue("sid","previous")
+    check("selected text primary enables navigation",previous and not previous.disabled)
+    if previous then
+        previous.action(); jumped("previous excludes current and ignores blank invalid cues",2.71)
+        dialogue("sid","replay").action(); jumped("replay uses primary cue start with timing",7.11)
+        dialogue("sid","next").action(); jumped("next uses primary cue start",12.61)
+        check("dialogue seek does not alter pause",props.pause)
+        props["time-pos"],props.pause=10,false
+        dialogue("secondary-sid","previous").action(); jumped("secondary previous uses secondary delay",4.16)
+        dialogue("secondary-sid","replay").action(); jumped("secondary replay uses independent timeline",9.66)
+        dialogue("secondary-sid","next").action(); warned("secondary cannot invent next cue","No next text line in memory")
+        check("dialogue seek does not force pause",not props.pause)
+        props["time-pos"]=4
+        dialogue("sid","replay").action(); warned("no replay in gap","No current text line")
+        dialogue("sid","previous").action(); jumped("previous in gap seeks preceding cue",2.71)
+        local stale=dialogue("sid","next")
+        props["track-list"][1]["external-filename"]="replacement.srt"
+        stale.action(); warned("reused track id invalidates stale action","Subtitle track changed")
+        props["track-list"][1]["external-filename"]=nil
+        stale=dialogue("sid","next")
+        mock_json={generation=72}
+        stale.action(); warned("old media generation cannot seek newly loaded file","Playback changed")
+        mock_json=nav_state
+        props["track-list"][1].codec="hdmv_pgs_subtitle"
+        local bitmap=dialogue("sid","next")
+        check("bitmap navigation disabled",bitmap.disabled)
+        bitmap.action(); warned("bitmap line navigation fails closed","Text subtitle required")
+        props["track-list"][1].codec="subrip"
+        props["sub-fps"]=25
+        dialogue("sid","next").action(); warned("unverified frame mapping unavailable","Subtitle timing unsupported")
+        props["sub-fps"]=0
+        local original_native=package.loaded["mp"].get_property_native
+        package.loaded["mp"].get_property_native=function(k)
+            if k=="sub-lines" then props["sub-delay"]=.8 end
+            return original_native(k)
+        end
+        dialogue("sid","next").action(); warned("mid-query timing change cancels jump","Subtitle timing changed")
+        package.loaded["mp"].get_property_native=original_native
+        props["sub-delay"]=.5
+        props.seeking=true
+        dialogue("sid","next").action(); warned("inflight seek does not compound","Wait for seeking to finish")
+        props.seeking=nil
+        props.seekable=false
+        local unavailable=dialogue("sid","next")
+        check("nonseekable navigation disabled",unavailable.disabled)
+        unavailable.action(); warned("nonseekable media has no fixed fallback","Playback is not seekable")
+        props.seekable=true
+        local lines=props["sub-lines"]
+        props["sub-lines"]=nil
+        dialogue("sid","next").action(); warned("unavailable cache does not fake a jump","Text lines unavailable")
+        props["sub-lines"]={}
+        dialogue("sid","next").action(); warned("empty cache reports no next line","No next text line in memory")
+        props["sub-lines"]=lines
+    end
+
+    props["time-pos"],props.duration=7.6,5000
+    local time=row(Pages.build_page("playback",nav_state),"Go to time…")
+    check("playback has exact time entry",time and not time.disabled)
+    if time then
+        time.action()
+        check("precise prompt default",picker.default_text=="00:00:07.600" and Pages.input_active())
+        local valid={{"0",0},{"12.125",12.125},{"1:02.050",62.05},{"1:01:01.250",3661.25},{"120:00",7200}}
+        -- Last form is valid but outside the current file, so extend only this test.
+        for _,pair in ipairs(valid) do
+            props.duration=8000
+            picker.submit(pair[1]); jumped("absolute input "..pair[1],pair[2])
+            check("valid input closes prompt",not Pages.input_active())
+            time.action()
+        end
+        props.duration=40
+        for _,bad in ipairs({"-1","1:70","1:1","1:60:00","1:02:60","1e2","12.1234","nan","40","41"}) do
+            local count=#commands
+            picker.submit(bad)
+            local reason=(bad=="40" or bad=="41") and "Time is outside this video" or "Enter a time like 1:23:45.250"
+            check("invalid time does not seek "..bad,#commands==count)
+            check("invalid input keeps editable draft and explains error",Pages.input_active() and picker.default_text==bad
+                and picker.prompt==reason)
+        end
+        local stale_input=picker
+        mock_json={generation=72}
+        stale_input.submit("12")
+        warned("stale exact time prompt cannot seek new file","Playback changed")
+        check("stale prompt closes",not Pages.input_active())
+        mock_json=nav_state
+        time.action()
+        local canceled=picker
+        Pages.cancel_input()
+        local count=#commands
+        canceled.submit("5")
+        check("canceled time prompt is inert",#commands==count)
+    end
+    for k in pairs(props) do props[k]=nil end
+    for k,v in pairs(saved_props) do props[k]=v end
+    mock_json,picker=nil,nil
+end
+
+do
     props.playlist = {
         {id=71,filename="https://user:pw@cdn.domain/Folder/Title+One%20E01.mkv?sig=secret",title="https://user:pw@cdn.domain/secret"},
         {id=72,filename="https://cdn.domain/Show%2Fsecret.mkv"},
@@ -439,8 +572,12 @@ for _, id in ipairs({"playlist","chapters","audio","sub_primary"}) do
 end
 props.aid=1 props.sid=101
 local root_long=Pages.build_page("root",state)
-check("root audio value short", root_long.items[3].value=="en · aac", root_long.items[3].value)
-check("root sub value short", root_long.items[4].value=="ja", root_long.items[4].value)
+local root_rows={}
+for _,row in ipairs(root_long.items) do
+    if row.submenu then root_rows[row.submenu]=row end
+end
+check("root audio value short", root_rows.audio.value=="en · aac", root_rows.audio.value)
+check("root sub value short", root_rows.subtitles.value=="ja", root_rows.subtitles.value)
 props.chapter=4
 check("root chapter value count", Pages.build_page("root",state).items[2].value=="5/100")
 props.chapter=-1
@@ -1156,46 +1293,76 @@ do
 end
 do
     picker=nil
-    mock_json={generation=9100,revision=1}
+    local gen=9100
+    mock_json={generation=gen,revision=1}
     observers["user-data/neon/state"]("x","{}")
-    mock_json={generation=9099,request=19,items={"Stale"}}
+    mock_json={generation=gen-1,request=19,items={"Stale"}}
     observers["user-data/neon/finder"]("x","{}")
     check("ignore old discovery",picker==nil)
-    mock_json={generation=9100,request=20,items={"Unsolicited"}}
+    mock_json={generation=gen,request=20,items={"Unsolicited"}}
     observers["user-data/neon/finder"]("x","{}")
     check("ignore unsolicited finder",picker==nil)
     props["user-data/neon/catalog"]="{}"
-    mock_json={generation=9100,tracks={},online=true,stremio=true,hint="Show"}
-    for _,row in ipairs(Pages.build_page("sub_secondary",{generation=9100}).items) do
-        if row.label=="Find subtitles" then row.action() break end
+    local function catalog()
+        mock_json={generation=gen,tracks={},online=true,stremio=true,hint="Show"}
     end
+    local function row(label,slot)
+        catalog()
+        for _,item in ipairs(Pages.build_page(slot or "sub_secondary",{generation=gen}).items) do
+            if item.label==label then return item end
+        end
+    end
+    row("Find subtitles").action()
     picker.submit("Show | en")
-    local ticket=commands[#commands][7]
+    local cmd=commands[#commands-1]
+    local ticket=cmd[7]
+    check("search opens same track sheet",cmd[4]=="stremio" and commands[#commands][2]=="neon-menu-open-standalone"
+        and commands[#commands][3]=="sub_secondary")
+    check("loading displayed inline",row("Finding titles")~=nil)
     picker=nil
-    mock_json={generation=9100,request=20,items={"English · SDH"},ui_ticket=ticket,commits={true}}
+    local function finish(request,items,commits,slot)
+        mock_json={generation=gen,request=request,items=items,ui_ticket=ticket,commits=commits,slot=slot or "secondary-sid",prompt="Stremio"}
+        observers["user-data/neon/finder"]("x","{}")
+    end
+    finish(20,{"Wrong slot"},{true},"sid")
+    check("wrong slot result ignored",row("Wrong slot")==nil)
+    finish(20,{"Show · 2020"},{false})
+    check("title offered inline without popup",row("Show · 2020")~=nil and picker==nil and row("Choose title")~=nil)
+    check("no result in opposite slot",row("Show · 2020","sub_primary")==nil)
+    Pages.cancel_find(true)
+    check("ordinary navigation keeps lookup",row("Show · 2020")~=nil)
+    local choice=row("Show · 2020")
+    choice.action()
+    local command=commands[#commands]
+    check("choice bound to request",command[2]=="neon-find" and command[3]=="9100"
+        and command[4]=="pick" and command[5]=="20" and command[6]=="1" and command[7]==ticket)
+    check("loading between stages",row("Finding subtitles")~=nil)
+    local n=#commands; choice.action()
+    check("second click cannot repeat",#commands==n)
+    finish(20,{"Stale title"},{false})
+    check("previous stage ignored",row("Stale title")==nil)
+    finish(21,{"English · SDH"},{true})
+    check("candidate offered inline",row("English · SDH")~=nil and row("Online results")~=nil)
+    row("English · SDH").action()
+    check("download pending inline",row("Downloading subtitle")~=nil)
+    mock_json={generation=gen,request=22,ui_ticket=ticket,slot="secondary-sid",outcome={status="failed",error="No matching subtitles"},
+        items={"English · SDH"},commits={true},prompt="Stremio"}
     observers["user-data/neon/finder"]("x","{}")
-    check("discovery prompt",picker and picker.prompt=="OpenSubtitles")
-    if picker then
-        picker.submit(1)
-        local command=commands[#commands]
-        check("choice bound to request",command[2]=="neon-find" and command[3]=="9100"
-            and command[4]=="pick" and command[5]=="20" and command[6]=="1" and command[7]==ticket)
-        local n=#commands
-        Pages.cancel_find()
-        check("committed download is not cancelled by navigation",#commands==n)
-        mock_json={generation=9101,revision=1}
-        observers["user-data/neon/state"]("x","{}")
-        local count=#commands
-        picker.submit(1)
-        check("old picker cannot download",count==#commands)
-    end
-    props["user-data/neon/catalog"]="{}"
-    mock_json={generation=9101,tracks={},online=true,stremio=true,gest=true,hint="Series S02E04"}
-    local page=Pages.build_page("sub_secondary",{generation=9101})
+    check("failure remains visible without popup",row("No matching subtitles")~=nil and picker==nil)
+    check("download failure preserves candidate",row("English · SDH")~=nil)
+    check("retry retains original query",row("Find subtitles")~=nil)
+    row("Find subtitles").action()
+    check("retry query editable",picker.default_text=="Show | en")
+    picker.closed()
+    gen=9101
+    mock_json={generation=gen,revision=1}
+    observers["user-data/neon/state"]("x","{}")
+    check("old file results unavailable",row("No matching subtitles")==nil)
+    Pages.cancel_find()
+    mock_json={generation=gen,tracks={},online=true,stremio=true,gest=true,hint="Series S02E04"}
+    local page=Pages.build_page("sub_secondary",{generation=gen})
     local find
-    for _,item in ipairs(page.items) do
-        if item.label=="Find subtitles" then find=item end
-    end
+    for _,item in ipairs(page.items) do if item.label=="Find subtitles" then find=item end end
     check("online search offered",find~=nil)
     if find then
         find.action()
@@ -1203,9 +1370,21 @@ do
         picker.submit(2)
         check("editable query",picker.default_text=="Series S02E04 | en")
         picker.submit("Series S02E03 | fr")
-        local c=commands[#commands]
+        local c=commands[#commands-1]
         check("corrected query and slot",c[4]=="gest" and c[5]=="Series S02E03 | fr" and c[6]=="secondary-sid")
+        local new_ticket=c[7]
+        mock_json={generation=gen,request=23,ui_ticket=new_ticket,slot="secondary-sid",
+            items={"FR · SDH · Series.S02E03.1080p.WEB-DL-GRP"},commits={true},
+            display={{release="Series.S02E03.1080p.WEB-DL-GRP",role="SDH",fps=23.976}}}
+        observers["user-data/neon/finder"]("x","{}")
+        local release=row("1080p.WEB-DL-GRP")
+        check("release rows show distinguishing suffix, role and rate",release and release.value=="SDH · 23.976 fps")
+        if release then release.action() end
+        mock_json={generation=gen,request=24,ui_ticket=new_ticket,slot="secondary-sid",outcome={status="track_ready",track=7}}
+        observers["user-data/neon/finder"]("x","{}")
+        check("loaded track outcome stays in slot",row("Added to subtitle tracks")~=nil)
     end
+    Pages.cancel_find()
     mock_json=nil
 end
 do
@@ -1236,7 +1415,11 @@ do
     props.duration,props["partially-seekable"]=400,false
     check("no live jump for VOD",Pages.build_page("playback",{}).items[2].label~="Go live")
     props["current-tracks/video"]={albumart=true}
-    check("album art hides picture tools",Pages.build_page("root",{}).items[5].submenu~="video")
+    local has_video=false
+    for _,row in ipairs(Pages.build_page("root",{}).items) do
+        if row.submenu=="video" then has_video=true end
+    end
+    check("album art hides picture tools",not has_video)
     props["current-tracks/video"]=nil
     local _,hit=hub({{path="/a b.mkv",title="A",time_pos=11,duration=60}})
     Pages.recent=hit[1]

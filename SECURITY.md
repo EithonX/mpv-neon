@@ -14,7 +14,7 @@ does not launch external processes. Rust panics are contained at the mpv C
 entry point; this is not a security sandbox.
 
 New Neon history entries are local media paths only. Use `neon open --private`
-or disable history in Settings. Existing history is stored on your device. The manual SkipDB lookup shares only the entered IMDb identity, episode (if any), and playback duration with SkipDB; no media path or stream credentials. It is unavailable in private/offline sessions.
+or disable history in Settings. Existing history is stored on your device. Saved moments use local file and edition identity; private sessions neither read nor write them. Online subtitle searches are explicit and send only the chosen title or provider ID, language and episode; no playback headers or signed stream URLs. Direct API keys stay in the process environment. The manual SkipDB lookup shares only the entered IMDb identity, episode (if any), and playback duration with SkipDB; no media path or stream credentials. It is unavailable in private/offline sessions.
 
 ## Report privately
 

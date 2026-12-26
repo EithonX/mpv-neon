@@ -144,10 +144,10 @@ mp.add_periodic_timer(.025,function()
     elseif step==9 and age>.15 then next_step(); key("h")
     elseif step==10 and menu() then
         next_step(); key("q")
-    elseif step==11 and age>.2 then next_step(); key("MBTN_LEFT")
-    elseif step==12 and age>.1 then
-        if mp.get_property_bool("pause") then fail("potplayer instant click"); return end
-        next_step(); ok()
+    elseif step==11 and age>.2 and not menu() then next_step(); key("MBTN_LEFT")
+    elseif step==12 then
+        if not mp.get_property_bool("pause") then next_step(); ok()
+        elseif age>.25 then fail("potplayer instant click") end
     end
 end)
 """

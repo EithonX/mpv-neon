@@ -37,21 +37,36 @@ mp.register_event("file-loaded", function()
     wait_for(function()
         local data = read("catalog")
         if not data.generation or data.generation ~= read("state").generation then return end
-        if os.getenv("NEON_TEST_PUBLIC")=="1" then
-            assert(data.episodes and data.online and data.stremio and data.gest and not data.keyed)
+        local public = os.getenv("NEON_TEST_PUBLIC")
+        if public=="1" or public=="2" then
+            local keyed = public=="2"
+            assert(data.episodes and data.online and data.stremio and data.gest and not data.keyed and data.subdl==keyed)
+            local selection = {mp.get_property_number("sid",0),mp.get_property_number("secondary-sid",0)}
             local opened = false
             input.select = function(args)
-                assert(#args.items == 2 and args.items[1]:find("Stremio") and args.items[2]:find("Gestdown"))
-                args.submit(2)
+                assert(#args.items == (keyed and 3 or 2) and args.items[1]:find("Stremio") and args.items[2]:find("Gestdown"))
+                if keyed then assert(args.items[3]:find("SubDL")) end
+                args.submit(keyed and 3 or 2)
             end
             input.get = function(args)
                 assert(args.default_text == "Violet Evergarden S01E08 | en", args.default_text)
                 opened=true
+                args.submit("Violet Evergarden S01E08E09 | en")
             end
             row("sub_secondary","Find subtitles").action()
             assert(opened)
-            print("PUBLIC_OK")
-            mp.commandv("quit")
+            wait_for(function()
+                local result=read("finder")
+                if not result or not result.outcome then return end
+                assert(result.slot=="secondary-sid" and result.outcome.status=="failed"
+                    and result.outcome.error=="Ambiguous episode · Enter one title and episode",utils.format_json(result))
+                assert(pages.finder_update(result),"native error did not bind to active UI request")
+                assert(row("sub_secondary",result.outcome.error).disabled)
+                assert(mp.get_property_number("sid",0)==selection[1] and mp.get_property_number("secondary-sid",0)==selection[2])
+                print("PUBLIC_OK")
+                mp.commandv("quit")
+                return true
+            end)
             return true
         end
         assert(data.episodes and not data.online)
@@ -165,11 +180,11 @@ def main():
         for ep in ("S01E09", "S01E10", "S01E12", "S02E11"):
             shutil.copyfile(clip, root / f"Violet Evergarden {ep}.mkv")
         shutil.copyfile(clip, root / "Other S01E11.mkv")
-        for public in (True, False):
-            env = dict(os.environ, NEON_PRIVATE=str(int(not public)), NEON_TEST_PUBLIC=str(int(public)),
+        for public in (1, 2, 0):
+            env = dict(os.environ, NEON_PRIVATE=str(int(not public)), NEON_TEST_PUBLIC=str(public),
                        NEON_TEST_UI=str(ROOT / "ui/neon_ui"), CAPTIONS=str(captions),
                        NEXT_EPISODE=str(root / "Violet Evergarden S01E10.mkv"),
-                       NEON_OPENSUBTITLES_KEY="" if public else "disabled", NEON_OFFLINE="0",
+                       NEON_OPENSUBTITLES_KEY="" if public else "disabled", NEON_SUBDL_KEY="fixture-only" if public != 1 else "", NEON_OFFLINE="0",
                        NEON_ONLINE_SUBS="1", NEON_GESTDOWN="1", NEON_STREMIO_SUBS="1")
             result = subprocess.run([
                 "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",

@@ -243,6 +243,151 @@ mp.add_periodic_timer(.05,function()
     end
 end)
 """
+DIALOGUE_NAVIGATION = r"""
+local cases={
+    {row=3,target=2.7,slot="sub-text",text="First"},
+    {row=6,target=4.15,slot="secondary-sub-text",text="Uno"},
+    {row=1,target=2.7,slot="sub-text",text="First"},
+    {row=2,from=7.8,target=7.1,slot="sub-text",text="Second"},
+    {row=3,target=12.6,slot="sub-text",text="Third"},
+    {row=4,target=9.65,slot="secondary-sub-text",text="Dos"},
+    {row=5,from=10.1,target=9.65,slot="secondary-sub-text",text="Dos"},
+    {row=6},
+    {row=3,target=12.6,slot="sub-text",text="Third",playing=true},
+}
+local case,phase,phase_since=1,"prepare",mp.get_time()
+local before
+local function phase_to(p) phase=p; phase_since=mp.get_time() end
+local function menu_bound()
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find("neon-menu-enter",1,true) then return true end
+    end
+    return false
+end
+local function key(k) mp.commandv("keypress",k) end
+local function choose(index)
+    for _=2,index do key("DOWN") end
+    key("ENTER")
+end
+local function type_time(text, done)
+    local strokes={"END","Ctrl+u"}
+    for i=1,#text do strokes[#strokes+1]=text:sub(i,i) end
+    strokes[#strokes+1]="ENTER"
+    local function send(i)
+        if not mp.get_property_bool("user-data/mpv/console/open") then fail("time input closed unexpectedly"); return end
+        key(strokes[i])
+        if i==#strokes then done() else mp.add_timeout(.06,function() send(i+1) end) end
+    end
+    phase_to("typing")
+    send(1)
+end
+local function near(pos,target,playing)
+    return pos and pos>=target-.07 and pos<=target+(playing and .6 or .08)
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-phase_since>7 then
+        fail("dialogue navigation "..case.." "..phase.." position="..tostring(mp.get_property_number("time-pos")))
+        return
+    end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local pos=mp.get_property_number("time-pos")
+    local seeking=mp.get_property_bool("seeking")
+    if case<=#cases then
+        local item=cases[case]
+        if phase=="prepare" then
+            local primary=mp.get_property_native("sub-lines") or {}
+            local secondary=mp.get_property_native("secondary-sub-lines") or {}
+            if #primary~=3 or #secondary~=2 or not pos or seeking then return end
+            if item.from then
+                mp.set_property_bool("pause",true)
+                mp.commandv("seek",tostring(item.from),"absolute+exact")
+                phase_to("position")
+                return
+            end
+            phase_to("open")
+        elseif phase=="position" and not seeking and near(pos,item.from,false) then
+            phase_to("open")
+        elseif phase=="open" then
+            if seeking then return end
+            before=pos
+            mp.set_property_bool("pause",not item.playing)
+            msg("neon-menu-open-standalone","dialogue_navigation")
+            phase_to("menu")
+        elseif phase=="menu" and menu_bound() then
+            choose(item.row)
+            phase_to("verify")
+        elseif phase=="verify" and not seeking and not menu_bound() then
+            if item.target then
+                if not near(pos,item.target,item.playing) or mp.get_property(item.slot)~=item.text then return end
+            elseif mp.get_time()-phase_since<.4 then
+                return
+            elseif math.abs(pos-before)>.08 then
+                fail("missing line changed position"); return
+            end
+            if mp.get_property_bool("pause")~=(not item.playing) then fail("dialogue changed pause"); return end
+            print("DIALOGUE_CASE",case,pos,item.text or "no next line")
+            case=case+1
+            phase_to("prepare")
+        end
+        return
+    end
+    if phase=="prepare" then
+        mp.set_property_bool("pause",true)
+        msg("neon-menu-open-standalone","playback")
+        phase_to("time_menu")
+    elseif phase=="time_menu" and menu_bound() then
+        choose(2)
+        phase_to("invalid_input")
+    elseif phase=="invalid_input" and mp.get_property_bool("user-data/mpv/console/open") then
+        before=mp.get_property_number("time-pos")
+        type_time("99",function() phase_to("retry_input") end)
+    elseif phase=="retry_input" and mp.get_time()-phase_since>.35
+        and mp.get_property_bool("user-data/mpv/console/open") then
+        if not near(pos,before,false) then fail("invalid time moved playback"); return end
+        type_time("5.125",function() phase_to("time_verify") end)
+    elseif phase=="time_verify" and not seeking and near(pos,5.125,false) then
+        if not mp.get_property_bool("pause") then fail("exact time changed pause"); return end
+        ok()
+    end
+end)
+"""
+EMBEDDED_DIALOGUE = r"""
+local function menu_bound()
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find("neon-menu-enter",1,true) then return true end
+    end
+    return false
+end
+local function choose(row)
+    for _=2,row do mp.commandv("keypress","DOWN") end
+    mp.commandv("keypress","ENTER")
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("embedded dialogue"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local pos=mp.get_property_number("time-pos")
+    if not pos or mp.get_property_bool("seeking") then return end
+    if step==1 then
+        next_step(); mp.commandv("seek","7.8","absolute+exact")
+    elseif step==2 and mp.get_property("sub-text")=="Second" then
+        next_step(); msg("neon-menu-open-standalone","dialogue_navigation")
+    elseif step==3 and menu_bound() then
+        next_step(); choose(2)
+    elseif step==4 and math.abs(pos-7.1)<.08 and mp.get_property("sub-text")=="Second" then
+        if not mp.get_property_bool("pause") then fail("embedded primary changed pause"); return end
+        next_step(); mp.commandv("seek","10.1","absolute+exact")
+    elseif step==5 and mp.get_property("secondary-sub-text")=="Dos" then
+        next_step(); msg("neon-menu-open-standalone","dialogue_navigation")
+    elseif step==6 and menu_bound() then
+        next_step(); choose(5)
+    elseif step==7 and math.abs(pos-9.65)<.08 and mp.get_property("secondary-sub-text")=="Dos" then
+        if not mp.get_property_bool("pause") then fail("embedded secondary changed pause"); return end
+        ok()
+    end
+end)
+"""
 HISTORY = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("history"); return end
@@ -355,6 +500,33 @@ def main():
         run("reload_preserves_embedded_selection_visibility_and_timing", RELOAD,
             profile("reload", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", ui=True)
         run("lock_real_input", LOCK, profile("lock", ""), clip, "--aid=1", ui=True)
+        nav_clip = root / "dialogue navigation.mkv"
+        primary, secondary = root / "primary.srt", root / "secondary.srt"
+        primary.write_text(
+            "1\n00:00:02,000 --> 00:00:03,000\nFirst\n\n"
+            "2\n00:00:06,000 --> 00:00:08,000\nSecond\n\n"
+            "3\n00:00:11,000 --> 00:00:12,000\nThird\n"
+        )
+        secondary.write_text(
+            "1\n00:00:04,000 --> 00:00:05,000\nUno\n\n"
+            "2\n00:00:09,000 --> 00:00:10,000\nDos\n"
+        )
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=s=160x90:r=25:d=15", "-c:v", "mpeg4", nav_clip],
+                       check=True, timeout=20)
+        run("dialogue_navigation_and_exact_time", DIALOGUE_NAVIGATION,
+            profile("dialogue_navigation", "[subtitles]\nsmart_subs=false\n"),
+            nav_clip, f"--sub-file={primary}", f"--sub-file={secondary}",
+            "--sid=1", "--secondary-sid=2", "--sub-delay=.5", "--secondary-sub-delay=-.25",
+            "--sub-speed=1.1", ui=True)
+        embedded_nav = root / "embedded dialogue.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", nav_clip, "-i", primary, "-i", secondary,
+                        "-map", "0:v", "-map", "1:s", "-map", "2:s", "-c:v", "copy",
+                        "-c:s:0", "srt", "-c:s:1", "ass", embedded_nav], check=True, timeout=20)
+        run("embedded_dialogue_replay", EMBEDDED_DIALOGUE,
+            profile("embedded_dialogue", "[subtitles]\nsmart_subs=false\n"),
+            embedded_nav, "--sid=1", "--secondary-sid=2", "--sub-delay=.5",
+            "--secondary-sub-delay=-.25", "--sub-speed=1.1", ui=True)
         cfg = profile("history", "")
         run("first_save_portable_cwd", HISTORY, cfg, clip, private=False, cwd=cfg)
         lines = (cfg / "neon-history.jsonl").read_text().splitlines()

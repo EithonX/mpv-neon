@@ -25,6 +25,8 @@ Thumbs.db
 .vscode/
 .idea/
 neon-history.jsonl
+neon-moments.json
+neon-moments.json.*
 neon-calibration.json
 neon-battery.json
 installed-versions.json

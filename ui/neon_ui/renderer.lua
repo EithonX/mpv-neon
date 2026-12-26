@@ -457,7 +457,7 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             if is_selected and M.estimate_width(label, font_item) > avail then
                 label = M.marquee_fit(label, font_item, avail, marquee_offset)
             else
-                label = M.fit_text(label, font_item, avail)
+                label = M.fit_text(label, font_item, avail, item.label_tail)
             end
             if avail > 0 then
                 lines[#lines + 1] = M.draw_text(label_x, ry + math.floor((rh - font_item) / 2), label, {

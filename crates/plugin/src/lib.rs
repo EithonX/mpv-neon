@@ -4,6 +4,7 @@ mod connectivity;
 mod discovery;
 mod history;
 mod http_tls;
+mod moments;
 mod mpv_abi;
 mod picture_compare;
 mod power;
@@ -74,6 +75,7 @@ struct PluginRuntime {
     settings_child: Option<std::process::Child>,
     volume_initialized: bool,
     history: HistoryState,
+    moments: moments::Moments,
     history_error: Option<&'static str>,
     cfg: NeonConfig,
     governor: Governor,
@@ -248,6 +250,7 @@ impl PluginRuntime {
             settings_child: None,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
+            moments: moments::Moments::new(private),
             history_error: None,
             shader_mode: cfg.video.shader_mode,
             acoustics_mode: cfg.audio.acoustics,
@@ -304,6 +307,7 @@ impl PluginRuntime {
             &neon_core::actions::BASE_ACTIONS,
         );
         rt.refresh_history(mpv);
+        rt.moments.clear(mpv, rt.gen_id);
         rt.publish_telemetry(mpv);
         rt
     }
@@ -335,6 +339,8 @@ impl PluginRuntime {
         self.comparison = None;
 
         self.file_loaded_at = Some(Instant::now());
+        self.moments
+            .loaded(mpv, self.config_dir.as_deref(), self.gen_id);
         self.pending_resize_at = None;
         self.last_osd_dims = (
             mpv.get_property_i64("osd-width").unwrap_or(0),
@@ -559,6 +565,7 @@ impl PluginRuntime {
         self.file_loaded_at = None;
         let _ = mpv.set_property_string("user-data/neon/resume", "");
         self.gen_id = self.epochs.next_load();
+        self.moments.clear(mpv, self.gen_id);
         self.skip_request = None;
         self.skip_lookup_started = false;
         self.aniskip_status = None;
@@ -755,7 +762,8 @@ impl PluginRuntime {
             mpv.show_text("Dual needs preferred subtitle languages", 1500);
             return;
         }
-        self.finder.cancel();
+        self.finder
+            .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
         self.sub_pins = [false; 2];
         self.retry_selection = None;
         let restore_mpv = delegated && mode == SubtitleMode::Primary;
@@ -1130,7 +1138,12 @@ impl PluginRuntime {
     }
 
     fn select_sub(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
-        self.finder.cancel();
+        self.finder
+            .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
+        self.apply_sub_selection(mpv, slot, id);
+    }
+
+    fn apply_sub_selection(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
         if let Some(write) =
             subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
         {
@@ -1204,6 +1217,12 @@ impl PluginRuntime {
             {
                 eprintln!("neon: {error}");
                 mpv.show_text("Could not open Neon Settings", 1800);
+            }
+            return;
+        }
+        if cmd == "neon-moment" {
+            if self.file_loaded_at.is_some() {
+                self.moments.handle(mpv, self.config_dir.as_deref(), args);
             }
             return;
         }
@@ -1348,7 +1367,8 @@ impl PluginRuntime {
             "neon-toggle-full-dialogue"
                 if self.cfg.subtitles.smart_subs && !self.cfg.subtitles.slang.is_empty() =>
             {
-                self.finder.cancel();
+                self.finder
+                    .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
                 self.sub_pins = [false; 2];
                 self.retry_selection = None;
                 self.cfg.subtitles.always_dialogue = !self.cfg.subtitles.always_dialogue;
@@ -1755,7 +1775,10 @@ impl PluginRuntime {
             match res {
                 WorkerResult::Discovered { request, result } => {
                     match self.finder.finish(mpv, self.gen_id, request, result) {
-                        Ok(Some((slot, id))) => self.select_sub(mpv, slot, id),
+                        Ok(Some((slot, id))) => {
+                            self.apply_sub_selection(mpv, slot, id);
+                            self.finder.refresh_completed_selection(mpv);
+                        }
                         Err(e) => {
                             mpv.show_text(e, 1800);
                         }
@@ -1891,7 +1914,7 @@ impl PluginRuntime {
             self.settings_child = None;
         }
         self.service_comparison(mpv);
-        if self.finder.expire(Instant::now()) {
+        if self.finder.expire_visible(mpv, self.gen_id, Instant::now()) {
             mpv.show_text("Discovery timed out: try again", 1800);
         }
         if self
@@ -2757,10 +2780,20 @@ mod tests {
         rt.apply_smart_subtitles(mock.handle());
         rt.publish_telemetry(mock.handle());
         let fresh = read(&mock);
-        assert_eq!(fresh["subtitles"]["status"], "unknown");
+        assert_eq!(fresh["subtitles"]["status"], "applied");
         assert_eq!(
             fresh["subtitles"]["observed_ids"],
             serde_json::json!([null, null])
+        );
+        assert_eq!(mock.prop("sid").as_deref(), Some("no"));
+        assert_eq!(mock.prop("secondary-sid").as_deref(), Some("no"));
+        assert_eq!(
+            mock.handle().get_property_flag("sub-visibility"),
+            Some(false)
+        );
+        assert_eq!(
+            mock.handle().get_property_flag("secondary-sub-visibility"),
+            Some(false)
         );
     }
 

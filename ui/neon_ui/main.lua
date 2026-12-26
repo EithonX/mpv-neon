@@ -872,7 +872,7 @@ local function open_menu(page_id, at_mouse)
     cancel_pointer()
     clear_esc_swallow()
     Pages.cancel_input()
-    Pages.cancel_find()
+    Pages.cancel_find(true)
     close_search()
     close_menu()
     remove_hub_keys()
@@ -1467,9 +1467,13 @@ end)
 
 mp.observe_property("user-data/neon/finder", "native", function(_, raw)
     local data = parse_json_prop(raw)
-    if locked or menu_open or search_open or type(data) ~= "table" or not telemetry
-        or data.generation ~= telemetry.generation or type(data.request) ~= "number"
-        or type(data.items) ~= "table" or #data.items == 0 then return end
+    if type(data) ~= "table" or not telemetry or data.generation ~= telemetry.generation
+        or type(data.request) ~= "number" then return end
+    if Pages.finder_update(data) then
+        if menu_open then rebuild_panels(); render_menus() end
+        return
+    end
+    if locked or menu_open or search_open or type(data.items) ~= "table" or #data.items == 0 then return end
     if not Pages.input_active() then Pages.finder_result(data) end
 end)
 
@@ -1526,7 +1530,7 @@ for _, prop in ipairs({
     "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
     "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "keep-open", "media-title",
     "af", "interpolation", "video-sync", "tscale",
-    "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments",
+    "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments", "user-data/neon/moments",
     "user-data/neon/lookup", "user-data/neon/skipdb-lookup",
 }) do
     mp.observe_property(prop, "native", function()

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod provider;
 mod public;
+mod subdl;
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn clean(s: &str) -> String {
@@ -29,12 +30,71 @@ fn media_name(path: &str) -> Option<String> {
     }
 }
 
+fn has_episode_marker(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            let word = word.to_ascii_uppercase();
+            let digit_prefix = |v: &str| v.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            word.strip_prefix("EP")
+                .or_else(|| word.strip_prefix('E'))
+                .is_some_and(digit_prefix)
+                || word
+                    .strip_prefix('S')
+                    .and_then(|v| v.split_once('E'))
+                    .is_some_and(|(season, episode)| {
+                        !season.is_empty()
+                            && season.bytes().all(|b| b.is_ascii_digit())
+                            && digit_prefix(episode)
+                    })
+                || word.split_once('X').is_some_and(|(season, episode)| {
+                    !season.is_empty()
+                        && season.bytes().all(|b| b.is_ascii_digit())
+                        && digit_prefix(episode)
+                })
+        })
+}
+
+fn release_year(token: &str) -> bool {
+    let Ok(year) = token.parse::<u32>() else {
+        return false;
+    };
+    let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    let mut days = elapsed.as_secs() / 86400;
+    let mut current = 1970u32;
+    loop {
+        let leap = current.is_multiple_of(4)
+            && (!current.is_multiple_of(100) || current.is_multiple_of(400));
+        let year_days = if leap { 366 } else { 365 };
+        if days < year_days {
+            break;
+        }
+        days -= year_days;
+        current += 1;
+    }
+    (1888..=current.saturating_add(1)).contains(&year)
+}
+
 fn movie_hint(name: &str) -> Option<String> {
     let path = Path::new(name);
     if !video(path) {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
+    if has_episode_marker(stem)
+        || stem
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "sample" | "trailer" | "extras" | "featurette"
+                )
+            })
+    {
+        return None;
+    }
     let cleaned;
     let stem = if stem.contains('@') {
         let (first, rest) = stem.split_once('.')?;
@@ -58,33 +118,74 @@ fn movie_hint(name: &str) -> Option<String> {
     if stem.contains(['@', '?', '%', '#', '=', ':', '/', '\\']) || stem.len() > 240 {
         return None;
     }
+    let stem = stem.trim();
+    let stem = if let Some(rest) = stem.strip_prefix('[') {
+        let (_, title) = rest.split_once(']')?;
+        title.trim_start_matches([' ', '.', '_'])
+    } else {
+        stem
+    };
     let mut title = Vec::new();
+    let mut release_boundary = false;
     for word in stem.split(['.', '_', ' ']).filter(|s| !s.is_empty()) {
         let token = word.trim_matches(['[', ']', '(', ')']);
+        let lower = token.to_ascii_lowercase();
         if !title.is_empty()
-            && (matches!(
-                token.to_ascii_lowercase().as_str(),
+            && matches!(
+                lower.as_str(),
                 "480p"
+                    | "576p"
                     | "720p"
                     | "1080p"
+                    | "1440p"
                     | "2160p"
+                    | "4320p"
                     | "bluray"
+                    | "bdrip"
+                    | "dvdrip"
                     | "webrip"
                     | "web-dl"
                     | "remux"
                     | "x264"
                     | "x265"
-            ) || token
-                .parse::<u32>()
-                .is_ok_and(|n| (1888..=2100).contains(&n)))
+                    | "h264"
+                    | "h265"
+                    | "hevc"
+                    | "av1"
+                    | "hdtv"
+            )
         {
+            release_boundary = true;
             break;
         }
         if token.len() > 23 && token.bytes().any(|b| b.is_ascii_digit()) {
             return None;
         }
-        if !word.starts_with('[') {
-            title.push(word)
+        if !word.starts_with('[') || token.parse::<u32>().is_ok() {
+            title.push(token)
+        }
+    }
+    if title.is_empty() {
+        return None;
+    }
+    if let Some(year) = title
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rev()
+        .find_map(|(i, token)| release_year(token).then_some(i))
+    {
+        let year_token = title[year];
+        let explicit_year =
+            stem.contains(&format!("({year_token})")) || stem.contains(&format!("[{year_token}]"));
+        if release_boundary
+            || explicit_year
+            || title[..year].iter().any(|word| {
+                word.parse::<u32>()
+                    .is_ok_and(|n| (1888..=2100).contains(&n))
+            })
+        {
+            title.truncate(year);
         }
     }
     (!title.is_empty()).then(|| title.join(" "))
@@ -219,6 +320,7 @@ impl MatchContext {
 
 pub enum Job {
     Public(Box<public::Task>),
+    Subdl(Box<subdl::Task>),
     Local(PathBuf),
     Episodes(PathBuf),
     Search(String, MatchContext),
@@ -257,14 +359,34 @@ pub enum Answer {
     Choices(Vec<Choice>),
     Subtitle(File),
 }
+#[derive(Clone)]
 pub struct Choice {
     label: String,
     action: Action,
+    display: Option<ChoiceDisplay>,
 }
+#[derive(Clone, serde::Serialize)]
+struct ChoiceDisplay {
+    release: String,
+    role: &'static str,
+    fps: Option<f64>,
+}
+#[derive(Clone)]
 enum Action {
     Public(Box<public::Task>),
+    Subdl(Box<subdl::Task>),
     Append(Vec<PathBuf>),
     Download(u64, String, String),
+}
+impl Action {
+    fn is_download(&self) -> bool {
+        matches!(self, Self::Download(..))
+            || matches!(self, Self::Public(task) if matches!(task.as_ref(), public::Task::Fetch { .. }))
+            || matches!(self, Self::Subdl(task) if matches!(task.as_ref(), subdl::Task::Fetch { .. }))
+    }
+    fn is_commit(&self) -> bool {
+        self.is_download() || matches!(self, Self::Append(_))
+    }
 }
 
 fn extension(path: &Path, allowed: &[&str]) -> bool {
@@ -324,6 +446,7 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
             choices.push(Choice {
                 label,
                 action: Action::Append(vec![p]),
+                display: None,
             });
             if choices.len() == 50 {
                 break;
@@ -339,6 +462,7 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
             Choice {
                 label: format!("Queue next {} episodes", run.len()),
                 action: Action::Append(run),
+                display: None,
             },
         )
     }
@@ -375,6 +499,7 @@ fn append_episodes(mpv: &MpvHandle, paths: &[PathBuf]) -> Result<()> {
 pub fn run(job: Job) -> Result<Answer> {
     match job {
         Job::Public(task) => public::run(*task),
+        Job::Subdl(task) => subdl::run(*task),
         Job::Episodes(path) => following(&path).map(Answer::Choices),
         Job::Search(query, release) => provider::search(&query, &release).map(Answer::Choices),
         Job::Download(id, title, lang) => provider::download(id, title, lang).map(Answer::Subtitle),
@@ -400,14 +525,17 @@ pub struct Finder {
     gest: bool,
     stremio: bool,
     keyed: bool,
+    subdl: bool,
     language: String,
     prompt: &'static str,
+    online_job: bool,
     selection: [Option<i64>; 2],
     request: Option<u64>,
     started: Option<Instant>,
     ui_ticket: Option<String>,
     slot: usize,
     choices: Vec<Choice>,
+    download_choices: Vec<Choice>,
     files: Vec<File>,
 }
 impl Finder {
@@ -420,6 +548,7 @@ impl Finder {
         let stremio = online && enabled("NEON_STREMIO_SUBS");
         let keyed =
             online && std::env::var("NEON_OPENSUBTITLES_KEY").is_ok_and(|s| !s.trim().is_empty());
+        let subdl = online && subdl::configured();
         let language = langs
             .first()
             .and_then(|s| neon_core::subs::scorer::LangTag::parse(s))
@@ -427,10 +556,11 @@ impl Finder {
             .filter(|s| s.len() == 2)
             .unwrap_or_else(|| "en".into());
         Self {
-            online: gest || stremio || keyed,
+            online: gest || stremio || keyed || subdl,
             gest,
             stremio,
             keyed,
+            subdl,
             language,
             ..Default::default()
         }
@@ -440,6 +570,7 @@ impl Finder {
         self.started = None;
         self.ui_ticket = None;
         self.choices.clear();
+        self.download_choices.clear();
     }
 
     pub fn expire(&mut self, now: Instant) -> bool {
@@ -540,10 +671,116 @@ impl Finder {
         publish(
             mpv,
             "user-data/neon/catalog",
-            &json!({"generation":generation,"tracks":tracks,"online":self.online,"gest":self.gest,"stremio":self.stremio,"keyed":self.keyed,"language":self.language,"episodes":episodes,"hint":hint}),
+            &json!({"generation":generation,"tracks":tracks,"online":self.online,"gest":self.gest,"stremio":self.stremio,"keyed":self.keyed,"subdl":self.subdl,"language":self.language,"episodes":episodes,"hint":hint}),
         );
     }
+    fn slot_name(&self) -> &'static str {
+        if self.slot == 1 {
+            "secondary-sid"
+        } else {
+            "sid"
+        }
+    }
+
+    fn publish_outcome(
+        &self,
+        mpv: &MpvHandle,
+        generation: u64,
+        request: u64,
+        ticket: Option<&str>,
+        outcome: &serde_json::Value,
+    ) {
+        publish(
+            mpv,
+            "user-data/neon/finder",
+            &json!({
+                "generation":generation, "request":request, "ui_ticket":ticket,
+                "slot":self.online_job.then(|| self.slot_name()), "prompt":self.prompt,
+                "outcome":outcome
+            }),
+        );
+    }
+
+    pub fn cancel_active(&mut self, mpv: &MpvHandle, generation: u64, reason: &'static str) {
+        if self.online_job
+            && let Some(request) = self.request
+        {
+            self.publish_outcome(
+                mpv,
+                generation,
+                request,
+                self.ui_ticket.as_deref(),
+                &json!({"status":"failed","error":reason,"invalidated":true}),
+            );
+        }
+        self.cancel();
+    }
+
+    pub fn expire_visible(&mut self, mpv: &MpvHandle, generation: u64, now: Instant) -> bool {
+        let request = self.request;
+        let ticket = self.ui_ticket.clone();
+        let expired = self.expire(now);
+        if expired && let Some(request) = request {
+            self.publish_outcome(
+                mpv,
+                generation,
+                request,
+                ticket.as_deref(),
+                &json!({"status":"failed","error":"Discovery timed out: try again"}),
+            );
+        }
+        expired
+    }
+
     pub fn start(
+        &mut self,
+        mpv: &MpvHandle,
+        args: &[String],
+        worker: &BackgroundWorker,
+        request: u64,
+    ) -> Result<()> {
+        let generation: u64 = args
+            .get(1)
+            .and_then(|v| v.parse().ok())
+            .ok_or("Invalid generation")?;
+        let kind = args.get(2).map(String::as_str);
+        let ticket = args
+            .get(5)
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+            .cloned();
+        let direct_slot = match args.get(4).map(String::as_str) {
+            Some("sid") => Some("sid"),
+            Some("secondary-sid") => Some("secondary-sid"),
+            _ => None,
+        };
+        let online_slot = match kind {
+            Some("gest" | "stremio" | "search" | "subdl") => direct_slot,
+            Some("pick")
+                if self.online_job
+                    && ticket == self.ui_ticket
+                    && args.get(3).and_then(|s| s.parse::<u64>().ok()) == self.request
+                    && self.request.is_some() =>
+            {
+                Some(self.slot_name())
+            }
+            _ => None,
+        };
+        let result = self.start_job(mpv, args, worker, request);
+        if let (Some(slot), Err(error)) = (online_slot, result) {
+            publish(
+                mpv,
+                "user-data/neon/finder",
+                &json!({
+                    "generation":generation, "request":request, "ui_ticket":ticket,
+                    "slot":slot, "prompt":self.prompt,
+                    "outcome":{"status":"failed","error":error}
+                }),
+            );
+        }
+        result
+    }
+
+    fn start_job(
         &mut self,
         mpv: &MpvHandle,
         args: &[String],
@@ -559,6 +796,7 @@ impl Finder {
         if self.request.is_some() && self.choices.is_empty() {
             return Err("Already searching");
         }
+        let mut download_choices = Vec::new();
         let job = match args.get(2).map(String::as_str) {
             Some("pick") => {
                 if value.parse().ok() != self.request
@@ -574,7 +812,10 @@ impl Finder {
                 else {
                     return Ok(());
                 };
-                let action = self.choices.swap_remove(i - 1).action;
+                let action = self.choices[i - 1].action.clone();
+                if self.online_job && action.is_download() {
+                    download_choices = self.choices.clone();
+                }
                 self.cancel();
                 match action {
                     Action::Append(paths) => {
@@ -601,6 +842,12 @@ impl Finder {
                         }
                         Job::Public(task)
                     }
+                    Action::Subdl(task) => {
+                        if self.selection != selection(mpv) {
+                            return Err("Subtitle selection changed");
+                        }
+                        Job::Subdl(task)
+                    }
                     Action::Download(id, title, lang) => {
                         if self.selection != selection(mpv) {
                             return Err("Subtitle selection changed");
@@ -612,10 +859,12 @@ impl Finder {
             Some("episodes")
                 if !path.contains("://") && mpv.get_property_i64("playlist-count") == Some(1) =>
             {
+                self.online_job = false;
                 Job::Episodes(std::path::absolute(path).map_err(|_| "Folder unavailable")?)
             }
-            Some(kind @ ("local" | "search" | "gest" | "stremio")) => {
+            Some(kind @ ("local" | "search" | "gest" | "stremio" | "subdl")) => {
                 self.cancel();
+                self.online_job = kind != "local";
                 self.selection = selection(mpv);
                 self.slot = match args.get(4).map(String::as_str) {
                     Some("sid") => 0,
@@ -637,18 +886,26 @@ impl Finder {
                         secondary: self.slot == 1,
                         fps: mpv.get_property_f64("container-fps"),
                     };
-                    let source = match kind {
-                        "gest" if self.gest => Some(public::Source::Gest),
-                        "stremio" if self.stremio => Some(public::Source::Stremio),
-                        "search" if self.keyed => None,
-                        _ => return Err("Source disabled"),
-                    };
-                    if let Some(source) = source {
-                        self.prompt = source.name();
-                        Job::Public(Box::new(public::start(source, value, release)?))
+                    if kind == "subdl" {
+                        self.prompt = "SubDL";
+                        if !self.subdl {
+                            return Err("SubDL key missing or invalid");
+                        }
+                        Job::Subdl(Box::new(subdl::start(value, release)?))
                     } else {
-                        self.prompt = "OpenSubtitles";
-                        Job::Search(value.to_owned(), release)
+                        let source = match kind {
+                            "gest" if self.gest => Some(public::Source::Gest),
+                            "stremio" if self.stremio => Some(public::Source::Stremio),
+                            "search" if self.keyed => None,
+                            _ => return Err("Source disabled"),
+                        };
+                        if let Some(source) = source {
+                            self.prompt = source.name();
+                            Job::Public(Box::new(public::start(source, value, release)?))
+                        } else {
+                            self.prompt = "OpenSubtitles";
+                            Job::Search(value.to_owned(), release)
+                        }
                     }
                 } else {
                     return Err("Online subtitles disabled");
@@ -656,16 +913,79 @@ impl Finder {
             }
             _ => return Ok(()),
         };
+        let phase = match &job {
+            Job::Public(task) => match task.as_ref() {
+                public::Task::Titles(_) => "titles",
+                public::Task::Tracks(..) => "tracks",
+                public::Task::Fetch { .. } => "download",
+            },
+            Job::Subdl(task) => match task.as_ref() {
+                subdl::Task::Titles(_) => "titles",
+                subdl::Task::Tracks(..) => "tracks",
+                subdl::Task::Fetch { .. } => "download",
+            },
+            Job::Search(..) => "tracks",
+            Job::Download(..) => "download",
+            _ => "other",
+        };
         self.cancel();
         if !worker.send(WorkerTask::Discover { request, job }) {
             return Err("Busy · Try again");
         }
         self.request = Some(request);
+        self.download_choices = download_choices;
         self.started = Some(Instant::now());
         self.ui_ticket = ticket;
-        mpv.show_text("Loading…", 1000);
+        if self.online_job {
+            publish(
+                mpv,
+                "user-data/neon/finder",
+                &json!({
+                    "generation":args[1].parse::<u64>().map_err(|_| "Invalid generation")?,
+                    "request":request, "ui_ticket":self.ui_ticket, "slot":self.slot_name(),
+                    "prompt":self.prompt, "phase":phase
+                }),
+            );
+        } else {
+            mpv.show_text("Loading…", 1000);
+        }
         Ok(())
     }
+    fn publish_choices(
+        &mut self,
+        mpv: &MpvHandle,
+        generation: u64,
+        request: u64,
+        ticket: Option<String>,
+        choices: Vec<Choice>,
+        outcome: Option<serde_json::Value>,
+    ) {
+        let episodes = choices
+            .first()
+            .is_some_and(|c| matches!(c.action, Action::Append(_)));
+        let labels: Vec<_> = choices.iter().map(|c| &c.label).collect();
+        let commits: Vec<_> = choices.iter().map(|c| c.action.is_commit()).collect();
+        let display: Vec<_> = choices.iter().map(|c| &c.display).collect();
+        let mut snapshot = json!({
+            "generation":generation, "request":request, "items":labels, "episodes":episodes,
+            "prompt":self.prompt, "ui_ticket":ticket, "commits":commits, "display":display,
+            "slot":self.online_job.then(|| self.slot_name())
+        });
+        if let Some(outcome) = outcome {
+            snapshot["outcome"] = outcome;
+        }
+        publish(mpv, "user-data/neon/finder", &snapshot);
+        self.request = Some(request);
+        self.ui_ticket = ticket;
+        self.choices = choices;
+    }
+
+    pub fn refresh_completed_selection(&mut self, mpv: &MpvHandle) {
+        if self.online_job && !self.choices.is_empty() && self.started.is_none() {
+            self.selection = selection(mpv);
+        }
+    }
+
     pub fn finish(
         &mut self,
         mpv: &MpvHandle,
@@ -677,31 +997,36 @@ impl Finder {
             return Ok(None);
         }
         let ticket = self.ui_ticket.take();
+        let previous = std::mem::take(&mut self.download_choices);
         self.cancel();
-        match result? {
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(error) => {
+                let outcome = json!({"status":"failed","error":error});
+                if !previous.is_empty() && self.selection == selection(mpv) {
+                    self.publish_choices(mpv, generation, request, ticket, previous, Some(outcome));
+                } else {
+                    self.publish_outcome(mpv, generation, request, ticket.as_deref(), &outcome);
+                }
+                return Err(error);
+            }
+        };
+        match answer {
             Answer::Choices(choices) => {
                 let episodes = choices
                     .first()
                     .is_some_and(|c| matches!(c.action, Action::Append(_)));
                 if !episodes && self.selection != selection(mpv) {
-                    return Ok(None);
+                    self.publish_outcome(
+                        mpv,
+                        generation,
+                        request,
+                        ticket.as_deref(),
+                        &json!({"status":"failed","error":"Subtitle selection changed"}),
+                    );
+                    return Err("Subtitle selection changed");
                 }
-                let labels: Vec<_> = choices.iter().map(|c| &c.label).collect();
-                let commits: Vec<_> = choices
-                    .iter()
-                    .map(|c| match &c.action {
-                        Action::Append(_) | Action::Download(..) => true,
-                        Action::Public(task) => matches!(task.as_ref(), public::Task::Fetch { .. }),
-                    })
-                    .collect();
-                publish(
-                    mpv,
-                    "user-data/neon/finder",
-                    &json!({"generation":generation,"request":request,"items":labels,"episodes":episodes,"prompt":self.prompt,"ui_ticket":ticket,"commits":commits}),
-                );
-                self.request = Some(request);
-                self.ui_ticket = ticket;
-                self.choices = choices;
+                self.publish_choices(mpv, generation, request, ticket, choices, None);
                 Ok(None)
             }
             Answer::Subtitle(file) => {
@@ -710,11 +1035,11 @@ impl Finder {
                     Ok(id) => json!({"status":"track_ready","track":id}),
                     Err(error) => json!({"status":"failed","error":error}),
                 };
-                publish(
-                    mpv,
-                    "user-data/neon/finder",
-                    &json!({"generation":generation,"request":request,"ui_ticket":ticket,"outcome":outcome}),
-                );
+                if !previous.is_empty() && (result.is_ok() || self.selection == selection(mpv)) {
+                    self.publish_choices(mpv, generation, request, ticket, previous, Some(outcome));
+                } else {
+                    self.publish_outcome(mpv, generation, request, ticket.as_deref(), &outcome);
+                }
                 result.map(|id| Some((self.slot, id)))
             }
         }
@@ -928,6 +1253,14 @@ mod tests {
             ("Dabbe.D@bbe.2006.DVDRip.x264.mkv", "Dabbe"),
             ("1917.2019.1080p.BluRay.mkv", "1917"),
             (
+                "Blade.Runner.2049.2017.1080p.BluRay.mkv",
+                "Blade Runner 2049",
+            ),
+            ("[Group] The.Matrix.1999.2160p.REMUX.mkv", "The Matrix"),
+            ("2012.2009.BluRay.mkv", "2012"),
+            ("Blade Runner 2049.mkv", "Blade Runner 2049"),
+            ("Wonder Woman 1984.mkv", "Wonder Woman 1984"),
+            (
                 "2001.A.Space.Odyssey.1968.REMUX.mkv",
                 "2001 A Space Odyssey",
             ),
@@ -938,6 +1271,9 @@ mod tests {
             "hello.user@example.org.2006.mkv",
             "Dabbe.D@bbe.token.mkv",
             "a@b.mkv",
+            "Show.S01E01E02.1080p.mkv",
+            "Show.1x02-1x03.mkv",
+            "Interstellar.2014.1080p.sample.mkv",
         ] {
             assert!(movie_hint(s).is_none());
         }
@@ -1017,13 +1353,19 @@ mod tests {
         let choice = Answer::Choices(vec![Choice {
             label: "EN · Dialogue · better".into(),
             action: Action::Download(99, "Better".into(), "en".into()),
+            display: None,
         }]);
-        assert!(
-            finder
-                .finish(mock.handle(), 1, 7, Ok(choice))
-                .unwrap()
-                .is_none()
+        assert_eq!(selection(mock.handle()), [Some(2), None]);
+        assert_eq!(finder.selection, [Some(1), None]);
+        assert_eq!(
+            finder.finish(mock.handle(), 1, 7, Ok(choice)).unwrap_err(),
+            "Subtitle selection changed"
         );
+        assert!(finder.request.is_none());
+        assert!(finder.choices.is_empty());
+        let failure: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/finder").unwrap()).unwrap();
+        assert_eq!(failure["outcome"]["error"], "Subtitle selection changed");
         assert_eq!(mock.prop("sid").as_deref(), Some("2"));
 
         finder.request = Some(8);
@@ -1045,6 +1387,48 @@ mod tests {
         assert_eq!(err, "Subtitle selection changed");
         assert_eq!(mock.prop("sid").as_deref(), Some("2"));
         fs::remove_file(tmp).unwrap();
+    }
+
+    #[test]
+    fn online_download_failure_keeps_candidates_but_never_reuses_stale_selection() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[("sid", "1")]);
+        let candidate = Choice {
+            label: "English release".into(),
+            action: Action::Download(99, "English".into(), "en".into()),
+            display: None,
+        };
+        let mut finder = Finder {
+            online_job: true,
+            slot: 0,
+            request: Some(7),
+            ui_ticket: Some("ticket".into()),
+            selection: selection(mock.handle()),
+            download_choices: vec![candidate.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            finder
+                .finish(mock.handle(), 2, 7, Err("Rate limited"))
+                .unwrap_err(),
+            "Rate limited"
+        );
+        assert_eq!(finder.choices.len(), 1);
+        assert_eq!(finder.request, Some(7));
+        let status: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/finder").unwrap()).unwrap();
+        assert_eq!(status["slot"], "sid");
+        assert_eq!(status["items"][0], "English release");
+        assert_eq!(status["outcome"]["error"], "Rate limited");
+        finder.request = Some(8);
+        finder.download_choices = vec![candidate];
+        mock.set_prop("sid", "2");
+        assert!(
+            finder
+                .finish(mock.handle(), 2, 8, Err("Rate limited"))
+                .is_err()
+        );
+        assert!(finder.choices.is_empty());
+        assert!(finder.request.is_none());
     }
 
     #[test]
