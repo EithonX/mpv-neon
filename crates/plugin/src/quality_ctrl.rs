@@ -128,7 +128,11 @@ pub fn image_size(mpv: &MpvHandle) -> [u32; 2] {
 pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
     let (_, audio_langs, subs) = parse_track_list(mpv);
     let sub_codecs = subs.into_iter().map(|s| s.codec).collect();
-    let chapter_titles = parse_chapters(mpv).into_iter().map(|c| c.title).collect();
+    let chapter_titles = parse_chapters(mpv)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.title)
+        .collect();
     let filename = mpv.get_property_string("filename").unwrap_or_default();
     let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
     let fps = pick_fps(
@@ -367,24 +371,19 @@ pub fn resolve_shader_path(config_dir: &Path, mpv_path: &str) -> PathBuf {
     }
 }
 
-pub fn parse_chapters(mpv: &MpvHandle) -> Vec<Chapter> {
-    let Some(val) = mpv.get_property_json("chapter-list") else {
-        return Vec::new();
-    };
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
+pub fn parse_chapters(mpv: &MpvHandle) -> Option<Vec<Chapter>> {
+    let val = mpv.get_property_json("chapter-list")?;
+    let arr = val.as_array()?;
     arr.iter()
-        .map(|c| Chapter {
-            title: c
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            start_secs: c
-                .get("time")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0),
+        .map(|chapter| {
+            Some(Chapter {
+                title: chapter
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                start_secs: chapter.get("time")?.as_f64().filter(|n| n.is_finite())?,
+            })
         })
         .collect()
 }

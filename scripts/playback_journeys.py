@@ -185,6 +185,50 @@ mp.add_periodic_timer(.05,function()
     end
 end)
 """
+CHAPTER_UPDATE = r"""
+local old_revision, generation, new_revision
+local function skip()
+    return utils.parse_json(mp.get_property_native("user-data/neon/skip","") or "")
+end
+local function catalog()
+    return utils.parse_json(mp.get_property_native("user-data/neon/segments","") or "")
+end
+local function at(position)
+    return math.abs(mp.get_property_number("time-pos",0)-position)<.2 and not mp.get_property_bool("seeking")
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("late chapter update and segment navigation"); return end
+    local s,k,c=state(),skip(),catalog()
+    if not s or s.generation==0 then return end
+    if step==1 and mp.get_property_number("duration",0)>30 and c and #c.items==1 then
+        old_revision,generation=c.revision,c.generation
+        if c.items[1].source~="chapter" or c.items[1].label~="Skip Opening" then fail("opening provenance");return end
+        next_step(); mp.commandv("seek","5","absolute+exact")
+    elseif step==2 and at(5) and k and k.active then
+        next_step()
+        if not mp.set_property_native("chapter-list",{
+            {title="Story",time=0},{title="Recap",time=10},{title="Story",time=20}
+        }) then fail("chapter-list write"); return end
+    elseif step==3 and mp.get_time()-start>.6 then
+        if k and k.active then fail("stale opening remained active"); return end
+        if not c or c.revision==old_revision or #c.items~=1 or c.items[1].label~="Skip Recap" then
+            fail("chapter catalog was not rebuilt"); return
+        end
+        new_revision=c.revision
+        next_step(); mp.commandv("keypress","TAB")
+        msg("neon-segment-jump",tostring(generation),tostring(old_revision),"0","end")
+    elseif step==4 and mp.get_time()-start>.4 then
+        if not at(5) then fail("old segment still seekable"); return end
+        next_step(); msg("neon-segment-jump",tostring(generation),tostring(new_revision),"0","start")
+    elseif step==5 and at(10) and k and k.active and k.label=="Skip Recap" then
+        next_step(); msg("neon-segment-jump",tostring(generation),tostring(new_revision),"0","end")
+    elseif step==6 and at(20) and k and not k.active then
+        next_step(); mp.commandv("keypress","Ctrl+z")
+    elseif step==7 and at(10) then
+        next_step(); mp.commandv("stop")
+    elseif step==8 and mp.get_property_bool("idle-active") and not catalog() then ok() end
+end)
+"""
 AUTO_SKIP = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("automatic chapter skip"); return end
@@ -295,6 +339,8 @@ def main():
                         "-map_chapters", "1", "-c", "copy", chapter_media], check=True, timeout=30)
         run("manual_chapter_skip_and_undo", MANUAL_SKIP,
             profile("skip_manual", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n"), chapter_media)
+        run("late_chapters_replace_stale_skip", CHAPTER_UPDATE,
+            profile("skip_changed", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n"), chapter_media, "--idle=yes")
         run("automatic_skip_undo_does_not_repeat", AUTO_SKIP,
             profile("skip_auto", "[skip]\nenabled=true\naniskip=false\nauto_skip=true\n"), chapter_media)
         next_media = root / "next.mkv"

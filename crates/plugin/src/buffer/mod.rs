@@ -8,7 +8,7 @@ use crate::mpv_abi::MpvHandle;
 use reader::{Prepared, Shared};
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Weak,
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -80,7 +80,7 @@ struct Pending {
 pub struct Reader {
     api: stream::Registration,
     pending: Option<Pending>,
-    active: Weak<Shared>,
+    active: Option<Arc<Shared>>,
     last: Option<Instant>,
     validator: Option<String>,
     cost_checked: Option<Instant>,
@@ -99,7 +99,7 @@ impl Reader {
         Some(Self {
             api: stream::Registration::new(handle)?,
             pending: None,
-            active: Weak::new(),
+            active: None,
             last: None,
             validator: None,
             cost_checked: None,
@@ -158,11 +158,12 @@ impl Reader {
                 Ok(Some(prepared)) => {
                     let tag = prepared.validator().map(str::to_owned);
                     let changed = self.validator.is_some() && self.validator != tag;
-                    self.active = Arc::downgrade(&prepared.shared);
+                    let shared = prepared.shared.clone();
                     if let Some(uri) = self.api.offer(prepared) {
                         if mpv.set_property_string("stream-open-filename", &uri) < 0 {
                             self.api.clear()
                         } else {
+                            self.active = Some(shared);
                             self.validator = tag;
                             let _ = mpv.set_property_string("file-local-options/cache", "yes");
                             let _ = mpv.set_property_string(
@@ -176,7 +177,7 @@ impl Reader {
             }
             let _ = mpv.set_property_string(
                 "user-data/neon/disk-mode",
-                if self.active.upgrade().is_some() {
+                if self.active.is_some() {
                     "active"
                 } else {
                     "fallback"
@@ -190,7 +191,7 @@ impl Reader {
         {
             return;
         }
-        let Some(shared) = self.active.upgrade() else {
+        let Some(shared) = self.active.as_ref() else {
             return;
         };
         let Some(duration) = mpv
@@ -225,15 +226,26 @@ impl Reader {
             self.last = Some(Instant::now());
         }
     }
+    pub fn end_file(&mut self, mpv: &MpvHandle) {
+        let failure = self
+            .active
+            .as_ref()
+            .and_then(|shared| shared.failure_status());
+        self.reset();
+        let _ = mpv.set_property_string(STATUS, failure.as_deref().unwrap_or(""));
+        if failure.is_some() {
+            let _ = mpv.set_property_string("user-data/neon/disk-mode", "failed");
+            mpv.show_text("Network buffer interrupted", 2500);
+        }
+    }
     pub fn reset(&mut self) {
         if let Some(p) = self.pending.take() {
             p.stop.store(true, Ordering::Release);
             self.api.resume(p.hook);
         }
-        if let Some(s) = self.active.upgrade() {
+        if let Some(s) = self.active.take() {
             s.cancel()
         }
-        self.active = Weak::new();
         self.api.clear();
         self.last = None;
         self.cost_checked = None;
@@ -248,7 +260,7 @@ fn target(size: u64, duration: f64, speed: f64, ram_sec: f64) -> usize {
     let demand = (90. * speed.clamp(0.25, 4.) - ram_sec.max(0.)).max(0.);
     ((size as f64 / duration) * demand / storage::BLOCK as f64)
         .ceil()
-        .clamp(1., 1024.) as usize
+        .clamp(0., 1024.) as usize
 }
 #[cfg(test)]
 mod tests {
@@ -279,7 +291,7 @@ mod tests {
     fn accounts_for_ram_runway_and_speed() {
         assert_eq!(target(60_000_000_000, 7200., 1., 20.), 557);
         assert_eq!(target(60_000_000_000, 7200., 1.5, 20.), 914);
-        assert_eq!(target(60_000_000_000, 7200., 1., 99.), 1);
+        assert_eq!(target(60_000_000_000, 7200., 1., 99.), 0);
     }
 
     #[test]

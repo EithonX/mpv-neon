@@ -114,7 +114,10 @@ do
     check("removed item cancels",commands[#commands][1]=="osd")
     props.playlist={} props["playlist-pos"]=nil
     props["user-data/neon/lookup"]="88"
-    local rows=Pages.build_page("chapters",state).items
+    props["user-data/neon/segments"]="{}"
+    state.generation=88
+    mock_json={generation=88,revision=1,total=0,chapters="empty",items={}}
+    local rows=Pages.build_page("segments",state).items
     rows[#rows].action()
     picker.submit("52991 3")
     check("episode override",commands[#commands][2]=="neon-lookup-episode" and commands[#commands][3]=="88" and commands[#commands][5]=="3")
@@ -124,7 +127,24 @@ do
     rows[#rows].action()
     props["user-data/neon/lookup"]=nil
     picker.submit("52991 3")
-    check("stale correction",commands[#commands][2]=="Video changed")
+    check("stale correction",commands[#commands][2]=="Skip segments changed")
+    props["user-data/neon/skipdb-lookup"]="88"
+    rows=Pages.build_page("segments",state).items
+    rows[#rows].action()
+    picker.submit("tt0903747 1 2")
+    check("SkipDB lookup uses explicit episode identity",commands[#commands][2]=="neon-lookup-skipdb"
+        and commands[#commands][3]=="88" and commands[#commands][4]=="tt0903747" and commands[#commands][6]=="2")
+    rows[#rows].action()
+    picker.submit("tt0816692")
+    check("SkipDB supports movies",commands[#commands][2]=="neon-lookup-skipdb" and #commands[#commands]==4)
+    rows[#rows].action()
+    picker.submit("https://example.invalid/")
+    check("SkipDB rejects non-ID",commands[#commands][1]=="osd")
+    rows[#rows].action()
+    props["user-data/neon/skipdb-lookup"]=nil
+    picker.submit("tt0816692")
+    check("SkipDB expires changed media",commands[#commands][2]=="Skip segments changed")
+    props["user-data/neon/segments"],state.generation,mock_json=nil,nil,nil
     props["chapter-list"]={{time=0,title="Intro"},{time=40,title="Story"}}
     rows=Pages.build_page("chapters",state).items
     props["chapter-list"][2]={time=80,title="Other"}
@@ -1530,12 +1550,28 @@ do
     advance(66)
     check("unanswered search resolves to unavailable",overlays[2].data:find("did not respond",1,true)~=nil)
     close_all()
-    local chapter_status=Pages.build_page("chapters",{aniskip_status="AniSkip unavailable"}).items
+    props["user-data/neon/segments"]="{}"
+    props.seekable,props.duration=true,100
+    mock_json={generation=91,revision=3,total=2,chapters="available",items={
+        {label="Skip Opening",start_secs=1,end_secs=30,source="chapter",skip_allowed=true},
+        {label="Skip Ending",start_secs=80,end_secs=100,source="skipdb",confidence=.9,skip_allowed=false},
+    }}
+    local segment_state={generation=91,aniskip_status="AniSkip unavailable",skipdb_status="SkipDB markers updated"}
+    local chapters=Pages.build_page("chapters",segment_state).items
+    check("chapter navigation exposes typed segments",chapters[1].submenu=="segments" and chapters[1].value=="2")
+    local page=Pages.build_page("segments",segment_state).items
+    local detail=Pages.build_page(page[2].submenu,segment_state).items
+    check("SkipDB source and confidence visible",detail[1].value=="SkipDB" and detail[4].value=="Exact" and detail[5].value=="90%")
+    check("terminal end never offered as skip",detail[#detail].disabled)
+    detail[#detail-1].action()
+    check("segment navigation sends exact catalog revision",commands[#commands][2]=="neon-segment-jump" and commands[#commands][3]=="91"
+        and commands[#commands][4]=="3" and commands[#commands][5]=="1" and commands[#commands][6]=="start")
+    mock_json.revision=4
+    check("stale segment detail cannot seek",Pages.build_page(page[2].submenu,segment_state).items[1].disabled)
     local status_found=false
-    for _,row in ipairs(chapter_status) do
-        if row.label=="AniSkip unavailable" and row.disabled then status_found=true end
-    end
-    check("online lookup failure visible in chapters",status_found)
+    for _,row in ipairs(page) do if row.label=="AniSkip unavailable" and row.disabled then status_found=true end end
+    check("online lookup failure visible in segments",status_found)
+    props["user-data/neon/segments"],mock_json,props.seekable,props.duration=nil,nil,nil,nil
     props.speed=1.5
     act(function() handlers["neon-menu-open-standalone"]("speed") end)
     check("speed opens on current choice",top().items[top().selected].label=="1.50x")

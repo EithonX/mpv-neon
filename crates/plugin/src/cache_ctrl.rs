@@ -3,7 +3,7 @@ use neon_core::config::CacheConfig;
 
 use crate::mpv_abi::MpvHandle;
 
-const CACHE_PROPERTIES: &[&str] = &[
+pub(crate) const CACHE_PROPERTIES: &[&str] = &[
     "cache-on-disk",
     "demuxer-max-bytes",
     "demuxer-max-back-bytes",
@@ -248,27 +248,62 @@ pub fn budget(decision: &mut CacheDecision, available: Option<u64>) {
     }
 }
 
+pub fn still_applied(mpv: &MpvHandle, decision: &CacheDecision) -> bool {
+    let bytes = |name| {
+        mpv.get_property_string(name)
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+    let secs = mpv
+        .get_property_string("cache-secs")
+        .and_then(|s| s.parse::<f64>().ok());
+    decision.active
+        && CACHE_PROPERTIES
+            .iter()
+            .all(|name| mpv.automatic_allowed(name))
+        && mpv.get_property_string("cache-on-disk").as_deref() == Some("no")
+        && bytes("demuxer-max-bytes") == Some(decision.forward_mib * 1024 * 1024)
+        && bytes("demuxer-max-back-bytes") == Some(decision.back_mib * 1024 * 1024)
+        && secs.is_some_and(|s| (s - decision.cache_secs as f64).abs() < 0.001)
+}
+
 pub fn apply_decision(
     mpv: &MpvHandle,
     cfg: &CacheConfig,
     system_ram_mib: u64,
     mut decision: CacheDecision,
 ) -> CacheDecision {
-    if decision.active {
-        mpv.set_automatic("cache-on-disk", "no");
-        let ram = match cfg.ram_override_mib {
-            0 => system_ram_mib,
-            n => n,
-        };
-        let ceilings = cache::ram_ceilings(ram);
-        decision.forward_mib = decision.forward_mib.min(ceilings.max_forward_mib);
-        decision.back_mib = decision.back_mib.min(ceilings.max_back_mib);
-        budget(&mut decision, crate::power::available_mib());
-        let fwd_bytes = decision.forward_mib * 1024 * 1024;
-        let back_bytes = decision.back_mib * 1024 * 1024;
-        mpv.set_automatic("demuxer-max-bytes", &fwd_bytes.to_string());
-        mpv.set_automatic("demuxer-max-back-bytes", &back_bytes.to_string());
-        mpv.set_automatic("cache-secs", &decision.cache_secs.to_string());
+    if !decision.active
+        || !CACHE_PROPERTIES
+            .iter()
+            .all(|name| mpv.automatic_allowed(name))
+    {
+        restore_cache_properties(mpv);
+        return CacheDecision::inactive();
+    }
+    let ram = match cfg.ram_override_mib {
+        0 => system_ram_mib,
+        n => n,
+    };
+    let ceilings = cache::ram_ceilings(ram);
+    decision.forward_mib = decision.forward_mib.min(ceilings.max_forward_mib);
+    decision.back_mib = decision.back_mib.min(ceilings.max_back_mib);
+    budget(&mut decision, crate::power::available_mib());
+    let fwd_bytes = decision.forward_mib * 1024 * 1024;
+    let back_bytes = decision.back_mib * 1024 * 1024;
+    for (name, value) in [
+        ("cache-on-disk", "no".into()),
+        ("demuxer-max-bytes", fwd_bytes.to_string()),
+        ("demuxer-max-back-bytes", back_bytes.to_string()),
+        ("cache-secs", decision.cache_secs.to_string()),
+    ] {
+        if !mpv.automatic_allowed(name) || mpv.set_property_string(name, &value) < 0 {
+            restore_cache_properties(mpv);
+            return CacheDecision::inactive();
+        }
+    }
+    if !still_applied(mpv, &decision) {
+        restore_cache_properties(mpv);
+        return CacheDecision::inactive();
     }
     decision
 }
@@ -391,6 +426,69 @@ mod tests {
             c.update(&d, Some(5000), Some(1e7), 1., 8192);
         }
         assert!(c.update(&d, Some(5000), Some(1e7), 1., 8192).is_some());
+    }
+
+    fn baseline() -> MockMpv {
+        MockMpv::new(&[
+            ("cache-on-disk", "yes"),
+            ("demuxer-max-bytes", "67108864"),
+            ("demuxer-max-back-bytes", "16777216"),
+            ("cache-secs", "30"),
+        ])
+    }
+
+    fn decision() -> CacheDecision {
+        CacheDecision {
+            active: true,
+            forward_mib: 128,
+            back_mib: 32,
+            cache_secs: 60,
+            bitrate_mbps: 16.,
+        }
+    }
+
+    #[test]
+    fn cache_reports_inactive_and_restores_on_rejected_group_write() {
+        let mut mock = baseline();
+        mock.fail_property("demuxer-max-back-bytes", -8);
+        let applied = apply_decision(mock.handle(), &CacheConfig::default(), 8192, decision());
+        assert!(!applied.active, "requested budget was reported as applied");
+        assert_eq!(mock.prop("cache-on-disk").as_deref(), Some("yes"));
+        assert_eq!(mock.prop("demuxer-max-bytes").as_deref(), Some("67108864"));
+        assert_eq!(
+            mock.prop("demuxer-max-back-bytes").as_deref(),
+            Some("16777216")
+        );
+    }
+
+    #[test]
+    fn cache_rejects_successful_but_ignored_write() {
+        let mut mock = baseline();
+        mock.ignore_property(Some("cache-secs"));
+        let applied = apply_decision(mock.handle(), &CacheConfig::default(), 8192, decision());
+        assert!(!applied.active);
+        assert_eq!(mock.prop("cache-on-disk").as_deref(), Some("yes"));
+        assert_eq!(mock.prop("cache-secs").as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn cache_releases_all_other_owned_properties_after_manual_edit() {
+        let mut mock = baseline();
+        let cfg = CacheConfig::default();
+        let applied = apply_decision(mock.handle(), &cfg, 8192, decision());
+        assert!(applied.active);
+        assert!(still_applied(mock.handle(), &applied));
+        mock.set_prop("demuxer-max-bytes", "8388608");
+        assert!(!still_applied(mock.handle(), &applied));
+        let next = apply_decision(mock.handle(), &cfg, 8192, decision());
+        assert!(!next.active);
+        assert_eq!(mock.prop("demuxer-max-bytes").as_deref(), Some("8388608"));
+        assert_eq!(
+            mock.prop("demuxer-max-back-bytes").as_deref(),
+            Some("16777216")
+        );
+        assert_eq!(mock.prop("cache-on-disk").as_deref(), Some("yes"));
+        assert_eq!(mock.prop("cache-secs").as_deref(), Some("30"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
-use neon_core::skip::{SkipInterval, active_skip_at};
+use neon_core::skip::{Chapter, SkipInterval, active_skip_at, valid_chapter_timeline};
+use serde::Serialize;
 
 use crate::mpv_abi::MpvHandle;
 use crate::state::{SkipTelemetry, publish};
@@ -13,11 +14,67 @@ pub enum SkipAction {
     Hide,
 }
 
+const MAX_CATALOG_ITEMS: usize = 128;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ChapterSource {
+    #[default]
+    Unavailable,
+    Empty,
+    Available,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentSource {
+    Chapter,
+    AniSkip,
+    SkipDb,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Segment {
+    #[serde(flatten)]
+    interval: SkipInterval,
+    source: SegmentSource,
+    confidence: Option<f64>,
+    skip_allowed: bool,
+}
+
+impl Segment {
+    fn new(
+        interval: SkipInterval,
+        source: SegmentSource,
+        confidence: Option<f64>,
+        duration: f64,
+    ) -> Self {
+        let skip_allowed = interval.end_secs + 1. < duration;
+        Self {
+            interval,
+            source,
+            confidence,
+            skip_allowed,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SegmentCatalog<'a> {
+    generation: u64,
+    revision: u64,
+    chapters: ChapterSource,
+    total: usize,
+    items: Vec<&'a Segment>,
+}
+
 #[derive(Default)]
 pub struct SkipState {
-    intervals: Vec<SkipInterval>,
+    segments: Vec<Segment>,
     scene: Option<f64>,
-    local_count: usize,
+    revision: u64,
+    chapters: ChapterSource,
+    remote_duration: Option<f64>,
     undo: Option<(std::time::Instant, f64)>,
     last_key: Option<String>,
     auto_skipped_keys: HashSet<String>,
@@ -26,94 +83,322 @@ pub struct SkipState {
 impl SkipState {
     pub fn reset_for_file(&mut self) {
         self.undo = None;
-        self.intervals.clear();
+        self.segments.clear();
         self.scene = None;
-        self.local_count = 0;
+        self.revision = 0;
+        self.chapters = ChapterSource::Unavailable;
+        self.remote_duration = None;
         self.last_key = None;
         self.auto_skipped_keys.clear();
     }
 
     pub fn reset_after_file(&mut self) {
         self.undo = None;
-        self.intervals.clear();
+        self.segments.clear();
         self.scene = None;
-        self.local_count = 0;
+        self.revision = 0;
+        self.chapters = ChapterSource::Unavailable;
+        self.remote_duration = None;
         self.last_key = None;
     }
 
+    #[cfg(test)]
     pub fn set_intervals(&mut self, intervals: Vec<SkipInterval>) {
-        self.local_count = intervals.len();
-        self.intervals = intervals;
+        self.segments = intervals
+            .into_iter()
+            .map(|interval| Segment::new(interval, SegmentSource::Chapter, None, f64::INFINITY))
+            .collect();
+        self.chapters = ChapterSource::Available;
+        self.remote_duration = None;
+        self.revision = self.revision.saturating_add(1);
     }
 
-    pub fn load_chapters(&mut self, chapters: &[neon_core::skip::Chapter], duration: f64) {
-        self.set_intervals(neon_core::skip::detect_chapter_skips(chapters, duration));
-        self.scene = neon_core::skip::post_credits_scene(chapters, duration);
+    fn chapter_catalog(chapters: Option<&[Chapter]>, duration: f64) -> Self {
+        let mut state = Self::default();
+        if let Some(chapters) =
+            chapters.filter(|chapters| valid_chapter_timeline(chapters, duration))
+        {
+            state.segments = neon_core::skip::detect_chapter_skips(chapters, duration)
+                .into_iter()
+                .map(|interval| Segment::new(interval, SegmentSource::Chapter, None, duration))
+                .collect();
+            state.scene = neon_core::skip::post_credits_scene(chapters, duration);
+            state.chapters = if chapters.is_empty() {
+                ChapterSource::Empty
+            } else {
+                ChapterSource::Available
+            };
+        }
+        state
+    }
+
+    fn update_catalog(&mut self, candidate: Self) -> bool {
+        if self.segments == candidate.segments
+            && self.chapters == candidate.chapters
+            && self.scene == candidate.scene
+            && self.remote_duration == candidate.remote_duration
+        {
+            return false;
+        }
+        self.segments = candidate.segments;
+        self.chapters = candidate.chapters;
+        self.scene = candidate.scene;
+        self.remote_duration = candidate.remote_duration;
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn refresh_chapters(&mut self, chapters: Option<&[Chapter]>, duration: f64) -> bool {
+        let mut candidate = Self::chapter_catalog(chapters, duration);
+        if self
+            .remote_duration
+            .is_some_and(|old| (old - duration).abs() <= 1.)
+            && let Some(chapters) = chapters
+            && candidate.chapters != ChapterSource::Unavailable
+        {
+            let remotes = self
+                .segments
+                .iter()
+                .filter(|s| s.source != SegmentSource::Chapter)
+                .cloned();
+            candidate.merge_candidates(remotes, duration, chapters);
+            if candidate.remote_duration.is_some() {
+                candidate.remote_duration = self.remote_duration;
+            }
+        }
+        self.update_catalog(candidate)
+    }
+
+    pub fn community_summary(&self) -> Option<(SegmentSource, usize)> {
+        let source = self
+            .segments
+            .iter()
+            .find(|s| s.source != SegmentSource::Chapter)?
+            .source;
+        let count = self.segments.iter().filter(|s| s.source == source).count();
+        Some((source, count))
+    }
+
+    pub fn chapters_available(&self) -> bool {
+        self.chapters != ChapterSource::Unavailable
+    }
+
+    fn order(&self) -> Vec<usize> {
+        let mut indices: Vec<_> = (0..self.segments.len()).collect();
+        indices.sort_by(|&a, &b| {
+            self.segments[a]
+                .interval
+                .start_secs
+                .total_cmp(&self.segments[b].interval.start_secs)
+        });
+        indices.truncate(MAX_CATALOG_ITEMS);
+        indices
+    }
+
+    pub fn publish_catalog(&self, mpv: &MpvHandle, generation: u64) {
+        let items = self
+            .order()
+            .into_iter()
+            .map(|i| &self.segments[i])
+            .collect();
+        publish(
+            mpv,
+            "user-data/neon/segments",
+            &SegmentCatalog {
+                generation,
+                revision: self.revision,
+                chapters: self.chapters,
+                total: self.segments.len(),
+                items,
+            },
+        );
+    }
+
+    pub fn jump_catalog(
+        &mut self,
+        mpv: &MpvHandle,
+        revision: u64,
+        index: usize,
+        edge: &str,
+    ) -> Result<(), &'static str> {
+        if self.revision != revision {
+            return Err("Skip segments changed");
+        }
+        let segment = self
+            .order()
+            .get(index)
+            .and_then(|i| self.segments.get(*i))
+            .ok_or("Skip segments changed")?;
+        let skip_key = format!(
+            "{}:{:.1}",
+            segment.interval.label, segment.interval.end_secs
+        );
+        let target = match edge {
+            "start" => segment.interval.start_secs,
+            "end" if segment.skip_allowed => segment.interval.end_secs,
+            "end" => return Err("Segment ends at end of media"),
+            _ => return Err("Invalid segment action"),
+        };
+        let position = mpv
+            .get_property_f64("time-pos")
+            .filter(|p| p.is_finite() && *p >= 0.)
+            .ok_or("Segment navigation unavailable")?;
+        if mpv.get_property_flag("seekable") != Some(true)
+            || !mpv
+                .get_property_f64("duration")
+                .is_some_and(|duration| duration.is_finite() && target < duration)
+        {
+            return Err("Segment navigation unavailable");
+        }
+        if edge == "end" {
+            if !self.jump(mpv, position, target) {
+                return Err("Segment navigation unavailable");
+            }
+            self.hide(mpv);
+        } else {
+            if mpv.command(&["seek", &format!("{target:.3}"), "absolute+exact"]) < 0 {
+                return Err("Segment navigation unavailable");
+            }
+            self.undo = None;
+        }
+        self.auto_skipped_keys.insert(skip_key);
+        Ok(())
     }
 
     pub fn missing_theme(&self) -> bool {
         ["Skip Opening", "Skip Ending"]
             .iter()
-            .any(|label| !self.intervals.iter().any(|s| s.label == *label))
+            .any(|label| !self.segments.iter().any(|s| s.interval.label == *label))
     }
 
-    pub fn merge(
+    fn merge_candidates(
         &mut self,
-        items: Vec<SkipInterval>,
+        items: impl IntoIterator<Item = Segment>,
         duration: f64,
-        chapters: &[neon_core::skip::Chapter],
+        chapters: &[Chapter],
     ) -> bool {
-        if !duration.is_finite() || duration <= 0. {
+        if !valid_chapter_timeline(chapters, duration) {
             return false;
         }
-        let previous_count = self.intervals.len();
-        for x in items {
-            let limits = match x.label.as_str() {
-                "Skip Opening" if x.start_secs < duration / 3. => 15.0..=150.,
-                "Skip Ending" if x.start_secs > duration * 0.66 => 15.0..=150.,
-                "Skip Recap" if x.start_secs < duration / 3. => 8.0..=180.,
+        let previous_count = self.segments.len();
+        for mut item in items {
+            let x = &item.interval;
+            if item.source == SegmentSource::Chapter {
+                continue;
+            }
+            // One explicit community source per session; never union conflicting providers.
+            if self
+                .segments
+                .iter()
+                .any(|s| s.source != SegmentSource::Chapter && s.source != item.source)
+            {
+                continue;
+            }
+            let limits = match (item.source, x.label.as_str()) {
+                (SegmentSource::AniSkip, "Skip Opening") if x.start_secs < duration / 3. => {
+                    15.0..=150.
+                }
+                (SegmentSource::AniSkip, "Skip Ending") if x.start_secs > duration * 0.66 => {
+                    15.0..=150.
+                }
+                (SegmentSource::AniSkip, "Skip Recap") if x.start_secs < duration / 3. => {
+                    8.0..=180.
+                }
+                (SegmentSource::SkipDb, "Skip Opening" | "Skip Recap")
+                    if x.start_secs < duration / 3. =>
+                {
+                    5.0..=300.
+                }
+                (SegmentSource::SkipDb, "Skip Ending" | "Skip Preview")
+                    if x.start_secs > duration * 0.66 =>
+                {
+                    5.0..=900.
+                }
                 _ => continue,
             };
             if !x.start_secs.is_finite()
                 || !x.end_secs.is_finite()
                 || x.start_secs < 0.
-                || x.end_secs >= duration
+                || x.end_secs > duration
                 || !limits.contains(&(x.end_secs - x.start_secs))
+                || self.segments.iter().any(|s| {
+                    s.interval.label == x.label
+                        || s.interval.start_secs < x.end_secs && s.interval.end_secs > x.start_secs
+                })
+                || chapters.iter().any(|c| {
+                    c.start_secs >= x.start_secs
+                        && c.start_secs < x.end_secs
+                        && !c.title.trim().is_empty()
+                })
             {
                 continue;
             }
-            if self.intervals.iter().any(|s| {
-                s.label == x.label || s.start_secs < x.end_secs && s.end_secs > x.start_secs
-            }) {
-                continue;
-            }
-            if chapters.iter().any(|c| {
-                c.start_secs >= x.start_secs
-                    && c.start_secs < x.end_secs
-                    && !c.title.trim().is_empty()
-            }) {
-                continue;
-            }
-            self.intervals.push(x);
+            item.skip_allowed = x.end_secs + 1. < duration;
+            self.segments.push(item);
         }
-        self.intervals.len() > previous_count
+        if self.segments.len() > previous_count {
+            self.remote_duration = Some(duration);
+            self.revision = self.revision.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn merge(&mut self, items: Vec<SkipInterval>, duration: f64, chapters: &[Chapter]) -> bool {
+        self.merge_candidates(
+            items
+                .into_iter()
+                .map(|interval| Segment::new(interval, SegmentSource::AniSkip, None, duration)),
+            duration,
+            chapters,
+        )
     }
 
     pub fn replace_remote(
         &mut self,
         items: Vec<SkipInterval>,
         duration: f64,
-        chapters: &[neon_core::skip::Chapter],
+        chapters: &[Chapter],
     ) -> bool {
-        let mut candidate = Self::default();
-        candidate.load_chapters(chapters, duration);
-        if !candidate.merge(items, duration, chapters) {
+        let mut candidate = Self::chapter_catalog(Some(chapters), duration);
+        if !candidate.chapters_available() || !candidate.merge(items, duration, chapters) {
             return false;
         }
-        self.intervals = candidate.intervals;
-        self.local_count = candidate.local_count;
-        self.scene = candidate.scene;
+        self.update_catalog(candidate);
         true
+    }
+
+    pub fn replace_skipdb(
+        &mut self,
+        items: Vec<neon_core::skip::skipdb::Marker>,
+        duration: f64,
+        chapters: &[Chapter],
+    ) -> usize {
+        let mut candidate = Self::chapter_catalog(Some(chapters), duration);
+        if !candidate.chapters_available()
+            || !candidate.merge_candidates(
+                items.into_iter().map(|item| {
+                    Segment::new(
+                        item.interval,
+                        SegmentSource::SkipDb,
+                        Some(item.confidence),
+                        duration,
+                    )
+                }),
+                duration,
+                chapters,
+            )
+        {
+            return 0;
+        }
+        let count = candidate
+            .segments
+            .iter()
+            .filter(|s| s.source == SegmentSource::SkipDb)
+            .count();
+        self.update_catalog(candidate);
+        count
     }
 
     fn hide(&mut self, mpv: &MpvHandle) {
@@ -143,6 +428,16 @@ impl SkipState {
     }
 
     pub fn accept(&mut self, mpv: &MpvHandle) {
+        if mpv.get_property_flag("seekable") != Some(true) {
+            if mpv
+                .get_property_f64("time-pos")
+                .and_then(|pos| self.active_at(pos))
+                .is_some()
+            {
+                mpv.show_text("Skip unavailable on this source", 1500);
+            }
+            return;
+        }
         if let Some(pos) = mpv.get_property_f64("time-pos") {
             self.accept_at(mpv, pos);
         }
@@ -183,24 +478,29 @@ impl SkipState {
     }
 
     pub fn active_at(&self, pos: f64) -> Option<SkipInterval> {
-        active_skip_at(&self.intervals, pos).cloned()
+        self.active_segment(pos)
+            .map(|segment| segment.interval.clone())
+    }
+
+    fn active_segment(&self, pos: f64) -> Option<&Segment> {
+        self.segments.iter().find(|s| {
+            s.skip_allowed && active_skip_at(std::slice::from_ref(&s.interval), pos).is_some()
+        })
     }
 
     pub fn poll(&mut self, pos: f64, auto_skip: bool) -> SkipAction {
-        if let Some(interval) = self.active_at(pos) {
+        if let Some(segment) = self.active_segment(pos).cloned() {
+            let interval = segment.interval;
             let key = format!("{}:{:.1}", interval.label, interval.end_secs);
-            if auto_skip
-                && self
-                    .intervals
-                    .iter()
-                    .take(self.local_count)
-                    .any(|item| *item == interval)
-            {
+            if auto_skip && segment.source == SegmentSource::Chapter {
                 if self.auto_skipped_keys.insert(key) {
                     return SkipAction::Seek {
                         label: interval.label,
                         end_secs: interval.end_secs,
                     };
+                }
+                if self.last_key.take().is_some() {
+                    return SkipAction::Hide;
                 }
                 return SkipAction::None;
             }
@@ -226,7 +526,7 @@ impl SkipState {
     }
 
     pub fn check(&mut self, mpv: &MpvHandle, enabled: bool, auto_skip: bool) {
-        if !enabled || self.intervals.is_empty() {
+        if !enabled || self.segments.is_empty() {
             self.hide(mpv);
             return;
         }
@@ -281,6 +581,77 @@ mod tests {
     }
 
     #[test]
+    fn skipdb_markers_remain_manual_attributed_and_terminal_credits_are_not_skippable() {
+        let mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("duration", "1000"),
+            ("seekable", "yes"),
+            ("time-pos", "0"),
+        ]);
+        let mut s = SkipState::default();
+        s.refresh_chapters(Some(&[]), 1000.);
+        let marker = |label, start, end| neon_core::skip::skipdb::Marker {
+            interval: SkipInterval {
+                label: String::from(label),
+                start_secs: start,
+                end_secs: end,
+            },
+            confidence: 0.93,
+        };
+        assert_eq!(
+            s.replace_skipdb(
+                vec![
+                    marker("Skip Opening", 10., 30.),
+                    marker("Skip Ending", 940., 1000.)
+                ],
+                1000.,
+                &[]
+            ),
+            2
+        );
+        assert!(matches!(s.poll(15., true), SkipAction::Show { .. }));
+        assert!(s.active_at(945.).is_none());
+        s.publish_catalog(mock.handle(), 8);
+        let raw: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/segments").unwrap()).unwrap();
+        assert_eq!(raw["items"][0]["source"], "skipdb");
+        assert_eq!(raw["items"][0]["confidence"], 0.93);
+        assert_eq!(raw["items"][1]["skip_allowed"], false);
+        assert!(s.jump_catalog(mock.handle(), s.revision, 1, "end").is_err());
+        let old = s.revision;
+        s.refresh_chapters(Some(&[]), 1005.);
+        assert!(s.active_at(15.).is_none());
+        assert_ne!(s.revision, old);
+        assert!(s.jump_catalog(mock.handle(), old, 0, "start").is_err());
+    }
+
+    #[test]
+    fn updated_embedded_chapters_win_against_old_community_data() {
+        let mut s = SkipState::default();
+        s.refresh_chapters(Some(&[]), 1000.);
+        let remote = SkipInterval {
+            label: "Skip Opening".into(),
+            start_secs: 10.,
+            end_secs: 70.,
+        };
+        assert!(s.merge(vec![remote], 1000., &[]));
+        let chapters = [
+            Chapter {
+                title: "Opening".into(),
+                start_secs: 20.,
+            },
+            Chapter {
+                title: "Story".into(),
+                start_secs: 50.,
+            },
+        ];
+        assert!(s.refresh_chapters(Some(&chapters), 1000.));
+        assert!(s.active_at(12.).is_none());
+        assert_eq!(s.active_at(30.).unwrap().end_secs, 50.);
+        assert!(matches!(s.poll(30., true), SkipAction::Seek { .. }));
+        assert!(!s.refresh_chapters(Some(&chapters), 1000.));
+    }
+
+    #[test]
     fn community_recap_is_available_after_seeking_back_and_never_auto_skips() {
         let mut s = SkipState::default();
         let recap = SkipInterval {
@@ -315,7 +686,7 @@ mod tests {
             title: title.into(),
         });
         let mut s = SkipState::default();
-        s.load_chapters(&chapters, 1460.);
+        s.refresh_chapters(Some(&chapters), 1460.);
         assert_eq!(s.poll(100., false), SkipAction::None);
         for (pos, end) in [(180., 266.933), (1350., 1429.845)] {
             assert!(matches!(s.poll(pos,false),SkipAction::Show{end_secs,..} if end_secs==end));

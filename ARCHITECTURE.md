@@ -26,7 +26,7 @@ Contains domain logic and configuration, independent of the mpv ABI:
 - `governor.rs`: Closed-loop frame-drop and AC/battery hysteresis state machine that steps down shader load before visible stutter occurs and avoids rapid oscillation.
 - `subs/`: Dub-aware and Smart Dual subtitle track scoring with session learning, plus SRT/ASS/VTT parsing, tag stripping, and fast substring/token search.
 - `cache.rs`: Three-band RAM-aware network cache sizing scaling from low-memory laptops up to 32+ GB workstations (strictly RAM-bounded, no disk spillover).
-- `skip.rs`: English/Japanese chapter pattern matcher and AniSkip API response parser.
+- `skip.rs`: Chapter pattern matcher, AniSkip response parser and strict SkipDB identity/duration parser.
 - `acoustics.rs`: Reference, Night Cinema (`acompressor`), and Headphone Crossfeed (`bs2b`) lavfi filter chain builders.
 - `title.rs`: HTTP `Content-Disposition` RFC 5987 and UTF-8 filename decoder.
 - `history.rs`: mpv `watch-history` JSONL parser for the Continue Watching hub.
@@ -39,7 +39,8 @@ Compiles to a native mpv C-plugin (`cdylib`) exporting `mpv_open_cplugin`:
 - **Zero-bindgen ABI (`mpv_abi.rs`):** Resolves `mpv_*` symbols via `pfn_mpv_*` function pointers on Windows and `dlsym` on Unix, wrapped in `std::panic::catch_unwind` at the C boundary.
 - **Native probes (`power.rs`):** Reads AC/battery state and total physical RAM directly from OS APIs (`GetSystemPowerStatus` / `GlobalMemoryStatusEx` on Windows, `/sys/class/power_supply` and `/proc/meminfo` on Linux, `pmset` / `sysctl` on macOS).
 - **Debounced preferences (`prefs.rs`):** Persists volume and fast-speed toggle (`z`) via atomic temp-file writes.
-- **Background workers (`worker.rs`):** Separate metadata, subtitle and clip queues run off the mpv event thread for `ureq` HTTP title probes (`Range: bytes=0-0`), AniSkip lookups, lossless FFmpeg A-B clip exports, and embedded/external subtitle extraction.
+- **Segment navigation:** A revisioned, source-labelled catalog tracks chapter changes and validated community results for the active media generation. Remote ranges never auto-skip.
+- **Background workers (`worker.rs`):** Independent metadata, subtitle extraction, clip export and discovery queues run off the mpv event thread. URL titles are parsed locally; AniSkip and explicitly requested SkipDB lookups use bounded HTTP requests.
 - **UI state bridge (`state.rs`):** Publishes live telemetry JSON to `user-data/neon/*` properties consumed by `ui/neon_ui/`.
 
 ### `crates/cli` (`neon-cli`)

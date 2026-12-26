@@ -11,28 +11,6 @@ const API: &str = "https://api.opensubtitles.com/api/v1";
 pub(super) const AGENT: &str = concat!("Neon v", env!("CARGO_PKG_VERSION"));
 const BAD: &str = "Invalid provider response";
 
-fn trust_bundle(path: &std::path::Path) -> Result<ureq::tls::TlsConfig> {
-    use ureq::tls::{PemItem, TlsConfig, parse_pem};
-    const INVALID: &str = "Invalid subtitle CA bundle";
-    if !path.is_absolute()
-        || !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 2_097_152)
-    {
-        return Err(INVALID);
-    }
-    let bytes = std::fs::read(path).map_err(|_| INVALID)?;
-    let mut certs = Vec::new();
-    for item in parse_pem(&bytes) {
-        let Ok(PemItem::Certificate(cert)) = item else {
-            return Err(INVALID);
-        };
-        certs.push(cert.to_owned());
-    }
-    if certs.is_empty() {
-        return Err(INVALID);
-    }
-    Ok(TlsConfig::builder().root_certs(certs.into()).build())
-}
-
 pub(super) fn agent() -> Result<ureq::Agent> {
     let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
@@ -41,7 +19,10 @@ pub(super) fn agent() -> Result<ureq::Agent> {
     if let Some(path) = std::env::var_os("NEON_SUBTITLE_CA_BUNDLE") {
         builder = builder
             .timeout_global(Some(Duration::from_secs(10)))
-            .tls_config(trust_bundle(std::path::Path::new(&path))?);
+            .tls_config(
+                crate::http_tls::trust_bundle(std::path::Path::new(&path))
+                    .map_err(|_| "Invalid subtitle CA bundle")?,
+            );
     }
     Ok(builder.build().new_agent())
 }
@@ -265,18 +246,21 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
         .write(true)
         .open(&path)
         .map_err(|_| err)?;
-    let file = File {
+    let result = output.write_all(data.as_bytes());
+    drop(output);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(File {
         path,
         online: true,
         content_id: Some(digest.finalize().into()),
+        owned_digest: Some(Sha256::digest(data.as_bytes()).into()),
         source: "OpenSubtitles",
         title,
         lang,
-    };
-    let result = output.write_all(data.as_bytes());
-    drop(output);
-    result.map_err(|_| err)?;
-    Ok(file)
+    })
 }
 pub(super) fn download(id: u64, title: String, lang: String) -> Result<File> {
     let agent = agent()?;
@@ -313,10 +297,10 @@ mod tests {
 
     #[test]
     fn custom_trust_rejects_relative_and_empty_files() {
-        assert!(trust_bundle(std::path::Path::new("ca.pem")).is_err());
+        assert!(crate::http_tls::trust_bundle(std::path::Path::new("ca.pem")).is_err());
         let path = std::env::temp_dir().join(format!("neon-ca-{}", std::process::id()));
         std::fs::File::create_new(&path).unwrap();
-        assert!(trust_bundle(&path).is_err());
+        assert!(crate::http_tls::trust_bundle(&path).is_err());
         std::fs::remove_file(path).unwrap();
     }
 

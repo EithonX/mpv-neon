@@ -188,6 +188,16 @@ impl Shared {
                 break;
             }
             let Ok(mut s) = self.state.lock() else { break };
+            // An invalid range or changed validator invalidates the whole stream,
+            // including blocks cached before a seek replaced the request.
+            if matches!(result, Err(Failure::Invalid)) {
+                s.failed = true;
+                s.reason = Some("identity");
+                s.hot = None;
+                s.retire_disk();
+                self.ready.notify_all();
+                break;
+            }
             if s.next(self.size) != Some(index) {
                 continue;
             }
@@ -229,6 +239,9 @@ impl Shared {
         let Ok(mut s) = self.state.lock() else {
             return -1;
         };
+        if s.reason == Some("identity") {
+            return -1;
+        }
         s.pos = offset as u64;
         self.ready.notify_all();
         offset
@@ -238,7 +251,7 @@ impl Shared {
             return -1;
         };
         loop {
-            if self.stopped() {
+            if self.stopped() || s.reason == Some("identity") {
                 return -1;
             }
             if s.pos == self.size || out.is_empty() {
@@ -285,6 +298,20 @@ impl Shared {
             s = next;
         }
     }
+    pub fn failure_status(&self) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        if !state.failed {
+            return None;
+        }
+        Some(
+            serde_json::json!({
+                "ahead": 0, "limit": state.tags.len(), "hits": state.hits,
+                "ram_only": state.disk.is_none(), "failed": true, "reason": state.reason
+            })
+            .to_string(),
+        )
+    }
+
     pub fn update(&self, target: usize, constrained: bool) -> Option<String> {
         let mut s = self.state.try_lock().ok()?;
         let ahead = target.min(s.tags.len() * 4 / 5);
@@ -316,6 +343,124 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proven_identity_change_blocks_even_cached_data() {
+        let state = State {
+            disk: None,
+            tags: vec![None; 4],
+            pos: 0,
+            ahead: 0,
+            hot: Some((0, vec![7; BLOCK])),
+            failed: true,
+            reason: Some("identity"),
+            retrying: false,
+            slow: false,
+            hits: 0,
+            received: 0,
+            sampled: Instant::now(),
+            rate: None,
+        };
+        let shared = Shared {
+            state: Mutex::new(state),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            size: 3 * BLOCK as u64,
+        };
+        let mut out = [0; 8];
+        assert_eq!(shared.read(&mut out), -1);
+        assert_eq!(shared.seek(0), -1);
+        shared.cancel();
+        let status: serde_json::Value =
+            serde_json::from_str(&shared.failure_status().unwrap()).unwrap();
+        assert_eq!(status["failed"], true);
+        assert_eq!(status["reason"], "identity");
+    }
+
+    #[test]
+    fn changed_origin_is_fatal_even_if_seek_replaces_inflight_demand() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        let server = TcpListener::bind("127.0.0.1:0").expect("test origin must bind");
+        let url = format!("http://{}/fixture.mkv", server.local_addr().unwrap());
+        let (received_tx, received_rx) = mpsc::sync_channel(1);
+        let (respond_tx, respond_rx) = mpsc::sync_channel(1);
+        let origin_thread = std::thread::spawn(move || {
+            for block in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut headers = Vec::new();
+                let mut reader = BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push(line.to_ascii_lowercase());
+                }
+                drop(reader);
+                let pos = block * BLOCK;
+                assert!(
+                    headers
+                        .iter()
+                        .any(|line| line == &format!("range: bytes={pos}-{}\r\n", pos + BLOCK - 1))
+                );
+                if block == 1 {
+                    received_tx.send(()).unwrap();
+                    respond_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {pos}-{}/{}\r\nContent-Length: {BLOCK}\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
+                    pos+BLOCK-1,3*BLOCK, if block == 0 { "first" } else { "changed" }).unwrap();
+                let _ = stream.write_all(&vec![7; BLOCK]);
+            }
+        });
+        let stop = AtomicBool::new(false);
+        let mut origin = Origin::new(url);
+        let first = origin.read(0, 1, &stop).unwrap();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                disk: None,
+                tags: vec![None; 4],
+                pos: BLOCK as u64,
+                ahead: 0,
+                hot: Some((0, first)),
+                failed: false,
+                reason: None,
+                retrying: false,
+                slow: false,
+                hits: 0,
+                received: 0,
+                sampled: Instant::now(),
+                rate: None,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            size: 3 * BLOCK as u64,
+        });
+        let pump = shared.clone();
+        let worker = std::thread::spawn(move || pump.pump(origin));
+        received_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(shared.seek(0), 0);
+        respond_tx.send(()).unwrap();
+        origin_thread.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !shared.state.lock().unwrap().failed {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (failed, reason, quarantined) = {
+            let s = shared.state.lock().unwrap();
+            (s.failed, s.reason, s.hot.is_none())
+        };
+        shared.cancel();
+        worker.join().unwrap();
+        assert!(failed, "stale range response hid changed identity");
+        assert_eq!(reason, Some("identity"));
+        assert!(quarantined);
+    }
 
     #[test]
     fn failed_write_discards_slots_and_continues_from_hot_block() {

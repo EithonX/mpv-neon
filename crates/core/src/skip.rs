@@ -1,3 +1,5 @@
+pub mod skipdb;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,20 +57,23 @@ pub fn post_credits_scene(chapters: &[Chapter], duration: f64) -> Option<f64> {
     Some(scene.start_secs)
 }
 
-pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInterval> {
+pub fn valid_chapter_timeline(chapters: &[Chapter], duration: f64) -> bool {
     // mpv rebases container timestamps; codec preroll can shift edge chapters slightly outside playback.
     const EDGE_TOLERANCE: f64 = 0.25;
-    if !duration.is_finite()
-        || duration <= 0.
-        || chapters.iter().any(|c| {
-            !c.start_secs.is_finite()
-                || c.start_secs < -EDGE_TOLERANCE
-                || c.start_secs > duration + EDGE_TOLERANCE
+    duration.is_finite()
+        && duration > 0.
+        && chapters.iter().all(|c| {
+            c.start_secs.is_finite()
+                && c.start_secs >= -EDGE_TOLERANCE
+                && c.start_secs <= duration + EDGE_TOLERANCE
         })
-        || chapters
+        && chapters
             .windows(2)
-            .any(|p| p[1].start_secs < p[0].start_secs)
-    {
+            .all(|p| p[0].start_secs <= p[1].start_secs)
+}
+
+pub fn detect_chapter_skips(chapters: &[Chapter], duration: f64) -> Vec<SkipInterval> {
+    if !valid_chapter_timeline(chapters, duration) {
         return vec![];
     }
     let mut timeline: Vec<(f64, String)> = Vec::with_capacity(chapters.len());

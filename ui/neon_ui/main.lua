@@ -1526,7 +1526,8 @@ for _, prop in ipairs({
     "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
     "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "keep-open", "media-title",
     "af", "interpolation", "video-sync", "tscale",
-    "user-data/neon/resume", "user-data/neon/catalog",
+    "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments",
+    "user-data/neon/lookup", "user-data/neon/skipdb-lookup",
 }) do
     mp.observe_property(prop, "native", function()
         if prop=="sid" or prop=="secondary-sid" then Pages.track_changed() end

@@ -1,5 +1,6 @@
 """Measure actual rendered mpv OSD pixels on paused black video without a display."""
 import ctypes as C
+import json
 import os
 from pathlib import Path
 import shutil
@@ -263,6 +264,35 @@ end)
             p.until(lambda n: n < 10, 2, "HUD did not clear")
             assert p.prop("pause") == "yes", "notices cannot depend on playback progress"
             print("Timed notices and explicit overlays verified from actual rendered frames", flush=True)
+            # A real chapter catalog and navigation UI, with no network dependency.
+            chapters = cfg / "chapters.ffmeta"
+            chapters.write_text(
+                ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=16000\ntitle=Opening\n"
+                "[CHAPTER]\nTIMEBASE=1/1000\nSTART=16000\nEND=20000\ntitle=Story\n"
+            )
+            chapter_media = cfg / "Chapters fixture.mkv"
+            subprocess.run(["ffmpeg","-v","error","-i",media,"-i",chapters,"-map","0","-map_chapters","1",
+                            "-c","copy",chapter_media],check=True,timeout=10)
+            p.command("loadfile",chapter_media)
+            def segment_available(_):
+                raw=p.prop("user-data/neon/segments")
+                if not raw:
+                    return False
+                data=json.loads(raw)
+                if isinstance(data,str):
+                    data=json.loads(data) if data else None
+                return isinstance(data,dict) and len(data["items"])==1 and data["items"][0]["source"]=="chapter"
+            p.until(segment_available,4,"chapter catalog not published")
+            message("neon-menu-open-standalone","segments")
+            p.until(lambda n:n>75,2,"segment list did not render")
+            p.snapshot("segment-catalog")
+            p.command("keypress","RIGHT")
+            p.settle(.3)
+            p.snapshot("segment-detail")
+            p.command("keypress","END")
+            p.command("keypress","ENTER")
+            p.until(lambda n: abs(float(p.prop("time-pos") or 0)-16)<.2,3,"segment menu failed to seek")
+            print("Actual chapter marker detail and navigation verified",flush=True)
         finally:
             p.close()
 

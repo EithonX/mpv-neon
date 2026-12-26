@@ -70,7 +70,7 @@ local function build_root(state)
             { label = T("Chapters"), value = chapter_value, submenu = "chapters" },
             { label = T("Audio"), value = current_track_label("audio", "aid"), submenu = "audio" },
             { label = T("Subtitles"), value = current_track_label("sub", "sid"), submenu = "subtitles" },
-            { label = T("Video"), value = (state and state.shader_mode) or "auto", submenu = "video" },
+            { label = T("Video"), value = (state and state.shader_mode) or T("Unavailable"), submenu = "video" },
             { label = T("Playback"), value = string.format("%.2fx", mp.get_property_number("speed", 1.0)), submenu = "playback" },
             { label = T("Window"), submenu = "window" },
             { label = T("Tools"), submenu = "tools" },
@@ -462,11 +462,189 @@ local aniskip_labels = {
     ["AniSkip unavailable"] = T("AniSkip unavailable"),
     ["AniSkip rate limited; try again"] = T("AniSkip rate limited; try again"),
     ["AniSkip returned invalid data"] = T("AniSkip returned invalid data"),
+    ["Chapter data unavailable"] = T("Chapter data unavailable"),
+    ["AniSkip lookup superseded"] = T("AniSkip lookup superseded"),
+    ["AniSkip markers changed with chapter data"] = T("AniSkip markers changed with chapter data"),
+    ["Invalid metadata CA bundle"] = T("Invalid metadata CA bundle"),
 }
 
 local function aniskip_row(state)
     local status = type(state)=="table" and aniskip_labels[state.aniskip_status]
     return status and {label=status, disabled=true, key="aniskip_status"} or nil
+end
+
+local skipdb_labels = {
+    ["Checking SkipDB"]=T("Checking SkipDB"),
+    ["SkipDB markers updated"]=T("SkipDB markers updated"),
+    ["SkipDB markers updated; some omitted"]=T("SkipDB markers updated; some omitted"),
+    ["SkipDB has no safe exact matches"]=T("SkipDB has no safe exact matches"),
+    ["SkipDB confirms no skip segments"]=T("SkipDB confirms no skip segments"),
+    ["No usable SkipDB markers"]=T("No usable SkipDB markers"),
+    ["SkipDB unavailable"]=T("SkipDB unavailable"),
+    ["SkipDB secure connection failed"]=T("SkipDB secure connection failed"),
+    ["SkipDB access denied"]=T("SkipDB access denied"),
+    ["SkipDB rate limited; try again"]=T("SkipDB rate limited; try again"),
+    ["SkipDB returned invalid data"]=T("SkipDB returned invalid data"),
+    ["SkipDB returned a different title or episode"]=T("SkipDB returned a different title or episode"),
+    ["SkipDB lookup busy"]=T("SkipDB lookup busy"),
+    ["SkipDB lookup timed out"]=T("SkipDB lookup timed out"),
+    ["SkipDB lookup superseded"]=T("SkipDB lookup superseded"),
+    ["SkipDB markers changed with chapter data"]=T("SkipDB markers changed with chapter data"),
+    ["Media changed; SkipDB lookup discarded"]=T("Media changed; SkipDB lookup discarded"),
+    ["Chapter data unavailable"]=T("Chapter data unavailable"),
+    ["Invalid metadata CA bundle"]=T("Invalid metadata CA bundle"),
+}
+
+local function skipdb_row(state)
+    local status = type(state)=="table" and skipdb_labels[state.skipdb_status]
+    return status and {label=status,disabled=true,key="skipdb_status"} or nil
+end
+
+local segment_labels = {
+    ["Skip Opening"]=T("Opening"),
+    ["Skip Ending"]=T("Ending"),
+    ["Skip Recap"]=T("Recap"),
+    ["Skip Preview"]=T("Preview"),
+}
+
+local function segment_catalog(state)
+    if type(state)~="table" or type(state.generation)~="number" then return end
+    local raw = mp.get_property_native("user-data/neon/segments")
+    if type(raw)~="string" or raw=="" then return end
+    local ok, data = pcall(require("mp.utils").parse_json, raw)
+    if not ok or type(data)~="table" or data.generation~=state.generation
+        or type(data.revision)~="number" or data.revision<0 or data.revision%1~=0
+        or type(data.items)~="table" or #data.items>128
+        or type(data.total)~="number" or data.total<#data.items or data.total%1~=0
+        or (data.chapters~="available" and data.chapters~="empty" and data.chapters~="unavailable") then return end
+    for _,item in ipairs(data.items) do
+        if type(item)~="table" or not segment_labels[item.label]
+            or (item.source~="chapter" and item.source~="aniskip" and item.source~="skipdb")
+            or type(item.skip_allowed)~="boolean"
+            or (item.source=="skipdb" and (type(item.confidence)~="number"
+                or not (item.confidence>=0 and item.confidence<=1)))
+            or type(item.start_secs)~="number" or not (item.start_secs>=0)
+            or type(item.end_secs)~="number" or not (item.end_secs>item.start_secs and item.end_secs<math.huge) then return end
+    end
+    return data
+end
+
+local function segment_id(data, index)
+    return string.format("segment:%.0f:%.0f:%d",data.generation,data.revision,index)
+end
+
+local function add_segment_lookups(items,state)
+    local status = aniskip_row(state)
+    if status then items[#items+1]=status end
+    status = skipdb_row(state)
+    if status then items[#items+1]=status end
+    local ani = mp.get_property_native("user-data/neon/lookup")
+    if has_input and type(ani)=="string" and ani:match("^%d+$") then
+        items[#items+1] = {
+            label=T("Find on AniSkip"),action=function()
+                M.open_input("get",{
+                    prompt=T("MyAnimeList ID and episode  (52991  3)"),
+                    submit=function(line)
+                        local id, ep=line:match("^%s*(%d+)%s+(%d+)%s*$")
+                        if ani~=mp.get_property_native("user-data/neon/lookup") then
+                            R.notice(T("Skip segments changed"),1.4)
+                        elseif not id or #id>8 or tonumber(id)<1 or tonumber(ep)<1 or tonumber(ep)>4999 then
+                            R.notice(T("Enter an ID and episode number"),1.8)
+                        else
+                            mp.commandv("script-message","neon-lookup-episode",ani,id,ep)
+                        end
+                    end,
+                })
+            end,
+        }
+    end
+    local imdb=mp.get_property_native("user-data/neon/skipdb-lookup")
+    if has_input and type(imdb)=="string" and imdb:match("^%d+$") then
+        items[#items+1]={
+            label=T("Find on SkipDB"),value=T("ID + duration"),action=function()
+                M.open_input("get",{
+                    prompt=T("IMDb ID [season episode] · SkipDB"),
+                    submit=function(line)
+                        local id,season,episode=line:match("^%s*(tt%d+)%s+(%d+)%s+(%d+)%s*$")
+                        if not id then id=line:match("^%s*(tt%d+)%s*$") end
+                        if imdb~=mp.get_property_native("user-data/neon/skipdb-lookup") then
+                            R.notice(T("Skip segments changed"),1.4)
+                        elseif not id or #id<9 or #id>14
+                            or (season and (tonumber(season)>999 or tonumber(episode)<1 or tonumber(episode)>9999)) then
+                            R.notice(T("Use an IMDb ID, optionally followed by season and episode"),2)
+                        elseif season then
+                            mp.commandv("script-message","neon-lookup-skipdb",imdb,id,season,episode)
+                        else
+                            mp.commandv("script-message","neon-lookup-skipdb",imdb,id)
+                        end
+                    end,
+                })
+            end,
+        }
+    end
+end
+
+local function build_segments(state)
+    local data = segment_catalog(state)
+    local page = {title=T("Skip segments"), width=390, items={}}
+    if not data then
+        page.items[1] = {label=T("Skip segments unavailable"),disabled=true}
+        return page
+    end
+    local pos = mp.get_property_number("time-pos", -1)
+    for i,item in ipairs(data.items) do
+        local id=segment_id(data,i-1)
+        page.items[#page.items+1]={
+            label=segment_labels[item.label],
+            value=format_time(item.start_secs).." – "..format_time(item.end_secs),
+            submenu=id, key=id, pill_active=pos>=item.start_secs and pos<item.end_secs,
+        }
+    end
+    if #page.items==0 then
+        page.items[1]={label=data.chapters=="unavailable" and T("Chapter data unavailable")
+            or T("No skip segments"),disabled=true}
+    elseif data.total>#data.items then
+        page.items[#page.items+1]={label=string.format(T("Showing %d of %d segments"),#data.items,data.total),disabled=true}
+    end
+    if #page.items>0 then page.items[#page.items+1]={kind="separator"} end
+    add_segment_lookups(page.items,state)
+    if page.items[#page.items].kind=="separator" then table.remove(page.items) end
+    return page
+end
+
+local function build_segment_detail(id,state)
+    local data = segment_catalog(state)
+    local generation, revision, index = id:match("^segment:(%d+):(%d+):(%d+)$")
+    index=tonumber(index)
+    local item = data and index and tonumber(generation)==data.generation and tonumber(revision)==data.revision
+        and data.items[index+1]
+    if not item then
+        return {title=T("Skip segments"),width=320,items={{label=T("Skip segments changed"),disabled=true}}}
+    end
+    local seekable=mp.get_property_bool("seekable")
+    local duration=mp.get_property_number("duration",0)
+    local function jump(edge)
+        mp.commandv("script-message","neon-segment-jump",generation,revision,tostring(index),edge)
+    end
+    local source = item.source=="chapter" and T("Chapter data")
+        or (item.source=="skipdb" and "SkipDB" or "AniSkip")
+    local items={
+        {label=T("Source"),value=source,disabled=true},
+        {label=T("Start"),value=format_time(item.start_secs),disabled=true},
+        {label=T("End"),value=format_time(item.end_secs),disabled=true},
+    }
+    if item.source=="skipdb" then
+        items[#items+1]={label=T("Duration match"),value=T("Exact"),disabled=true}
+        items[#items+1]={label=T("Provider confidence"),value=string.format("%.0f%%",item.confidence*100),disabled=true}
+    end
+    if not item.skip_allowed then
+        items[#items+1]={label=T("Ends near end of media"),disabled=true}
+    end
+    items[#items+1]={kind="separator"}
+    items[#items+1]={label=T("Go to start"),disabled=not seekable,action=function() jump("start") end}
+    items[#items+1]={label=T("Skip to end"),disabled=not seekable or not item.skip_allowed
+        or item.end_secs>=duration,action=function() jump("end") end}
+    return {title=segment_labels[item.label],width=380,items=items}
 end
 
 local function build_chapters(state)
@@ -499,28 +677,10 @@ local function build_chapters(state)
         items[#items + 1] = { label = T("No chapters"), disabled = true }
     end
     local offset = add_find(items, cur, T("Find chapter"))
-    local status = aniskip_row(state)
-    if status then items[#items+1] = status end
-    local generation = (mp.get_property_native("user-data/neon/lookup") or "")
-    if has_input and generation:match("^%d+$") then
-        items[#items+1] = {
-            label = T("Set AniSkip episode"),
-            action = function()
-                M.open_input("get", {
-                    prompt = T("MyAnimeList ID and episode  (52991  3)"),
-                    submit = function(line)
-                        local id, ep = line:match("^%s*(%d+)%s+(%d+)%s*$")
-                        if generation ~= (mp.get_property_native("user-data/neon/lookup") or "") then
-                            R.notice("Video changed", 1.4)
-                        elseif not id or #id > 8 or tonumber(id) < 1 or tonumber(ep) < 1 or tonumber(ep) > 4999 then
-                            R.notice("Enter an ID and episode number", 1.8)
-                        else
-                            mp.commandv("script-message","neon-lookup-episode",generation,id,ep)
-                        end
-                    end,
-                })
-            end,
-        }
+    local segments=segment_catalog(state)
+    if segments then
+        table.insert(items,1,{label=T("Skip segments"),value=tostring(segments.total),submenu="segments"})
+        offset=offset+1
     end
     return { title = T("Chapters"), focus = cur >= 0 and cur+1+offset or nil, width = 390, items = items }
 end
@@ -1617,6 +1777,8 @@ local function session_page(state)
     end
     local status = aniskip_row(state)
     if status then items[#items+1] = status end
+    status=skipdb_row(state)
+    if status then items[#items+1]=status end
     return {title=T("Session"), width=510, items=items}
 end
 
@@ -1788,6 +1950,8 @@ function M.build_page(id, state)
     if id == "root" then return build_root(state) end
     if id == "playlist" then return build_playlist(state) end
     if id == "chapters" then return build_chapters(state) end
+    if id == "segments" then return build_segments(state) end
+    if id:match("^segment:") then return build_segment_detail(id,state) end
     if id == "audio" then return build_audio(state) end
     if id == "audio_devices" then return build_audio_devices() end
     if id == "acoustics" then return build_acoustics(state) end

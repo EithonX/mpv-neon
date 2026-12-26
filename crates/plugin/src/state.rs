@@ -167,6 +167,8 @@ pub struct LiveTelemetry {
     pub preferences_error: Option<String>,
     #[serde(default)]
     pub aniskip_status: Option<String>,
+    #[serde(default)]
+    pub skipdb_status: Option<String>,
     pub property_failures: u64,
     pub last_property_failure: Option<String>,
     pub worker_drops: u64,
@@ -345,6 +347,7 @@ mod tests {
             history_error: None,
             preferences_error: None,
             aniskip_status: None,
+            skipdb_status: None,
             property_failures: 0,
             last_property_failure: None,
             worker_drops: 0,

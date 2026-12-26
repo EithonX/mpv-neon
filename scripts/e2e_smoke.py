@@ -316,8 +316,15 @@ package.path = os.getenv("NEON_TEST_UI") .. "/?.lua;" .. package.path
 local pages = require "pages"
 mp.register_event("file-loaded", function()
     mp.add_timeout(0.4, function()
-        local page = pages.build_page("chapters", {})
-        local enabled = page.items[#page.items].label == "Set AniSkip episode"
+        local state = require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state", "")) or {}
+        local page = pages.build_page("segments", state)
+        local ani, imdb = false, false
+        for _, item in ipairs(page.items) do
+            if item.label == "Find on AniSkip" and type(item.action) == "function" then ani = true end
+            if item.label == "Find on SkipDB" and type(item.action) == "function" then imdb = true end
+        end
+        assert(ani == imdb, "inconsistent metadata policy")
+        local enabled = ani
         print("LOOKUP_MENU=" .. tostring(enabled))
         mp.commandv("quit")
     end)

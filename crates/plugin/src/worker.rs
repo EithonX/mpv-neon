@@ -33,6 +33,11 @@ pub enum WorkerTask {
         episode: u32,
         duration_secs: f64,
     },
+    LookupSkipDb {
+        gen_id: u64,
+        title: neon_core::skip::skipdb::Title,
+        duration_secs: f64,
+    },
     ExtractSubtitles {
         gen_id: u64,
         media_path: String,
@@ -63,6 +68,10 @@ pub enum WorkerResult {
     AniSkip {
         gen_id: u64,
         result: Result<Vec<SkipInterval>, &'static str>,
+    },
+    SkipDb {
+        gen_id: u64,
+        result: Result<neon_core::skip::skipdb::Report, &'static str>,
     },
     SubtitlesReady {
         gen_id: u64,
@@ -184,6 +193,21 @@ fn send_result(
     }
 }
 
+fn metadata_agent() -> Result<ureq::Agent, &'static str> {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_global(Some(Duration::from_secs(6)))
+        .http_status_as_error(false)
+        .max_redirects(0);
+    if let Some(path) = std::env::var_os("NEON_METADATA_CA_BUNDLE") {
+        builder = builder.tls_config(
+            crate::http_tls::trust_bundle(Path::new(&path))
+                .map_err(|_| "Invalid metadata CA bundle")?,
+        );
+    }
+    Ok(builder.build().new_agent())
+}
+
 fn spawn_lane(
     task_rx: Receiver<WorkerTask>,
     res_tx: SyncSender<WorkerResult>,
@@ -193,12 +217,7 @@ fn spawn_lane(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut mal_id_cache = MalCache::default();
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(2)))
-            .timeout_global(Some(Duration::from_secs(3)))
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
+        let agent = metadata_agent();
 
         while let Ok(task) = task_rx.recv() {
             if stop.load(Ordering::Acquire) {
@@ -237,21 +256,40 @@ fn spawn_lane(
                     duration_secs,
                 } => {
                     let result = (|| {
+                        let agent = agent.as_ref().map_err(|error| *error)?;
                         let id = match mal_id {
                             Some(id) => id,
                             None => resolve_mal_id_cached(
                                 anime_title.as_deref().unwrap_or_default(),
                                 season,
                                 &mut mal_id_cache,
-                                |title, season| fetch_jikan_mal_id(&agent, title, season),
+                                |title, season| fetch_jikan_mal_id(agent, title, season),
                             )?
                             .ok_or("Anime title not verified")?,
                         };
-                        fetch_aniskip(&agent, id, episode, duration_secs)
+                        fetch_aniskip(agent, id, episode, duration_secs)
                     })();
                     send_result(
                         &res_tx,
                         WorkerResult::AniSkip { gen_id, result },
+                        &stop,
+                        &dropped,
+                        Duration::from_secs(2),
+                    );
+                    wakeup_if_running(&stop, &waker);
+                }
+                WorkerTask::LookupSkipDb {
+                    gen_id,
+                    title,
+                    duration_secs,
+                } => {
+                    let result = agent
+                        .as_ref()
+                        .map_err(|error| *error)
+                        .and_then(|agent| fetch_skipdb(agent, &title, duration_secs));
+                    send_result(
+                        &res_tx,
+                        WorkerResult::SkipDb { gen_id, result },
                         &stop,
                         &dropped,
                         Duration::from_secs(2),
@@ -450,6 +488,52 @@ fn aniskip_url(mal_id: u64, episode: u32, duration_secs: f64) -> String {
         url.push_str(&format!("&episodeLength={duration_secs:.0}"));
     }
     url
+}
+
+fn skipdb_url(title: &neon_core::skip::skipdb::Title, duration_secs: f64) -> String {
+    let mut url = format!(
+        "https://api.skipdb.tv/api/segments?imdb_id={}&duration={duration_secs:.3}&adjust=none",
+        title.imdb()
+    );
+    if let Some((season, episode)) = title.episode() {
+        url.push_str(&format!("&season={season}&episode={episode}"));
+    }
+    url
+}
+
+fn fetch_skipdb(
+    agent: &ureq::Agent,
+    title: &neon_core::skip::skipdb::Title,
+    duration_secs: f64,
+) -> Result<neon_core::skip::skipdb::Report, &'static str> {
+    read_skipdb_response(
+        agent,
+        &skipdb_url(title, duration_secs),
+        title,
+        duration_secs,
+    )
+}
+
+fn read_skipdb_response(
+    agent: &ureq::Agent,
+    url: &str,
+    title: &neon_core::skip::skipdb::Title,
+    duration_secs: f64,
+) -> Result<neon_core::skip::skipdb::Report, &'static str> {
+    let mut response = agent.get(url).call().map_err(|error| match error {
+        ureq::Error::Timeout(_) => "SkipDB lookup timed out",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "SkipDB secure connection failed",
+        _ => "SkipDB unavailable",
+    })?;
+    match response.status().as_u16() {
+        200 => (),
+        403 => return Err("SkipDB access denied"),
+        429 => return Err("SkipDB rate limited; try again"),
+        _ => return Err("SkipDB unavailable"),
+    }
+    let body = read_bounded_body(response.body_mut().as_reader(), MAX_API_BODY)
+        .ok_or("SkipDB returned invalid data")?;
+    neon_core::skip::skipdb::parse(&body, title, duration_secs)
 }
 
 const MAX_SUBS: u64 = 8 * 1024 * 1024;
@@ -910,6 +994,90 @@ mod tests {
             )),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn skipdb_uses_explicit_identity_duration_and_never_requests_shifted_times() {
+        let movie = neon_core::skip::skipdb::Title::new("tt0816692", None).unwrap();
+        assert_eq!(
+            skipdb_url(&movie, 10140.5),
+            "https://api.skipdb.tv/api/segments?imdb_id=tt0816692&duration=10140.500&adjust=none"
+        );
+        let episode = neon_core::skip::skipdb::Title::new("tt0903747", Some((1, 2))).unwrap();
+        assert_eq!(
+            skipdb_url(&episode, 2820.),
+            "https://api.skipdb.tv/api/segments?imdb_id=tt0903747&duration=2820.000&adjust=none&season=1&episode=2"
+        );
+    }
+
+    #[test]
+    fn real_http_skipdb_response_distinguishes_empty_malformed_and_service_errors() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let title = neon_core::skip::skipdb::Title::new("tt0903747", Some((1, 1))).unwrap();
+        let empty = r#"{"imdb_id":"tt0903747","season":1,"episode":1,"segments":{"intro":null,"recap":null,"outro":null,"preview":null}}"#;
+        for (code, body, expected) in [
+            (200, empty, None),
+            (
+                200,
+                "<html>Error</html>",
+                Some("SkipDB returned invalid data"),
+            ),
+            (403, "{}", Some("SkipDB access denied")),
+            (429, "{}", Some("SkipDB rate limited; try again")),
+            (503, "{}", Some("SkipDB unavailable")),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut connection = loop {
+                    match listener.accept() {
+                        Ok((connection, _)) => break connection,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("test HTTP listener: {e}"),
+                    }
+                };
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let received = connection.read(&mut request).unwrap();
+                assert!(
+                    std::str::from_utf8(&request[..received])
+                        .unwrap()
+                        .starts_with("GET /segments ")
+                );
+                write!(
+                    connection,
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build()
+                .new_agent();
+            let result =
+                read_skipdb_response(&agent, &format!("http://{address}/segments"), &title, 2820.);
+            server.join().unwrap();
+            if let Some(error) = expected {
+                assert_eq!(result.unwrap_err(), error);
+            } else {
+                let report = result.unwrap();
+                assert!(report.markers.is_empty());
+                assert_eq!(report.unreported, 4);
+            }
+        }
     }
 
     #[test]

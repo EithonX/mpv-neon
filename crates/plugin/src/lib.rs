@@ -3,6 +3,7 @@ mod cache_ctrl;
 mod connectivity;
 mod discovery;
 mod history;
+mod http_tls;
 mod mpv_abi;
 mod picture_compare;
 mod power;
@@ -42,7 +43,7 @@ use crate::mpv_abi::{
 };
 use crate::prefs::PrefsStore;
 use crate::search_state::SubSearchState;
-use crate::skip_state::SkipState;
+use crate::skip_state::{SegmentSource, SkipState};
 use crate::state::{
     CapabilityFlags, Epochs, FilterEvidence, LiveTelemetry, PictureProtocolState,
     STATE_SCHEMA_VERSION, SearchTelemetry, SkipTelemetry, StatePublisher, SubtitleProtocolState,
@@ -50,8 +51,15 @@ use crate::state::{
 };
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipProvider {
+    AniSkip,
+    SkipDb,
+}
+
 struct SkipRequest {
     id: u64,
+    provider: SkipProvider,
     manual: bool,
     duration: f64,
     started: Instant,
@@ -85,7 +93,10 @@ struct PluginRuntime {
     finder: discovery::Finder,
     gen_id: u64,
     skip_request: Option<SkipRequest>,
+    skip_lookup_started: bool,
+    allow_online_segments: bool,
     aniskip_status: Option<&'static str>,
+    skipdb_status: Option<&'static str>,
     clip_export: Option<(u64, Instant)>,
     epochs: Epochs,
     state_publisher: RefCell<StatePublisher>,
@@ -146,7 +157,8 @@ impl PluginRuntime {
 
     fn with_config(mpv: &MpvHandle, config_dir: Option<PathBuf>, mut cfg: NeonConfig) -> Self {
         let private = std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
-        if private || std::env::var("NEON_OFFLINE").as_deref() == Ok("1") {
+        let allow_online_segments = !private && std::env::var("NEON_OFFLINE").as_deref() != Ok("1");
+        if !allow_online_segments {
             cfg.skip.aniskip = false;
         }
         if private {
@@ -264,7 +276,10 @@ impl PluginRuntime {
             cache_readjust: cache_ctrl::CacheController::default(),
             gen_id: 0,
             skip_request: None,
+            skip_lookup_started: false,
+            allow_online_segments,
             aniskip_status: None,
+            skipdb_status: None,
             clip_export: None,
             epochs: Epochs::default(),
             state_publisher: RefCell::new(StatePublisher::default()),
@@ -301,8 +316,11 @@ impl PluginRuntime {
         self.subs_ready_for_file = false;
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
+        self.skip_lookup_started = false;
         self.aniskip_status = None;
+        self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
+        let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
         self.sub_audio = None;
         self.sub_inventory.clear();
@@ -388,7 +406,10 @@ impl PluginRuntime {
         self.apply_smart_subtitles(mpv);
         self.subs_ready_for_file = true;
         self.finder.catalog(mpv, self.gen_id);
-        self.init_skip_intervals(mpv);
+        self.refresh_skip_intervals(mpv);
+        if self.cfg.skip.enabled {
+            self.skip.publish_catalog(mpv, self.gen_id);
+        }
         self.update_tracked_media(mpv);
         self.publish_telemetry(mpv);
     }
@@ -539,8 +560,11 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/resume", "");
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
+        self.skip_lookup_started = false;
         self.aniskip_status = None;
+        self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
+        let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
         self.sub_audio = None;
         self.sub_inventory.clear();
@@ -557,6 +581,7 @@ impl PluginRuntime {
         self.dual_available = false;
         self.subs_ready_for_file = false;
         self.skip.reset_after_file();
+        let _ = mpv.set_property_string("user-data/neon/segments", "");
         publish(
             mpv,
             "user-data/neon/skip",
@@ -566,11 +591,9 @@ impl PluginRuntime {
                 end_time: 0.0,
             },
         );
-        if self.active_cache.active {
-            self.rebuffer.finish(mpv);
-            cache_ctrl::restore_cache_properties(mpv);
-            self.active_cache.active = false;
-        }
+        self.rebuffer.finish(mpv);
+        cache_ctrl::restore_cache_properties(mpv);
+        self.active_cache = CacheDecision::inactive();
         self.refresh_history(mpv);
         self.publish_telemetry(mpv);
     }
@@ -648,14 +671,36 @@ impl PluginRuntime {
     fn apply_smart_cache(&mut self, mpv: &MpvHandle, is_network: bool) {
         let target =
             cache_ctrl::compute_target(mpv, &self.cfg.cache, self.system_ram_mib, is_network);
-        self.rebuffer.configure(mpv, is_network && target.active);
-        self.cache_readjust.start(target.clone());
-        self.apply_cache_decision(mpv, target);
+        self.apply_cache_decision(mpv, target.clone());
+        self.rebuffer
+            .configure(mpv, is_network && self.active_cache.active);
+        self.cache_readjust.start(if self.active_cache.active {
+            target
+        } else {
+            CacheDecision::inactive()
+        });
     }
 
     fn apply_cache_decision(&mut self, mpv: &MpvHandle, decision: CacheDecision) {
-        self.active_cache =
+        let requested = decision.active;
+        let applied =
             cache_ctrl::apply_decision(mpv, &self.cfg.cache, self.system_ram_mib, decision);
+        if !applied.active {
+            self.rebuffer.finish(mpv);
+            self.cache_readjust.start(CacheDecision::inactive());
+            if requested {
+                mpv.show_text("Adaptive cache could not be verified", 1800);
+            }
+        }
+        self.active_cache = applied;
+    }
+
+    fn check_cache_ownership(&mut self, mpv: &MpvHandle) {
+        if self.active_cache.active && !cache_ctrl::still_applied(mpv, &self.active_cache) {
+            self.apply_cache_decision(mpv, CacheDecision::inactive());
+            mpv.show_text("Adaptive cache released · Manual or changed settings", 1800);
+            self.publish_telemetry(mpv);
+        }
     }
 
     fn subtitle_options(&self) -> neon_core::subs::scorer::SelectionOptions {
@@ -775,22 +820,66 @@ impl PluginRuntime {
         self.publish_telemetry(mpv);
     }
 
-    fn init_skip_intervals(&mut self, mpv: &MpvHandle) {
-        if !self.cfg.skip.enabled {
+    fn refresh_skip_intervals(&mut self, mpv: &MpvHandle) {
+        if !self.cfg.skip.enabled || self.file_loaded_at.is_none() {
             return;
         }
-        let duration = mpv.get_property_f64("duration").unwrap_or(0.0);
+        let duration = mpv.get_property_f64("duration").unwrap_or_default();
         let chapters = quality_ctrl::parse_chapters(mpv);
-        self.skip.load_chapters(&chapters, duration);
-        if self.cfg.skip.aniskip
+        let previous = self.skip.community_summary();
+        if self.skip.refresh_chapters(chapters.as_deref(), duration) {
+            self.skip.publish_catalog(mpv, self.gen_id);
+            if let Some((source, count)) = previous
+                && self
+                    .skip
+                    .community_summary()
+                    .is_none_or(|(current, n)| current != source || n < count)
+            {
+                match source {
+                    SegmentSource::AniSkip => self.set_aniskip_status(
+                        mpv,
+                        "AniSkip markers changed with chapter data",
+                        false,
+                    ),
+                    SegmentSource::SkipDb => self.set_skipdb_status(
+                        mpv,
+                        "SkipDB markers changed with chapter data",
+                        false,
+                    ),
+                    SegmentSource::Chapter => (),
+                }
+            }
+        }
+        let can_lookup = self.allow_online_segments
+            && self.skip.chapters_available()
             && duration.is_finite()
             && duration > 0.
-            && mpv.get_property_i64("editions").unwrap_or(0) <= 1
-        {
-            let _ = mpv.set_property_string("user-data/neon/lookup", &self.gen_id.to_string());
+            && mpv.get_property_i64("editions").unwrap_or(0) <= 1;
+        let available = can_lookup && self.cfg.skip.aniskip;
+        let skipdb_capability = if can_lookup {
+            self.gen_id.to_string()
         } else {
+            String::new()
+        };
+        if mpv
+            .get_property_string("user-data/neon/skipdb-lookup")
+            .as_deref()
+            != Some(&skipdb_capability)
+        {
+            let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", &skipdb_capability);
+        }
+        let capability = if available {
+            self.gen_id.to_string()
+        } else {
+            String::new()
+        };
+        if mpv.get_property_string("user-data/neon/lookup").as_deref() != Some(&capability) {
+            let _ = mpv.set_property_string("user-data/neon/lookup", &capability);
+        }
+        if !available || self.skip_lookup_started {
             return;
         }
+        self.skip_lookup_started = true;
         if self.skip.missing_theme()
             && self
                 .active_plan
@@ -838,6 +927,7 @@ impl PluginRuntime {
         let duration_secs = mpv.get_property_f64("duration").unwrap_or_default();
         if !self.cfg.skip.enabled
             || !self.cfg.skip.aniskip
+            || !self.skip.chapters_available()
             || self.file_loaded_at.is_none()
             || mpv.get_property_i64("editions").unwrap_or(0) > 1
             || !duration_secs.is_finite()
@@ -859,18 +949,133 @@ impl PluginRuntime {
             episode,
             duration_secs,
         }) {
-            self.skip_request = Some(SkipRequest {
-                id: gen_id,
-                manual,
-                duration: duration_secs,
-                started: Instant::now(),
-            });
+            self.begin_skip_request(
+                mpv,
+                SkipRequest {
+                    id: gen_id,
+                    provider: SkipProvider::AniSkip,
+                    manual,
+                    duration: duration_secs,
+                    started: Instant::now(),
+                },
+            );
             self.set_aniskip_status(mpv, "Checking AniSkip", manual);
         } else if self.skip_request.is_none() {
             self.set_aniskip_status(mpv, "AniSkip lookup busy", manual);
         } else if manual {
             mpv.show_text("AniSkip lookup busy", 1400);
         }
+    }
+
+    fn begin_skip_request(&mut self, mpv: &MpvHandle, request: SkipRequest) {
+        let provider = request.provider;
+        if let Some(previous) = self.skip_request.replace(request)
+            && previous.provider != provider
+        {
+            match previous.provider {
+                SkipProvider::AniSkip => {
+                    self.set_aniskip_status(mpv, "AniSkip lookup superseded", false)
+                }
+                SkipProvider::SkipDb => {
+                    self.set_skipdb_status(mpv, "SkipDB lookup superseded", false)
+                }
+            }
+        }
+    }
+
+    fn lookup_skipdb(&mut self, mpv: &MpvHandle, title: neon_core::skip::skipdb::Title) {
+        let duration = mpv.get_property_f64("duration").unwrap_or_default();
+        if !self.allow_online_segments
+            || !self.cfg.skip.enabled
+            || self.file_loaded_at.is_none()
+            || !self.skip.chapters_available()
+            || !duration.is_finite()
+            || duration <= 0.
+            || mpv.get_property_i64("editions").unwrap_or(0) > 1
+        {
+            mpv.show_text("SkipDB unavailable for this file", 1500);
+            return;
+        }
+        if self
+            .skip_request
+            .as_ref()
+            .is_some_and(|r| r.provider == SkipProvider::SkipDb)
+        {
+            mpv.show_text("SkipDB lookup already running", 1500);
+            return;
+        }
+        let id = self.epochs.next_request();
+        if self.worker.send(WorkerTask::LookupSkipDb {
+            gen_id: id,
+            title,
+            duration_secs: duration,
+        }) {
+            self.begin_skip_request(
+                mpv,
+                SkipRequest {
+                    id,
+                    provider: SkipProvider::SkipDb,
+                    manual: true,
+                    duration,
+                    started: Instant::now(),
+                },
+            );
+            self.set_skipdb_status(mpv, "Checking SkipDB", true);
+        } else {
+            self.set_skipdb_status(mpv, "SkipDB lookup busy", true);
+        }
+    }
+
+    fn set_skipdb_status(&mut self, mpv: &MpvHandle, status: &'static str, announce: bool) {
+        self.skipdb_status = Some(status);
+        if announce {
+            mpv.show_text(status, 1800);
+        }
+        self.publish_telemetry(mpv);
+    }
+
+    fn finish_skipdb(
+        &mut self,
+        mpv: &MpvHandle,
+        request: &SkipRequest,
+        result: Result<neon_core::skip::skipdb::Report, &'static str>,
+    ) {
+        let status = match result {
+            Err(error) => error,
+            Ok(report) => {
+                let duration = mpv.get_property_f64("duration").unwrap_or_default();
+                if !duration.is_finite() || (duration - request.duration).abs() > 1. {
+                    "Media changed; SkipDB lookup discarded"
+                } else if let Some(chapters) = quality_ctrl::parse_chapters(mpv)
+                    .filter(|c| neon_core::skip::valid_chapter_timeline(c, duration))
+                {
+                    self.skip.refresh_chapters(Some(&chapters), duration);
+                    let total = report.markers.len();
+                    let accepted = self
+                        .skip
+                        .replace_skipdb(report.markers, duration, &chapters);
+                    self.skip.publish_catalog(mpv, self.gen_id);
+                    if accepted > 0 {
+                        if accepted < total || report.uncertain > 0 {
+                            "SkipDB markers updated; some omitted"
+                        } else {
+                            "SkipDB markers updated"
+                        }
+                    } else if report.uncertain > 0 {
+                        "SkipDB has no safe exact matches"
+                    } else if total == 0 && report.confirmed_absent == 4 {
+                        "SkipDB confirms no skip segments"
+                    } else {
+                        "No usable SkipDB markers"
+                    }
+                } else {
+                    self.skip.refresh_chapters(None, duration);
+                    self.skip.publish_catalog(mpv, self.gen_id);
+                    "Chapter data unavailable"
+                }
+            }
+        };
+        self.set_skipdb_status(mpv, status, true);
     }
 
     fn set_aniskip_status(&mut self, mpv: &MpvHandle, status: &'static str, announce: bool) {
@@ -898,15 +1103,25 @@ impl PluginRuntime {
                     "Media changed; AniSkip lookup discarded"
                 } else {
                     let chapters = quality_ctrl::parse_chapters(mpv);
-                    let updated = if request.manual {
-                        self.skip.replace_remote(intervals, duration, &chapters)
+                    if let Some(chapters) = chapters.filter(|chapters| {
+                        neon_core::skip::valid_chapter_timeline(chapters, duration)
+                    }) {
+                        self.skip.refresh_chapters(Some(&chapters), duration);
+                        let updated = if request.manual {
+                            self.skip.replace_remote(intervals, duration, &chapters)
+                        } else {
+                            self.skip.merge(intervals, duration, &chapters)
+                        };
+                        self.skip.publish_catalog(mpv, self.gen_id);
+                        if updated {
+                            "Skip times updated"
+                        } else {
+                            "No usable skip times"
+                        }
                     } else {
-                        self.skip.merge(intervals, duration, &chapters)
-                    };
-                    if updated {
-                        "Skip times updated"
-                    } else {
-                        "No usable skip times"
+                        self.skip.refresh_chapters(None, duration);
+                        self.skip.publish_catalog(mpv, self.gen_id);
+                        "Chapter data unavailable"
                     }
                 }
             }
@@ -1250,8 +1465,50 @@ impl PluginRuntime {
                     self.lookup_themes(mpv, Some(id), None, None, episode, true);
                 }
             }
-            "neon-skip-accept" => self.skip.accept(mpv),
+            "neon-lookup-skipdb" => {
+                let title = match args {
+                    [_, generation, id] if generation.parse::<u64>() == Ok(self.gen_id) => {
+                        neon_core::skip::skipdb::Title::new(id, None)
+                    }
+                    [_, generation, id, season, episode]
+                        if generation.parse::<u64>() == Ok(self.gen_id) =>
+                    {
+                        match (season.parse::<u32>(), episode.parse::<u32>()) {
+                            (Ok(season), Ok(episode)) => {
+                                neon_core::skip::skipdb::Title::new(id, Some((season, episode)))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(title) = title {
+                    self.lookup_skipdb(mpv, title);
+                } else {
+                    mpv.show_text("Invalid or expired SkipDB lookup", 1500);
+                }
+            }
+            "neon-skip-accept" if self.cfg.skip.enabled && self.file_loaded_at.is_some() => {
+                self.refresh_skip_intervals(mpv);
+                self.skip.accept(mpv);
+            }
             "neon-skip-undo" => self.skip.undo(mpv),
+            "neon-segment-jump" => {
+                if let [_, generation, revision, index, edge] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                    && self.cfg.skip.enabled
+                    && self.file_loaded_at.is_some()
+                    && let (Ok(revision), Ok(index)) =
+                        (revision.parse::<u64>(), index.parse::<usize>())
+                {
+                    self.refresh_skip_intervals(mpv);
+                    if let Err(reason) = self.skip.jump_catalog(mpv, revision, index, edge) {
+                        mpv.show_text(reason, 1500);
+                    }
+                } else {
+                    mpv.show_text("Skip segments changed", 1500);
+                }
+            }
             "neon-ab-bypass" => match args.get(1).map(String::as_str) {
                 Some("on") if self.comparison.is_none() => {
                     if self.file_loaded_at.is_none() {
@@ -1510,13 +1767,21 @@ impl PluginRuntime {
                     self.history.retitle(title);
                 }
                 WorkerResult::AniSkip { gen_id, result }
-                    if self
-                        .skip_request
-                        .as_ref()
-                        .is_some_and(|request| request.id == gen_id) =>
+                    if self.skip_request.as_ref().is_some_and(|request| {
+                        request.id == gen_id && request.provider == SkipProvider::AniSkip
+                    }) =>
                 {
                     if let Some(request) = self.skip_request.take() {
                         self.finish_aniskip(mpv, &request, result);
+                    }
+                }
+                WorkerResult::SkipDb { gen_id, result }
+                    if self.skip_request.as_ref().is_some_and(|request| {
+                        request.id == gen_id && request.provider == SkipProvider::SkipDb
+                    }) =>
+                {
+                    if let Some(request) = self.skip_request.take() {
+                        self.finish_skipdb(mpv, &request, result);
                     }
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
@@ -1635,7 +1900,14 @@ impl PluginRuntime {
             .is_some_and(|request| request.started.elapsed() >= Duration::from_secs(45))
             && let Some(request) = self.skip_request.take()
         {
-            self.set_aniskip_status(mpv, "AniSkip lookup timed out", request.manual);
+            match request.provider {
+                SkipProvider::AniSkip => {
+                    self.set_aniskip_status(mpv, "AniSkip lookup timed out", request.manual)
+                }
+                SkipProvider::SkipDb => {
+                    self.set_skipdb_status(mpv, "SkipDB lookup timed out", true)
+                }
+            }
         }
         if self
             .clip_export
@@ -1768,6 +2040,7 @@ impl PluginRuntime {
 
         if self.last_power_poll.elapsed().as_secs_f64() >= 10.0 {
             self.last_power_poll = Instant::now();
+            self.check_cache_ownership(mpv);
             if self.active_cache.active {
                 let ram = match self.cfg.cache.ram_override_mib {
                     0 => self.system_ram_mib,
@@ -2140,6 +2413,7 @@ impl PluginRuntime {
             history_error: self.history_error.map(str::to_owned),
             preferences_error: self.prefs.error().map(str::to_owned),
             aniskip_status: self.aniskip_status.map(str::to_owned),
+            skipdb_status: self.skipdb_status.map(str::to_owned),
             property_failures: mpv.property_failures(),
             last_property_failure: mpv.last_property_failure(),
             worker_drops: self.worker.dropped(),
@@ -2233,6 +2507,8 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         }
     };
 
+    mpv.observe_property(17, "chapter-list", mpv_abi::MPV_FORMAT_NONE);
+    mpv.observe_property(18, "duration", MPV_FORMAT_DOUBLE);
     mpv.observe_property(16, "af", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(14, "speed", MPV_FORMAT_DOUBLE);
     mpv.observe_property(1, "volume", MPV_FORMAT_DOUBLE);
@@ -2259,6 +2535,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     let mut rt = PluginRuntime::with_config(&mpv, Some(config_dir), cfg);
     if rt.history.save {
         mpv.observe_property(15, "time-pos", MPV_FORMAT_DOUBLE);
+    }
+    for (idx, name) in cache_ctrl::CACHE_PROPERTIES.iter().enumerate() {
+        mpv.observe_property(19 + idx as u64, name, mpv_abi::MPV_FORMAT_NONE);
     }
     let mut reader =
         buffer::Reader::install(handle, rt.cfg.cache.enabled, rt.cfg.cache.disk_buffer);
@@ -2288,8 +2567,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             }
             OwnedMpvEvent::EndFile => {
                 if let Some(reader) = reader.as_mut() {
-                    reader.reset();
-                    let _ = mpv.set_property_string("user-data/neon/disk", "");
+                    reader.end_file(&mpv);
                 }
                 rt.on_end_file(&mpv);
             }
@@ -2323,6 +2601,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             }
             OwnedMpvEvent::HistoryPosition(_) => {}
             OwnedMpvEvent::PropertyChange(name) => match name.as_str() {
+                "chapter-list" | "duration" => rt.refresh_skip_intervals(&mpv),
                 "speed"
                     if (rt.workload.is_some() || rt.battery_workload.is_some())
                         && rt.file_loaded_at.is_some() =>
@@ -2342,6 +2621,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         .adjust(&mpv, rt.elapsed_secs(), true, rt.active_cache.cache_secs);
                     rt.pressure = quality_ctrl::PlaybackPressure::default();
                     rt.governor.on_seek(rt.elapsed_secs(), mpv.frame_drops());
+                }
+                name if cache_ctrl::CACHE_PROPERTIES.contains(&name) => {
+                    rt.check_cache_ownership(&mpv);
                 }
                 "volume" => {
                     if !rt.volume_initialized {
@@ -2854,6 +3136,7 @@ mod tests {
             mock.handle(),
             &SkipRequest {
                 id: 1,
+                provider: SkipProvider::AniSkip,
                 manual: false,
                 duration: 1440.,
                 started: Instant::now(),
@@ -2885,6 +3168,7 @@ mod tests {
         assert!(rt.skip_request.is_none());
         rt.skip_request = Some(SkipRequest {
             id: 5,
+            provider: SkipProvider::AniSkip,
             manual: true,
             duration: 1440.,
             started: Instant::now(),

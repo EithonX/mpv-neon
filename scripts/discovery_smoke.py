@@ -67,21 +67,74 @@ mp.register_event("file-loaded", function()
             assert(mp.get_property_number("sub-delay")==0)
             row("sub_secondary","Undo timing").action()
             assert(mp.get_property_number("secondary-sub-delay")==0)
-            row("playlist","More episodes").action()
+            mp.commandv("script-message","neon-select-sub","secondary-sid","0",tostring(data.generation))
             wait_for(function()
-                local result=read("finder")
-                if not result.items then return end
-                assert(result.episodes and #result.items==4 and result.items[1]=="Queue next 2 episodes",
-                    utils.format_json(result))
-                for _,gen in ipairs({data.generation+1,data.generation,data.generation}) do
-                    mp.commandv("script-message","neon-find",tostring(gen),"pick",tostring(result.request),"1",result.ui_ticket or "")
-                end
+                if mp.get_property_number("secondary-sid") then return end
+                row("sub_secondary","Load subtitle file").action()
                 wait_for(function()
-                    local list=mp.get_property_native("playlist")
-                    if #list<3 then return end
-                    assert(#list==3 and list[2].filename:find("E09") and list[3].filename:find("E10"))
-                    print("DISCOVERY_OK")
-                    mp.commandv("quit")
+                    local sid=mp.get_property_number("secondary-sid")
+                    if not sid then return end
+                    assert(sid==2, "Duplicate subtitle track was loaded: "..sid)
+                    local list=mp.get_property_native("track-list")
+                    local external=0
+                    for _,track in ipairs(list) do
+                        if track.type=="sub" and track.external then external=external+1 end
+                    end
+                    assert(external==1, "Duplicate subtitle remained in inventory")
+                    local request=read("finder").request
+                    row("sub_primary","Load subtitle file").action()
+                    wait_for(function()
+                        local result=read("finder")
+                        if result.request == request or not result.outcome then return end
+                        assert(result.outcome.status=="failed" and result.outcome.error=="Already selected in the other slot",
+                            utils.format_json(result))
+                        assert(mp.get_property_number("sid")==1 and mp.get_property_number("secondary-sid")==2)
+                        local external=0
+                        for _,track in ipairs(mp.get_property_native("track-list")) do
+                            if track.type=="sub" and track.external then external=external+1 end
+                        end
+                        assert(external==1)
+                        row("playlist","More episodes").action()
+                        return true
+                    end)
+                    wait_for(function()
+                        local result=read("finder")
+                        if not result.items then return end
+                        assert(result.episodes and #result.items==4 and result.items[1]=="Queue next 2 episodes",
+                            utils.format_json(result))
+                        local missing=os.getenv("NEXT_EPISODE")
+                        assert(os.rename(missing,missing..".moved"))
+                        mp.commandv("script-message","neon-find",tostring(data.generation),"pick",
+                            tostring(result.request),"1",result.ui_ticket or "")
+                        wait_for(function()
+                            local outcome=read("finder").outcome
+                            local count=mp.get_property_number("playlist-count")
+                            if count==1 and not outcome then return end
+                            assert(count==1, "Missing episode appended to playlist")
+                            assert(outcome and outcome.status=="failed",utils.format_json(outcome))
+                            assert(os.rename(missing..".moved",missing))
+                            row("playlist","More episodes").action()
+                            wait_for(function()
+                                local result=read("finder")
+                                if not result.items then return end
+                                assert(result.episodes and #result.items==4)
+                                for _,gen in ipairs({data.generation+1,data.generation,data.generation}) do
+                                    mp.commandv("script-message","neon-find",tostring(gen),"pick",tostring(result.request),"1",result.ui_ticket or "")
+                                end
+                                wait_for(function()
+                                    local list=mp.get_property_native("playlist")
+                                    if #list<3 then return end
+                                    assert(#list==3 and list[2].filename:find("E09") and list[3].filename:find("E10"))
+                                    print("DISCOVERY_OK")
+                                    mp.commandv("quit")
+                                    return true
+                                end)
+                                return true
+                            end)
+                            return true
+                        end)
+                        return true
+                    end)
                     return true
                 end)
                 return true
@@ -115,6 +168,7 @@ def main():
         for public in (True, False):
             env = dict(os.environ, NEON_PRIVATE=str(int(not public)), NEON_TEST_PUBLIC=str(int(public)),
                        NEON_TEST_UI=str(ROOT / "ui/neon_ui"), CAPTIONS=str(captions),
+                       NEXT_EPISODE=str(root / "Violet Evergarden S01E10.mkv"),
                        NEON_OPENSUBTITLES_KEY="" if public else "disabled", NEON_OFFLINE="0",
                        NEON_ONLINE_SUBS="1", NEON_GESTDOWN="1", NEON_STREMIO_SUBS="1")
             result = subprocess.run([

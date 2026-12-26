@@ -17,6 +17,12 @@ local utils=require "mp.utils"
 local disk=os.getenv("TEST_DISK")=="yes"
 local changed=os.getenv("TEST_CHANGED")=="1"
 local sought=false
+local manual=os.getenv("TEST_MANUAL_CACHE")=="1"
+local changed_manual=false
+local baseline={}
+for _,key in ipairs({"cache-on-disk","demuxer-max-back-bytes","cache-secs"}) do
+    baseline[key]=mp.get_property(key)
+end
 mp.register_event("file-loaded",function()
     local path=mp.get_property("path")
     local actual=mp.get_property("stream-open-filename","")
@@ -25,14 +31,28 @@ mp.register_event("file-loaded",function()
     assert((actual:find("neonbuf://",1,true)~=nil)==disk, "reader not as expected")
     assert(mp.get_property_bool("seekable"))
     if disk then assert(mp.get_property("cache")=="yes") end
-    if changed then return end
+    if changed or manual then return end
     mp.commandv("seek","5","absolute+exact")
     sought=true
 end)
 mp.add_periodic_timer(0.1,function()
     local state=mp.get_property_native("user-data/neon/disk","")
     local info=utils.parse_json(state) or {}
-    if changed and info.failed then
+    if manual then
+        local state=utils.parse_json(mp.get_property_native("user-data/neon/state","")) or {}
+        if not state.cache then return end
+        if not changed_manual and state.cache.active then
+            mp.set_property_number("demuxer-max-bytes",8388608)
+            changed_manual=true
+        elseif changed_manual and not state.cache.active then
+            assert(mp.get_property_number("demuxer-max-bytes")==8388608)
+            for key,value in pairs(baseline) do
+                assert(mp.get_property(key)==value,key.." was not restored")
+            end
+            print("BUFFER_OK manual cache preserved")
+            mp.commandv("quit")
+        end
+    elseif changed and info.failed and info.reason=="identity" then
         print("BUFFER_OK",state)
         mp.commandv("quit")
     elseif sought and mp.get_property_number("time-pos",0)>5.1 and
@@ -98,7 +118,8 @@ def exercise(root, plugin, clip, mode):
             env = dict(
                 os.environ,
                 TMPDIR=str(root),
-                NEON_DISK_BUFFER="0" if mode == "disabled" else "1",
+                NEON_DISK_BUFFER="0" if mode in {"disabled", "manual-cache"} else "1",
+                TEST_MANUAL_CACHE=str(int(mode=="manual-cache")),
                 NEON_PRIVATE=str(int(mode == "private")),
                 NEON_METERED=str(int(mode == "metered")),
                 NEON_OFFLINE="0",
@@ -119,6 +140,7 @@ def exercise(root, plugin, clip, mode):
                         if mode == "headers"
                         else []
                     ),
+                    *(["--idle=yes"] if mode == "changed" else []),
                     "--vo=null",
                     "--ao=null",
                     "--hwdec=no",
@@ -215,6 +237,7 @@ def main():
         )
         exercise(root, plugin, movie, "configured")
         exercise(root, plugin, movie, "disabled")
+        exercise(root, plugin, movie, "manual-cache")
 
 
 if __name__ == "__main__":

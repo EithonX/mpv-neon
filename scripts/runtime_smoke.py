@@ -154,7 +154,7 @@ mp.add_periodic_timer(.035,function()
     local sid=mp.get_property_number("sid")
     local deband=mp.get_property_bool("deband")
     if step==1 and sid then
-        if (mp.get_property_native("user-data/neon/lookup") or "")~="" then return fail("offline lookup enabled") end
+        if (mp.get_property_native("user-data/neon/lookup") or "")~="" or (mp.get_property_native("user-data/neon/skipdb-lookup") or "")~="" then return fail("offline lookup enabled") end
         if deband then return fail("unexpected initial deband") end
         advance(); msg("neon-deband-toggle")
     elseif step==2 and deband then

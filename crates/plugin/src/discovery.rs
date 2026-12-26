@@ -3,8 +3,10 @@ use neon_core::skip::parse_anime_episode;
 use neon_core::subs::scorer::{SubTrack, TrackCoverage, TrackWording, extract_track_evidence};
 use neon_core::title::{clean_local_basename, title_from_url};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -88,6 +90,69 @@ fn movie_hint(name: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.join(" "))
 }
 
+fn external_paths_from_value(list: &serde_json::Value) -> Result<BTreeMap<i64, PathBuf>> {
+    let entries = list.as_array().ok_or("Could not read subtitle tracks")?;
+    let mut paths = BTreeMap::new();
+    for entry in entries {
+        let kind = entry
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("Could not verify subtitle tracks")?;
+        if kind != "sub" {
+            continue;
+        }
+        let external = entry
+            .get("external")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or("Could not verify subtitle tracks")?;
+        if !external {
+            continue;
+        }
+        let path = entry
+            .get("external-filename")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or("Could not verify external subtitle path")?;
+        if path.starts_with("file://") {
+            return Err("Could not verify external subtitle path");
+        }
+        if path.contains("://") {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or("Could not verify subtitle track ID")?;
+        if paths.insert(id, PathBuf::from(path)).is_some() {
+            return Err("Could not verify subtitle track IDs");
+        }
+    }
+    Ok(paths)
+}
+
+fn external_paths(mpv: &MpvHandle) -> Result<BTreeMap<i64, PathBuf>> {
+    external_paths_from_value(
+        &mpv.get_property_json("track-list")
+            .ok_or("Could not read subtitle tracks")?,
+    )
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || fs::canonicalize(a)
+            .ok()
+            .zip(fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn valid_subtitle(path: &Path) -> bool {
+    path.is_absolute()
+        && extension(path, &["srt", "ass", "ssa", "vtt"])
+        && fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 16 * 1024 * 1024)
+}
+
 fn selection(mpv: &MpvHandle) -> [Option<i64>; 2] {
     ["sid", "secondary-sid"].map(|k| mpv.get_property_i64(k))
 }
@@ -164,12 +229,26 @@ pub struct File {
     source: &'static str,
     online: bool,
     content_id: Option<[u8; 32]>,
+    owned_digest: Option<[u8; 32]>,
     title: String,
     lang: String,
 }
 impl Drop for File {
     fn drop(&mut self) {
-        if self.online {
+        let Some(digest) = self.owned_digest else {
+            return;
+        };
+        if !fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.is_file() && m.len() <= 2 * 1024 * 1024)
+        {
+            return;
+        }
+        let mut data = Vec::new();
+        if fs::File::open(&self.path)
+            .and_then(|file| file.take(2 * 1024 * 1024 + 1).read_to_end(&mut data))
+            .is_ok()
+            && <[u8; 32]>::from(Sha256::digest(&data)) == digest
+        {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -268,6 +347,31 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
     }
     Ok(choices)
 }
+fn append_episodes(mpv: &MpvHandle, paths: &[PathBuf]) -> Result<()> {
+    if mpv.get_property_i64("playlist-count") != Some(1) {
+        return Err("Playlist changed");
+    }
+    let paths = paths
+        .iter()
+        .map(|path| {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                return Err("Episode file unavailable · Reopen More episodes");
+            }
+            path.to_str().ok_or("Invalid filename")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (i, path) in paths.iter().enumerate() {
+        if mpv.command(&["loadfile", path, "append"]) < 0 {
+            return Err(if i == 0 {
+                "Could not append episode"
+            } else {
+                "Only some episodes appended · Check playlist"
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn run(job: Job) -> Result<Answer> {
     match job {
         Job::Public(task) => public::run(*task),
@@ -275,17 +379,14 @@ pub fn run(job: Job) -> Result<Answer> {
         Job::Search(query, release) => provider::search(&query, &release).map(Answer::Choices),
         Job::Download(id, title, lang) => provider::download(id, title, lang).map(Answer::Subtitle),
         Job::Local(path) => {
-            if !path.is_absolute()
-                || !extension(&path, &["srt", "ass", "ssa", "vtt"])
-                || !fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 16 * 1024 * 1024)
-            {
+            if !valid_subtitle(&path) {
                 return Err("Choose a local SRT, ASS, SSA or VTT file");
             }
             Ok(Answer::Subtitle(File {
                 path,
                 online: false,
                 content_id: None,
+                owned_digest: None,
                 source: "External",
                 title: String::new(),
                 lang: String::new(),
@@ -307,7 +408,7 @@ pub struct Finder {
     ui_ticket: Option<String>,
     slot: usize,
     choices: Vec<Choice>,
-    files: Vec<(i64, File)>,
+    files: Vec<File>,
 }
 impl Finder {
     pub fn new(private: bool, langs: &[String]) -> Self {
@@ -365,10 +466,46 @@ impl Finder {
             publish(mpv, key, &json!({}))
         }
     }
-    pub fn catalog(&self, mpv: &MpvHandle, generation: u64) {
+    fn reconcile_files(&mut self, external: &BTreeMap<i64, PathBuf>) {
+        self.files.retain(|file| {
+            external
+                .values()
+                .any(|path| same_file_path(path, &file.path))
+        });
+    }
+
+    fn reconcile_inventory(
+        &mut self,
+        inventory: &serde_json::Value,
+    ) -> Result<BTreeMap<i64, PathBuf>> {
+        let external = external_paths_from_value(inventory)?;
+        self.reconcile_files(&external);
+        Ok(external)
+    }
+
+    fn saved_file(&self, path: &Path) -> Option<&File> {
+        self.files
+            .iter()
+            .find(|file| same_file_path(path, &file.path))
+    }
+
+    pub fn catalog(&mut self, mpv: &MpvHandle, generation: u64) {
         let mut tracks = BTreeMap::new();
-        for t in subs_ctrl::parse_track_list(mpv).2 {
-            let source = if let Some((_, file)) = self.files.iter().find(|(id, _)| *id == t.id) {
+        let inventory = mpv.get_property_json("track-list");
+        let external = inventory
+            .as_ref()
+            .and_then(|value| self.reconcile_inventory(value).ok());
+        let path = mpv.get_property_string("path").unwrap_or_default();
+        let subtitle_tracks = inventory
+            .as_ref()
+            .map(|value| subs_ctrl::parse_track_list_value(value, Some(&path)).2)
+            .unwrap_or_default();
+        for t in subtitle_tracks {
+            let source = if let Some(file) = external
+                .as_ref()
+                .and_then(|paths| paths.get(&t.id))
+                .and_then(|path| self.saved_file(path))
+            {
                 file.source
             } else if t.external {
                 "External"
@@ -383,7 +520,6 @@ impl Finder {
                 json!({"role":role,"source":source,"lang":lang}),
             );
         }
-        let path = mpv.get_property_string("path").unwrap_or_default();
         let local = !path.contains("://");
         let name = media_name(&path);
         let parsed = name.as_deref().and_then(parse_anime_episode);
@@ -442,36 +578,32 @@ impl Finder {
                 self.cancel();
                 match action {
                     Action::Append(paths) => {
-                        if mpv.get_property_i64("playlist-count") != Some(1) {
-                            return Err("Playlist changed");
-                        }
-                        for path in paths {
-                            if mpv.command(&[
-                                "loadfile",
-                                path.to_str().ok_or("Invalid filename")?,
-                                "append",
-                            ]) < 0
-                            {
-                                return Err("Could not append episode");
-                            }
-                        }
-                        return Ok(());
+                        let generation = args
+                            .get(1)
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .ok_or("Invalid generation")?;
+                        let choice_request = value.parse::<u64>().map_err(|_| "Invalid request")?;
+                        let result = append_episodes(mpv, &paths);
+                        let outcome = match result {
+                            Ok(()) => json!({"status":"queued","count":paths.len()}),
+                            Err(error) => json!({"status":"failed","error":error}),
+                        };
+                        publish(
+                            mpv,
+                            "user-data/neon/finder",
+                            &json!({"generation":generation,"request":choice_request,"ui_ticket":ticket,"outcome":outcome}),
+                        );
+                        return result;
                     }
                     Action::Public(task) => {
                         if self.selection != selection(mpv) {
                             return Err("Subtitle selection changed");
-                        }
-                        if self.files.len() >= 12 {
-                            return Err("Subtitle limit reached");
                         }
                         Job::Public(task)
                     }
                     Action::Download(id, title, lang) => {
                         if self.selection != selection(mpv) {
                             return Err("Subtitle selection changed");
-                        }
-                        if self.files.len() >= 12 {
-                            return Err("Subtitle limit reached");
                         }
                         Job::Download(id, title, lang)
                     }
@@ -573,42 +705,78 @@ impl Finder {
                 Ok(None)
             }
             Answer::Subtitle(file) => {
-                if self.selection != selection(mpv) {
-                    return Err("Subtitle selection changed");
-                }
-                let old = subs_ctrl::parse_track_list(mpv).2;
-                if let Some(hash) = file.content_id
-                    && let Some((id, _)) = self.files.iter().find(|(id, loaded)| {
-                        loaded.content_id == Some(hash)
-                            && old.iter().any(|track| track.external && track.id == *id)
-                    })
-                {
-                    if self.selection[1 - self.slot] == Some(*id) {
-                        return Err("Already selected in the other slot");
-                    }
-                    return Ok(Some((self.slot, *id)));
-                }
-                let path = file.path.to_str().ok_or("Invalid filename")?;
-                let mut cmd = vec!["sub-add", path, "auto"];
-                if file.online {
-                    cmd.extend([file.title.as_str(), file.lang.as_str()])
-                }
-                if mpv.command(&cmd) < 0 {
-                    return Err("Could not load subtitles");
-                }
-                let new: Vec<_> = subs_ctrl::parse_track_list(mpv)
-                    .2
-                    .into_iter()
-                    .filter(|t| t.external && !old.iter().any(|o| o.id == t.id))
-                    .collect();
-                let [track] = new.as_slice() else {
-                    return Err("Check subtitle tracks");
+                let result = self.commit_subtitle(mpv, file);
+                let outcome = match result {
+                    Ok(id) => json!({"status":"track_ready","track":id}),
+                    Err(error) => json!({"status":"failed","error":error}),
                 };
-                if file.online {
-                    self.files.push((track.id, file))
-                }
-                Ok(Some((self.slot, track.id)))
+                publish(
+                    mpv,
+                    "user-data/neon/finder",
+                    &json!({"generation":generation,"request":request,"ui_ticket":ticket,"outcome":outcome}),
+                );
+                result.map(|id| Some((self.slot, id)))
             }
+        }
+    }
+
+    fn commit_subtitle(&mut self, mpv: &MpvHandle, file: File) -> Result<i64> {
+        if self.selection != selection(mpv) {
+            return Err("Subtitle selection changed");
+        }
+        if !valid_subtitle(&file.path) {
+            return Err("Subtitle file is unavailable");
+        }
+        let old = external_paths(mpv)?;
+        self.reconcile_files(&old);
+        let mut matches = Vec::new();
+        for (&id, path) in &old {
+            let same_content = file.content_id.is_some()
+                && self
+                    .saved_file(path)
+                    .is_some_and(|saved| saved.content_id == file.content_id);
+            if same_file_path(path, &file.path) || same_content {
+                matches.push(id);
+            }
+        }
+        if matches
+            .iter()
+            .any(|id| self.selection[1 - self.slot] == Some(*id))
+        {
+            return Err("Already selected in the other slot");
+        }
+        if let Some(id) = self.selection[self.slot].filter(|id| matches.contains(id)) {
+            return Ok(id);
+        }
+        match matches.as_slice() {
+            [id] => return Ok(*id),
+            [] => {}
+            _ => return Err("Subtitle already loaded multiple times; choose an existing track"),
+        }
+        if file.online && self.files.len() >= 12 {
+            return Err("Subtitle limit reached · Remove an online track first");
+        }
+        let path = file.path.to_str().ok_or("Invalid filename")?;
+        let mut cmd = vec!["sub-add", path, "auto"];
+        if file.online {
+            cmd.extend([file.title.as_str(), file.lang.as_str()])
+        }
+        if mpv.command(&cmd) < 0 {
+            return Err("Could not load subtitles");
+        }
+        let new = external_paths(mpv).map(|paths| {
+            paths
+                .into_iter()
+                .filter(|(id, path)| !old.contains_key(id) && same_file_path(path, &file.path))
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        });
+        if file.online {
+            self.files.push(file);
+        }
+        match new?.as_slice() {
+            [id] => Ok(*id),
+            _ => Err("Check subtitle tracks"),
         }
     }
 }
@@ -616,6 +784,73 @@ impl Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_online_tracks_releases_capacity_without_deleting_referenced_files() {
+        let mut finder = Finder::default();
+        for i in 0..12 {
+            let mut file = provider::store(
+                &format!("1\n00:00:00,000 --> 00:00:01,000\nCaption {i}"),
+                String::new(),
+                "en".into(),
+            )
+            .unwrap();
+            file.source = "Test provider";
+            finder.files.push(file);
+        }
+        let removed = finder.files[0].path.clone();
+        let retained = finder.files[1].path.clone();
+        let user = provider::store(
+            "1\n00:00:00,000 --> 00:00:01,000\nUser caption",
+            String::new(),
+            "en".into(),
+        )
+        .unwrap();
+        let malformed = json!([{"type":"sub","id":1,"external":true}]);
+        assert!(finder.reconcile_inventory(&malformed).is_err());
+        assert_eq!(finder.files.len(), 12);
+        assert!(removed.exists());
+        let mut inventory =
+            vec![json!({"type":"sub","id":1,"external":true,"external-filename":user.path})];
+        inventory.extend(finder.files[1..].iter().enumerate().map(|(i, file)| {
+            json!({
+                "type":"sub","id":100+i,"external":true,"external-filename":file.path
+            })
+        }));
+        let paths = finder.reconcile_inventory(&json!(inventory)).unwrap();
+        assert_eq!(finder.files.len(), 11);
+        assert!(!removed.exists());
+        assert!(retained.exists());
+        assert!(user.path.exists());
+        assert!(finder.saved_file(&paths[&1]).is_none());
+        assert_eq!(
+            finder.saved_file(&paths[&100]).unwrap().source,
+            "Test provider"
+        );
+        finder.files.clear();
+        assert!(user.path.exists());
+    }
+
+    #[test]
+    fn cleanup_does_not_remove_replaced_content_or_local_subtitles() {
+        let downloaded = provider::store(
+            "1\n00:00:00,000 --> 00:00:01,000\nDownloaded",
+            String::new(),
+            "en".into(),
+        )
+        .unwrap();
+        let path = downloaded.path.clone();
+        let own = "1\n00:00:00,000 --> 00:00:01,000\nUser edit";
+        fs::write(&path, own).unwrap();
+        drop(downloaded);
+        assert_eq!(fs::read_to_string(&path).unwrap(), own);
+        let Answer::Subtitle(local) = run(Job::Local(path.clone())).unwrap() else {
+            panic!()
+        };
+        drop(local);
+        assert_eq!(fs::read_to_string(&path).unwrap(), own);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn cancelling_old_ui_ticket_cannot_cancel_newer_request() {
@@ -796,9 +1031,10 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("neon-x45-{}.srt", std::process::id()));
         std::fs::write(&tmp, "1\n00:00:00,000 --> 00:00:01,000\nLate\n").unwrap();
         let file = File {
-            path: tmp,
+            path: tmp.clone(),
             online: true,
             content_id: None,
+            owned_digest: None,
             source: "test",
             title: "Late".into(),
             lang: "en".into(),
@@ -808,6 +1044,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "Subtitle selection changed");
         assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+        fs::remove_file(tmp).unwrap();
     }
 
     #[test]
