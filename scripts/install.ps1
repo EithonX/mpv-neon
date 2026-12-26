@@ -227,8 +227,12 @@ try {
         $env:NEON_BUNDLE_SHA256 = $PreviousDigest
         $env:NEON_BUNDLE_TAG = $PreviousTag
     }
-    if ($LASTEXITCODE -ne 0) { throw "Neon setup failed ($LASTEXITCODE). The existing CLI and PATH were not changed." }
-    Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force
+    if ($LASTEXITCODE -ne 0) { throw "Neon setup stopped ($LASTEXITCODE). Review the output above before retrying; PATH was not changed." }
+    # Older releases still rely on the bootstrap to place the manager.
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash) {
+        Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force
+    }
     if (-not $NoPath) {
         Add-UserPathEntry -TargetDir $Dir
         if ($env:NEON_PATH_SUMMARY) { Write-Host "PATH  $env:NEON_PATH_SUMMARY" }

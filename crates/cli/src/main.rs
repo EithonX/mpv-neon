@@ -252,7 +252,7 @@ fn main() -> ExitCode {
     if matches!(cli.command, Commands::Check) {
         if atomic::has_transaction_journal(&paths.root_dir) {
             ui::error_line(
-                "error: An update is incomplete. Run neon doctor or neon update to recover.",
+                "error: An update is incomplete. Run neon doctor to inspect or neon update to recover.",
             );
             return ExitCode::FAILURE;
         }
@@ -361,8 +361,8 @@ fn main() -> ExitCode {
 fn load_existing_config(paths: &InstallPaths) -> Result<NeonConfig, String> {
     let toml_path = paths.neon_toml_path();
     if toml_path.is_file() {
-        let raw = std::fs::read_to_string(&toml_path)
-            .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
+        let raw =
+            settings::read(&toml_path).map_err(|e| format!("read {}: {e}", toml_path.display()))?;
         NeonConfig::from_install(&raw, &paths.config_dir)
             .map_err(|e| format!("parse {}: {e}", toml_path.display()))
     } else if toml_path.exists() {
@@ -384,8 +384,7 @@ fn load_or_default_config(
 ) -> Result<(NeonConfig, bool), String> {
     let toml_path = paths.neon_toml_path();
     if toml_path.is_file() {
-        let raw = std::fs::read_to_string(&toml_path)
-            .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
+        let raw = settings::read(&toml_path)?;
         let cfg = NeonConfig::from_install(&raw, &paths.config_dir)
             .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
         Ok((cfg, false))
@@ -418,7 +417,7 @@ fn ensure_user_conf(dir: &Path) -> Result<(), String> {
 fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
     ensure_user_conf(config_dir)?;
     let user_input_path = config_dir.join("user-input.conf");
-    let user_input = match std::fs::read_to_string(user_input_path) {
+    let user_input = match atomic::read_regular_text(&user_input_path, 1024 * 1024) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("read user-input.conf: {e}")),
@@ -449,7 +448,7 @@ pub(crate) fn native_binary_ok(path: &Path) -> bool {
     use std::io::Read;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     use std::io::{Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = atomic::open_regular_read(path) else {
         return false;
     };
     if file.metadata().map_or(0, |m| m.len()) <= 4096 {
@@ -669,6 +668,7 @@ fn cmd_open(
     disk_buffer: bool,
     online_previews: bool,
 ) -> Result<(), String> {
+    let private = private || std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
     let mut fallback = false;
     if !safe
         && (atomic::has_transaction_journal(&paths.root_dir)
@@ -690,7 +690,9 @@ fn cmd_open(
         .stderr(Stdio::null())
         .args(open_args(
             paths,
-            explicit_dir,
+            explicit_dir
+                || atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+                || paths.neon_toml_path().is_file(),
             media_paths,
             private,
             safe,
@@ -708,6 +710,7 @@ fn cmd_open(
     }
     if private || safe {
         cmd.env_remove("NEON_DISK_BUFFER");
+        cmd.env_remove("NEON_ONLINE_PREVIEWS");
         cmd.env("NEON_PRIVATE", "1");
     }
     cmd.env_remove("NEON_UPDATE_AVAILABLE");
@@ -790,7 +793,7 @@ fn tool_available(root_dir: &Path, name: &str) -> bool {
 
 fn font_file_ok(path: &Path) -> bool {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = atomic::open_regular_read(path) else {
         return false;
     };
     let len = file.metadata().map_or(0, |meta| meta.len());
@@ -1106,6 +1109,12 @@ fn cmd_install_with_manifest(
             paths.root_dir.display()
         ));
     }
+    let path = paths.neon_toml_path();
+    let initial = match atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? {
+        Some(_) => Some(settings::read(&path)?),
+        None => None,
+    };
+    let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
     if let Some(t) = opts.tier {
@@ -1156,6 +1165,20 @@ fn cmd_install_with_manifest(
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     let mut versions = provision::Versions::load(paths, false);
+    let current_manager = std::env::current_exe().map_err(|e| format!("locate installer: {e}"))?;
+    if let Some(bundle) = &opts.bundle_dir {
+        let bundled_manager = bundle.join(atomic::manager_filename());
+        if std::fs::symlink_metadata(&bundled_manager).is_ok()
+            && provision::digest(&bundled_manager)? != provision::digest(&current_manager)?
+        {
+            return Err("Run the manager from the supplied bundle; the running installer belongs to a different build".into());
+        }
+    }
+    atomic::copy_file_synced(&current_manager, &staging.join("manager"))?;
+    #[cfg(unix)]
+    if std::env::var("NEON_BOOTSTRAP_PATH_MANAGER").as_deref() == Ok("1") {
+        atomic::write_atomic(&staging.join(".publish-path-manager"), b"1")?;
+    }
     if opts.offline && atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
         return Err("Use update --offline to preserve installed assets".into());
     }
@@ -1204,6 +1227,13 @@ fn cmd_install_with_manifest(
     }
     if opts.offline {
         for asset in manifest.assets_for_tier(cfg.effective_tier()) {
+            if !atomic::is_safe_relative_path(&asset.dest)
+                || !["scripts/", "fonts/", "shaders/"]
+                    .iter()
+                    .any(|prefix| asset.dest.starts_with(prefix))
+            {
+                return Err(format!("Invalid offline asset path: {}", asset.dest));
+            }
             let source = paths.config_dir.join(&asset.dest);
             atomic::validate_destination_ancestors(&paths.root_dir, &source)?;
             if source.is_symlink() {
@@ -1217,9 +1247,17 @@ fn cmd_install_with_manifest(
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("stage offline assets: {e}"))?;
             }
-            std::fs::copy(&source, &dest)
-                .map_err(|e| format!("stage offline asset {}: {e}", source.display()))?;
+            atomic::copy_file_synced(&source, &dest)?;
+            if !offline_asset_ok(asset, &dest) {
+                return Err(format!(
+                    "Offline asset changed during staging: {}",
+                    asset.dest
+                ));
+            }
+            versions.record_offline_asset(asset, &dest)?;
         }
+        #[cfg(windows)]
+        versions.record_offline_runtime(paths)?;
         ui::phase_done("Assets", "using pre-seeded files");
     } else {
         for dir in ["fonts", "shaders"] {
@@ -1253,18 +1291,39 @@ fn cmd_install_with_manifest(
             paths,
             &mut versions,
         )?;
-        versions.record_install()?;
-        versions.record_bundle(&staging, paths.plugin_filename)?;
-        versions.save(&staging)?;
         ui::phase_done("Assets", &format_assets_summary(provision_tier, &assets));
     }
+    versions.record_install(&staging.join("manager"))?;
+    versions.record_bundle(&staging, paths.plugin_filename)?;
+    versions.save(&staging)?;
 
     ui::status_live("Config", "compiling configuration...");
     compile_stage(&cfg, paths, &staging)?;
+    let validate = || -> Result<(), String> {
+        let current = match atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? {
+            Some(_) => Some(settings::read(&path)?),
+            None => None,
+        };
+        if current != initial || launch::UpdateInputs::capture(&paths.config_dir)? != inputs {
+            return Err("Settings changed during install. Retry.".into());
+        }
+        Ok(())
+    };
+    validate()?;
     if !atomic::known_managed_files(&paths.config_dir).is_empty() {
         let _ = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     }
-    atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)?;
+    validate()?;
+    let expected = initial
+        .as_deref()
+        .map(settings::content_sha256)
+        .unwrap_or_default();
+    atomic::apply_staged_config_with_guard(
+        &staging,
+        &paths.root_dir,
+        &paths.config_dir,
+        Some(&expected),
+    )?;
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
 
     if cfg.hardware.tier == TierSetting::Auto
@@ -1328,18 +1387,12 @@ impl Drop for Cleanup {
 fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result<(), String> {
     ensure_user_conf(&paths.config_dir)?;
     let overrides = paths.config_dir.join("user-input.conf");
-    if overrides.exists() && !overrides.is_file() {
-        return Err(format!(
-            "{} exists but is not a file; refusing to replace it",
-            overrides.display()
-        ));
-    }
-    if overrides
-        .try_exists()
-        .map_err(|e| format!("stat {}: {e}", overrides.display()))?
-    {
-        std::fs::copy(&overrides, stage.join("user-input.conf"))
-            .map_err(|e| format!("copy {}: {e}", overrides.display()))?;
+    match atomic::read_regular_text(&overrides, 1024 * 1024) {
+        Ok(text) => atomic::write_atomic(&stage.join("user-input.conf"), text.as_bytes())?,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&overrides).is_err() => {}
+        Err(e) => return Err(format!("Read {}: {e}", overrides.display())),
     }
     compile_into_dir(cfg, stage)
 }
@@ -1410,6 +1463,8 @@ fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
 }
 
 fn check_update(paths: &InstallPaths) -> Result<(), String> {
+    let settings = settings::read(&paths.neon_toml_path())?;
+    let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let cfg = load_existing_config(paths)?;
     let versions = provision::Versions::load(paths, false);
     let channel = match cfg.updates.channel {
@@ -1430,14 +1485,16 @@ fn check_update(paths: &InstallPaths) -> Result<(), String> {
                 && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
             .unwrap_or("Missing or invalid")
     );
-    let files_ok = install_files_complete(paths) && versions.intact(paths);
+    let files_ok = install_files_complete(paths)
+        && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
+            .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()));
     let config_ok = launch::generated_matches(paths, &cfg).unwrap_or(false);
     println!(
         "Managed files   {}",
         if files_ok {
-            "Verified"
+            "Local SHA-256 matches"
         } else {
-            "Missing or modified; run neon doctor"
+            "Missing, unverified or modified; run neon doctor"
         }
     );
     println!(
@@ -1457,8 +1514,9 @@ fn check_update(paths: &InstallPaths) -> Result<(), String> {
     };
     ui::clear_live();
     if atomic::has_transaction_journal(&paths.root_dir)
-        || provision::Versions::load(paths, false).source("neon") != versions.source("neon")
-        || load_existing_config(paths)?.updates.channel != cfg.updates.channel
+        || provision::Versions::load(paths, false) != versions
+        || settings::read(&paths.neon_toml_path())? != settings
+        || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
     {
         return Err("Installation changed during check. Run neon check again.".into());
     }
@@ -1476,8 +1534,11 @@ fn check_update(paths: &InstallPaths) -> Result<(), String> {
             );
             println!("Next            neon doctor, then neon update");
         }
-    } else if versions.source("neon").is_none() {
-        println!("Status          Installed build cannot be verified");
+    } else if !versions
+        .source("neon")
+        .is_some_and(|source| source.len() == 64 && source.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        println!("Status          Installed build is not linked to a verified release archive");
         println!("Next            neon doctor, then neon update");
     } else {
         println!("Status          Different release available on {channel}");
@@ -1537,7 +1598,8 @@ fn cmd_update(
         let versions = provision::Versions::load(paths, false);
         if versions.source("neon") == Some(release.expected_hash.as_str())
             && install_files_complete(paths)
-            && versions.intact(paths)
+            && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
+                .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()))
             && launch::script_opts_intact(&paths.config_dir)
             && launch::script_opts_match(&paths.config_dir, &cfg)
             && !launch::drifted(&paths.config_dir.join("mpv.conf"))
@@ -1687,8 +1749,7 @@ enum CalibrationApply {
 fn validate_existing_config(paths: &InstallPaths) -> Result<(), String> {
     let toml_path = paths.neon_toml_path();
     if toml_path.is_file() {
-        let raw = std::fs::read_to_string(&toml_path)
-            .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
+        let raw = settings::read(&toml_path)?;
         NeonConfig::from_install(&raw, &paths.config_dir)
             .map_err(|e| format!("parse {}: {e}", toml_path.display()))?;
     }
@@ -1856,7 +1917,7 @@ fn apply_config_transaction(
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     if write_toml {
-        let src = std::fs::read_to_string(paths.neon_toml_path()).map_err(|e| e.to_string())?;
+        let src = settings::read(&paths.neon_toml_path())?;
         if neon_core::config::sparse::SparseConfig::from_toml_str(&src)
             .map_err(|e| e.to_string())?
             .schema_version
@@ -2169,8 +2230,17 @@ fn run_uninstall(
         &atomic::ownership_path(&paths.config_dir),
     )?;
     let receipt = atomic::load_ownership(&paths.config_dir)?;
+    let _shared_lock = if touch_host_integration
+        && atomic::path_manager_status(&paths.root_dir, receipt.is_some())
+            .is_some_and(|status| status.owned)
+    {
+        atomic::lock_shared_path_manager(false)?
+    } else {
+        None
+    };
     let path_manager = if touch_host_integration {
         atomic::path_manager_status(&paths.root_dir, receipt.is_some())
+            .filter(|status| !status.owned || _shared_lock.is_some())
     } else {
         None
     };
@@ -2588,7 +2658,7 @@ echo neon-compiled-v1
         std::fs::write(config.join("shaders/user_custom.glsl"), "// keep").unwrap();
     }
 
-    fn native_plugin_bytes() -> Vec<u8> {
+    pub(crate) fn native_plugin_bytes() -> Vec<u8> {
         let mut bytes = vec![0u8; 8192];
         #[cfg(target_os = "windows")]
         {
@@ -3046,6 +3116,15 @@ echo neon-compiled-v1
             no_header: true,
         };
         cmd_install_with_manifest(&paths, &opts, &manifest).unwrap();
+        let manager = paths.root_dir.join(atomic::manager_filename());
+        assert_eq!(
+            provision::digest(&manager).unwrap(),
+            provision::digest(&std::env::current_exe().unwrap()).unwrap()
+        );
+        let versions = provision::Versions::read_receipt(&paths).unwrap().unwrap();
+        assert_eq!(versions.source("fonts/Test.ttf"), Some("offline-member"));
+        #[cfg(not(windows))]
+        assert!(versions.intact(&paths, &manifest, HardwareTier::Lite));
         let receipt = atomic::load_ownership(&paths.config_dir).unwrap().unwrap();
         for asset in manifest.assets_for_tier(HardwareTier::Lite) {
             assert!(receipt.config_files.contains(&asset.dest));
@@ -3324,9 +3403,6 @@ echo neon-compiled-v1
             std::fs::write(paths.config_dir.join("script-opts").join(name), "k=v\n").unwrap();
         }
         assert!(launch::script_opts_intact(&paths.config_dir));
-        let mut versions = provision::Versions::default();
-        versions.record_install().unwrap();
-        let _ = versions;
         let plugin_key = format!("scripts/{}", paths.plugin_filename);
         let hash = settings::content_sha256("plugin");
         let ui_hash = settings::content_sha256("ui");
@@ -3343,9 +3419,20 @@ echo neon-compiled-v1
             json.to_string(),
         )
         .unwrap();
-        assert!(provision::Versions::load(&paths, false).intact(&paths));
+        let manifest = Manifest::from_json_str(provision::EMBEDDED_MANIFEST).unwrap();
+        let versions = provision::Versions::load(&paths, false);
+        assert!(versions.mismatched(&paths).is_empty());
+        assert!(!versions.intact(&paths, &manifest, HardwareTier::Lite));
+        assert!(
+            versions
+                .missing_coverage(&paths, &manifest, HardwareTier::Lite)
+                .contains(&"scripts/neon_ui/pages.lua".into())
+        );
         std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "corrupt").unwrap();
-        assert!(!provision::Versions::load(&paths, false).intact(&paths));
+        assert_eq!(
+            provision::Versions::load(&paths, false).mismatched(&paths),
+            vec!["shaders/CfL.glsl"]
+        );
         std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "good").unwrap();
         std::fs::remove_file(paths.config_dir.join("script-opts/modernz.conf")).unwrap();
         assert!(!launch::script_opts_intact(&paths.config_dir));
@@ -3403,7 +3490,8 @@ echo neon-compiled-v1
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         let versions = provision::Versions::load(&paths, false);
         assert!(versions.source("neon").is_none());
-        assert!(!versions.intact(&paths));
+        let manifest = Manifest::from_json_str(provision::EMBEDDED_MANIFEST).unwrap();
+        assert!(!versions.intact(&paths, &manifest, HardwareTier::Lite));
         let cfg = NeonConfig::from_install("schema_version = 1\n", &paths.config_dir).unwrap();
         assert!(!cfg.skip.aniskip);
         let _ = std::fs::remove_dir_all(&base);

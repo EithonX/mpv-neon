@@ -28,6 +28,7 @@ const TOP_LEVEL_FILES: &[&str] = &[
 const OWNERSHIP_FILE: &str = ".neon-ownership.json";
 const JOURNAL_FILE: &str = ".neon-tx.json";
 pub(crate) const PATH_MANAGER_MARKER: &str = ".neon-manager-owner";
+pub(crate) const PATH_MANAGER_LOCK: &str = ".neon-path-manager.lock";
 const MAX_SNAPSHOTS: usize = 3;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,6 +44,8 @@ struct JournalEntry {
     backup: PathBuf,
     had_existing: bool,
     installed_new: bool,
+    #[serde(default)]
+    installed_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,18 +74,26 @@ fn path_manager() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn manager_destination(root: &Path) -> PathBuf {
-    if let Some((_, manager)) = path_manager()
-        && !manager.is_symlink()
-        && manager.is_file()
-        && (crate::platform::is_registered_install(root)
-            || matches!(
-                (std::env::current_exe(), manager.canonicalize()),
-                (Ok(current), Ok(expected)) if current == expected
-            ))
+    managed_path_manager(root).unwrap_or_else(|| root.join(manager_filename()))
+}
+
+// A valid marker can identify the managed PATH location even when its bytes
+// need repairing. Uninstall still requires the stronger hash ownership proof.
+pub(crate) fn managed_path_manager(root: &Path) -> Option<PathBuf> {
+    let (home, _) = path_manager()?;
+    let status = path_manager_status(root, true)?;
+    if validate_destination_ancestors(&home, &status.manager).is_err()
+        || regular_file_metadata(&status.manager).is_err()
     {
-        return manager;
+        return None;
     }
-    root.join(manager_filename())
+    if status.owned
+        || matches!(read_path_manager_marker(&status.marker),
+        PathManagerMarker::Recorded(recorded_root, _) if same_install_root(&recorded_root, root))
+    {
+        return Some(status.manager);
+    }
+    None
 }
 
 pub struct PathManagerStatus {
@@ -107,7 +118,7 @@ fn read_path_manager_marker(marker: &Path) -> PathManagerMarker {
     if meta.is_symlink() || !meta.is_file() || meta.len() > 8192 {
         return PathManagerMarker::Invalid;
     }
-    let Ok(content) = fs::read_to_string(marker) else {
+    let Ok(content) = read_regular_text(marker, 8192) else {
         return PathManagerMarker::Invalid;
     };
     let mut schema = None;
@@ -115,11 +126,19 @@ fn read_path_manager_marker(marker: &Path) -> PathManagerMarker {
     let mut manager_sha256 = None;
     for line in content.lines() {
         if let Some(value) = line.strip_prefix("schema=") {
-            schema = Some(value);
+            if schema.replace(value).is_some() {
+                return PathManagerMarker::Invalid;
+            }
         } else if let Some(value) = line.strip_prefix("install_root=") {
-            install_root = Some(PathBuf::from(value));
+            if value.chars().any(char::is_control)
+                || install_root.replace(PathBuf::from(value)).is_some()
+            {
+                return PathManagerMarker::Invalid;
+            }
         } else if let Some(value) = line.strip_prefix("manager_sha256=") {
-            manager_sha256 = Some(value.to_string());
+            if manager_sha256.replace(value.to_string()).is_some() {
+                return PathManagerMarker::Invalid;
+            }
         } else if !line.is_empty() {
             return PathManagerMarker::Invalid;
         }
@@ -188,50 +207,85 @@ pub fn path_manager_status(root: &Path, receipt_present: bool) -> Option<PathMan
     })
 }
 
-fn write_path_manager_marker(root: &Path, digest: &str) {
-    let Some((home, manager)) = path_manager() else {
-        return;
-    };
-    if validate_destination_ancestors(&home, &manager).is_err()
-        || !fs::symlink_metadata(&manager).is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
-    {
-        return;
+fn marker_content(root: &Path, digest: &str) -> Result<String, String> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let text = root.to_str().ok_or("PATH manager location must be UTF-8")?;
+    if text.chars().any(char::is_control) {
+        return Err("PATH manager location contains a control character".into());
     }
-    let Some(parent) = manager.parent() else {
-        return;
+    Ok(format!(
+        "schema=1\ninstall_root={text}\nmanager_sha256={digest}\n"
+    ))
+}
+
+fn write_path_manager_marker(root: &Path, digest: &str) -> Result<(), String> {
+    let (home, manager) = path_manager().ok_or("No home directory for PATH manager")?;
+    validate_destination_ancestors(&home, &manager)?;
+    if regular_file_metadata(&manager)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Err("Missing PATH manager".into());
+    }
+    write_atomic(
+        &manager.with_file_name(PATH_MANAGER_MARKER),
+        marker_content(root, digest)?.as_bytes(),
+    )
+}
+
+pub(crate) fn running_path_manager_root(exe: &Path) -> Result<Option<PathBuf>, String> {
+    let Some((home, manager)) = path_manager() else {
+        return Ok(None);
     };
-    let recorded_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let content = format!(
-        "schema=1\ninstall_root={}\nmanager_sha256={digest}\n",
-        recorded_root.display()
-    );
-    let _ = write_atomic(&parent.join(PATH_MANAGER_MARKER), content.as_bytes());
+    if manager.canonicalize().ok().as_deref() != Some(exe) {
+        return Ok(None);
+    }
+    let marker = manager
+        .parent()
+        .ok_or("Missing PATH manager directory")?
+        .join(PATH_MANAGER_MARKER);
+    match read_path_manager_marker(&marker) {
+        PathManagerMarker::Absent if shared_manager_pending(&manager)? => {
+            Err("Incomplete shared PATH manager transaction; recover using --dir".into())
+        }
+        PathManagerMarker::Absent => Ok(None),
+        PathManagerMarker::Recorded(root, hash)
+            if validate_destination_ancestors(&home, &manager).is_ok()
+                && crate::provision::digest(&manager).is_ok_and(|actual| actual == hash) =>
+        {
+            Ok(Some(root))
+        }
+        _ => Err(
+            "PATH manager ownership could not be verified; pass --dir to identify the installation"
+                .into(),
+        ),
+    }
 }
 
 pub fn record_path_manager_ownership(root: &Path) {
+    let Ok(Some(_lock)) = lock_shared_path_manager(false) else {
+        return;
+    };
     let Some(status) = path_manager_status(root, false) else {
         return;
     };
-    if !status.present {
+    if !status.present || !status.owned || shared_manager_pending(&status.manager) != Ok(false) {
         return;
     }
-    match read_path_manager_marker(&status.marker) {
-        PathManagerMarker::Recorded(recorded_root, _)
-            if !same_install_root(&recorded_root, root) =>
-        {
-            return;
-        }
-        PathManagerMarker::Invalid => return,
-        _ => {}
-    }
-    if let Ok(digest) = crate::provision::digest(&status.manager) {
-        write_path_manager_marker(root, &digest);
+    // Adopt a genuinely unmarked legacy PATH manager, but never bless modified
+    // bytes or rewrite the marker outside a normal release transaction.
+    if matches!(
+        read_path_manager_marker(&status.marker),
+        PathManagerMarker::Absent
+    ) && let Ok(digest) = crate::provision::digest(&status.manager)
+        && let Err(e) = write_path_manager_marker(root, &digest)
+    {
+        crate::ui::phase_warn("PATH", &e);
     }
 }
 
 pub fn has_transaction_journal(root: &Path) -> bool {
-    fs::symlink_metadata(root.join(JOURNAL_FILE))
-        .is_ok_and(|meta| !meta.is_symlink() && meta.is_file())
+    !matches!(fs::symlink_metadata(root.join(JOURNAL_FILE)), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 fn destination_root<'a>(
@@ -240,7 +294,11 @@ fn destination_root<'a>(
     home: &'a Option<(PathBuf, PathBuf)>,
 ) -> &'a Path {
     match home {
-        Some((base, manager)) if target == manager => base,
+        Some((base, manager))
+            if target == manager || target == manager.with_file_name(PATH_MANAGER_MARKER) =>
+        {
+            base
+        }
         _ => root,
     }
 }
@@ -262,7 +320,8 @@ pub fn load_ownership(config_dir: &Path) -> Result<Option<OwnershipReceipt>, Str
             path.display()
         ));
     }
-    let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw =
+        read_regular_text(&path, 1_048_576).map_err(|e| format!("read {}: {e}", path.display()))?;
     let receipt: OwnershipReceipt = serde_json::from_str(&raw).map_err(|e| {
         format!(
             "ownership receipt {} is corrupt ({e}); refusing to guess which files Neon owns",
@@ -360,6 +419,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("Missing parent directory for {}", path.display()))?;
+    regular_file_metadata(path).map_err(|e| e.to_string())?;
+
     fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     let name = path
         .file_name()
@@ -424,15 +485,232 @@ impl Drop for ManagerLock {
 
 pub fn lock(root: &Path) -> Result<ManagerLock, String> {
     fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join(".neon-manager"))
-        .map_err(|e| format!("open {}: {e}", root.join(".neon-manager").display()))?;
+    lock_file(&root.join(".neon-manager"))
+}
+
+fn lock_file(path: &Path) -> Result<ManagerLock, String> {
+    regular_file_metadata(path).map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("Refusing redirected manager lock".into());
+        }
+    }
+    if !meta.is_file() {
+        return Err("Refusing non-file manager lock".into());
+    }
     file.try_lock()
         .map_err(|e| format!("Another Neon command may be running: {e}"))?;
     Ok(ManagerLock(file))
+}
+
+pub fn lock_shared_path_manager(create: bool) -> Result<Option<ManagerLock>, String> {
+    let Some((home, manager)) = path_manager() else {
+        return Ok(None);
+    };
+    let directory = manager.parent().ok_or("Missing PATH manager directory")?;
+    let lock = directory.join(PATH_MANAGER_LOCK);
+    validate_destination_ancestors(&home, &lock)?;
+    if !directory.exists() && !create {
+        return Ok(None);
+    }
+    fs::create_dir_all(directory).map_err(|e| format!("create PATH manager directory: {e}"))?;
+    lock_file(&lock).map(Some)
+}
+
+fn shared_manager_pending(manager: &Path) -> Result<bool, String> {
+    let directory = manager.parent().ok_or("Missing PATH manager directory")?;
+    for entry in fs::read_dir(directory).map_err(|e| format!("read PATH manager directory: {e}"))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(".neon-swap-") && is_orphan_name(name))
+            && !path.join(".removable").is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn requested_path_manager(root: &Path, publish: bool) -> Option<PathBuf> {
+    if let Some(existing) = managed_path_manager(root) {
+        return Some(existing);
+    }
+    if !publish {
+        return None;
+    }
+    let (home, manager) = path_manager()?;
+    let marker = manager.with_file_name(PATH_MANAGER_MARKER);
+    (validate_destination_ancestors(&home, &manager).is_ok()
+        && matches!(regular_file_metadata(&manager), Ok(None))
+        && matches!(read_path_manager_marker(&marker), PathManagerMarker::Absent))
+    .then_some(manager)
+}
+
+pub(crate) fn regular_file_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let redirected = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let redirected = meta.is_symlink();
+            if redirected || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Expected a regular unlinked file: {}", path.display()),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn open_regular_read(path: &Path) -> io::Result<fs::File> {
+    if regular_file_metadata(path)?.is_none() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_regular_text(path: &Path, limit: u64) -> io::Result<String> {
+    use std::io::Read;
+    let file = open_regular_read(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File exceeds size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+// The destination is intentionally absent during a swap. Ordinary rename
+// replaces a file that another process creates in this interval on Unix.
+#[cfg(target_os = "linux")]
+fn rename_vacant(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let src = std::ffi::CString::new(src.as_os_str().as_bytes())?;
+    let dst = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both C strings are valid for the syscall and are not retained.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_vacant(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let src = std::ffi::CString::new(src.as_os_str().as_bytes())?;
+    let dst = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both paths are valid C strings for the duration of this call.
+    let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_vacant(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+    let src: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both paths are NUL-terminated and no replacement flag is passed.
+    let rc = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+    if rc != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_vacant(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "No non-replacing rename for this platform",
+    ))
 }
 
 fn valid_config_destination(config: &Path, path: &Path) -> bool {
@@ -508,7 +786,14 @@ fn validate_journal(
         let is_path_manager = home_manager
             .as_ref()
             .is_some_and(|(_, manager)| dst == manager);
-        if !is_root_file && !is_path_manager && !valid_config_destination(config, dst) {
+        let is_path_marker = home_manager
+            .as_ref()
+            .is_some_and(|(_, manager)| dst == &manager.with_file_name(PATH_MANAGER_MARKER));
+        if !is_root_file
+            && !is_path_manager
+            && !is_path_marker
+            && !valid_config_destination(config, dst)
+        {
             return Err(invalid());
         }
         let expected = dst
@@ -518,32 +803,70 @@ fn validate_journal(
         if scratch != &expected || entry.backup != scratch.join("old") {
             return Err(invalid());
         }
+        if is_path_manager || is_path_marker {
+            let (_, manager) = home_manager.as_ref().ok_or_else(invalid)?;
+            let marker = manager.with_file_name(PATH_MANAGER_MARKER);
+            if matches!(read_path_manager_marker(&marker), PathManagerMarker::Recorded(other, _) if !same_install_root(root, &other))
+            {
+                return Err(
+                    "PATH manager belongs to another installation; keep recovery backups".into(),
+                );
+            }
+            if is_path_marker {
+                let paired = journal
+                    .entries
+                    .iter()
+                    .find(|e| e.dst == *manager && e.installed_new)
+                    .and_then(|e| e.installed_digest.as_deref())
+                    .ok_or_else(invalid)?;
+                if !entry.installed_new || entry.installed_digest.is_none() {
+                    return Err(invalid());
+                }
+                for candidate in [scratch.join("new"), scratch.join("discarded"), dst.clone()] {
+                    if crate::provision::digest(&candidate).ok().as_deref()
+                        == entry.installed_digest.as_deref()
+                        && !matches!(read_path_manager_marker(&candidate), PathManagerMarker::Recorded(owner, sha) if same_install_root(root, &owner) && sha == paired)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                if matches!(read_path_manager_marker(&entry.backup), PathManagerMarker::Recorded(other, _) if !same_install_root(root, &other))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         validate_destination_ancestors(scope, dst)?;
         validate_destination_ancestors(scope, &entry.backup)?;
         let new_path = scratch.join("new");
         let discarded = scratch.join("discarded");
         for file in [dst, &entry.backup, &new_path, &discarded] {
-            if fs::symlink_metadata(file).is_ok_and(|meta| meta.is_dir()) {
-                return Err(invalid());
-            }
+            regular_file_metadata(file).map_err(|_| invalid())?;
+        }
+        if entry.installed_digest.as_ref().is_some_and(|hash| {
+            !entry.installed_new || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(invalid());
         }
         let dst_exists = fs::symlink_metadata(dst).is_ok();
         let backup_exists = fs::symlink_metadata(&entry.backup).is_ok();
         let new_exists = fs::symlink_metadata(&new_path).is_ok();
-        let discarded_exists = fs::symlink_metadata(&discarded).is_ok();
+        let legacy_displaced = dst.with_file_name(format!(
+            ".neon-recovered-{}-{index}-{}",
+            journal.id,
+            dst.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let discarded_exists = fs::symlink_metadata(&discarded).is_ok()
+            || (entry.installed_digest.is_none()
+                && regular_file_metadata(&legacy_displaced)
+                    .map_err(|_| invalid())?
+                    .is_some());
         let inconsistent = match journal.phase.as_str() {
             "committed" => {
                 (entry.installed_new && !dst_exists)
                     || (!entry.installed_new && entry.had_existing && dst_exists && backup_exists)
             }
-            "recovered" => {
-                (backup_exists && !dst_exists)
-                    || (!entry.had_existing
-                        && entry.installed_new
-                        && dst_exists
-                        && !new_exists
-                        && !discarded_exists)
-            }
+            "recovered" => backup_exists && !dst_exists,
             _ => {
                 entry.had_existing
                     && !backup_exists
@@ -557,6 +880,20 @@ fn validate_journal(
         };
         if inconsistent {
             return Err(invalid());
+        }
+        if journal.phase == "applying" && dst_exists {
+            let conflicts = (backup_exists && (new_exists || !entry.installed_new))
+                || ((backup_exists || (!entry.had_existing && entry.installed_new))
+                    && !new_exists
+                    && entry.installed_digest.as_ref().is_some_and(|expected| {
+                        crate::provision::digest(dst).as_ref() != Ok(expected)
+                    }));
+            if conflicts {
+                return Err(format!(
+                    "A file changed during the transaction: {}. Current file, journal and recovery backup were preserved; resolve the conflict before retrying.",
+                    dst.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -576,27 +913,62 @@ pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> 
             journal_path.display()
         ));
     }
-    let raw = fs::read_to_string(&journal_path)
+    let raw = read_regular_text(&journal_path, 4_194_304)
         .map_err(|e| format!("read journal {}: {e}", journal_path.display()))?;
-    let mut journal: TransactionJournal = serde_json::from_str(&raw)
+    let journal: TransactionJournal = serde_json::from_str(&raw)
         .map_err(|e| format!("parse journal {}: {e}", journal_path.display()))?;
+    let has_shared = path_manager().is_some_and(|(_, manager)| {
+        journal.entries.iter().any(|entry| {
+            entry.dst == manager || entry.dst == manager.with_file_name(PATH_MANAGER_MARKER)
+        })
+    });
+    let _shared_lock = if has_shared {
+        lock_shared_path_manager(false)?
+    } else {
+        None
+    };
+    recover_journal(root_dir, &config, journal)
+}
 
-    validate_journal(root_dir, &config, &journal)?;
+fn recover_journal(
+    root_dir: &Path,
+    config: &Path,
+    mut journal: TransactionJournal,
+) -> Result<bool, String> {
+    let journal_path = root_dir.join(JOURNAL_FILE);
+    validate_journal(root_dir, config, &journal)?;
     if journal.phase == "applying" {
         let mut failures = Vec::new();
-        for (entry, scratch) in journal.entries.iter().zip(&journal.scratch_dirs).rev() {
+        for (index, (entry, scratch)) in journal
+            .entries
+            .iter()
+            .zip(&journal.scratch_dirs)
+            .enumerate()
+            .rev()
+        {
             let discarded = scratch.join("discarded");
+            // Older journals don't know the installed digest. Preserve a displaced
+            // file outside transaction scratch rather than assuming it's our bytes.
+            let displaced = if entry.installed_digest.is_none() {
+                entry.dst.with_file_name(format!(
+                    ".neon-recovered-{}-{index}-{}",
+                    journal.id,
+                    entry.dst.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            } else {
+                discarded.clone()
+            };
             if fs::symlink_metadata(&entry.backup).is_ok() {
                 if fs::symlink_metadata(&entry.dst).is_ok() {
-                    if fs::symlink_metadata(&discarded).is_ok() {
+                    if fs::symlink_metadata(&displaced).is_ok() {
                         failures.push(format!(
                             "both {} and {} exist",
                             entry.dst.display(),
-                            discarded.display()
+                            displaced.display()
                         ));
                         continue;
                     }
-                    if let Err(e) = fs::rename(&entry.dst, &discarded) {
+                    if let Err(e) = rename_vacant(&entry.dst, &displaced) {
                         failures.push(format!("set aside {}: {e}", entry.dst.display()));
                         continue;
                     }
@@ -604,7 +976,7 @@ pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> 
                 if let Some(parent) = entry.dst.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                if let Err(e) = fs::rename(&entry.backup, &entry.dst) {
+                if let Err(e) = rename_vacant(&entry.backup, &entry.dst) {
                     failures.push(format!(
                         "restore {} -> {}: {e}",
                         entry.backup.display(),
@@ -618,13 +990,15 @@ pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> 
                 && !scratch.join("new").exists()
                 && fs::symlink_metadata(&entry.dst).is_ok()
                 && fs::symlink_metadata(&discarded).is_err()
+                && fs::symlink_metadata(&displaced).is_err()
             {
-                if let Err(e) = fs::rename(&entry.dst, &discarded) {
+                if let Err(e) = rename_vacant(&entry.dst, &displaced) {
                     failures.push(format!("cleanup {}: {e}", entry.dst.display()));
                 } else if let Some(parent) = entry.dst.parent() {
                     sync_dir(parent);
                 }
             }
+            sync_dir(scratch);
         }
         if !failures.is_empty() {
             return Err(format!(
@@ -689,7 +1063,15 @@ fn stamp() -> u128 {
 
 pub fn staging(root: &Path) -> Result<PathBuf, String> {
     let path = root.join(format!(".neon-stage-{}-{}", stamp(), std::process::id()));
-    fs::create_dir(&path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+    let mut options = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        options.mode(0o700);
+    }
+    options
+        .create(&path)
+        .map_err(|e| format!("mkdir {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -794,7 +1176,7 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String>
     }
 }
 
-fn collect_relative_files(
+pub(crate) fn collect_relative_files(
     base: &Path,
     rel_prefix: &Path,
     out: &mut Vec<String>,
@@ -821,10 +1203,50 @@ fn collect_relative_files(
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
+            if !is_safe_relative_path(&normalized)
+                || regular_file_metadata(&path)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                return Err(format!("Invalid staged file: {}", path.display()));
+            }
             out.push(normalized);
         }
     }
     Ok(())
+}
+
+pub(crate) fn portable_component(part: &str) -> bool {
+    if part.is_empty()
+        || part.ends_with(['.', ' '])
+        || part.chars().any(char::is_control)
+        || part.contains(['<', '>', ':', '"', '|', '?', '*', '\\', '/'])
+    {
+        return false;
+    }
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(suffix) = stem.strip_prefix(prefix)
+            && matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_safe_relative_path(rel: &str) -> bool {
@@ -844,7 +1266,7 @@ pub(crate) fn is_safe_relative_path(rel: &str) -> bool {
         let Some(part) = part.to_str() else {
             return false;
         };
-        if part.ends_with(['.', ' ']) {
+        if !portable_component(part) {
             return false;
         }
         parts.push(part);
@@ -885,6 +1307,21 @@ pub(crate) fn validate_destination_ancestors(root: &Path, target: &Path) -> Resu
     Ok(())
 }
 
+fn essential_bundle_files(plugin: &str) -> Vec<String> {
+    let mut files = vec![format!("scripts/{plugin}")];
+    files.extend(
+        [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ]
+        .map(|name| format!("scripts/neon_ui/{name}")),
+    );
+    files
+}
+
 pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, String> {
     let snaps_dir = root_dir.join("snapshots");
     if let Ok(meta) = fs::symlink_metadata(&snaps_dir)
@@ -898,7 +1335,15 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     fs::create_dir_all(&snaps_dir).map_err(|e| format!("create snapshots dir: {e}"))?;
 
     let snap_dir = snaps_dir.join(format!("snap-{}-{}", stamp(), std::process::id()));
-    fs::create_dir(&snap_dir).map_err(|e| format!("create snapshot dir: {e}"))?;
+    let mut options = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        options.mode(0o700);
+    }
+    options
+        .create(&snap_dir)
+        .map_err(|e| format!("create snapshot dir: {e}"))?;
     for tool in TOOLS {
         let src = root_dir.join(tool);
         if src
@@ -909,20 +1354,39 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
         }
     }
     let installed_manager = manager_destination(root_dir);
-    if let Ok(meta) = fs::symlink_metadata(&installed_manager)
-        && (meta.is_symlink() || !meta.is_file())
+    let root_manager = root_dir.join(manager_filename());
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
+    // A valid root copy is preferable to a damaged or different PATH copy.
+    // A damaged receipt is copied for diagnostics but cannot qualify for rollback.
+    let versions =
+        crate::provision::Versions::read_receipt_at(&config_dir.join("installed-versions.json"))
+            .ok()
+            .flatten();
+    let expected = versions.as_ref().and_then(|v| v.recorded_digest("neon"));
+    let candidates = [&root_manager, &installed_manager, &current_exe];
+    let matching = expected.and_then(|expected| {
+        candidates.into_iter().find(|candidate| {
+            crate::provision::digest(candidate)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        })
+    });
+    let manager_src = if let Some(matching) = matching {
+        matching
+    } else if regular_file_metadata(&installed_manager)
+        .map_err(|e| e.to_string())?
+        .is_some()
     {
-        return Err(format!(
-            "Expected a manager file, found something else: {}",
-            installed_manager.display()
-        ));
-    }
-    let manager_src = if installed_manager.is_file() {
-        installed_manager
+        &installed_manager
+    } else if regular_file_metadata(&root_manager)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        &root_manager
     } else {
-        std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?
+        &current_exe
     };
-    copy_file_synced(&manager_src, &snap_dir.join("manager"))?;
+    copy_file_synced(manager_src, &snap_dir.join("manager"))?;
 
     if let Some(receipt) = load_ownership(config_dir)? {
         for rel in &receipt.config_files {
@@ -952,6 +1416,27 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     } else {
         for rel in known_managed_files(config_dir) {
             copy_file_synced(&config_dir.join(&rel), &snap_dir.join(&rel))?;
+        }
+    }
+
+    // Older ownership receipts could omit core bundle files. Capture those
+    // exact known Neon paths, never arbitrary user scripts, so rollback cannot
+    // mix a snapshot manager with the current release's plugin or UI.
+    if has_install_marker(root_dir, config_dir) {
+        let plugin = crate::platform::InstallPaths::resolve(Some(root_dir)).plugin_filename;
+        for rel in essential_bundle_files(plugin) {
+            let src = config_dir.join(&rel);
+            let dst = snap_dir.join(&rel);
+            validate_destination_ancestors(config_dir, &src)?;
+            if regular_file_metadata(&dst)
+                .map_err(|e| e.to_string())?
+                .is_none()
+                && regular_file_metadata(&src)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                copy_file_synced(&src, &dst)?;
+            }
         }
     }
 
@@ -1035,7 +1520,7 @@ fn commit(
             let is_top_managed = TOP_LEVEL_FILES.contains(&old_rel.as_str()) && restore;
             if is_staged_group || is_top_managed {
                 plan.push((None, config.join(old_rel)));
-            } else if config.join(old_rel).is_file() {
+            } else {
                 new_config_files.insert(old_rel.clone());
             }
         }
@@ -1092,17 +1577,36 @@ fn commit(
     if restore && !manager.is_file() {
         return Err("Snapshot lacks the matching CLI".into());
     }
-    let mut path_manager_digest = None;
+    let mut _shared_lock = None;
     if manager.is_file() {
-        let target = manager_destination(root);
-        if path_manager().is_some_and(|(_, expected)| expected == target) {
-            path_manager_digest = crate::provision::digest(&manager).ok();
+        let publish = !restore && stage.join(".publish-path-manager").is_file();
+        if requested_path_manager(root, publish).is_some() {
+            _shared_lock = lock_shared_path_manager(publish)?;
         }
+        let target = if _shared_lock.is_some() {
+            requested_path_manager(root, publish)
+        } else {
+            None
+        };
         let root_manager = root.join(manager_filename());
-        if root_manager != target {
-            plan.push((Some(manager.clone()), root_manager));
+        plan.push((Some(manager.clone()), root_manager.clone()));
+        if let Some(target) = target
+            && target != root_manager
+        {
+            if shared_manager_pending(&target)? {
+                return Err("An incomplete PATH manager transaction is present; recover its installation before retrying".into());
+            }
+            let digest = crate::provision::digest(&manager)?;
+            let marker = stage.join("path-manager-owner");
+            write_atomic(&marker, marker_content(root, &digest)?.as_bytes())?;
+            plan.push((Some(manager), target.clone()));
+            plan.push((Some(marker), target.with_file_name(PATH_MANAGER_MARKER)));
+        } else if publish {
+            crate::ui::phase_warn(
+                "PATH",
+                "Existing shared manager was kept; use the manager in this install directory",
+            );
         }
-        plan.push((Some(manager), target));
     }
 
     #[cfg(windows)]
@@ -1137,22 +1641,15 @@ fn commit(
     let home_manager = path_manager();
     for (_, target) in &plan {
         validate_destination_ancestors(destination_root(root, target, &home_manager), target)?;
-        if fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
-            return Err(format!(
-                "Expected a managed file, found a directory: {}",
-                target.display()
-            ));
-        }
+        regular_file_metadata(target).map_err(|e| e.to_string())?;
     }
     let toml_guard = expected_toml_sha256.map(|digest| (config.join("neon.toml"), digest));
     swap_with_journal(
         root,
+        config,
         &plan,
         toml_guard.as_ref().map(|(p, d)| (p.as_path(), *d)),
     )?;
-    if let Some(digest) = path_manager_digest {
-        write_path_manager_marker(root, &digest);
-    }
     for sub in SHARED_SUBDIRS {
         prune_empty_dirs(&config.join(sub), &config.join(sub));
     }
@@ -1178,6 +1675,7 @@ pub fn prune_empty_dirs(dir: &Path, stop_at: &Path) {
 
 fn swap_with_journal(
     root_dir: &Path,
+    config: &Path,
     plan: &[(Option<PathBuf>, PathBuf)],
     expected_digest: Option<(&Path, &str)>,
 ) -> Result<(), String> {
@@ -1199,31 +1697,62 @@ fn swap_with_journal(
             let parent = dst.parent().ok_or("Missing destination parent")?;
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             let work = parent.join(format!(".neon-swap-{id}-{index}"));
-            fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+            let mut options = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                options.mode(0o700);
+            }
+            options
+                .create(&work)
+                .map_err(|e| format!("mkdir {}: {e}", work.display()))?;
             scratch.push(work.clone());
             let new_path = work.join("new");
             let backup_path = work.join("old");
-            let had_existing = dst
-                .try_exists()
-                .map_err(|e| format!("stat {}: {e}", dst.display()))?;
+            let had_existing = regular_file_metadata(dst)
+                .map_err(|e| format!("stat {}: {e}", dst.display()))?
+                .is_some();
             let installed_new = if let Some(src) = src_opt {
                 copy_recursive(src, &new_path)?;
                 #[cfg(unix)]
-                if src.file_name().is_some_and(|n| n == "manager") {
+                {
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755))
-                        .map_err(|e| format!("chmod {}: {e}", new_path.display()))?;
+                    let mode = if src.file_name().is_some_and(|n| n == "manager") {
+                        Some(0o755)
+                    } else if had_existing {
+                        Some(
+                            fs::symlink_metadata(dst)
+                                .map_err(|e| e.to_string())?
+                                .permissions()
+                                .mode()
+                                & 0o777,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(mode) = mode {
+                        fs::set_permissions(&new_path, fs::Permissions::from_mode(mode))
+                            .map_err(|e| format!("chmod {}: {e}", new_path.display()))?;
+                    }
                 }
                 true
             } else {
                 false
             };
+            let installed_digest = if installed_new {
+                Some(crate::provision::digest(&new_path)?)
+            } else {
+                None
+            };
+            sync_dir(&work);
+            sync_dir(parent);
             staged_new.push(if installed_new { Some(new_path) } else { None });
             entries.push(JournalEntry {
                 dst: dst.clone(),
                 backup: backup_path,
                 had_existing,
                 installed_new,
+                installed_digest,
             });
         }
         Ok(())
@@ -1259,103 +1788,92 @@ fn swap_with_journal(
         return Err(err);
     }
 
-    let mut undo: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut created_only: Vec<PathBuf> = Vec::new();
     let result = (|| -> Result<(), String> {
         for (entry, new_opt) in entries.iter().zip(staged_new.iter()) {
             let guard_digest = expected_digest
                 .filter(|(path, _)| *path == entry.dst.as_path())
                 .map(|(_, digest)| digest);
-            match fs::rename(&entry.dst, &entry.backup) {
-                Ok(()) => {
-                    if let Some(expected) = guard_digest {
-                        let actual = crate::provision::digest(&entry.backup)?;
-                        if !actual.eq_ignore_ascii_case(expected) {
-                            let conflict = entry
-                                .dst
-                                .with_file_name(format!("neon.toml.conflict-{}", &actual[..12]));
-                            if entry.dst.exists() {
-                                let _ = fs::copy(&entry.backup, &conflict);
-                                let _ = fs::remove_file(&entry.backup);
-                            } else {
-                                undo.push((entry.backup.clone(), entry.dst.clone()));
-                            }
-                            return Err(
-                                "Settings changed during apply; retry from the updated file."
-                                    .into(),
-                            );
-                        }
-                    }
-                    undo.push((entry.backup.clone(), entry.dst.clone()));
+            let exists = regular_file_metadata(&entry.dst)
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if exists != entry.had_existing {
+                return Err(format!(
+                    "File appeared or disappeared during apply: {}. Retry.",
+                    entry.dst.display()
+                ));
+            }
+            if entry.had_existing && guard_digest == Some("") {
+                return Err("Settings appeared during apply; retry from the updated file.".into());
+            }
+            if entry.had_existing {
+                rename_vacant(&entry.dst, &entry.backup)
+                    .map_err(|e| format!("Close mpv and retry: {}: {e}", entry.dst.display()))?;
+                if let Some(expected) = guard_digest
+                    && !crate::provision::digest(&entry.backup)?.eq_ignore_ascii_case(expected)
+                {
+                    return Err(
+                        "Settings changed during apply; retry from the updated file.".into(),
+                    );
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if guard_digest.is_some() {
-                        return Err(
-                            "Settings changed during apply; retry from the updated file.".into(),
-                        );
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("Close mpv and retry: {}: {e}", entry.dst.display()));
-                }
+            } else if guard_digest.is_some_and(|digest| !digest.is_empty()) {
+                return Err("Settings changed during apply; retry from the updated file.".into());
             }
             if let Some(new_path) = new_opt {
                 if entry.had_existing {
                     crate::launch::preserve_output(&entry.dst, &entry.backup, new_path)?;
                 }
-                fs::rename(new_path, &entry.dst)
+                rename_vacant(new_path, &entry.dst)
                     .map_err(|e| format!("install {}: {e}", entry.dst.display()))?;
-                if entry.had_existing {
-                    undo.push((entry.dst.clone(), new_path.clone()));
-                } else {
-                    created_only.push(entry.dst.clone());
-                }
+            }
+            if let Some(parent) = entry.backup.parent() {
+                sync_dir(parent);
             }
             if let Some(parent) = entry.dst.parent() {
                 sync_dir(parent);
             }
         }
+        if let Some((path, expected)) = expected_digest {
+            let target = entries.iter().find(|entry| entry.dst == path);
+            let unchanged = if expected.is_empty() {
+                if let Some(entry) = target {
+                    !entry.had_existing
+                } else {
+                    regular_file_metadata(path)
+                        .map_err(|e| e.to_string())?
+                        .is_none()
+                }
+            } else {
+                let verify = target.map_or(path, |entry| entry.backup.as_path());
+                crate::provision::digest(verify)
+                    .is_ok_and(|digest| digest.eq_ignore_ascii_case(expected))
+            };
+            if !unchanged {
+                return Err("Settings changed during apply; retry from the updated file.".into());
+            }
+        }
         Ok(())
     })();
 
-    if let Err(err) = &result {
-        let mut failures = Vec::new();
-        for created in created_only.into_iter().rev() {
-            let rm = if created.is_dir() {
-                fs::remove_dir_all(&created)
-            } else {
-                fs::remove_file(&created)
-            };
-            if let Err(e) = rm
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                failures.push(format!("remove {}: {e}", created.display()));
-            }
-        }
-        for (src, dst) in undo.into_iter().rev() {
-            if let Err(e) = fs::rename(&src, &dst) {
-                failures.push(format!("{} to {}: {e}", src.display(), dst.display()));
-            }
-        }
-        if !failures.is_empty() {
-            return Err(format!("{err}. Recovery required: {}", failures.join(", ")));
-        }
-    } else {
-        journal.phase = "committed".to_string();
-        let bytes = serde_json::to_vec_pretty(&journal)
-            .map_err(|e| format!("serialize committed transaction: {e}"))?;
-        write_atomic(&journal_path, &bytes)
-            .map_err(|e| format!("Could not finish transaction; backups kept for recovery: {e}"))?;
+    if let Err(err) = result {
+        return match recover_journal(root_dir, config, journal) {
+            Ok(_) => Err(err),
+            Err(recovery) => Err(format!("{err}. Recovery required: {recovery}")),
+        };
     }
+    journal.phase = "committed".to_string();
+    let bytes = serde_json::to_vec_pretty(&journal)
+        .map_err(|e| format!("serialize committed transaction: {e}"))?;
+    write_atomic(&journal_path, &bytes)
+        .map_err(|e| format!("Could not finish transaction; backups kept for recovery: {e}"))?;
 
     for path in scratch {
-        if fs::remove_dir_all(&path).is_err() && result.is_ok() {
+        if fs::remove_dir_all(&path).is_err() {
             let _ = fs::write(path.join(".removable"), b"");
         }
     }
     let _ = fs::remove_file(&journal_path);
     sync_dir(root_dir);
-    result
+    Ok(())
 }
 
 fn inventory_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
@@ -1395,11 +1913,15 @@ fn inventory(dir: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn verify_snapshot(dir: &Path) -> Result<(), String> {
-    let raw = fs::read(dir.join("complete"))
+    verify_snapshot_from(dir, dir)
+}
+
+fn verify_snapshot_from(dir: &Path, inventory_origin: &Path) -> Result<(), String> {
+    let raw = read_regular_text(&dir.join("complete"), 4_194_304)
         .map_err(|e| format!("read {}: {e}", dir.join("complete").display()))?;
-    let stored: Vec<(String, String)> = serde_json::from_slice(&raw)
-        .map_err(|_| "Snapshot is incomplete or changed".to_string())?;
-    let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+    let stored: Vec<(String, String)> =
+        serde_json::from_str(&raw).map_err(|_| "Snapshot is incomplete or changed".to_string())?;
+    let prefix = format!("{}/", inventory_origin.to_string_lossy().replace('\\', "/"));
     let mut normalized: Vec<(String, String)> = stored
         .into_iter()
         .map(|(path, hash)| {
@@ -1412,6 +1934,26 @@ fn verify_snapshot(dir: &Path) -> Result<(), String> {
     normalized.sort();
     if normalized != inventory_entries(dir)? {
         return Err("Snapshot is incomplete or changed".into());
+    }
+    let plugin = crate::platform::InstallPaths::resolve(Some(dir)).plugin_filename;
+    let plugin_path = dir.join("scripts").join(plugin);
+    if !crate::native_binary_ok(&plugin_path) {
+        return Err(format!("Snapshot lacks a native {plugin}"));
+    }
+    for rel in essential_bundle_files(plugin)
+        .into_iter()
+        .chain(["manager".into()])
+    {
+        if !regular_file_metadata(&dir.join(&rel))
+            .is_ok_and(|meta| meta.is_some_and(|m| m.len() > 0))
+        {
+            return Err(format!("Snapshot lacks {rel}"));
+        }
+    }
+    if let Some(versions) =
+        crate::provision::Versions::read_receipt_at(&dir.join("installed-versions.json"))?
+    {
+        versions.verify_snapshot(dir, plugin)?;
     }
     Ok(())
 }
@@ -1449,22 +1991,40 @@ pub fn rollback(
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let snaps = list_snapshots(root_dir);
-    let chosen = match target_name {
-        Some(name) => snaps
+    let chosen = if let Some(name) = target_name {
+        let chosen = snaps
             .into_iter()
             .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
-            .ok_or_else(|| format!("Snapshot '{name}' not found"))?,
-        None => snaps
-            .into_iter()
-            .last()
-            .ok_or_else(|| "No snapshots available to roll back".to_string())?,
+            .ok_or_else(|| format!("Snapshot '{name}' not found"))?;
+        verify_snapshot(&chosen)?;
+        chosen
+    } else {
+        let mut failures = Vec::new();
+        let mut verified = None;
+        for candidate in snaps.into_iter().rev() {
+            match verify_snapshot(&candidate) {
+                Ok(()) => {
+                    verified = Some(candidate);
+                    break;
+                }
+                Err(e) => failures.push(format!("{}: {e}", candidate.display())),
+            }
+        }
+        if let Some(chosen) = verified {
+            for failure in &failures {
+                crate::ui::phase_warn("Snapshot", &format!("skipped {failure}"));
+            }
+            chosen
+        } else if failures.is_empty() {
+            return Err("No snapshots available to roll back".into());
+        } else {
+            return Err(format!("No usable snapshot. {}", failures.join("; ")));
+        }
     };
-
-    verify_snapshot(&chosen)?;
     let stage = staging(root_dir)?;
     let _cleanup = crate::Cleanup(stage.clone());
     copy_recursive(&chosen, &stage)?;
-    verify_snapshot(&stage)?;
+    verify_snapshot_from(&stage, &chosen)?;
     let live = || {
         Ok::<_, String>((
             crate::settings::read(&config_dir.join("neon.toml"))?,
@@ -1488,6 +2048,12 @@ pub fn rollback(
         }
     }
     prepare(&stage)?;
+    if let Some(versions) =
+        crate::provision::Versions::read_receipt_at(&stage.join("installed-versions.json"))?
+    {
+        let plugin = crate::platform::InstallPaths::resolve(Some(root_dir)).plugin_filename;
+        versions.verify_snapshot(&stage, plugin)?;
+    }
     if stage.join("neon.toml").exists() || before != live()? {
         return Err("Settings changed during rollback. Retry.".into());
     }
@@ -1499,7 +2065,8 @@ pub fn rollback(
     if before != live()? {
         return Err("Settings changed during rollback. Retry.".into());
     }
-    commit(&stage, root_dir, config_dir, true, None)?;
+    let expected = crate::settings::content_sha256(&before.0);
+    commit(&stage, root_dir, config_dir, true, Some(&expected))?;
     prune_old_snapshots(&root_dir.join("snapshots"), MAX_SNAPSHOTS, &protected).map_err(|e| {
         format!(
             "restored {}, but pruning snapshots failed: {e}",
@@ -1554,15 +2121,31 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
     Ok(())
 }
 
-fn copy_file_synced(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_file_synced(src: &Path, dst: &Path) -> Result<(), String> {
     if src.is_symlink() {
         return Err(format!("Refusing symbolic link: {}", src.display()));
     }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    let mut reader = fs::File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
-    let mut writer = fs::File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let mut reader = open_regular_read(src).map_err(|e| format!("open {}: {e}", src.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(
+            reader
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode()
+                & 0o777,
+        );
+    }
+    let mut writer = options
+        .open(dst)
+        .map_err(|e| format!("create {}: {e}", dst.display()))?;
     io::copy(&mut reader, &mut writer)
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
     writer
@@ -1617,7 +2200,7 @@ mod tests {
             (Some(a.clone()), b.clone()),
             (Some(a), blocked.join("child")),
         ];
-        assert!(swap_with_journal(&dir, &plan, None).is_err());
+        assert!(swap_with_journal(&dir, &dir, &plan, None).is_err());
         assert_eq!(fs::read_to_string(b).unwrap(), "old");
         assert!(!dir.join(JOURNAL_FILE).exists());
         fs::remove_dir_all(dir).unwrap();
@@ -1697,6 +2280,7 @@ mod tests {
         assert!(rollback(&base, &cfg, None, |_| panic!("invalid snapshot")).is_err());
         swap_with_journal(
             &base,
+            &cfg,
             &[(Some(snap.join("mpv.conf")), cfg.join("mpv.conf"))],
             None,
         )
@@ -1797,25 +2381,137 @@ mod tests {
     }
 
     #[test]
+    fn rollback_skips_snapshot_whose_bytes_disagree_with_release_receipt() {
+        let base =
+            std::env::temp_dir().join(format!("neon-receipt-snapshot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        fs::create_dir_all(cfg.join("scripts/neon_ui")).unwrap();
+        fs::write(cfg.join("neon.toml"), "schema_version = 2").unwrap();
+        fs::write(cfg.join("mpv.conf"), "old-conf").unwrap();
+        fs::write(base.join(manager_filename()), "release-manager").unwrap();
+        let plugin = if cfg!(windows) {
+            "neon.dll"
+        } else if cfg!(target_os = "macos") {
+            "libneon.dylib"
+        } else {
+            "libneon.so"
+        };
+        let key = format!("scripts/{plugin}");
+        let mut records = serde_json::Map::new();
+        let source = "release";
+        records.insert(
+            "neon".into(),
+            serde_json::json!([source, crate::settings::content_sha256("release-manager")]),
+        );
+        let mut names = vec![key.clone()];
+        for name in [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ] {
+            names.push(format!("scripts/neon_ui/{name}"));
+        }
+        let plugin_bytes = crate::tests::native_plugin_bytes();
+        for name in &names {
+            let bytes = if *name == key {
+                plugin_bytes.as_slice()
+            } else {
+                b"old-release"
+            };
+            fs::write(cfg.join(name), bytes).unwrap();
+            records.insert(
+                name.clone(),
+                serde_json::json!([source, crate::provision::digest(&cfg.join(name)).unwrap()]),
+            );
+        }
+        fs::write(
+            cfg.join("installed-versions.json"),
+            serde_json::json!({"files":records}).to_string(),
+        )
+        .unwrap();
+        names.extend(["mpv.conf".into(), "installed-versions.json".into()]);
+        fs::write(
+            ownership_path(&cfg),
+            serde_json::json!({"schema_version":1,"config_files":names,"runtime_files":[]})
+                .to_string(),
+        )
+        .unwrap();
+        let good = create_snapshot(&base, &cfg).unwrap();
+        assert!(verify_snapshot(&good).is_ok());
+        let mut damaged_bytes = plugin_bytes.clone();
+        damaged_bytes.push(1);
+        fs::write(cfg.join(&key), &damaged_bytes).unwrap();
+        let bad = create_snapshot(&base, &cfg).unwrap();
+        // Even a fresh, internally consistent inventory cannot bless damaged release bytes.
+        assert_eq!(
+            inventory(&bad).unwrap(),
+            fs::read(bad.join("complete")).unwrap()
+        );
+        let error = verify_snapshot(&bad).unwrap_err();
+        assert!(error.contains(&key), "{error}");
+        assert!(
+            rollback(
+                &base,
+                &cfg,
+                bad.file_name().and_then(|n| n.to_str()),
+                |_| panic!("invalid snapshot selected")
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(cfg.join(&key)).unwrap(), damaged_bytes);
+        let chosen = rollback(&base, &cfg, None, |stage| {
+            fs::write(stage.join("mpv.conf"), "rebuilt").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(chosen, good);
+        assert_eq!(fs::read(cfg.join(&key)).unwrap(), plugin_bytes);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn rollback_preserves_neon_toml_and_snapshots_current_state() {
         let base = std::env::temp_dir().join(format!("neon-rollback-toml-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let cfg = base.join("config");
         fs::create_dir_all(&cfg).unwrap();
         fs::write(cfg.join("mpv.conf"), "old-conf").unwrap();
-        fs::write(cfg.join("installed-versions.json"), "{}").unwrap();
+        fs::write(cfg.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
         fs::write(
             cfg.join("neon.toml"),
             "channel = \"beta\"\ntier = \"high\"\n",
         )
         .unwrap();
         fs::write(base.join(manager_filename()), "old-manager").unwrap();
+        let plugin = crate::platform::InstallPaths::resolve(Some(&base)).plugin_filename;
+        fs::create_dir_all(cfg.join("scripts/neon_ui")).unwrap();
+        fs::write(
+            cfg.join("scripts").join(plugin),
+            crate::tests::native_plugin_bytes(),
+        )
+        .unwrap();
+        for rel in essential_bundle_files(plugin).into_iter().skip(1) {
+            fs::write(cfg.join(rel), "-- ui").unwrap();
+        }
         let snap = create_snapshot(&base, &cfg).unwrap();
         let complete = fs::read_to_string(snap.join("complete")).unwrap();
         assert!(
             !complete.contains(&base.to_string_lossy().to_string()),
             "inventory must be relative: {complete}"
         );
+        let mut old_inventory: Vec<(String, String)> = serde_json::from_str(&complete).unwrap();
+        for (path, _) in &mut old_inventory {
+            *path = snap.join(&*path).to_string_lossy().into_owned();
+        }
+        fs::write(
+            snap.join("complete"),
+            serde_json::to_vec(&old_inventory).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_snapshot(&snap).is_ok());
         fs::write(cfg.join("mpv.conf"), "new-conf").unwrap();
         fs::write(
             cfg.join("neon.toml"),
@@ -1910,6 +2606,7 @@ mod tests {
                 backup: scratch.join("old"),
                 had_existing: false,
                 installed_new: true,
+                installed_digest: None,
             }],
             scratch_dirs: vec![external.clone()],
         };
@@ -1958,12 +2655,14 @@ mod tests {
                     backup,
                     had_existing: true,
                     installed_new: true,
+                    installed_digest: None,
                 },
                 JournalEntry {
                     dst: new_only_dst.clone(),
                     backup: second_scratch.join("old"),
                     had_existing: false,
                     installed_new: true,
+                    installed_digest: None,
                 },
             ],
             scratch_dirs: vec![scratch.clone(), second_scratch.clone()],
@@ -2005,6 +2704,74 @@ mod tests {
     }
 
     #[test]
+    fn non_replacing_rename_never_clobbers_existing_file() {
+        let (base, _, dst) = journal_case("rename-vacant");
+        let src = base.join("src");
+        fs::write(&dst, "user").unwrap();
+        fs::write(&src, "manager").unwrap();
+        assert!(rename_vacant(&src, &dst).is_err());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "user");
+        assert_eq!(fs::read_to_string(&src).unwrap(), "manager");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn recovery_preserves_new_edits_instead_of_overwriting_them() {
+        for staged_new in [true, false] {
+            let (base, config, dst) = journal_case(if staged_new {
+                "recovery-new-file"
+            } else {
+                "recovery-edited-file"
+            });
+            let scratch = config.join(".neon-swap-conflict-0");
+            fs::create_dir_all(&scratch).unwrap();
+            let old = scratch.join("old");
+            fs::write(&old, "prior contents").unwrap();
+            fs::write(&dst, "user changed it").unwrap();
+            if staged_new {
+                fs::write(scratch.join("new"), "manager contents").unwrap();
+            }
+            write_journal(
+                &base,
+                &TransactionJournal {
+                    id: "conflict".into(),
+                    phase: "applying".into(),
+                    entries: vec![JournalEntry {
+                        dst: dst.clone(),
+                        backup: old.clone(),
+                        had_existing: true,
+                        installed_new: true,
+                        installed_digest: Some(crate::settings::content_sha256("manager contents")),
+                    }],
+                    scratch_dirs: vec![scratch],
+                },
+            );
+            assert!(
+                recover_interrupted_transaction(&base)
+                    .unwrap_err()
+                    .contains("changed during the transaction")
+            );
+            assert_eq!(fs::read_to_string(&dst).unwrap(), "user changed it");
+            assert_eq!(fs::read_to_string(&old).unwrap(), "prior contents");
+            assert!(has_transaction_journal(&base));
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn absent_settings_guard_rejects_newly_created_file() {
+        let (base, config, _) = journal_case("settings-created");
+        let stage = staging(&base).unwrap();
+        let settings = config.join("neon.toml");
+        fs::write(&settings, "user contents").unwrap();
+        fs::write(stage.join("neon.toml"), "new install").unwrap();
+        assert!(apply_staged_config_with_guard(&stage, &base, &config, Some("")).is_err());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "user contents");
+        assert!(!has_transaction_journal(&base));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn recovery_rejects_duplicate_destinations_without_deleting() {
         let (base, config, dst) = journal_case("journal-duplicate");
         fs::write(&dst, "keep").unwrap();
@@ -2024,12 +2791,14 @@ mod tests {
                         backup: scratch[0].join("old"),
                         had_existing: false,
                         installed_new: true,
+                        installed_digest: None,
                     },
                     JournalEntry {
                         dst: dst.clone(),
                         backup: scratch[1].join("old"),
                         had_existing: true,
                         installed_new: true,
+                        installed_digest: None,
                     },
                 ],
                 scratch_dirs: scratch.to_vec(),
@@ -2060,6 +2829,7 @@ mod tests {
                     backup: scratch.join("old"),
                     had_existing: true,
                     installed_new: true,
+                    installed_digest: None,
                 }],
                 scratch_dirs: vec![scratch],
             },
@@ -2090,6 +2860,7 @@ mod tests {
                     backup: scratch.join("old"),
                     had_existing: false,
                     installed_new: true,
+                    installed_digest: None,
                 }],
                 scratch_dirs: vec![scratch],
             },
@@ -2117,6 +2888,7 @@ mod tests {
                     backup: scratch.join("old"),
                     had_existing: true,
                     installed_new: true,
+                    installed_digest: None,
                 }],
                 scratch_dirs: vec![scratch.clone()],
             },
@@ -2260,7 +3032,7 @@ mod tests {
             (Some(stage.join("mpv.conf")), mpv_conf.clone()),
             (Some(stage.join("neon.toml")), toml_path.clone()),
         ];
-        assert!(swap_with_journal(&base, &plan, Some((&toml_path, &expected))).is_err());
+        assert!(swap_with_journal(&base, &cfg, &plan, Some((&toml_path, &expected))).is_err());
         assert_eq!(fs::read_to_string(&toml_path).unwrap(), newer);
         assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "old-mpv-conf");
         assert!(!base.join(JOURNAL_FILE).exists());
@@ -2268,7 +3040,7 @@ mod tests {
         let fresh_expected = crate::settings::content_sha256(newer);
         fs::write(stage.join("mpv.conf"), "fresh-mpv-conf").unwrap();
         fs::write(stage.join("neon.toml"), newer).unwrap();
-        swap_with_journal(&base, &plan, Some((&toml_path, &fresh_expected))).unwrap();
+        swap_with_journal(&base, &cfg, &plan, Some((&toml_path, &fresh_expected))).unwrap();
         assert_eq!(fs::read_to_string(&toml_path).unwrap(), newer);
         assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "fresh-mpv-conf");
         let _ = fs::remove_dir_all(&base);
@@ -2291,7 +3063,9 @@ mod tests {
             (Some(stage.join("mpv.conf")), mpv_conf.clone()),
             (Some(stage.join("neon.toml")), toml_path.clone()),
         ];
-        assert!(swap_with_journal(&base, &plan, Some((&toml_path, &"0".repeat(64)))).is_err());
+        assert!(
+            swap_with_journal(&base, &cfg, &plan, Some((&toml_path, &"0".repeat(64)))).is_err()
+        );
         assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "old");
         assert!(!toml_path.exists());
         let _ = fs::remove_dir_all(&base);

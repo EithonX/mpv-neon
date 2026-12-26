@@ -68,7 +68,10 @@ impl DoctorReport {
                     | "path"
                     | "battery-calibration"
                     | "calibration"
-                    | "neon-path" => check.component.as_str(),
+                    | "neon-path"
+                    | "integrity"
+                    | "transaction"
+                    | "generated configuration" => check.component.as_str(),
                     _ => "other",
                 };
                 serde_json::json!({"component":component,"status":check.status})
@@ -224,6 +227,14 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             status: CheckStatus::Fail,
             detail: error,
         });
+        return DoctorReport { hardware, checks };
+    }
+    if crate::atomic::has_transaction_journal(&paths.root_dir) {
+        checks.push(CheckItem {
+            component: "transaction".into(),
+            status: CheckStatus::Fail,
+            detail: "An interrupted or invalid transaction exists. Close playback and run neon update to recover; keep backups if recovery reports a conflict.".into(),
+        });
     }
     checks.push(check_neon_on_path(&paths.root_dir));
     checks.push(check_mpv(&paths.mpv_bin));
@@ -347,7 +358,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     checks.push(check_tool(&paths.root_dir, "deno", &["--version"]));
 
     let toml_path = paths.neon_toml_path();
-    let cfg = match std::fs::read_to_string(&toml_path) {
+    let cfg = match crate::settings::read(&toml_path) {
         Ok(raw) if raw.trim().is_empty() => {
             checks.push(CheckItem {
                 component: "neon.toml".to_string(),
@@ -379,11 +390,11 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
                 None
             }
         },
-        Err(_) => {
+        Err(e) => {
             checks.push(CheckItem {
                 component: "neon.toml".to_string(),
                 status: CheckStatus::Fail,
-                detail: format!("missing at {}", toml_path.display()),
+                detail: e,
             });
             None
         }
@@ -485,8 +496,12 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         });
     }
 
-    if let Some(check) = integrity_check(paths) {
-        checks.push(check);
+    if let Some(manifest) = &manifest {
+        let tier = cfg.as_ref().map_or(
+            neon_core::config::HardwareTier::Lite,
+            neon_core::config::NeonConfig::effective_tier,
+        );
+        checks.push(integrity_check(paths, manifest, tier));
     }
 
     let user_conf = paths.config_dir.join("user.conf");
@@ -528,29 +543,58 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     DoctorReport { hardware, checks }
 }
 
-fn integrity_check(paths: &InstallPaths) -> Option<CheckItem> {
-    let versions_path = paths.config_dir.join("installed-versions.json");
-    if !versions_path.is_file() {
-        return None;
+fn integrity_check(
+    paths: &InstallPaths,
+    manifest: &Manifest,
+    tier: neon_core::config::HardwareTier,
+) -> CheckItem {
+    let item = |status, detail| CheckItem {
+        component: "integrity".into(),
+        status,
+        detail,
+    };
+    let versions = match crate::provision::Versions::read_receipt(paths) {
+        Ok(Some(versions)) => versions,
+        Ok(None) => {
+            return item(
+                CheckStatus::Warn,
+                "No installed versions receipt; run neon update to verify managed files".into(),
+            );
+        }
+        Err(e) => {
+            return item(
+                CheckStatus::Fail,
+                format!("{e}; run neon update --force to repair"),
+            );
+        }
+    };
+    let mut damaged = versions.mismatched(paths);
+    damaged.extend(versions.pinned_mismatches(manifest, tier));
+    damaged.sort();
+    damaged.dedup();
+    if !damaged.is_empty() {
+        return item(
+            CheckStatus::Fail,
+            format!(
+                "damaged or modified managed files: {} (run neon update --force to repair)",
+                damaged.join(", ")
+            ),
+        );
     }
-    let versions = crate::provision::Versions::load(paths, false);
-    versions.source("neon")?;
-    let damaged = versions.mismatched(paths);
-    if damaged.is_empty() {
-        return Some(CheckItem {
-            component: "integrity".to_string(),
-            status: CheckStatus::Ok,
-            detail: "recorded managed files match SHA-256".to_string(),
-        });
+    let missing = versions.missing_coverage(paths, manifest, tier);
+    if !missing.is_empty() {
+        return item(
+            CheckStatus::Warn,
+            format!(
+                "missing integrity records: {} (run neon update to verify)",
+                missing.join(", ")
+            ),
+        );
     }
-    Some(CheckItem {
-        component: "integrity".to_string(),
-        status: CheckStatus::Fail,
-        detail: format!(
-            "damaged or modified managed files: {} (run neon update --force to repair)",
-            damaged.join(", ")
-        ),
-    })
+    item(
+        CheckStatus::Ok,
+        "recorded managed files match SHA-256".into(),
+    )
 }
 
 fn check_mpv(mpv_bin: &Path) -> CheckItem {
@@ -652,10 +696,11 @@ fn expected_neon_paths(root_dir: &Path) -> Vec<PathBuf> {
     #[cfg(not(target_os = "windows"))]
     {
         let mut expected = vec![root_dir.join(bin_name)];
-        if crate::platform::is_registered_install(root_dir)
-            && let Some(home) = crate::platform::env_absolute_path("HOME")
+        if let Some(status) = crate::atomic::path_manager_status(root_dir, true)
+            && status.owned
+            && status.present
         {
-            expected.push(home.join(".local").join("bin").join("neon"));
+            expected.push(status.manager);
         }
         expected
     }
@@ -667,7 +712,16 @@ fn check_neon_on_path(root_dir: &Path) -> CheckItem {
         std::env::split_paths(&raw)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(bin_name))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| {
+                #[cfg(unix)]
+                {
+                    crate::executable_file(candidate)
+                }
+                #[cfg(windows)]
+                {
+                    candidate.is_file()
+                }
+            })
     });
     let expected = expected_neon_paths(root_dir);
     match classify_path_neon(found, &expected) {
@@ -980,9 +1034,11 @@ mod tests {
         let user_conf = paths.config_dir.join("user.conf");
         std::fs::write(&user_conf, "volume=75\n").unwrap();
         let shader_hash = crate::settings::content_sha256("original");
+        let manager = paths.root_dir.join(crate::atomic::manager_filename());
+        std::fs::write(&manager, b"manager").unwrap();
         let meta = serde_json::json!({
             "files": {
-                "neon": ["rel", "0".repeat(64)],
+                "neon": ["rel", crate::provision::digest(&manager).unwrap()],
                 "shaders/CfL.glsl": ["rel", shader_hash],
             }
         });
@@ -991,11 +1047,14 @@ mod tests {
             meta.to_string(),
         )
         .unwrap();
-        let ok = integrity_check(&paths).unwrap();
-        assert_eq!(ok.status, CheckStatus::Ok);
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        let tier = neon_core::config::HardwareTier::Lite;
+        let incomplete = integrity_check(&paths, &manifest, tier);
+        assert_eq!(incomplete.status, CheckStatus::Warn);
+        assert!(incomplete.detail.contains("missing integrity records"));
 
         std::fs::write(&shader, "corrupted").unwrap();
-        let fail = integrity_check(&paths).unwrap();
+        let fail = integrity_check(&paths, &manifest, tier);
         assert_eq!(fail.status, CheckStatus::Fail);
         assert!(fail.detail.contains("shaders/CfL.glsl"));
         assert_eq!(std::fs::read_to_string(&user_conf).unwrap(), "volume=75\n");

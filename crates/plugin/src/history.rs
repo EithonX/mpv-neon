@@ -83,8 +83,7 @@ impl HistoryState {
             return;
         }
         let eligible = |media: &TrackedMedia| {
-            !media.path.contains("://")
-                && !media.path.is_empty()
+            local_path(&media.path).is_some()
                 && media.duration.is_finite()
                 && media.duration > 30.0
                 && media.time_pos.is_finite()
@@ -105,7 +104,7 @@ impl HistoryState {
             return;
         };
         let history_path = dir.join("neon-history.jsonl");
-        let existing = match std::fs::metadata(&history_path) {
+        let existing = match std::fs::symlink_metadata(&history_path) {
             Ok(_) => {
                 let Some(text) = read_tail_utf8(&history_path, 256 * 1024) else {
                     return;
@@ -115,7 +114,16 @@ impl HistoryState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return,
         };
-        let mut updated = existing.clone();
+        // Old or imported history can contain signed network URLs. Do not
+        // continue propagating them when saving a local playback position.
+        let mut updated: String = existing
+            .split_inclusive('\n')
+            .filter(|line| {
+                parse_watch_history(line, 1)
+                    .first()
+                    .is_some_and(|entry| local_path(&entry.path).is_some())
+            })
+            .collect();
         for media in self.pending.iter().chain(self.current.iter()) {
             let saved_pos = resume_pos(media.time_pos, media.duration);
             let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
@@ -137,24 +145,7 @@ impl HistoryState {
             std::process::id()
         ));
         let history_path = dir.join("neon-history.jsonl");
-        let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        else {
-            return false;
-        };
-        use std::io::Write;
-        let write_ok = f
-            .write_all(updated.as_bytes())
-            .and_then(|()| f.sync_all())
-            .is_ok();
-        drop(f);
-        if !write_ok || std::fs::rename(&tmp_path, &history_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-            return false;
-        }
-        true
+        crate::state_io::replace_private(&history_path, &tmp_path, updated.as_bytes()).is_ok()
     }
 
     pub fn forget(dir: &Path, item: Option<(&str, f64, f64)>) -> bool {
@@ -166,12 +157,9 @@ impl HistoryState {
         };
         let path = dir.join("neon-history.jsonl");
         let Some((target, time, duration)) = item else {
-            return std::fs::remove_file(path).is_ok();
+            return crate::state_io::remove_regular(&path).is_ok();
         };
-        if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
-            return false;
-        }
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(text) = crate::state_io::read_text(&path, 4 * 1024 * 1024) else {
             return false;
         };
         let mut output = String::new();
@@ -192,6 +180,9 @@ impl HistoryState {
     }
 
     pub fn resume(dir: &Path, path: &str, duration: f64) -> Option<f64> {
+        if !valid_state_dir(dir) {
+            return None;
+        }
         let text = read_tail_utf8(&dir.join("neon-history.jsonl"), 256 * 1024)?;
         let item = parse_watch_history(&text, 200)
             .into_iter()
@@ -202,6 +193,7 @@ impl HistoryState {
 
     pub fn entries(config_dir: Option<&Path>) -> Vec<HistoryEntry> {
         config_dir
+            .filter(|dir| valid_state_dir(dir))
             .and_then(|dir| read_tail_utf8(&dir.join("neon-history.jsonl"), 256 * 1024))
             .map(|s| {
                 parse_watch_history(&s, 50)
@@ -251,7 +243,7 @@ pub fn resume_pos(time_pos: f64, duration: f64) -> f64 {
 }
 
 fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::state_io::open_read(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut skip_first_line = false;
     if len > max_bytes {
@@ -282,26 +274,8 @@ impl HistoryLock {
 
     fn acquire_with(dir: &Path, wait: std::time::Duration) -> Option<Self> {
         let path = dir.join("neon-history.jsonl.lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .ok()?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(Self { file }),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        return None;
-                    }
-                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
-                }
-                Err(_) => return None,
-            }
-        }
+        let file = crate::state_io::lock(&path, wait).ok()?;
+        Some(Self { file })
     }
 }
 
@@ -343,6 +317,49 @@ mod tests {
         assert_eq!(HistoryState::resume(&dir, "b", 120.), Some(65.));
         assert!(HistoryState::forget(&dir, None));
         assert!(!dir.join("neon-history.jsonl").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn successful_local_save_removes_old_network_history_rows() {
+        let dir = std::env::temp_dir().join(format!("neon-history-network-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let signed = serialize_history_line(
+            "https://cdn.invalid/movie.mkv?token=secret",
+            "stream",
+            25.,
+            100.,
+        );
+        let local = serialize_history_line("/movies/prior.mkv", "prior", 45., 100.);
+        std::fs::write(
+            dir.join("neon-history.jsonl"),
+            format!("{signed}\n{local}\n"),
+        )
+        .unwrap();
+        let mut state = HistoryState::new(true);
+        state.track(TrackedMedia {
+            path: "/movies/next.mkv".into(),
+            title: "next".into(),
+            time_pos: 25.,
+            duration: 100.,
+        });
+        state.persist(Some(&dir));
+        let text = std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap();
+        assert!(!text.contains("token=secret"));
+        assert_eq!(parse_watch_history(&text, 20).len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("neon-history.jsonl"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

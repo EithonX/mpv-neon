@@ -12,6 +12,7 @@ mod quality_ctrl;
 mod search_state;
 mod skip_state;
 mod state;
+mod state_io;
 mod subs_ctrl;
 mod worker;
 
@@ -192,19 +193,23 @@ impl PluginRuntime {
             "user-data/neon/low-memory-decode",
             if constrained { "yes" } else { "no" },
         );
-        let opted_out = config_dir
-            .as_ref()
-            .and_then(|dir| std::fs::read_to_string(dir.join("user.conf")).ok())
-            .is_some_and(|s| {
-                s.lines().any(|line| {
+        let opted_out = config_dir.as_ref().is_some_and(|dir| {
+            match state_io::read_text(&dir.join("user.conf"), 1024 * 1024) {
+                Ok(s) => s.lines().any(|line| {
                     let key = line.split('#').next().unwrap_or("").trim();
                     key == "no-save-watch-history"
                         || key.split_once('=').is_some_and(|(k, v)| {
                             k.trim() == "save-watch-history"
-                                && matches!(v.trim().trim_matches('"'), "no" | "false" | "0")
+                                && matches!(
+                                    v.trim().trim_matches(['"', '\'']),
+                                    "no" | "false" | "0"
+                                )
                         })
-                })
-            });
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        });
         let save_watch_history = !private && cfg.ui.hub_history && !opted_out;
         let worker = BackgroundWorker::spawn(mpv.waker());
         let now = Instant::now();
@@ -1876,7 +1881,7 @@ impl PluginRuntime {
 }
 
 fn load_config_dir(dir: &Path) -> (NeonConfig, Option<String>) {
-    match std::fs::read_to_string(dir.join("neon.toml")) {
+    match state_io::read_text(&dir.join("neon.toml"), 1024 * 1024) {
         Ok(text) => match NeonConfig::from_install(&text, dir) {
             Ok(cfg) => (cfg, None),
             Err(e) => (NeonConfig::default(), Some(e.to_string())),

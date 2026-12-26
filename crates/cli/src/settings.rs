@@ -47,11 +47,8 @@ pub enum Action {
 }
 
 pub fn read(file: &Path) -> Result<String, String> {
-    let meta = fs::symlink_metadata(file).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
-        return Err("Expected a regular settings file under 1 MiB".into());
-    }
-    fs::read_to_string(file).map_err(|e| e.to_string())
+    atomic::read_regular_text(file, 1024 * 1024)
+        .map_err(|e| format!("Read {}: {e}", file.display()))
 }
 
 pub fn stage(

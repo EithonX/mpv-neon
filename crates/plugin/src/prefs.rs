@@ -30,10 +30,11 @@ fn preserve_corrupt_state(path: &Path) -> Option<PathBuf> {
         } else {
             path.with_extension(format!("json.corrupt.{suffix}"))
         };
-        if backup.exists() {
-            continue;
+        match crate::state_io::move_regular_vacant(path, &backup) {
+            Ok(()) => return Some(backup),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
         }
-        return std::fs::rename(path, &backup).ok().map(|()| backup);
     }
     None
 }
@@ -51,21 +52,40 @@ impl PrefsStore {
             return Self::in_memory();
         }
         let path = config_dir.join("neon-state.json");
-        let (mut state, writable) = match std::fs::read_to_string(&path) {
+        let (mut state, writable) = match crate::state_io::read_text(&path, 64 * 1024) {
             Ok(text) => match serde_json::from_str::<PersistedPrefs>(&text) {
                 Ok(state) => (state, true),
                 Err(e) => {
-                    let backup = preserve_corrupt_state(&path);
-                    match &backup {
-                        Some(backup) => eprintln!(
-                            "neon: corrupt neon-state.json ({e}); preserved as {}",
-                            backup.display()
-                        ),
-                        None => eprintln!(
-                            "neon: corrupt neon-state.json ({e}); could not preserve a backup, preferences kept in memory"
-                        ),
+                    match crate::state_io::lock(
+                        &config_dir.join("neon-state.json.lock"),
+                        std::time::Duration::from_millis(150),
+                    ) {
+                        Ok(_lock) => match crate::state_io::read_text(&path, 64 * 1024) {
+                            Ok(latest) => match serde_json::from_str::<PersistedPrefs>(&latest) {
+                                Ok(state) => (state, true),
+                                Err(_) => {
+                                    let backup = preserve_corrupt_state(&path);
+                                    if let Some(ref backup) = backup {
+                                        eprintln!(
+                                            "neon: corrupt neon-state.json ({e}); preserved as {}",
+                                            backup.display()
+                                        );
+                                    }
+                                    (PersistedPrefs::default(), backup.is_some())
+                                }
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                (PersistedPrefs::default(), true)
+                            }
+                            Err(_) => (PersistedPrefs::default(), false),
+                        },
+                        // A busy player may be replacing its state. Retry only
+                        // when a preference really changes, under the usual lock.
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            (PersistedPrefs::default(), true)
+                        }
+                        Err(_) => (PersistedPrefs::default(), false),
                     }
-                    (PersistedPrefs::default(), backup.is_some())
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (PersistedPrefs::default(), true),
@@ -164,27 +184,13 @@ impl PrefsStore {
         let result = (|| -> std::io::Result<()> {
             let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
             std::fs::create_dir_all(parent)?;
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(parent.join("neon-state.json.lock"))?;
-            let deadline = Instant::now() + std::time::Duration::from_millis(150);
-            loop {
-                match lock.try_lock() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(std::io::ErrorKind::WouldBlock.into());
-                    }
-                    Err(std::fs::TryLockError::Error(e)) => return Err(e),
-                }
-            }
+            let _lock = crate::state_io::lock(
+                &parent.join("neon-state.json.lock"),
+                std::time::Duration::from_millis(150),
+            )?;
             // Each player only owns the fields it changed. Do not overwrite a
             // speed preference from another window merely to save this one's volume.
-            let mut latest = match std::fs::read_to_string(path) {
+            let mut latest = match crate::state_io::read_text(path, 64 * 1024) {
                 Ok(raw) => match serde_json::from_str::<PersistedPrefs>(&raw) {
                     Ok(state) => state,
                     Err(e) if preserve_corrupt_state(path).is_some() => {
@@ -204,21 +210,12 @@ impl PrefsStore {
                 latest.saved_speed = self.state.saved_speed;
             }
             let json = serde_json::to_string_pretty(&latest).map_err(std::io::Error::other)?;
-            use std::io::Write;
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
             let tmp = path.with_extension(format!("json.{}.{stamp}.tmp", std::process::id()));
-            let mut file = std::fs::File::create_new(&tmp)?;
-            let write = file
-                .write_all(json.as_bytes())
-                .and_then(|()| file.sync_all());
-            drop(file);
-            if let Err(e) = write.and_then(|()| std::fs::rename(&tmp, path)) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
+            crate::state_io::replace_private(path, &tmp, json.as_bytes())?;
             merged = Some(latest);
             Ok(())
         })();
@@ -321,6 +318,29 @@ mod tests {
             "{not json"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_preferences_are_not_read_or_replaced() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("neon-prefs-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("external");
+        std::fs::write(&target, r#"{"volume":29}"#).unwrap();
+        let path = dir.join("neon-state.json");
+        symlink(&target, &path).unwrap();
+        let mut store = PrefsStore::load(&dir);
+        assert_eq!(store.volume(), None);
+        store.set_volume(55.);
+        store.flush_now();
+        assert!(path.is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            r#"{"volume":29}"#
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -35,15 +35,16 @@ impl InstallPaths {
                     )),
                 ),
             },
-            None => match default_install_root() {
-                Some(root) => (root, None),
-                None => (
-                    PathBuf::new(),
-                    Some(
-                        "Cannot determine the install directory from the environment; pass --dir"
-                            .to_string(),
+            None => match running_install_root() {
+                Ok(Some(root)) => (root, None),
+                Err(error) => (PathBuf::new(), Some(error)),
+                Ok(None) => match default_install_root() {
+                    Some(root) => (root, None),
+                    None => (
+                        PathBuf::new(),
+                        Some("Cannot determine the install directory from the environment; pass --dir".to_string()),
                     ),
-                ),
+                },
             },
         };
 
@@ -274,6 +275,32 @@ fn unix_default_root(xdg_config: Option<PathBuf>, home: Option<PathBuf>) -> Opti
     home.map(|home| home.join(".config").join("mpv"))
 }
 
+fn running_install_root() -> Result<Option<PathBuf>, String> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    if !exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(crate::atomic::manager_filename()))
+    {
+        return Ok(None);
+    }
+    if let Some(root) = crate::atomic::running_path_manager_root(&exe)? {
+        return Ok(Some(root));
+    }
+    let Some(root) = exe.parent() else {
+        return Ok(None);
+    };
+    let paths = InstallPaths::resolve(Some(root));
+    if crate::atomic::has_install_marker(root, &paths.config_dir)
+        || crate::atomic::has_transaction_journal(root)
+    {
+        return Ok(Some(root.to_path_buf()));
+    }
+    Ok(None)
+}
+
 fn default_install_root() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -485,6 +512,16 @@ fn format_macos_plist(version: &str) -> String {
 
 #[cfg(any(target_os = "macos", test))]
 fn format_macos_launcher(paths: &InstallPaths) -> String {
+    let installed = paths.root_dir.join("neon");
+    if !installed.is_file() {
+        return format_macos_launcher_for(paths, "\"$HOME/.local/bin/neon\"");
+    }
+    let manager = installed.to_string_lossy().replace('\'', "'\\''");
+    format_macos_launcher_for(paths, &format!("'{manager}'"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_launcher_for(paths: &InstallPaths, manager: &str) -> String {
     let root = paths.root_dir.to_string_lossy().replace('\'', "'\\''");
     format!(
         concat!(
@@ -500,9 +537,10 @@ fn format_macos_launcher(paths: &InstallPaths) -> String {
             "    *) set -- \"$@\" \"$arg\" ;;\n",
             "  esac\n",
             "done\n",
-            "exec \"$HOME/.local/bin/neon\" --dir '{root}' open -- \"$@\"\n"
+            "exec {manager} --dir '{root}' open -- \"$@\"\n"
         ),
-        root = root
+        root = root,
+        manager = manager
     )
 }
 
@@ -846,7 +884,11 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<bool, String
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn desktop_entry_belongs(content: &str, paths: &InstallPaths) -> bool {
-    if content == format_linux_desktop_entry(paths) {
+    let legacy_manager = env_absolute_path("HOME")
+        .map_or_else(|| PathBuf::from("neon"), |h| h.join(".local/bin/neon"));
+    if content == format_linux_desktop_entry_for(paths, &paths.root_dir.join("neon"))
+        || content == format_linux_desktop_entry_for(paths, &legacy_manager)
+    {
         return true;
     }
     let old_flag = escape_desktop_exec_arg(&format!("--config-dir={}", paths.config_dir.display()));
@@ -859,7 +901,14 @@ fn desktop_entry_belongs(content: &str, paths: &InstallPaths) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn macos_launcher_belongs(content: &str, paths: &InstallPaths) -> bool {
-    if content == format_macos_launcher(paths) {
+    let manager = paths
+        .root_dir
+        .join("neon")
+        .to_string_lossy()
+        .replace('\'', "'\\''");
+    if content == format_macos_launcher_for(paths, &format!("'{manager}'"))
+        || content == format_macos_launcher_for(paths, "\"$HOME/.local/bin/neon\"")
+    {
         return true;
     }
     if !content.contains("--player-operation-mode=pseudo-gui") {
@@ -933,6 +982,7 @@ pub fn remove_from_user_path(
             Ok(entries) => entries.flatten().all(|entry| {
                 entry.file_name() == "neon"
                     || entry.file_name() == crate::atomic::PATH_MANAGER_MARKER
+                    || entry.file_name() == crate::atomic::PATH_MANAGER_LOCK
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
@@ -1133,8 +1183,19 @@ fn escape_desktop_exec_arg(arg: &str) -> String {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn format_linux_desktop_entry(paths: &InstallPaths) -> String {
-    let manager = env_absolute_path("HOME")
-        .map_or_else(|| PathBuf::from("neon"), |h| h.join(".local/bin/neon"));
+    // Legacy installs may only have the PATH copy until their first update.
+    let installed = paths.root_dir.join("neon");
+    let manager = if installed.is_file() {
+        installed
+    } else {
+        env_absolute_path("HOME")
+            .map_or_else(|| PathBuf::from("neon"), |h| h.join(".local/bin/neon"))
+    };
+    format_linux_desktop_entry_for(paths, &manager)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn format_linux_desktop_entry_for(paths: &InstallPaths, manager: &Path) -> String {
     let command = format!(
         "{} --dir {} open -- %U",
         escape_desktop_exec_arg(&manager.to_string_lossy()),

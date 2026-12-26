@@ -167,6 +167,12 @@ fn rollback_restores_manager_used_on_path() {
         fs::read(&bin).unwrap() == original,
         "PATH manager did not roll back"
     );
+    let marker = fs::read_to_string(bin.parent().unwrap().join(".neon-manager-owner")).unwrap();
+    use sha2::Digest;
+    assert!(marker.contains(&format!(
+        "manager_sha256={}",
+        hex::encode(sha2::Sha256::digest(&original))
+    )));
     assert!(
         fs::read(root.join("neon")).unwrap() == original,
         "stale root manager was not synchronized"
@@ -741,5 +747,190 @@ fn fresh_and_migrated_outputs_match_with_identical_pins() {
     for (a, b) in outputs[0].iter().zip(&outputs[1]) {
         assert!(a == b, "fresh and migrated output differ");
     }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn custom_install_is_resolved_from_running_root_or_owned_path_manager() {
+    use sha2::{Digest, Sha256};
+    let base = std::env::temp_dir().join(format!("neon-custom-resolution-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = base.join("Custom media player");
+    fs::create_dir_all(&home).unwrap();
+    seed_complete_install(&root);
+    let manager = root.join("neon");
+    copy_with_retry(std::path::Path::new(env!("CARGO_BIN_EXE_neon")), &manager);
+    let output = run_neon(&manager, &home, &["config", "path"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(root.to_str().unwrap()),
+        "{output:?}"
+    );
+    // Launching from the resolved root must actually pass that same config
+    // directory to mpv, rather than silently reopening the default config.
+    use std::os::unix::fs::PermissionsExt;
+    let player = home.join("mpv");
+    fs::write(&player, r#"#!/bin/sh
+printf '%s\n' "$NEON_PRIVATE" "$NEON_DISK_BUFFER" "$NEON_ONLINE_PREVIEWS" "$@" > "$HOME/launch-record.tmp"
+mv "$HOME/launch-record.tmp" "$HOME/launch-record"
+"#).unwrap();
+    fs::set_permissions(&player, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(&manager)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+        .env("NEON_OFFLINE", "1")
+        .env("NEON_PRIVATE", "1")
+        .env("NEON_DISK_BUFFER", "1")
+        .env("NEON_ONLINE_PREVIEWS", "1")
+        .args(["open", "--", "file with spaces.mkv"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let record = home.join("launch-record");
+    let output = (0..100)
+        .find_map(|_| {
+            if let Ok(value) = fs::read_to_string(&record) {
+                Some(value)
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            }
+        })
+        .expect("mpv invoked");
+    assert!(output.starts_with("1\n\n\n"), "{output}");
+    assert!(
+        output.contains(&format!("--config-dir={}\n", root.display())),
+        "{output}"
+    );
+    assert!(
+        output.contains("--save-watch-history=no") && output.contains("--cache-on-disk=no"),
+        "{output}"
+    );
+    assert!(output.ends_with("--\nfile with spaces.mkv\n"), "{output}");
+    let bin = home.join(".local/bin/neon");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    copy_with_retry(&manager, &bin);
+    let digest = hex::encode(Sha256::digest(fs::read(&bin).unwrap()));
+    fs::write(
+        bin.parent().unwrap().join(".neon-manager-owner"),
+        format!(
+            "schema=1\ninstall_root={}\nmanager_sha256={digest}\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let output = run_neon(&bin, &home, &["config", "path"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(root.to_str().unwrap()),
+        "{output:?}"
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn cli_check_and_apply_refuse_invalid_or_conflicting_transaction() {
+    let base =
+        std::env::temp_dir().join(format!("neon-cli-recovery-conflict-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = base.join("install");
+    fs::create_dir_all(&home).unwrap();
+    seed_complete_install(&root);
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let journal = root.join(".neon-tx.json");
+    fs::create_dir(&journal).unwrap();
+    let output = run_neon(exe, &home, &["--dir", root.to_str().unwrap(), "check"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("incomplete"),
+        "{output:?}"
+    );
+    fs::remove_dir(&journal).unwrap();
+    let dst = root.join("mpv.conf");
+    let scratch = root.join(".neon-swap-conflict-0");
+    fs::create_dir(&scratch).unwrap();
+    let old = scratch.join("old");
+    fs::write(&old, "prior settings").unwrap();
+    fs::write(scratch.join("new"), "managed configuration").unwrap();
+    fs::write(&dst, "user's edit").unwrap();
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "id": "conflict", "phase": "applying",
+            "entries": [{"dst":dst,"backup":old,"had_existing":true,"installed_new":true}],
+            "scratch_dirs":[scratch]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run_neon(exe, &home, &["--dir", root.to_str().unwrap(), "apply"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("changed during the transaction"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "user's edit");
+    assert_eq!(fs::read_to_string(&old).unwrap(), "prior settings");
+    assert!(journal.is_file());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn interrupted_shared_manager_update_restores_marker_and_executable_together() {
+    use sha2::{Digest, Sha256};
+    let base = std::env::temp_dir().join(format!(
+        "neon-shared-manager-recovery-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = base.join("install");
+    fs::create_dir_all(&home).unwrap();
+    seed_complete_install(&root);
+    let bin = home.join(".local/bin/neon");
+    let directory = bin.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    let marker = directory.join(".neon-manager-owner");
+    let hash = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let old_text = format!(
+        "schema=1\ninstall_root={}\nmanager_sha256={}\n",
+        root.display(),
+        hash(b"old manager")
+    );
+    let new_text = format!(
+        "schema=1\ninstall_root={}\nmanager_sha256={}\n",
+        root.display(),
+        hash(b"new manager")
+    );
+    let manager_scratch = directory.join(".neon-swap-123-456-0");
+    let marker_scratch = directory.join(".neon-swap-123-456-1");
+    fs::create_dir(&manager_scratch).unwrap();
+    fs::create_dir(&marker_scratch).unwrap();
+    fs::write(&bin, b"new manager").unwrap();
+    fs::write(manager_scratch.join("old"), b"old manager").unwrap();
+    fs::write(marker_scratch.join("old"), &old_text).unwrap();
+    fs::write(marker_scratch.join("new"), &new_text).unwrap();
+    let journal = root.join(".neon-tx.json");
+    fs::write(&journal, serde_json::json!({
+        "id":"123-456","phase":"applying",
+        "entries":[
+            {"dst":bin,"backup":manager_scratch.join("old"),"had_existing":true,"installed_new":true,"installed_digest":hash(b"new manager")},
+            {"dst":marker,"backup":marker_scratch.join("old"),"had_existing":true,"installed_new":true,"installed_digest":hash(new_text.as_bytes())}
+        ],
+        "scratch_dirs":[manager_scratch,marker_scratch]
+    }).to_string()).unwrap();
+    let output = run_neon(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &home,
+        &["--dir", root.to_str().unwrap(), "apply"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&bin).unwrap(), "old manager");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), old_text);
+    assert!(!journal.exists());
+    assert!(!manager_scratch.exists() && !marker_scratch.exists());
     fs::remove_dir_all(base).unwrap();
 }

@@ -61,14 +61,23 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
 
 pub fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
     let normalized = raw.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.contains(':') {
+    if normalized.len() > 4096
+        || normalized.chars().any(char::is_control)
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+    {
         return Err(format!("Unsafe absolute path in archive: {raw}"));
     }
     let path = Path::new(&normalized);
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) => {
+                if !part.to_str().is_some_and(crate::atomic::portable_component) {
+                    return Err(format!("Unsafe portable archive entry: {raw}"));
+                }
+                clean.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("Path traversal blocked in archive: {raw}"));
@@ -430,7 +439,7 @@ pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     download_bytes_labeled(url, None, None)
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Versions {
     files: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,7 +449,8 @@ pub struct Versions {
 }
 
 pub fn digest(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut file = crate::atomic::open_regular_read(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut hash = Sha256::new();
     let mut buf = vec![0; 65536].into_boxed_slice();
     loop {
@@ -455,17 +465,57 @@ pub fn digest(path: &Path) -> Result<String, String> {
 }
 
 impl Versions {
+    pub fn read_receipt(paths: &InstallPaths) -> Result<Option<Self>, String> {
+        let path = paths.config_dir.join("installed-versions.json");
+        crate::atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+        Self::read_receipt_at(&path)
+    }
+
+    pub(crate) fn read_receipt_at(path: &Path) -> Result<Option<Self>, String> {
+        let file = match crate::atomic::open_regular_read(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("open installed versions: {e}")),
+        };
+        let mut bytes = Vec::new();
+        file.take(1_048_577)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read installed versions: {e}"))?;
+        if bytes.len() > 1_048_576 {
+            return Err("Installed versions receipt exceeds the size limit".into());
+        }
+        let state: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid installed versions receipt: {e}"))?;
+        let mut keys = HashSet::new();
+        if state.files.len() > 4096
+            || state.files.iter().any(|(key, (source, hash))| {
+                !crate::atomic::is_safe_relative_path(key)
+                    || !keys.insert(key.to_ascii_lowercase())
+                    || source.is_empty()
+                    || source.len() > 4096
+                    || source.chars().any(char::is_control)
+                    || hash.len() != 64
+                    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !(key == "neon"
+                        || ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"]
+                            .contains(&key.as_str())
+                        || ["scripts/", "fonts/", "shaders/"]
+                            .iter()
+                            .any(|prefix| key.starts_with(prefix)))
+            })
+        {
+            return Err("Invalid path, source or digest in installed versions receipt".into());
+        }
+        Ok(Some(state))
+    }
+
     pub fn load(paths: &InstallPaths, force: bool) -> Self {
-        let mut state: Self = std::fs::read(paths.config_dir.join("installed-versions.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut state = Self::read_receipt(paths).ok().flatten().unwrap_or_default();
         state.force = force;
         state
     }
 
-    pub fn record_install(&mut self) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
+    pub fn record_install(&mut self, exe: &Path) -> Result<(), String> {
         let source = std::env::var("NEON_BUNDLE_SHA256")
             .ok()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -480,7 +530,7 @@ impl Versions {
                     .filter(|tag| valid_release_tag(tag))
             })
             .flatten();
-        self.record("neon", source, &exe)
+        self.record("neon", source, exe)
     }
 
     pub fn save(&self, stage: &Path) -> Result<(), String> {
@@ -498,6 +548,58 @@ impl Versions {
         self.files.get(key).map(|(source, _)| source.as_str())
     }
 
+    pub(crate) fn recorded_digest(&self, key: &str) -> Option<&str> {
+        self.files.get(key).map(|(_, digest)| digest.as_str())
+    }
+
+    pub(crate) fn verify_snapshot(&self, snapshot: &Path, plugin: &str) -> Result<(), String> {
+        // Legacy snapshots may have no release records. Their inventory is
+        // still verified independently, but recorded digests must never lie.
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        let Some(source) = self.source("neon") else {
+            return Err("Snapshot release receipt lacks the manager record".into());
+        };
+        for key in [
+            format!("scripts/{plugin}"),
+            "scripts/neon_ui/main.lua".into(),
+            "scripts/neon_ui/pages.lua".into(),
+            "scripts/neon_ui/renderer.lua".into(),
+            "scripts/neon_ui/widgets.lua".into(),
+            "scripts/neon_ui/neon_i18n.lua".into(),
+        ] {
+            if self.source(&key) != Some(source) {
+                return Err(format!(
+                    "Snapshot release receipt lacks a matching {key} record"
+                ));
+            }
+        }
+        let mut damaged = Vec::new();
+        for (key, (_, expected)) in &self.files {
+            let path = if key == "neon" {
+                snapshot.join("manager")
+            } else if ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"].contains(&key.as_str()) {
+                snapshot.join("runtime").join(key)
+            } else {
+                snapshot.join(key)
+            };
+            if crate::atomic::validate_destination_ancestors(snapshot, &path).is_err()
+                || !digest(&path).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+            {
+                damaged.push(key.as_str());
+            }
+        }
+        if damaged.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Snapshot components do not match their release receipt: {}",
+                damaged.join(", ")
+            ))
+        }
+    }
+
     pub fn release_tag(&self) -> Option<&str> {
         self.release_tag
             .as_deref()
@@ -509,16 +611,10 @@ impl Versions {
             .source("neon")
             .ok_or("Missing release receipt")?
             .to_owned();
-        let folder = stage.join("scripts/neon_ui");
-        for item in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
-            let path = item.map_err(|e| e.to_string())?.path();
-            if path.is_file() {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or("Invalid UI filename")?;
-                self.record(&format!("scripts/neon_ui/{name}"), source.clone(), &path)?;
-            }
+        let mut files = Vec::new();
+        crate::atomic::collect_relative_files(stage, Path::new("scripts/neon_ui"), &mut files)?;
+        for key in files {
+            self.record(&key, source.clone(), &stage.join(&key))?;
         }
         let adapter = "scripts/thumbfast.lua";
         if stage.join(adapter).is_file() {
@@ -528,61 +624,152 @@ impl Versions {
         self.record(&key, source, &stage.join(&key))
     }
 
-    pub fn intact(&self, paths: &InstallPaths) -> bool {
-        if !self
-            .files
-            .contains_key(&format!("scripts/{}", paths.plugin_filename))
-            || !self.files.contains_key("scripts/neon_ui/main.lua")
-        {
-            return false;
+    pub fn missing_coverage(
+        &self,
+        paths: &InstallPaths,
+        manifest: &Manifest,
+        tier: HardwareTier,
+    ) -> Vec<String> {
+        let mut required = std::collections::BTreeSet::from([
+            "neon".to_string(),
+            format!("scripts/{}", paths.plugin_filename),
+        ]);
+        for name in [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ] {
+            required.insert(format!("scripts/neon_ui/{name}"));
         }
-        self.files.iter().all(|(key, (source, _))| {
-            let name = Path::new(key);
-            if !name
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return false;
+        if manifest
+            .assets
+            .iter()
+            .any(|a| a.dest == "scripts/.thumbfast-upstream.inc")
+        {
+            required.insert("scripts/thumbfast.lua".into());
+        }
+        for asset in manifest.assets_for_tier(tier) {
+            required.insert(asset.dest.clone());
+        }
+        match crate::atomic::load_ownership(&paths.config_dir) {
+            Ok(Some(receipt)) => {
+                required.extend(receipt.config_files.into_iter().filter(|rel| {
+                    ["scripts/", "fonts/", "shaders/"]
+                        .iter()
+                        .any(|prefix| rel.starts_with(prefix))
+                }));
+                required.extend(receipt.runtime_files);
             }
-            let file = if key == "neon" {
-                let Ok(exe) = std::env::current_exe() else {
-                    return false;
-                };
-                exe
-            } else if cfg!(windows) && key.ends_with(".exe") {
-                paths.root_dir.join(key)
-            } else {
-                paths.config_dir.join(key)
-            };
-            !file.is_symlink() && self.current(key, source, &file)
-        })
+            _ => {
+                required.insert("ownership receipt".into());
+            }
+        }
+        if cfg!(windows) {
+            for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
+                required.insert(name.into());
+            }
+        }
+        required
+            .into_iter()
+            .filter(|key| !self.files.contains_key(key))
+            .collect()
+    }
+
+    pub fn pinned_mismatches(&self, manifest: &Manifest, tier: HardwareTier) -> Vec<String> {
+        manifest
+            .assets_for_tier(tier)
+            .into_iter()
+            .filter_map(|asset| {
+                let (_, hash) = self.files.get(&asset.dest)?;
+                (asset.archive_member.is_none() && !hash.eq_ignore_ascii_case(&asset.sha256))
+                    .then(|| asset.dest.clone())
+            })
+            .collect()
+    }
+
+    pub fn intact(&self, paths: &InstallPaths, manifest: &Manifest, tier: HardwareTier) -> bool {
+        self.missing_coverage(paths, manifest, tier).is_empty()
+            && self.pinned_mismatches(manifest, tier).is_empty()
+            && self.mismatched(paths).is_empty()
     }
 
     pub fn mismatched(&self, paths: &InstallPaths) -> Vec<String> {
         let mut damaged = Vec::new();
         for (key, (source, _)) in &self.files {
-            if key == "neon" {
-                continue;
-            }
-            let name = Path::new(key);
-            if !name
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
+            if !crate::atomic::is_safe_relative_path(key) {
                 damaged.push(key.clone());
                 continue;
             }
-            let file = if cfg!(windows) && key.ends_with(".exe") {
+            let file = if key == "neon" {
+                let root_manager = paths.root_dir.join(crate::atomic::manager_filename());
+                let path_manager = crate::atomic::managed_path_manager(&paths.root_dir);
+                if let Some(manager) = &path_manager
+                    && !self.current(key, source, manager)
+                {
+                    damaged.push("neon (PATH copy)".into());
+                }
+                if !root_manager.exists()
+                    && !root_manager.is_symlink()
+                    && let Some(manager) = path_manager
+                    && self.current(key, source, &manager)
+                {
+                    continue;
+                }
+                root_manager
+            } else if cfg!(windows)
+                && ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"].contains(&key.as_str())
+            {
                 paths.root_dir.join(key)
             } else {
                 paths.config_dir.join(key)
             };
-            if file.is_symlink() || !self.current(key, source, &file) {
+            if crate::atomic::validate_destination_ancestors(&paths.root_dir, &file).is_err()
+                || !self.current(key, source, &file)
+            {
                 damaged.push(key.clone());
             }
         }
         damaged.sort();
         damaged
+    }
+
+    fn current_asset(&self, asset: &ManifestAsset, source: &str, file: &Path) -> bool {
+        self.current(&asset.dest, source, file)
+            && (asset.archive_member.is_some()
+                || self
+                    .files
+                    .get(&asset.dest)
+                    .is_some_and(|(_, hash)| hash.eq_ignore_ascii_case(&asset.sha256)))
+    }
+
+    pub fn record_offline_asset(
+        &mut self,
+        asset: &ManifestAsset,
+        file: &Path,
+    ) -> Result<(), String> {
+        let source = if asset.archive_member.is_some() {
+            "offline-member".to_string()
+        } else {
+            let hash = digest(file)?;
+            if !hash.eq_ignore_ascii_case(&asset.sha256) {
+                return Err(format!("Offline asset changed: {}", asset.dest));
+            }
+            format!("{}:{:?}", asset.sha256, asset.archive_member)
+        };
+        self.record(&asset.dest, source, file)
+    }
+
+    #[cfg(windows)]
+    pub fn record_offline_runtime(&mut self, paths: &InstallPaths) -> Result<(), String> {
+        for name in ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"] {
+            let file = paths.root_dir.join(name);
+            if file.is_file() {
+                self.record(name, "offline-local".into(), &file)?;
+            }
+        }
+        Ok(())
     }
 
     fn current(&self, key: &str, source: &str, file: &Path) -> bool {
@@ -607,27 +794,19 @@ pub fn provision_manifest_assets(
 ) -> Result<ProvisionSummary, String> {
     let started = Instant::now();
     ui::status_live("Assets", "checking manifest...");
-    let assets: Vec<&ManifestAsset> = manifest
-        .assets_for_tier(tier)
-        .into_iter()
-        .filter(|asset| {
-            let supported = validate_relative_path(&asset.dest).is_ok_and(|rel| {
-                ["scripts", "fonts", "shaders"]
-                    .iter()
-                    .any(|root| rel.starts_with(root))
-                    && rel.components().count() >= 2
-            }) && asset.url.starts_with("https://")
-                && asset.sha256.len() == 64
-                && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
-            if !supported {
-                ui::phase_warn(
-                    "Assets",
-                    &format!("skipping unsupported manifest asset {}", asset.id),
-                );
-            }
-            supported
-        })
-        .collect();
+    let assets = manifest.assets_for_tier(tier);
+    for asset in &assets {
+        let supported = crate::atomic::is_safe_relative_path(&asset.dest)
+            && ["scripts/", "fonts/", "shaders/"]
+                .iter()
+                .any(|prefix| asset.dest.starts_with(prefix))
+            && asset.url.starts_with("https://")
+            && asset.sha256.len() == 64
+            && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if !supported {
+            return Err(format!("Invalid required manifest asset {}", asset.id));
+        }
+    }
     let mut downloaded_count = 0usize;
     let mut total_bytes = 0u64;
     let mut groups: BTreeMap<&str, Vec<&ManifestAsset>> = BTreeMap::new();
@@ -643,11 +822,18 @@ pub fn provision_manifest_assets(
             let source = format!("{}:{:?}", asset.sha256, asset.archive_member);
             std::fs::create_dir_all(dest.parent().unwrap())
                 .map_err(|e| format!("mkdir for {}: {e}", dest.display()))?;
-            if versions.current(&asset.dest, &source, &installed) {
-                ui::status_live("Assets", &format!("verifying {}...", asset.dest));
-                std::fs::copy(&installed, &dest)
-                    .map_err(|e| format!("copy {}: {e}", installed.display()))?;
+            let reused = crate::atomic::validate_destination_ancestors(&paths.root_dir, &installed)
+                .is_ok()
+                && versions.current_asset(asset, &source, &installed)
+                && crate::atomic::copy_file_synced(&installed, &dest).is_ok()
+                && versions.current_asset(asset, &source, &dest);
+            if reused {
+                ui::status_live("Assets", &format!("verified {}...", asset.dest));
             } else {
+                if dest.exists() {
+                    std::fs::remove_file(&dest)
+                        .map_err(|e| format!("remove invalid staged asset: {e}"))?;
+                }
                 if payload.is_none() {
                     let url_name = url.rsplit('/').next().unwrap_or(&asset.id);
                     let data = download_bytes_labeled(url, Some("Assets"), Some(url_name))?;
@@ -754,7 +940,11 @@ fn provision_windows_binaries(
                 name,
                 &format!("{}#{}", pin.url, pin.sha256),
                 &paths.root_dir.join(name),
-            )
+            ) && (name != "yt-dlp.exe"
+                || versions
+                    .files
+                    .get(name)
+                    .is_some_and(|(_, hash)| hash.eq_ignore_ascii_case(&pin.sha256)))
         }) {
             ui::status_live("Runtime", &format!("{name} (up to date)"));
             continue;
@@ -1212,6 +1402,74 @@ mod tests {
     }
 
     #[test]
+    fn asset_cache_cannot_override_manifest_hash() {
+        let dir = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let path = dir.join("asset");
+        std::fs::write(&path, b"unexpected").unwrap();
+        let sha = hex::encode(Sha256::digest(b"pinned"));
+        let manifest = Manifest::from_json_str(&format!(r#"{{"schema_version":1,"assets":[{{"id":"shader","kind":"shader","repo":"a/b","version":"v1","url":"https://example.com/a.glsl","dest":"shaders/a.glsl","tiers":["lite"],"sha256":"{sha}"}}]}}"#)).unwrap();
+        let asset = &manifest.assets[0];
+        let source = format!("{sha}:None");
+        let mut state = Versions::default();
+        state.record(&asset.dest, source.clone(), &path).unwrap();
+        assert!(state.current(&asset.dest, &source, &path));
+        assert!(!state.current_asset(asset, &source, &path));
+        assert_eq!(
+            state.pinned_mismatches(&manifest, HardwareTier::Lite),
+            vec![asset.dest.clone()]
+        );
+        std::fs::write(&path, b"pinned").unwrap();
+        state.record(&asset.dest, source.clone(), &path).unwrap();
+        assert!(state.current_asset(asset, &source, &path));
+        assert!(
+            state
+                .pinned_mismatches(&manifest, HardwareTier::Lite)
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_archive_names_reject_devices_streams_and_trailing_aliases() {
+        for path in [
+            "scripts/CON.txt",
+            "fonts/NUL",
+            "COM1.dll",
+            "aux.log",
+            "fonts/COM¹.txt",
+            "fonts/asset.ttf:alternate",
+            "scripts/script.lua.",
+            "shaders/foo ",
+            "scripts/LPT9",
+        ] {
+            assert!(validate_relative_path(path).is_err(), "{path}");
+        }
+        assert!(validate_relative_path("./scripts/neon_ui/main.lua").is_ok());
+        assert!(validate_relative_path("fonts/Console.ttf").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn digest_and_receipt_reject_links_and_pipes_without_waiting() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let paths = InstallPaths::resolve(Some(&dir));
+        let real = dir.join("real");
+        std::fs::write(&real, r#"{"files":{}}"#).unwrap();
+        let receipt = paths.config_dir.join("installed-versions.json");
+        symlink(&real, &receipt).unwrap();
+        assert!(digest(&receipt).is_err());
+        assert!(Versions::read_receipt(&paths).is_err());
+        std::fs::remove_file(&receipt).unwrap();
+        let name = std::ffi::CString::new(receipt.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a valid NUL-terminated path in our temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(digest(&receipt).is_err());
+        assert!(Versions::read_receipt(&paths).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_path_traversal_and_enforces_byte_limit_in_zip() {
         let base = std::env::temp_dir().join(format!("neon-zip-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1305,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_manifest_dest_is_skipped_not_fatal() {
+    fn unknown_required_manifest_destination_fails_before_download() {
         let base = std::env::temp_dir().join(format!("neon-unknown-dest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let paths = InstallPaths::resolve(Some(&base.join("root")));
@@ -1336,11 +1594,10 @@ mod tests {
                 &paths.config_dir.join("shaders/a.glsl"),
             )
             .unwrap();
-        let summary =
-            provision_manifest_assets(&manifest, HardwareTier::High, &stage, &paths, &mut versions)
-                .unwrap();
-        assert_eq!(summary.count, 1);
-        assert!(stage.join("shaders/a.glsl").is_file());
+        let result =
+            provision_manifest_assets(&manifest, HardwareTier::High, &stage, &paths, &mut versions);
+        assert!(result.err().unwrap().contains("future_lut"));
+        assert!(!stage.join("shaders/a.glsl").is_file());
         assert!(!stage.join("luts").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
