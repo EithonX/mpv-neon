@@ -65,6 +65,7 @@ struct PluginRuntime {
     settings_child: Option<std::process::Child>,
     volume_initialized: bool,
     history: HistoryState,
+    history_error: Option<&'static str>,
     cfg: NeonConfig,
     governor: Governor,
     prefs: PrefsStore,
@@ -112,7 +113,6 @@ struct PluginRuntime {
     active_cache: CacheDecision,
     skip: SkipState,
     system_ram_mib: u64,
-    config_error: Option<String>,
 }
 
 fn applied_acoustics(mpv: &MpvHandle) -> Option<AcousticsMode> {
@@ -139,24 +139,13 @@ fn applied_acoustics(mpv: &MpvHandle) -> Option<AcousticsMode> {
 }
 
 impl PluginRuntime {
+    #[cfg(test)]
     fn new(mpv: &MpvHandle) -> Self {
-        let config_dir = mpv
-            .expand_path("~~/")
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                mpv.get_property_string("options/config-dir")
-                    .filter(|s| !s.is_empty())
-            })
-            .map(PathBuf::from);
-        let (mut cfg, config_error) = match config_dir.as_deref() {
-            Some(dir) => load_config_dir(dir),
-            None => (NeonConfig::default(), None),
-        };
-        if let Some(err) = &config_error {
-            eprintln!("neon: {err}; using default settings");
-        }
+        Self::with_config(mpv, None, NeonConfig::default())
+    }
 
-        let private = std::env::var("NEON_PRIVATE").as_deref() == Ok("1") || config_error.is_some();
+    fn with_config(mpv: &MpvHandle, config_dir: Option<PathBuf>, mut cfg: NeonConfig) -> Self {
+        let private = std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
         if private || std::env::var("NEON_OFFLINE").as_deref() == Ok("1") {
             cfg.skip.aniskip = false;
         }
@@ -198,8 +187,7 @@ impl PluginRuntime {
         }
         let system_ram_mib = power::probe_total_ram_mib();
         let constrained = (1..=8192).contains(&system_ram_mib)
-            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 6)
-            && config_error.is_none();
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 6);
         let _ = mpv.set_property_string(
             "user-data/neon/low-memory-decode",
             if constrained { "yes" } else { "no" },
@@ -231,7 +219,7 @@ impl PluginRuntime {
             .filter(|w| {
                 cfg.hardware.tier == neon_core::config::TierSetting::Auto && w.cinema == base_tier
             });
-        let rt = Self {
+        let mut rt = Self {
             workload,
             pending_ac: None,
             battery_workload: config_dir
@@ -241,6 +229,7 @@ impl PluginRuntime {
             settings_child: None,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
+            history_error: None,
             shader_mode: cfg.video.shader_mode,
             acoustics_mode: cfg.audio.acoustics,
             smooth_pans: cfg.video.smooth_pans,
@@ -286,7 +275,6 @@ impl PluginRuntime {
             active_cache: CacheDecision::inactive(),
             skip: SkipState::default(),
             system_ram_mib,
-            config_error,
         };
 
         publish(
@@ -296,9 +284,6 @@ impl PluginRuntime {
         );
         rt.refresh_history(mpv);
         rt.publish_telemetry(mpv);
-        if rt.config_error.is_some() {
-            mpv.show_text("Settings unavailable. Using defaults.", 3000);
-        }
         rt
     }
 
@@ -360,10 +345,7 @@ impl PluginRuntime {
         let has_forced_title = mpv
             .get_property_string("force-media-title")
             .is_some_and(|s| !s.trim().is_empty());
-        if !has_forced_title
-            && self.config_error.is_none()
-            && std::env::var("NEON_PRIVATE").as_deref() != Ok("1")
-        {
+        if !has_forced_title && std::env::var("NEON_PRIVATE").as_deref() != Ok("1") {
             if is_net {
                 self.epochs.next_request();
                 self.worker.send(WorkerTask::ResolveHttpTitle {
@@ -523,7 +505,7 @@ impl PluginRuntime {
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
         self.finder.reset(mpv);
-        self.persist_current_history();
+        self.persist_current_history(mpv);
         self.history.finish();
         mpv.restore_initial_properties(&[
             "glsl-shaders",
@@ -1671,7 +1653,7 @@ impl PluginRuntime {
                 .any(|p| mpv.get_property_flag(p) == Some(true));
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
             if idle && self.history.has_pending() {
-                self.persist_current_history();
+                self.persist_current_history(mpv);
                 self.refresh_history(mpv);
             }
             let resumed_ac = self.pending_ac.is_some()
@@ -1833,17 +1815,46 @@ impl PluginRuntime {
         });
     }
 
-    fn persist_current_history(&mut self) {
-        self.history.persist(self.config_dir.as_deref());
+    fn persist_current_history(&mut self, mpv: &MpvHandle) {
+        let error = self.history.persist(self.config_dir.as_deref()).err();
+        self.set_history_error(mpv, error);
     }
 
-    fn refresh_history(&self, mpv: &MpvHandle) {
-        let entries = HistoryState::entries(
+    fn set_history_error(&mut self, mpv: &MpvHandle, error: Option<&'static str>) {
+        if error != self.history_error {
+            if let Some(error) = error {
+                eprintln!("neon: {error}");
+                mpv.show_text(error, 2500);
+            }
+            self.history_error = error;
+        }
+    }
+
+    fn refresh_history(&mut self, mpv: &MpvHandle) {
+        let result = HistoryState::entries(
             self.config_dir
                 .as_deref()
                 .filter(|_| self.history.save && self.cfg.ui.show_recent),
         );
-        publish(mpv, "user-data/neon/history", &entries);
+        match result {
+            Ok(entries) => {
+                if matches!(
+                    self.history_error,
+                    Some("Cannot read history" | "History contains invalid data")
+                ) {
+                    self.set_history_error(mpv, None);
+                }
+                publish(mpv, "user-data/neon/history", &entries);
+            }
+            Err(error) => {
+                self.set_history_error(mpv, Some(error));
+                publish(
+                    mpv,
+                    "user-data/neon/history",
+                    &Vec::<neon_core::history::HistoryEntry>::new(),
+                );
+            }
+        }
     }
 
     fn publish_telemetry(&self, mpv: &MpvHandle) {
@@ -2062,10 +2073,8 @@ impl PluginRuntime {
             hwdec,
             resolution,
             cache: self.active_cache.clone(),
-            config_error: self
-                .config_error
-                .as_ref()
-                .map(|_| "Invalid settings".to_string()),
+            config_error: None,
+            history_error: self.history_error.map(str::to_owned),
             property_failures: mpv.property_failures(),
             last_property_failure: mpv.last_property_failure(),
             worker_drops: self.worker.dropped(),
@@ -2104,18 +2113,25 @@ impl PluginRuntime {
     }
 }
 
-fn load_config_dir(dir: &Path) -> (NeonConfig, Option<String>) {
-    match state_io::read_text(&dir.join("neon.toml"), 1024 * 1024) {
-        Ok(text) => match NeonConfig::from_install(&text, dir) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (NeonConfig::default(), Some(e.to_string())),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (NeonConfig::default(), None),
-        Err(e) => (
-            NeonConfig::default(),
-            Some(format!("failed to read neon.toml: {e}")),
-        ),
-    }
+fn load_config_dir(dir: &Path) -> Result<NeonConfig, String> {
+    let text = state_io::read_text(&dir.join("neon.toml"), 1024 * 1024)
+        .map_err(|e| format!("Cannot read neon.toml: {e}"))?;
+    NeonConfig::from_install(&text, dir).map_err(|e| e.to_string())
+}
+
+fn startup_config(mpv: &MpvHandle) -> Result<(PathBuf, NeonConfig), String> {
+    let dir = mpv
+        .expand_path("~~/")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            mpv.get_property_string("options/config-dir")
+                .filter(|s| !s.is_empty())
+        })
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("Cannot locate the mpv configuration directory")?;
+    let cfg = load_config_dir(&dir)?;
+    Ok((dir, cfg))
 }
 
 fn current_mpv_dir() -> Option<PathBuf> {
@@ -2160,6 +2176,23 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         return -1;
     }
 
+    let (config_dir, cfg) = match startup_config(&mpv) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("neon: {error}; plugin disabled");
+            publish(
+                &mpv,
+                "user-data/neon/state",
+                &serde_json::json!({
+                    "schema": 1,
+                    "config_error": "Neon disabled. Run neon config edit."
+                }),
+            );
+            mpv.show_text("Neon disabled. Check neon.toml.", 4000);
+            return -1;
+        }
+    };
+
     mpv.observe_property(16, "af", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(14, "speed", MPV_FORMAT_DOUBLE);
     mpv.observe_property(1, "volume", MPV_FORMAT_DOUBLE);
@@ -2183,15 +2216,12 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
-    let mut rt = PluginRuntime::new(&mpv);
+    let mut rt = PluginRuntime::with_config(&mpv, Some(config_dir), cfg);
     if rt.history.save {
         mpv.observe_property(15, "time-pos", MPV_FORMAT_DOUBLE);
     }
-    let mut reader = buffer::Reader::install(
-        handle,
-        rt.cfg.cache.enabled && rt.config_error.is_none(),
-        rt.cfg.cache.disk_buffer,
-    );
+    let mut reader =
+        buffer::Reader::install(handle, rt.cfg.cache.enabled, rt.cfg.cache.disk_buffer);
 
     let mut wait_failed = false;
     loop {
@@ -2355,7 +2385,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         rt.periodic_tick(&mpv);
     }
 
-    rt.persist_current_history();
+    rt.persist_current_history(&mpv);
     rt.prefs.flush_now();
     drop(rt.worker);
     if wait_failed { -1 } else { 0 }
@@ -2417,17 +2447,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neon-config-typo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (cfg, err) = load_config_dir(&dir);
-        assert_eq!(cfg, NeonConfig::default());
-        assert!(err.is_none());
+        assert!(load_config_dir(&dir).is_err());
         std::fs::write(dir.join("neon.toml"), "[video]\nsmooth_pan = true\n").unwrap();
-        let (cfg, err) = load_config_dir(&dir);
-        assert_eq!(cfg, NeonConfig::default());
-        assert!(err.is_some_and(|e| e.contains("smooth_pan")));
+        assert!(load_config_dir(&dir).unwrap_err().contains("smooth_pan"));
         std::fs::write(dir.join("neon.toml"), "[video]\nsmooth_pans = true\n").unwrap();
-        let (cfg, err) = load_config_dir(&dir);
-        assert!(cfg.video.smooth_pans);
-        assert!(err.is_none());
+        assert!(load_config_dir(&dir).unwrap().video.smooth_pans);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

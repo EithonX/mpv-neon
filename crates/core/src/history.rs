@@ -38,6 +38,26 @@ fn history_line_path(line: &str) -> Option<String> {
         .filter(|p| !p.trim().is_empty())
 }
 
+pub fn validate_neon_history(jsonl: &str) -> Result<(), usize> {
+    for (index, line) in jsonl.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let raw = serde_json::from_str::<RawHistoryLine>(line).map_err(|_| index + 1)?;
+        if raw.path.is_none_or(|path| path.trim().is_empty())
+            || raw
+                .time_pos
+                .is_some_and(|value| value < 0.0 || !value.is_finite())
+            || raw
+                .duration
+                .is_some_and(|value| value < 0.0 || !value.is_finite())
+        {
+            return Err(index + 1);
+        }
+    }
+    Ok(())
+}
+
 pub fn append_capped_history(existing: &str, new_line: &str, max_lines: usize) -> String {
     if max_lines == 0 {
         return String::new();
@@ -118,6 +138,18 @@ pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neon_history_validation_identifies_corruption_without_discarding_entries() {
+        let line = serialize_history_line("/movie.mkv", "Movie", 20.0, 100.0);
+        assert_eq!(validate_neon_history(&line), Ok(()));
+        assert_eq!(validate_neon_history(&format!("{line}\ninvalid")), Err(2));
+        assert_eq!(validate_neon_history(r#"{"path":""}"#), Err(1));
+        assert_eq!(
+            validate_neon_history(r#"{"path":"film","time_pos":-1}"#),
+            Err(1)
+        );
+    }
 
     #[test]
     fn watch_timestamp_is_not_a_seek_position() {

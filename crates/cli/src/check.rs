@@ -33,6 +33,7 @@ pub struct Report {
     pub managed_files_verified: bool,
     pub configuration_matches: bool,
     pub quality_profile: String,
+    pub quality_profile_source: &'static str,
     pub remote_error: Option<String>,
 }
 
@@ -51,7 +52,10 @@ fn classify(
     let Some(hash) = verified_hash(installed_hash) else {
         return State::UnverifiedBuild;
     };
-    if hash.eq_ignore_ascii_case(available_hash) {
+    let Some(tag) = installed else {
+        return State::UnverifiedBuild;
+    };
+    if hash.eq_ignore_ascii_case(available_hash) && tag == available_tag {
         return if !files {
             State::RepairNeeded
         } else if !config {
@@ -60,7 +64,7 @@ fn classify(
             State::Current
         };
     }
-    match installed.and_then(|tag| provision::compare_release_tags(tag, available_tag)) {
+    match provision::compare_release_tags(tag, available_tag) {
         Some(std::cmp::Ordering::Less) => State::NewRelease,
         Some(std::cmp::Ordering::Greater) => State::OlderRelease,
         _ => State::DifferentBuild,
@@ -132,8 +136,8 @@ impl Report {
         }
         if self.status == State::LocalVerified || self.status == State::LocalAttention {
             out.push_str(&format!(
-                "Quality profile: {}\nRemote release: not checked.\n",
-                self.quality_profile
+                "Quality profile: {} ({})\nRemote release: not checked.\n",
+                self.quality_profile, self.quality_profile_source
             ));
         }
         if verbose {
@@ -161,7 +165,7 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
     let files = install_files_complete(paths)
         && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
             .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()));
-    let config = launch::generated_matches(paths, &cfg).unwrap_or(false);
+    let config = launch::generated_matches(paths, &cfg)?;
     let identity_verified =
         versions.release_tag().is_some() && verified_hash(versions.source("neon")).is_some();
     let mut report = Report {
@@ -181,10 +185,16 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         managed_files_verified: files,
         configuration_matches: config,
         quality_profile: cfg.effective_tier().as_str().to_owned(),
+        quality_profile_source: if cfg.hardware.tier != neon_core::config::TierSetting::Auto {
+            "manual"
+        } else if neon_core::workload::Workload::load(&paths.config_dir).is_some() {
+            "stored measurement"
+        } else {
+            "unmeasured estimate"
+        },
         remote_error: None,
     };
     if remote {
-        // Never draw an activity line into a structured-output command.
         let release = provision::resolve_release(cfg.updates.channel);
         ui::clear_live();
         match release {
@@ -197,12 +207,6 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
                     files,
                     config,
                 );
-                if matches!(
-                    report.status,
-                    State::Current | State::RepairNeeded | State::ConfigDrift
-                ) {
-                    report.installed = Some(release.tag.clone());
-                }
                 report.available = Some(release.tag);
                 report.available_checksum = Some(release.expected_hash);
             }
@@ -224,10 +228,15 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
 
 pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, String> {
     let report = report(paths, remote)?;
-    let code = if report.status == State::RemoteUnavailable {
-        ExitCode::FAILURE
-    } else {
+    let code = if report.managed_files_verified
+        && report.configuration_matches
+        && !matches!(
+            report.status,
+            State::RemoteUnavailable | State::UnverifiedBuild
+        ) {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     };
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -329,6 +338,21 @@ mod tests {
         assert_eq!(
             test(None, None, "v0.1.0", &other, true, true),
             State::UnverifiedBuild
+        );
+        assert_eq!(
+            test(None, Some(&hash), "v0.1.0", &hash, true, true),
+            State::UnverifiedBuild
+        );
+        assert_eq!(
+            test(
+                Some("v0.1.0-beta.10"),
+                Some(&hash),
+                "v0.1.0",
+                &hash,
+                true,
+                true
+            ),
+            State::NewRelease
         );
     }
 

@@ -192,6 +192,8 @@ pub struct LiveTelemetry {
     pub resolution: String,
     pub cache: CacheDecision,
     pub config_error: Option<String>,
+    #[serde(default)]
+    pub history_error: Option<String>,
     pub property_failures: u64,
     pub last_property_failure: Option<String>,
     pub worker_drops: u64,
@@ -390,6 +392,7 @@ mod tests {
                 bitrate_mbps: 25.5,
             },
             config_error: None,
+            history_error: None,
             property_failures: 0,
             last_property_failure: None,
             worker_drops: 0,

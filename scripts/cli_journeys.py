@@ -98,6 +98,11 @@ def main():
         result = subprocess.run([BIN, "--dir", root, "history", "--json"], check=True, capture_output=True)
         rows = json.loads(result.stdout)
         assert rows[0]["id"] == hashlib.sha256(str(media).encode()).hexdigest()[:12]
+        valid_history = history.read_text()
+        history.write_text(valid_history + "invalid entry\n")
+        corrupt = subprocess.run([BIN, "--dir", root, "history", "--json"], capture_output=True)
+        assert corrupt.returncode != 0 and "line 2" in json.loads(corrupt.stdout)["error"], corrupt
+        assert history.read_text() == valid_history + "invalid entry\n"
         denied = subprocess.run([BIN, "--dir", root, "history", "clear"], capture_output=True, stdin=subprocess.DEVNULL)
         assert denied.returncode != 0 and history.exists()
         subprocess.run([BIN, "--dir", root, "history", "clear", "--yes"], check=True, capture_output=True)

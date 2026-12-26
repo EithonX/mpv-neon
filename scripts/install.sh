@@ -156,46 +156,12 @@ path_marker_matches_root() {
     [[ "$(grep -Ec '^manager_sha256=[0-9a-fA-F]{64}$' "$marker")" -eq 1 ]] || return 1
 }
 
-path_manager_usable() {
+owned_path_manager() {
     local recorded
     [[ -f "$BIN_DIR/neon" && ! -L "$BIN_DIR/neon" ]] || return 1
     path_marker_matches_root || return 1
     recorded="$(sed -n 's/^manager_sha256=//p' "$BIN_DIR/.neon-manager-owner" | tr 'A-F' 'a-f')"
-    [[ "$recorded" == "$(file_sha256 "$BIN_DIR/neon")" ]] || return 1
-    cmp -s "$MANAGER_STAGE/neon" "$BIN_DIR/neon"
-}
-
-write_path_manager_marker() {
-    local digest tmp owner
-    digest="$(file_sha256 "$BIN_DIR/neon")"
-    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
-    owner="$(cd -P "$INSTALL_DIR" && pwd -P)" || return 1
-    tmp="$(mktemp "$BIN_DIR/.neon-manager-owner.XXXXXX")" || return 1
-    if ! printf 'schema=1\ninstall_root=%s\nmanager_sha256=%s\n' "$owner" "$digest" > "$tmp" \
-        || ! chmod 0644 "$tmp" \
-        || ! mv -f "$tmp" "$BIN_DIR/.neon-manager-owner"; then
-        rm -f "$tmp"
-        return 1
-    fi
-}
-
-# Legacy releases did not publish a root-local manager. Preserve an occupied
-# shared manager rather than replacing an unrelated program or installation.
-legacy_publish_allowed() {
-    [[ ! -L "$BIN_DIR" && ! -L "$HOME/.local" ]] || return 1
-    [[ ! -L "$BIN_DIR/neon" && ! -d "$BIN_DIR/neon" ]] || return 1
-    [[ ! -L "$BIN_DIR/.neon-manager-owner" ]] || return 1
-    if [[ -e "$BIN_DIR/.neon-manager-owner" ]]; then
-        path_marker_matches_root || return 1
-    else
-        [[ ! -e "$BIN_DIR/neon" ]] || return 1
-    fi
-    for swap in "$BIN_DIR"/.neon-swap-*; do
-        [[ ! -e "$swap" ]] || return 1
-    done
-    # A current manager uses a cross-install lock; never publish outside its
-    # transaction protocol if that lock has already been created.
-    [[ ! -e "$BIN_DIR/.neon-path-manager.lock" ]]
+    [[ "$recorded" == "$(file_sha256 "$BIN_DIR/neon")" ]]
 }
 
 OS="$(uname -s)"
@@ -281,17 +247,28 @@ download() {
 
 acquire_lock
 
-if [[ -x "$BIN_DIR/neon" && -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
+if [[ -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
+    manager=""
+    if [[ -x "$INSTALL_DIR/neon" && ! -L "$INSTALL_DIR/neon" ]]; then
+        manager="$INSTALL_DIR/neon"
+    elif owned_path_manager; then
+        manager="$BIN_DIR/neon"
+    fi
+    [[ -n "$manager" ]] || die "existing installation has no verified manager; restore its release manager before updating"
     update_args=(--dir "$INSTALL_DIR" update)
     if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then update_args+=(--channel "$CHANNEL"); fi
     if [[ -t 1 && -t 2 && -z "${CI:-}" && -z "${NEON_NONINTERACTIVE:-}" ]] && { exec 3</dev/tty; } 2>/dev/null; then
-        "$BIN_DIR/neon" "${update_args[@]}" <&3 3<&-
+        "$manager" "${update_args[@]}" <&3 3<&-
         exec 3<&-
     else
-        "$BIN_DIR/neon" "${update_args[@]}" </dev/null
+        "$manager" "${update_args[@]}" </dev/null
     fi
-    ensure_unix_path
-    write_path_manager_marker
+    if owned_path_manager; then
+        ensure_unix_path
+    else
+        [[ -x "$INSTALL_DIR/neon" && ! -L "$INSTALL_DIR/neon" ]] || die "update finished without an available manager"
+        printf 'PATH  use %s/neon for this installation\n' "$INSTALL_DIR" >&2
+    fi
     if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi
     exit 0
 fi
@@ -376,28 +353,13 @@ else
     fi
 fi
 
-mkdir -p "$INSTALL_DIR" || die "cannot create install directory $INSTALL_DIR"
-
-if path_manager_usable; then
-    # The release manager installed both the executable and marker atomically.
-    ensure_unix_path
-elif [[ -f "$INSTALL_DIR/neon" && ! -L "$INSTALL_DIR/neon" ]] && cmp -s "$MANAGER_STAGE/neon" "$INSTALL_DIR/neon"; then
-    printf 'PATH  kept the existing shared manager; use %s/neon for this installation\n' "$INSTALL_DIR" >&2
-elif legacy_publish_allowed; then
-    mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
-    legacy_stage="$(mktemp "$BIN_DIR/.neon-install.XXXXXX")" || die "cannot stage legacy PATH manager"
-    if ! install -m 0755 "$MANAGER_STAGE/neon" "$legacy_stage" || ! mv -f "$legacy_stage" "$BIN_DIR/neon"; then
-        rm -f "$legacy_stage"
-        die "setup completed, but Neon could not be placed on PATH; re-run the installer"
-    fi
-    write_path_manager_marker || die "setup completed, but could not record legacy PATH manager ownership"
+if [[ ! -f "$INSTALL_DIR/neon" || -L "$INSTALL_DIR/neon" ]] || ! cmp -s "$MANAGER_STAGE/neon" "$INSTALL_DIR/neon"; then
+    die "setup returned without installing the expected manager; PATH was not changed"
+fi
+if owned_path_manager && cmp -s "$MANAGER_STAGE/neon" "$BIN_DIR/neon"; then
     ensure_unix_path
 else
-    if [[ -e "$INSTALL_DIR/neon" || -L "$INSTALL_DIR/neon" ]]; then
-        die "legacy setup completed, but the root-local manager and shared PATH manager are occupied; choose a different installation directory"
-    fi
-    install -m 0755 "$MANAGER_STAGE/neon" "$INSTALL_DIR/neon" || die "could not place legacy manager in $INSTALL_DIR"
-    printf 'PATH  kept the existing shared manager; use %s/neon --dir %s for this legacy installation\n' "$INSTALL_DIR" "$INSTALL_DIR" >&2
+    printf 'PATH  kept the existing shared manager; use %s/neon for this installation\n' "$INSTALL_DIR" >&2
 fi
 if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi
 

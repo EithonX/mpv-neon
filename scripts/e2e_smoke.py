@@ -69,9 +69,10 @@ def locate_binaries() -> tuple[Path, Path]:
     else:
         plugin_name = "libneon.so"
 
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     for profile in ("debug", "release"):
-        cli = ROOT / "target" / profile / cli_name
-        plugin = ROOT / "target" / profile / plugin_name
+        cli = target / profile / cli_name
+        plugin = target / profile / plugin_name
         if cli.is_file() and plugin.is_file():
             return cli, plugin
     raise FileNotFoundError("Build the workspace first (cargo build --workspace).")
@@ -331,19 +332,17 @@ mp.add_timeout(4, function() mp.commandv("quit", "1") end)
             text=True, capture_output=True, timeout=12,
         )
         if result.returncode or f"LOOKUP_MENU={expected}" not in result.stdout:
-            raise RuntimeError(f"Lookup menu failed, private={private}: {result.stderr[-400:]}")
+            raise RuntimeError(f"Lookup menu failed, private={private}: {result.stdout[-2000:]} {result.stderr[-1000:]}")
 
 
 def inspect_media(cli_bin: Path, install_dir: Path, clip: Path, tmp: Path) -> None:
     """Both local metadata readers feed the same production subtitle and picture planner."""
     cmd = [str(cli_bin), "--dir", str(install_dir), "inspect", str(clip), "--display", "1920x1080", "--json"]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
+    result = subprocess.run([*cmd, "--metadata-source", "ffprobe"], capture_output=True, text=True, check=True, timeout=30)
     ffprobe = json.loads(result.stdout)
     assert ffprobe["metadata_source"] == "ffprobe", ffprobe
     assert ffprobe["width"] == 1280 and ffprobe["height"] == 720, ffprobe
     assert ffprobe["primary"] is not None, ffprobe
-    # Linux CI and macOS can isolate PATH to exercise the built-in mpv fallback
-    # without uninstalling FFprobe or changing the host.
     if sys.platform != "win32":
         tools = tmp / "inspect-tools"
         tools.mkdir()
@@ -352,13 +351,47 @@ def inspect_media(cli_bin: Path, install_dir: Path, clip: Path, tmp: Path) -> No
         (tools / "mpv").symlink_to(Path(mpv).resolve())
         env = os.environ.copy()
         env["PATH"] = str(tools)
-        result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True, timeout=30)
+        missing = subprocess.run([*cmd, "--metadata-source", "ffprobe"], env=env, capture_output=True, text=True, timeout=30)
+        assert missing.returncode != 0 and "FFprobe not found" in json.loads(missing.stdout)["error"], missing
+        result = subprocess.run([*cmd, "--metadata-source", "mpv"], env=env, capture_output=True, text=True, check=True, timeout=30)
         local = json.loads(result.stdout)
         assert local["metadata_source"] == "mpv", local
         for key in ("width", "height", "predicted_audio"):
             assert local[key] == ffprobe[key], (key, local, ffprobe)
         assert local["primary"]["stream"] == ffprobe["primary"]["stream"], (local, ffprobe)
         assert local["primary"]["language"] == ffprobe["primary"]["language"], (local, ffprobe)
+
+
+def exercise_invalid_configuration(tmp: Path, plugin: Path, clip: Path) -> None:
+    cfg = tmp / "invalid-config"
+    cfg.mkdir()
+    probe = tmp / "invalid-config.lua"
+    probe.write_text("""local mp = require("mp")
+local utils = require("mp.utils")
+mp.add_timeout(2, function()
+    local raw = mp.get_property_native("user-data/neon/state")
+    local state = type(raw) == "string" and utils.parse_json(raw) or raw
+    if type(state) == "table" and type(state.config_error) == "string" and state.tier == nil then
+        print("CONFIG_REJECTED")
+        mp.commandv("quit", "0")
+    else
+        print("Unexpected plugin state: " .. tostring(raw))
+        mp.commandv("quit", "1")
+    end
+end)
+""")
+    for invalid in (None, "invalid = ["):
+        source = cfg / "neon.toml"
+        if invalid is not None:
+            source.write_text(invalid)
+        result = subprocess.run([
+            "mpv", f"--config-dir={cfg}", f"--script={plugin}", f"--script={probe}",
+            "--pause", "--vo=null", "--ao=null", "--no-resume-playback", str(clip),
+        ], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0 and "CONFIG_REJECTED" in result.stdout, result
+        assert not (cfg / "neon-history.jsonl").exists()
+        if invalid is not None:
+            assert source.read_text() == invalid
 
 
 def main() -> int:
@@ -397,6 +430,7 @@ def smoke() -> int:
             inspect_media(cli_bin, install_dir, next(path for path, label in clips if label == "dual_sub_anime"), tmp)
 
         exercise_lookup_menu(tmp, plugin_bin, clips[0][0])
+        exercise_invalid_configuration(tmp, plugin_bin, clips[0][0])
         for clip, label in clips:
             mpv_res = run([
                 "mpv",
@@ -546,12 +580,10 @@ end)
             dest = cfg_dir / asset["dest"]
             dest.unlink()
             missing_doc = run([str(cli_bin), "--dir", str(install_dir), "doctor", "--json"])
-            if missing_doc.returncode == 0:
-                print(
-                    f"error: expected neon doctor to fail when {asset['dest']} is missing",
-                    file=sys.stderr,
-                )
-                return 1
+            checks = {c["component"]: c for c in json.loads(missing_doc.stdout)["checks"]}
+            component = "fonts" if kind == "font" else "scripts"
+            assert missing_doc.returncode != 0 and checks[component]["status"] == "FAIL", checks
+            assert asset["dest"] in checks[component]["detail"], checks[component]
             dest.write_bytes(body)
 
         if sys.platform == "win32" and not (install_dir / "mpv.exe").is_file():
@@ -559,18 +591,20 @@ end)
             if mpv_src:
                 shutil.copy2(mpv_src, install_dir / "mpv.exe")
 
-        doc_res = run([str(cli_bin), "--dir", str(install_dir), "doctor"])
-        print(doc_res.stdout)
-        if doc_res.returncode != 0:
-            print(f"neon doctor failed (rc={doc_res.returncode}):\n{doc_res.stderr}", file=sys.stderr)
-            return 1
+        doc_res = run([str(cli_bin), "--dir", str(install_dir), "doctor", "--json"])
+        checks = {c["component"]: c for c in json.loads(doc_res.stdout)["checks"]}
+        assert doc_res.returncode != 0, "Synthetic fixture must not claim release integrity"
+        failures = {name for name, check in checks.items() if check["status"] == "FAIL"}
+        assert failures == {"integrity"}, checks
+        assert "missing integrity records" in checks["integrity"]["detail"], checks
+        print("Structural checks passed; synthetic installation correctly rejected as unverified.")
 
     stray_state = ROOT / "neon-state.json"
     if stray_state.exists():
         print(f"error: stray {stray_state} was created in repo root during E2E test", file=sys.stderr)
         return 1
 
-    print("E2E smoke test PASSED: plugin telemetry verified on all clips and doctor exited 0.")
+    print("E2E smoke passed: playback telemetry and diagnostic failure contracts verified.")
     return 0
 
 

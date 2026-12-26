@@ -65,6 +65,7 @@ mp.add_timeout(7,function() send("quit","2") end)
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        (root / "neon.toml").write_text("schema_version=2\n")
         (root / "scripts").mkdir()
         (root / "scripts/.thumbfast-upstream.inc").write_text(
             'mp.register_script_message("thumb", function() error("unexpected local request") end)\n'

@@ -82,6 +82,31 @@ fn disposition(v: &Value, key: &str) -> bool {
     v["disposition"][key].as_i64() == Some(1)
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum MetadataSource {
+    Ffprobe,
+    Mpv,
+}
+
+impl Default for MetadataSource {
+    fn default() -> Self {
+        if cfg!(windows) {
+            Self::Mpv
+        } else {
+            Self::Ffprobe
+        }
+    }
+}
+
+impl std::fmt::Display for MetadataSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Ffprobe => "ffprobe",
+            Self::Mpv => "mpv",
+        })
+    }
+}
+
 struct Probe {
     raw: Value,
     source: &'static str,
@@ -401,7 +426,14 @@ fn probe_mpv(paths: &InstallPaths, file: &Path) -> Result<Probe, String> {
     })
 }
 
-fn probe_metadata(paths: &InstallPaths, file: &Path) -> Result<Probe, String> {
+fn probe_metadata(
+    paths: &InstallPaths,
+    file: &Path,
+    source: MetadataSource,
+) -> Result<Probe, String> {
+    if matches!(source, MetadataSource::Mpv) {
+        return probe_mpv(paths, file);
+    }
     let probe = provision::resolve_tool(&paths.root_dir, "ffprobe");
     let result = crate::proc::run_output_timeout_limited(Command::new(probe).args([
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMAT_WHITELIST,
@@ -410,7 +442,9 @@ fn probe_metadata(paths: &InstallPaths, file: &Path) -> Result<Probe, String> {
         "-of", "json", "-i",
     ]).arg(file), Duration::from_secs(20), 2 * 1024 * 1024);
     match result {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => probe_mpv(paths, file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("FFprobe not found. Install FFprobe or select --metadata-source mpv.".into())
+        }
         Err(e) => Err(format!("Cannot inspect metadata: {e}")),
         Ok(out) if !out.status.success() => {
             Err("FFprobe could not read this local video container.".into())
@@ -428,6 +462,7 @@ pub fn run(
     file: &Path,
     display: Option<[u32; 2]>,
     audio_stream: Option<i64>,
+    metadata_source: MetadataSource,
     json: bool,
 ) -> Result<(), String> {
     if file.to_string_lossy().contains("://") || !file.is_file() {
@@ -435,7 +470,7 @@ pub fn run(
     }
     let file = file.canonicalize().map_err(|e| e.to_string())?;
     let cfg = crate::load_existing_config(paths)?;
-    let probe = probe_metadata(paths, &file)?;
+    let probe = probe_metadata(paths, &file, metadata_source)?;
     let result = plan(paths, &cfg, &probe, &file, display, audio_stream)?;
     if json {
         println!(

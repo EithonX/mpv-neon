@@ -1,6 +1,6 @@
 use crate::{InstallPaths, approval, atomic, provision, settings, ui};
 use clap::Subcommand;
-use neon_core::history::{HistoryEntry, parse_watch_history};
+use neon_core::history::{HistoryEntry, parse_watch_history, validate_neon_history};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -49,7 +49,16 @@ pub fn history(
     json: bool,
 ) -> Result<ExitCode, String> {
     let before = history_raw(paths)?;
-    let all = local_entries(before.as_deref().unwrap_or_default());
+    let raw = before.as_deref().unwrap_or_default();
+    let invalid = validate_neon_history(raw).err();
+    if let Some(line) = invalid
+        && !matches!(action, Some(HistoryAction::Clear { .. }))
+    {
+        return Err(format!(
+            "History contains an invalid entry at line {line}. The file has not been changed."
+        ));
+    }
+    let all = local_entries(raw);
     match action {
         Some(HistoryAction::Resume { id }) => {
             let mut matching = all.iter().filter(|entry| history_id(&entry.path) == *id);
@@ -81,7 +90,10 @@ pub fn history(
             if !approval::confirm(
                 "Clear Neon history?",
                 &[
-                    format!("{} local history entries", all.len()),
+                    invalid.map_or_else(
+                        || format!("{} local history entries", all.len()),
+                        |line| format!("History file contains invalid data at line {line}"),
+                    ),
                     "Media, preferences, and mpv's independent history are kept.".into(),
                     "Close playback first if you do not want it to add a new entry.".into(),
                 ],

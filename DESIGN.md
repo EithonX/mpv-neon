@@ -39,3 +39,16 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 - **Direct property binding:** Every menu row, toggle, and widget button maps to a real mpv property or `neon` plugin command.
 - **Bounded text and redraws:** Long titles and subtitle lines truncate on UTF-8 boundaries or scroll via a bounded width cache (4096 entries); the marquee timer only redraws when the selected row overflows.
 - **No Lua subprocesses:** Network requests, subtitle extraction, and clip export run on separate Rust worker threads. Lua renders `user-data/neon/*` state and dispatches user actions via `script-message`.
+
+
+## Manager and Settings
+
+Neon uses a native desktop preferences window and a terminal manager. The
+visual language is shared: restrained contrast, a warm accent, neutral
+surfaces and noticeable focus. Use plain text output when no terminal
+interactions are available. Machine-readable output must contain only data.
+
+Show the result before technical detail. Distinguish requested, applied,
+unknown and failed. A destructive command previews its target and scope before
+requiring consent. A preference change is a draft until the user applies it.
+No permanent process is required for Settings.

@@ -563,7 +563,7 @@ local fixture_file=io.open("scripts/telemetry_fixture.json","r")
 check("telemetry fixture readable", fixture_file~=nil)
 local fixture_text=fixture_file and fixture_file:read("*a") or ""
 if fixture_file then fixture_file:close() end
-for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","smooth_pans","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","property_failures","last_property_failure","worker_drops","overridden_properties"}) do
+for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","smooth_pans","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","history_error","property_failures","last_property_failure","worker_drops","overridden_properties"}) do
     check("telemetry fixture has "..k, fixture_text:find('"'..k..'"%s*:')~=nil)
 end
 mock_json={tier="high",shader_mode="auto",content_kind="anime",shaders={"Anime4K_Upscale.glsl"},deband=true,effective_bpp=0.12,drops=3,power="AC",acoustics="reference",smooth_pans=false,sub_mode="dual",dual_available=true,idle_hub=true,hub_history=true,accent_color="#FF8232",hud_visible=true,ab_bypass=false,hwdec="nvdec",resolution="1920x1080",cache={active=true,forward_mib=320,back_mib=106,cache_secs=90,bitrate_mbps=25.5},property_failures=0,worker_drops=0,overridden_properties={}}

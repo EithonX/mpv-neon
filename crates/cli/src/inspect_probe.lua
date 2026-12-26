@@ -1,7 +1,6 @@
 local mp = require("mp")
 local utils = require("mp.utils")
 
--- Explicitly loaded by the manager in an isolated, paused, null-output mpv.
 mp.register_event("file-loaded", function()
     mp.add_timeout(0.15, function()
         local metadata = {

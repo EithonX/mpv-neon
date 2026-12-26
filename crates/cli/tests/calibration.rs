@@ -183,10 +183,12 @@ fn early_quit_after_start_preserves_existing_configuration() {
 fn missing_shaders_skip_benchmark_window() {
     let f = Fixture::new("missing-shaders");
     f.mpv_result("printf 'lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    let before = f.config();
     let result = f.run("calibrate");
-    assert!(result.status.success());
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(f.config(), before);
     assert!(!f.0.join("mpv-called").exists());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("benchmark shaders missing"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Benchmark shaders missing"));
 }
 
 #[test]
@@ -208,10 +210,12 @@ fn empty_sample_skips_benchmark_window() {
     f.shaders();
     f.tool("ffmpeg", "#!/bin/sh\nfor arg do :; done\n: > \"$arg\"\n");
     f.mpv_result("printf 'balanced 10.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    let before = f.config();
     let result = f.run("calibrate");
-    assert!(result.status.success());
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(f.config(), before);
     assert!(!f.0.join("mpv-called").exists());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("sample generation failed"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Sample generation failed"));
 }
 
 #[test]
@@ -250,8 +254,10 @@ fn impossible_samples_are_rejected() {
     let f = Fixture::new("impossible-samples");
     f.shaders();
     f.mpv_result("printf 'lite 4.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 3 0\\nbalanced 10.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 9 0\\n' > \"$out\"");
+    let before = f.config();
     let result = f.run("calibrate");
-    assert!(result.status.success());
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(f.config(), before);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("benchmark data invalid"), "{stderr}");
     assert!(!stderr.contains("balanced 10.0ms"), "{stderr}");
@@ -334,7 +340,7 @@ fn clamped_window_leaves_previous_calibration_untouched() {
     let before = f.config();
     f.mpv_result("printf 'window 1366 768 1\\n' > \"$out\"");
     let result = f.run("calibrate");
-    assert!(result.status.success());
+    assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stderr).contains("1366x768"));
     assert_eq!(before, f.config());
 }

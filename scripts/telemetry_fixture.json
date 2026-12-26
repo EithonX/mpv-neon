@@ -73,6 +73,7 @@
     "bitrate_mbps": 25.5
   },
   "config_error": null,
+  "history_error": null,
   "property_failures": 0,
   "last_property_failure": null,
   "worker_drops": 0,

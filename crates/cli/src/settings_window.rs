@@ -184,7 +184,7 @@ fn style(ctx: &egui::Context) {
             ] {
                 state.bg_fill = rgb(hover);
                 state.weak_bg_fill = rgb(panel);
-                state.bg_stroke = egui::Stroke::new(1.0, rgb(line));
+                state.bg_stroke = egui::Stroke::new(1.0_f32, rgb(line));
                 state.fg_stroke.color = rgb(text);
                 state.corner_radius = 5.into();
             }
@@ -194,7 +194,7 @@ fn style(ctx: &egui::Context) {
             v.selection.stroke.color = accent();
             v.window_corner_radius = 8.into();
             v.menu_corner_radius = 6.into();
-            v.window_stroke = egui::Stroke::new(1.0, rgb(line));
+            v.window_stroke = egui::Stroke::new(1.0_f32, rgb(line));
             v.window_shadow = egui::epaint::Shadow::NONE;
             v.popup_shadow = egui::epaint::Shadow::NONE;
             style.spacing.item_spacing = egui::vec2(10.0, 8.0);

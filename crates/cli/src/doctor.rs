@@ -557,7 +557,7 @@ fn integrity_check(
         Ok(Some(versions)) => versions,
         Ok(None) => {
             return item(
-                CheckStatus::Warn,
+                CheckStatus::Fail,
                 "No installed versions receipt; run neon update to verify managed files".into(),
             );
         }
@@ -584,7 +584,7 @@ fn integrity_check(
     let missing = versions.missing_coverage(paths, manifest, tier);
     if !missing.is_empty() {
         return item(
-            CheckStatus::Warn,
+            CheckStatus::Fail,
             format!(
                 "missing integrity records: {} (run neon update to verify)",
                 missing.join(", ")
@@ -1050,7 +1050,7 @@ mod tests {
         let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
         let tier = neon_core::config::HardwareTier::Lite;
         let incomplete = integrity_check(&paths, &manifest, tier);
-        assert_eq!(incomplete.status, CheckStatus::Warn);
+        assert_eq!(incomplete.status, CheckStatus::Fail);
         assert!(incomplete.detail.contains("missing integrity records"));
 
         std::fs::write(&shader, "corrupted").unwrap();

@@ -1272,7 +1272,6 @@ mp.register_script_message("neon-potplayer-rclick", function()
     end)
 end)
 
--- Primary left-click handler bound via input.conf (neon-primary-click).
 mp.register_script_message("neon-primary-click", function(mode)
     if locked or menu_open or search_open or Pages.input_active() or mp.get_time()<pointer_suppress_until then
         return
@@ -1334,7 +1333,6 @@ mp.add_key_binding(nil, "neon-ab-compare-hold", function(ev)
     end
 end, { complex = true })
 
--- Observe Rust plugin telemetry via user-data/neon/*.
 local function is_stale_telemetry(prev, next_t)
     if type(prev) ~= "table" or type(next_t) ~= "table" then
         return false
@@ -1809,7 +1807,6 @@ restore_pending_sub_timing = function()
         cancel_pending_sub_timing(); return
     end
     if saved.generation and (not telemetry or not telemetry.generation or telemetry.generation<=saved.generation) then return end
-    -- Actual audio selection can trigger a new automatic subtitle decision.
     if saved.aid and saved.aid~=mp.get_property("aid") then return end
     for slot, item in pairs(pending.items) do
         local current=mp.get_property_number(item.prop)

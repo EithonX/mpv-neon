@@ -28,6 +28,33 @@ function Get-ReleaseFile {
     }
 }
 
+function Test-ReleaseArchive {
+    param([string]$Path)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Required = @("neon.exe", "neon.dll", "manifest.json", "ui/neon_ui/main.lua", "ui/neon_ui/pages.lua", "ui/neon_ui/renderer.lua", "ui/neon_ui/widgets.lua", "ui/neon_ui/neon_i18n.lua")
+    $Allowed = $Required + @("LICENSE", "THIRD_PARTY_NOTICES.txt")
+    $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $Zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($Item in $Zip.Entries) {
+            $Name = $Item.FullName.Replace([char]92, [char]47)
+            if ($Name -cin @("ui/", "ui/neon_ui/")) {
+                if ($Item.Length -ne 0) { throw "Invalid archive directory: $Name" }
+                continue
+            }
+            if ($Name -cnotin $Allowed -or -not $Seen.Add($Name) -or $Item.Length -le 0 -or $Item.Length -gt 128MB -or
+                (($Item.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) {
+                throw "Unexpected, duplicate, linked or oversized archive member: $Name"
+            }
+        }
+        foreach ($Name in $Required) {
+            if (-not $Seen.Contains($Name)) { throw "Incomplete release archive: missing $Name" }
+        }
+    } finally {
+        $Zip.Dispose()
+    }
+}
+
 function Add-UserPathEntry {
     param([string]$TargetDir)
     $Normalized = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\')
@@ -198,6 +225,7 @@ try {
     }
 
     if ((Get-Item $ArchivePath).Length -eq 0) { throw "Downloaded $Archive is empty; refusing to install." }
+    Test-ReleaseArchive -Path $ArchivePath
     Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
     foreach ($Required in @("neon.exe", "neon.dll", "manifest.json", "ui\neon_ui\main.lua", "ui\neon_ui\pages.lua", "ui\neon_ui\renderer.lua", "ui\neon_ui\widgets.lua", "ui\neon_ui\neon_i18n.lua")) {
         $RequiredPath = Join-Path $BundleDir $Required
@@ -232,11 +260,10 @@ try {
     }
     if ($LASTEXITCODE -eq 130) { return }
     if ($LASTEXITCODE -ne 0) { throw "Neon setup stopped ($LASTEXITCODE). Review the output above before retrying; PATH was not changed." }
-    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    # Older releases still rely on the bootstrap to place the manager.
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf) -or
+        (Get-Item -LiteralPath $ExePath).Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
         (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash) {
-        Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force
+        throw "Setup returned without installing the expected manager. PATH was not changed."
     }
     if (-not $NoPath) {
         Add-UserPathEntry -TargetDir $Dir

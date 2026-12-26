@@ -1,8 +1,8 @@
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use neon_core::history::{
     HistoryEntry, append_capped_history, parse_watch_history, serialize_history_line,
+    validate_neon_history,
 };
 
 pub struct TrackedMedia {
@@ -76,11 +76,11 @@ impl HistoryState {
         }
     }
 
-    pub fn persist(&mut self, config_dir: Option<&Path>) {
+    pub fn persist(&mut self, config_dir: Option<&Path>) -> Result<(), &'static str> {
         if !self.save {
             self.current = None;
             self.pending.clear();
-            return;
+            return Ok(());
         }
         let eligible = |media: &TrackedMedia| {
             local_path(&media.path).is_some()
@@ -94,26 +94,14 @@ impl HistoryState {
         }
         self.pending.retain(eligible);
         if self.current.is_none() && self.pending.is_empty() {
-            return;
+            return Ok(());
         }
-        let Some(dir) = config_dir else { return };
-        if !valid_state_dir(dir) {
-            return;
-        }
-        let Some(_history_lock) = HistoryLock::acquire(dir) else {
-            return;
-        };
+        let dir = config_dir
+            .filter(|dir| valid_state_dir(dir))
+            .ok_or("History folder unavailable")?;
+        let _history_lock = HistoryLock::acquire(dir).ok_or("History busy or inaccessible")?;
         let history_path = dir.join("neon-history.jsonl");
-        let existing = match std::fs::symlink_metadata(&history_path) {
-            Ok(_) => {
-                let Some(text) = read_tail_utf8(&history_path, 256 * 1024) else {
-                    return;
-                };
-                text
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return,
-        };
+        let existing = read_history(&history_path)?;
         // Old or imported history can contain signed network URLs. Do not
         // continue propagating them when saving a local playback position.
         let mut updated: String = existing
@@ -129,10 +117,12 @@ impl HistoryState {
             let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
             updated = append_capped_history(&updated, &line, 200);
         }
-        if updated == existing || Self::replace(dir, &updated) {
-            self.current = None;
-            self.pending.clear();
+        if updated != existing && !Self::replace(dir, &updated) {
+            return Err("Cannot save history");
         }
+        self.current = None;
+        self.pending.clear();
+        Ok(())
     }
 
     fn replace(dir: &Path, updated: &str) -> bool {
@@ -183,7 +173,7 @@ impl HistoryState {
         if !valid_state_dir(dir) {
             return None;
         }
-        let text = read_tail_utf8(&dir.join("neon-history.jsonl"), 256 * 1024)?;
+        let text = read_history(&dir.join("neon-history.jsonl")).ok()?;
         let item = parse_watch_history(&text, 200)
             .into_iter()
             .find(|e| e.path == path)?;
@@ -191,23 +181,24 @@ impl HistoryState {
         (pos > 0. && (item.duration - duration).abs() < 1.).then_some(pos)
     }
 
-    pub fn entries(config_dir: Option<&Path>) -> Vec<HistoryEntry> {
-        config_dir
-            .filter(|dir| valid_state_dir(dir))
-            .and_then(|dir| read_tail_utf8(&dir.join("neon-history.jsonl"), 256 * 1024))
-            .map(|s| {
-                parse_watch_history(&s, 50)
-                    .into_iter()
-                    .filter(|item| {
-                        local_path(&item.path).is_some()
-                            && Path::new(&item.path).is_absolute()
-                            && Path::new(&item.path).is_file()
-                            && resume_pos(item.time_pos, item.duration) > 0.0
-                    })
-                    .take(5)
-                    .collect::<Vec<_>>()
+    pub fn entries(config_dir: Option<&Path>) -> Result<Vec<HistoryEntry>, &'static str> {
+        let Some(dir) = config_dir else {
+            return Ok(Vec::new());
+        };
+        if !valid_state_dir(dir) {
+            return Err("History folder unavailable");
+        }
+        let text = read_history(&dir.join("neon-history.jsonl"))?;
+        Ok(parse_watch_history(&text, 50)
+            .into_iter()
+            .filter(|item| {
+                local_path(&item.path).is_some()
+                    && Path::new(&item.path).is_absolute()
+                    && Path::new(&item.path).is_file()
+                    && resume_pos(item.time_pos, item.duration) > 0.0
             })
-            .unwrap_or_default()
+            .take(5)
+            .collect())
     }
 }
 
@@ -242,25 +233,14 @@ pub fn resume_pos(time_pos: f64, duration: f64) -> f64 {
     }
 }
 
-fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut file = crate::state_io::open_read(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let mut skip_first_line = false;
-    if len > max_bytes {
-        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
-        skip_first_line = true;
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    if skip_first_line {
-        match text.find('\n') {
-            Some(idx) => Some(text[idx + 1..].to_string()),
-            None => Some(String::new()),
-        }
-    } else {
-        Some(text.into_owned())
-    }
+fn read_history(path: &Path) -> Result<String, &'static str> {
+    let text = match crate::state_io::read_text(path, 4 * 1024 * 1024) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err("Cannot read history"),
+    };
+    validate_neon_history(&text).map_err(|_| "History contains invalid data")?;
+    Ok(text)
 }
 
 struct HistoryLock {
@@ -344,7 +324,7 @@ mod tests {
             time_pos: 25.,
             duration: 100.,
         });
-        state.persist(Some(&dir));
+        state.persist(Some(&dir)).unwrap();
         let text = std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap();
         assert!(!text.contains("token=secret"));
         assert_eq!(parse_watch_history(&text, 20).len(), 2);
@@ -388,14 +368,39 @@ mod tests {
             duration: 100.0,
         });
         let held = HistoryLock::acquire_with(&dir, std::time::Duration::ZERO).expect("held lock");
-        state.persist(Some(&dir));
+        assert_eq!(
+            state.persist(Some(&dir)),
+            Err("History busy or inaccessible")
+        );
         assert!(state.current.is_some());
         drop(held);
-        state.persist(Some(&dir));
+        state.persist(Some(&dir)).unwrap();
         assert!(state.current.is_none());
         let text = std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap();
         assert_eq!(parse_watch_history(&text, 10).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_history_is_not_erased_by_a_new_save() {
+        let dir = std::env::temp_dir().join(format!("neon-history-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("neon-history.jsonl");
+        std::fs::write(&path, "invalid json").unwrap();
+        let mut state = HistoryState::new(true);
+        state.track(TrackedMedia {
+            path: "/movie.mkv".into(),
+            title: "Movie".into(),
+            time_pos: 50.0,
+            duration: 120.0,
+        });
+        assert_eq!(
+            state.persist(Some(&dir)),
+            Err("History contains invalid data")
+        );
+        assert!(state.current.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid json");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -415,7 +420,7 @@ mod tests {
         state.finish();
         state.position(1.); // No current item, e.g. a network stream.
         state.track(media("/b.mkv", 46.));
-        state.persist(Some(&dir));
+        state.persist(Some(&dir)).unwrap();
         assert_eq!(HistoryState::resume(&dir, "/a.mkv", 100.), Some(27.));
         assert_eq!(HistoryState::resume(&dir, "/b.mkv", 100.), Some(46.));
         let _ = std::fs::remove_dir_all(&dir);
@@ -440,7 +445,7 @@ mod tests {
                     duration: 120.0,
                 });
                 barrier.wait();
-                state.persist(Some(&dir));
+                state.persist(Some(&dir)).unwrap();
                 assert!(state.current.is_none());
             }));
         }
@@ -463,33 +468,21 @@ mod tests {
     }
 
     #[test]
-    fn read_tail_utf8_no_newline_tail_is_empty_not_failure() {
-        let dir = std::env::temp_dir().join(format!("neon-plugin-tail2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn history_reader_distinguishes_missing_corrupt_and_complete_records() {
+        let dir = std::env::temp_dir().join(format!("neon-history-reader-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("hist.jsonl");
-        std::fs::write(&p, "x".repeat(5000)).unwrap();
-        assert_eq!(read_tail_utf8(&p, 1024).as_deref(), Some(""));
-        std::fs::write(&p, "{\"path\":\"/a.mkv\"}").unwrap();
+        let path = dir.join("neon-history.jsonl");
+        assert_eq!(read_history(&path).unwrap(), "");
+        std::fs::write(&path, "invalid").unwrap();
+        assert_eq!(read_history(&path), Err("History contains invalid data"));
         assert_eq!(
-            read_tail_utf8(&p, 1024).as_deref(),
-            Some("{\"path\":\"/a.mkv\"}")
+            HistoryState::entries(Some(&dir)),
+            Err("History contains invalid data")
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_tail_utf8_skips_partial_first_line_when_truncated() {
-        let dir = std::env::temp_dir().join(format!("neon-plugin-tail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("hist.jsonl");
-        std::fs::write(&p, "first-line\nsecond-line\nthird-line\n").unwrap();
-        let full = read_tail_utf8(&p, 1024).unwrap();
-        assert!(full.contains("first-line"));
-        let tail = read_tail_utf8(&p, 20).unwrap();
-        assert!(!tail.contains("first-line"));
-        assert!(tail.contains("third-line"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let line = serialize_history_line("/movie.mkv", "Movie", 20.0, 100.0);
+        std::fs::write(&path, &line).unwrap();
+        assert_eq!(read_history(&path).unwrap(), line);
+        assert_eq!(HistoryState::resume(&dir, "/movie.mkv", 100.0), Some(20.0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

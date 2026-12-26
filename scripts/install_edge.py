@@ -18,7 +18,7 @@ PLUGIN = "libneon.so" if platform.system() == "Linux" else "libneon.dylib"
 ARCHIVE = f"neon-{TARGET}.tar.gz"
 
 
-def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existing=False, update=False, no_path=False, beta=False, missing_ui=False, unsafe_tar=False, spaced_dir=False, large_listing=False, foreign=False, unrelated=False, root_local=False):
+def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existing=False, update=False, no_path=False, beta=False, missing_ui=False, unsafe_tar=False, spaced_dir=False, large_listing=False, foreign=False, unrelated=False, missing_handoff=False, foreign_update=False):
     with tempfile.TemporaryDirectory(prefix="neon-bootstrap-") as tmp:
         root = Path(tmp)
         home = root / "home"
@@ -28,7 +28,20 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         for directory in (home, tools, bundle / "ui/neon_ui", release):
             directory.mkdir(parents=True)
         manager = bundle / "neon"
-        manager.write_text("#!/bin/sh\n" + ('mkdir -p "$2"\ncp "$0" "$2/neon"\nchmod +x "$2/neon"\n' if root_local else "") + f"exit {manager_exit}\n")
+        handoff = (
+            'mkdir -p "$2"\n'
+            'cp "$0" "$2/neon"\n'
+            'chmod +x "$2/neon"\n'
+            'mkdir -p "$HOME/.local/bin"\n'
+            'if [ ! -e "$HOME/.local/bin/neon" ]; then\n'
+            '  cp "$0" "$HOME/.local/bin/neon"\n'
+            '  chmod +x "$HOME/.local/bin/neon"\n'
+            '  digest=$(sha256sum "$0" 2>/dev/null | cut -d" " -f1)\n'
+            '  if [ -z "$digest" ]; then digest=$(shasum -a 256 "$0" | cut -d" " -f1); fi\n'
+            '  printf "schema=1\\ninstall_root=%s\\nmanager_sha256=%s\\n" "$(cd "$2" && pwd -P)" "$digest" > "$HOME/.local/bin/.neon-manager-owner"\n'
+            'fi\n'
+        )
+        manager.write_text("#!/bin/sh\n" + (handoff if manager_exit == 0 and not missing_handoff else "") + f"exit {manager_exit}\n")
         manager.chmod(0o755)
         (bundle / PLUGIN).write_text("plugin")
         (bundle / "manifest.json").write_text("{}")
@@ -89,13 +102,16 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
             binary.parent.mkdir(parents=True)
             binary.write_text(f"#!/bin/sh\nexit {manager_exit}\n" if update else "previous CLI")
             binary.chmod(0o755)
-        if update:
+        if update or foreign_update:
             install_dir.mkdir()
             for config_name in ("neon.toml", "mpv.conf"):
                 (install_dir / config_name).write_text("existing config")
-        if foreign or unrelated:
+            if update:
+                (install_dir / "neon").write_text(f"#!/bin/sh\nexit {manager_exit}\n")
+                (install_dir / "neon").chmod(0o755)
+        if foreign or unrelated or foreign_update:
             binary.parent.mkdir(parents=True, exist_ok=True)
-            binary.write_text("another manager")
+            binary.write_text(f"#!/bin/sh\ntouch '{root / 'foreign-called'}'\nexit 0\n")
             binary.chmod(0o755)
             if foreign:
                 other = home / "other-install"
@@ -115,7 +131,7 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
         if no_path:
             args.append("--no-path")
         result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=15)
-        success = not (manager_exit or bad_hash or failed_download or missing_ui or unsafe_tar)
+        success = not (manager_exit or bad_hash or failed_download or missing_ui or unsafe_tar or missing_handoff or foreign_update)
         assert (result.returncode == 0) == success, (name, result)
         assert profile.exists() == (success and not no_path and not foreign and not unrelated), (name, "unexpected PATH state", result)
         marker = binary.parent / ".neon-manager-owner"
@@ -130,15 +146,16 @@ def run_case(name, manager_exit=0, bad_hash=False, failed_download=False, existi
                 f"schema=1\ninstall_root={install_dir}\n"
                 f"manager_sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}\n"
             ), (name, "PATH manager ownership marker missing or wrong")
-        elif existing:
+        elif previous is not None:
             assert binary.read_bytes() == previous, name
-            assert not marker.exists(), (name, "failed installation recorded ownership")
+            assert (marker.read_bytes() if marker.exists() else None) == previous_marker, (name, "failed installation modified ownership")
         else:
             assert not binary.exists(), (name, "failed installation published a CLI")
             assert not marker.exists(), (name, "failed installation recorded ownership")
         assert not list((home / "cache").glob("neon-install.lock")), name
         assert not list(binary.parent.glob(".neon-install.*")), name
         assert not list(install_dir.glob(".neon-install.*")), name
+        assert not (root / "foreign-called").exists(), "Unrelated manager executed"
         if beta:
             urls = (release / "urls.log").read_text()
             assert "download/v0.2.0-beta.10/" in urls, (name, urls)
@@ -162,6 +179,7 @@ if __name__ == "__main__":
     run_case("unsafe tar link rejected", unsafe_tar=True)
     run_case("unsafe tar link in large archive rejected", unsafe_tar=True, large_listing=True)
     run_case("spaced non-ascii install dir", spaced_dir=True)
-    run_case("foreign PATH manager preserved on current release", foreign=True, root_local=True)
-    run_case("foreign PATH manager preserved on legacy release", foreign=True)
-    run_case("unowned PATH manager preserved", unrelated=True, root_local=True)
+    run_case("foreign PATH manager preserved on current release", foreign=True)
+    run_case("successful manager exit without a handoff fails", missing_handoff=True)
+    run_case("unrelated manager never used for an update", foreign_update=True)
+    run_case("unowned PATH manager preserved", unrelated=True)

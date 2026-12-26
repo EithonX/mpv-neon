@@ -712,7 +712,6 @@ fn accessibility_rank(ev: &TrackEvidence, options: &SelectionOptions) -> u8 {
     if options.prefer_accessibility {
         u8::from(ev.is_sdh || ev.is_accessible)
     } else {
-        // Default: prefer non-SDH dubtitle over SDH dubtitle when both are dubbed.
         u8::from(!ev.is_sdh)
     }
 }
@@ -818,7 +817,6 @@ pub fn select_subtitles_with_options(
             })
             .collect();
 
-        // Signs candidates (strictly sparse Signs, never Combined or contradictory Forced+Full)
         let signs_candidates: Vec<&Candidate<'_>> = matching_lang
             .iter()
             .copied()
@@ -918,7 +916,6 @@ pub fn select_subtitles_with_options(
             };
         }
 
-        // Compatible Signs (primary) + Text Caption (secondary) pair.
         let secondary_captions: Vec<&Candidate<'_>> = matching_lang
             .iter()
             .copied()
@@ -971,7 +968,6 @@ pub fn select_subtitles_with_options(
             }
         }
 
-        // Signs alone when no compatible secondary caption exists.
         if let Some(p) = pick_best_signs(&signs_candidates) {
             return SubSelection {
                 mode,
@@ -1251,9 +1247,6 @@ mod tests {
 
     #[test]
     fn strict_dual_pairs_signs_with_dubtitles_and_rejects_generic_translation() {
-        // Deliberately supersedes legacy `smart_dual_pairs_signs_primary_with_dialogue_secondary`
-        // per N05 / 02-Subtitles.md: generic translation is never auto-paired unless
-        // `allow_translation_second` is explicitly enabled.
         let mut signs = sub(1, "eng", "Signs & Songs", "ass");
         signs.forced = true;
         let mut full = sub(2, "eng", "Full Dialogue", "ass");

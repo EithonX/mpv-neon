@@ -164,15 +164,71 @@ def collect():
     return "\n".join(lines).rstrip() + "\n"
 
 
+def verify(text, crates, lock_digest):
+    header, sep, body = text.partition("\nCOMPONENTS\n")
+    components, sep2, license_texts = body.partition("\nLICENSE TEXTS\n")
+    if not sep or not sep2 or f"Cargo.lock SHA-256: {lock_digest}" not in header.splitlines():
+        raise ValueError("Dependency notices do not match Cargo.lock")
+    blocks = re.split(r"(?m)^----- ([0-9a-f]{16}) -----\n", license_texts)
+    if blocks[0].strip() or len(blocks) < 3:
+        raise ValueError("Missing license texts")
+    hashes = {}
+    for key, value in zip(blocks[1::2], blocks[2::2]):
+        value = "\n".join(line.rstrip() for line in value.splitlines()).strip()
+        if key in hashes or not value or digest(value.encode())[:16] != key:
+            raise ValueError(f"Invalid license text: {key}")
+        hashes[key] = value
+    expected = [f"{crate['name']} {crate['version']} : {crate.get('license') or 'see source license'}"
+                for crate in crates]
+    actual = []
+    referenced = set()
+    for component in components.strip().split("\n\n"):
+        lines = component.splitlines()
+        actual.append(lines[0])
+        refs = re.findall(r"(?m)^  \[([0-9a-f]{16})\] .+$", component)
+        if not refs or any(ref not in hashes for ref in refs):
+            raise ValueError(f"Missing license text for {lines[0]}")
+        referenced.update(refs)
+    if actual != expected:
+        raise ValueError("Dependency notices do not match the release dependency graph")
+    if referenced != set(hashes):
+        raise ValueError("Unreferenced license texts")
+
+
+def test_verify():
+    lock = "a" * 64
+    text = "License text"
+    key = digest(text.encode())[:16]
+    fixture = (f"Cargo.lock SHA-256: {lock}\n\nCOMPONENTS\n\n"
+               f"sample 1.0.0 : MIT\n  [{key}] LICENSE\n\nLICENSE TEXTS\n\n"
+               f"----- {key} -----\n{text}\n")
+    crates = [{"name": "sample", "version": "1.0.0", "license": "MIT"}]
+    verify(fixture, crates, lock)
+    for bad in (
+        fixture.replace("License text", "Changed text"),
+        fixture.replace("sample 1.0.0", "sample 1.0.1"),
+        fixture.replace(f"  [{key}] LICENSE\n", ""),
+        fixture.replace(lock, "b" * 64),
+    ):
+        try:
+            verify(bad, crates, lock)
+        except ValueError:
+            continue
+        raise AssertionError("Accepted invalid notices")
+
+
+
 def main():
     if sys.argv[1:] == ["--write"]:
         OUTPUT.write_text(collect(), encoding="utf-8", newline="\n")
         print(f"Generated {OUTPUT.name}")
     elif sys.argv[1:] == ["--check"]:
         text = OUTPUT.read_text(encoding="utf-8")
-        expected = f"Cargo.lock SHA-256: {digest((ROOT / 'Cargo.lock').read_bytes())}"
-        if expected not in text or "LICENSE TEXTS" not in text or len(text) < 20_000:
-            raise SystemExit("Dependency notices are stale. Run python scripts/dependency_notices.py --write.")
+        test_verify()
+        try:
+            verify(text, packages(), digest((ROOT / "Cargo.lock").read_bytes()))
+        except ValueError as error:
+            raise SystemExit(f"{error}. Run python scripts/dependency_notices.py --write.") from error
         print("Locked dependency notices are current.")
     else:
         raise SystemExit("Use --write or --check")

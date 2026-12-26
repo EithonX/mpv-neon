@@ -24,3 +24,9 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+neon-history.jsonl
+neon-calibration.json
+neon-battery.json
+installed-versions.json
+.neon-ownership.json
+.neon-release

@@ -517,7 +517,7 @@ fn migrate_edit_export_import_and_reject_invalid_edits() {
     let export = home.join("transfer.toml");
     let _ = fs::remove_dir_all(&home);
     seed_complete_install(&root);
-    let original = include_str!("../src/bfabf07.toml");
+    let original = include_str!("../src/legacy_v1_defaults.toml");
     fs::write(&file, original).unwrap();
     let run = |args: &[&str]| {
         let result = run_neon(
@@ -683,13 +683,26 @@ mv "$HOME/record.tmp" "$HOME/record"
     assert!(launch(&["--safe"]).contains("--no-config"));
     let movie = home.join("local.mkv");
     fs::write(&movie, "fixture").unwrap();
-    let local = launch(&[movie.to_str().unwrap()]);
+    let rejected = Command::new(env!("CARGO_BIN_EXE_neon"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+        .arg("--dir")
+        .arg(&root)
+        .arg("open")
+        .arg(&movie)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("neon open --safe"));
+    assert!(!home.join("record").exists());
+    let local = launch(&["--safe", movie.to_str().unwrap()]);
     assert!(
         local.starts_with("\n1\n")
             && local.contains("--no-config")
             && local.contains("--save-watch-history=no")
+            && local.contains("Safe mode")
     );
-    assert!(local.contains("Safe mode"));
     assert_eq!(
         fs::read_to_string(root.join("neon.toml")).unwrap(),
         "invalid = ["
@@ -704,7 +717,7 @@ fn fresh_and_migrated_outputs_match_with_identical_pins() {
     let mut outputs = Vec::new();
     for (name, initial) in [
         ("fresh", "schema_version = 2\n"),
-        ("upgrade", include_str!("../src/bfabf07.toml")),
+        ("upgrade", include_str!("../src/legacy_v1_defaults.toml")),
     ] {
         let home = base.join(name);
         let root = home.join("config/mpv");
@@ -976,8 +989,10 @@ fn unconfirmed_destructive_commands_never_create_a_lock_or_modify_files() {
         root.join("mpv.conf").to_str().unwrap()
     );
     let out = run_neon(exe, &home, &["--dir", dir, "status", "--json"]);
-    assert!(out.status.success(), "{:?}", out);
+    assert!(!out.status.success(), "{out:?}");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "unverified_build");
+    assert_eq!(report["managed_files_verified"], false);
     assert_eq!(report["available"], serde_json::Value::Null);
     assert!(!root.join(".neon-manager").exists());
     fs::remove_dir_all(home).unwrap();

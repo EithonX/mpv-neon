@@ -1542,6 +1542,12 @@ local function session_page(state)
         return code(requested) .. " → " .. code(applied)
     end
     state = object(state)
+    if type(state.config_error) == "string" then
+        return {title=T("Session"), width=510, items={
+            detail(T("Settings"), T("Unavailable")),
+            detail(T("Status"), state.config_error),
+        }}
+    end
     local sub, picture = object(state.subtitles), object(state.picture)
     return {title=T("Session"), width=510, items={
         detail(T("Subtitles"), selection(sub.requested, sub.applied)),
@@ -1557,6 +1563,7 @@ local function session_page(state)
         detail(T("Overrides"), type(state.overridden_properties) == "table" and tostring(#state.overridden_properties)),
         detail(T("Write failures"), count(state.property_failures)),
         detail(T("Worker drops"), count(state.worker_drops)),
+        type(state.history_error) == "string" and detail(T("History"), state.history_error) or nil,
     }}
 end
 

@@ -70,10 +70,12 @@ jobs:
           if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
             TAG="$REF_NAME"
             validate_tag "$TAG"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "title=$TAG" >> "$GITHUB_OUTPUT"
-            echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "tag=$TAG"
+              echo "title=$TAG"
+              echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)"
+              echo "should_run=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -84,10 +86,12 @@ jobs:
             TAG="$INPUT_TAG"
             validate_tag "$TAG"
             [[ "$TAG" != *-* ]] || { echo "Stable tag must not have a prerelease suffix: $TAG" >&2; exit 1; }
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "title=$TAG" >> "$GITHUB_OUTPUT"
-            echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "tag=$TAG"
+              echo "title=$TAG"
+              echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)"
+              echo "should_run=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -96,85 +100,49 @@ jobs:
           fi
 
           MAX_BETA=0
-          LATEST_BETA_TAG=""
           while IFS= read -r existing; do
-            if [[ "$existing" =~ ^v${PKG_VER}-beta\.([0-9]+)$ ]]; then
+            if [[ "$existing" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.]([1-9][0-9]{0,8})$ ]]; then
               num="${BASH_REMATCH[1]}"
               if (( num > MAX_BETA )); then
                 MAX_BETA="$num"
-                LATEST_BETA_TAG="$existing"
               fi
             fi
           done < <(git tag -l "v${PKG_VER}-beta.*")
 
-          if [[ "$EVENT_NAME" == "schedule" && -n "$LATEST_BETA_TAG" ]]; then
-            PREV_BETA="$(git rev-parse "${LATEST_BETA_TAG}^{commit}")"
-            if [[ -n "$PREV_BETA" && "$PREV_BETA" == "$(git rev-parse HEAD)" ]]; then
-              echo "No new commits on main since last beta ($LATEST_BETA_TAG, $SHORT_SHA)."
-              echo "should_run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-
           NEXT_BETA=$((MAX_BETA + 1))
           TAG="v${PKG_VER}-beta.${NEXT_BETA}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "title=$TAG" >> "$GITHUB_OUTPUT"
-          echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          echo "should_run=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$TAG"
+            echo "title=$TAG"
+            echo "prerelease=true"
+            echo "should_run=true"
+          } >> "$GITHUB_OUTPUT"
 
-  gate:
-    name: Pre-release verification
+  verify:
+    needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  audit:
+    needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true'
+    uses: ./.github/workflows/audit.yml
+
+  upstream:
+    name: Verify pinned upstream assets
     needs: [prepare]
     if: needs.prepare.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: linux-ci
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
-      - name: Install Lua 5.2
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends lua5.2
-      - name: Run full verification gate
-        run: |
-          for f in ui/neon_ui/*.lua; do
-            luac5.2 -p "$f"
-          done
-          lua5.2 scripts/ui_smoke.lua
-          lua5.2 scripts/ui_edge.lua
-          python3 scripts/sync_upstream.py --check
-          python3 scripts/sync_upstream.py --verify
-          python3 scripts/sync_dispatch_test.py
-          python3 scripts/hygiene_check.py
-          python3 scripts/dependency_notices.py --check
-          python3 scripts/install_edge.py
-          python3 scripts/release_check.py --test
-          python3 scripts/locale_check.py
-          for lang in es bn-BD hi_IN; do NEON_LANGUAGE="$lang" lua5.2 scripts/locale_smoke.lua; done
-          lua5.2 scripts/preview_smoke.lua
-          cargo fmt --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-          cargo build --locked --workspace
-
-  e2e:
-    needs: [prepare]
-    if: needs.prepare.outputs.should_run == 'true'
-    uses: ./.github/workflows/e2e.yml
+      - run: python3 scripts/sync_upstream.py --verify
 
   package-linux:
     name: Package Linux (x86_64)
-    needs: [prepare, gate, e2e]
+    needs: [prepare, verify, audit, upstream]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -183,7 +151,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: linux-release
@@ -194,7 +162,7 @@ jobs:
           mkdir -p dist/stage/ui
           cp target/x86_64-unknown-linux-gnu/release/neon dist/stage/
           cp target/x86_64-unknown-linux-gnu/release/libneon.so dist/stage/
-          cp -r ui/neon_ui dist/stage/ui/
+          cp -R ui/neon_ui dist/stage/ui/
           cp manifest.json LICENSE THIRD_PARTY_NOTICES.txt dist/stage/
           chmod 755 dist/stage/neon
           tar --format=ustar -czf dist/neon-x86_64-unknown-linux-gnu.tar.gz -C dist/stage .
@@ -207,7 +175,7 @@ jobs:
 
   package-windows:
     name: Package Windows (x86_64)
-    needs: [prepare, gate, e2e]
+    needs: [prepare, verify, audit, upstream]
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -218,7 +186,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: windows-release
@@ -245,7 +213,7 @@ jobs:
 
   package-macos:
     name: Package macOS (arm64 + x86_64)
-    needs: [prepare, gate, e2e]
+    needs: [prepare, verify, audit, upstream]
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -256,7 +224,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -271,7 +239,7 @@ jobs:
             mkdir -p dist/stage/ui
             cp "target/$target/release/neon" dist/stage/
             cp "target/$target/release/libneon.dylib" dist/stage/
-            cp -r ui/neon_ui dist/stage/ui/
+            cp -R ui/neon_ui dist/stage/ui/
             cp manifest.json LICENSE THIRD_PARTY_NOTICES.txt dist/stage/
             chmod 755 dist/stage/neon
             tar --format=ustar -czf "dist/neon-${target}.tar.gz" -C dist/stage .
@@ -381,6 +349,19 @@ jobs:
               echo "Release $TAG is already published. Choose a new tag."
               exit 1
             }
+            draft="$(gh release view "$TAG" --json targetCommitish,assets)"
+            if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+              [[ "$(jq -r .targetCommitish <<< "$draft")" == "$SHA" ]] || {
+                echo "Draft $TAG targets a different revision."
+                exit 1
+              }
+            fi
+            while IFS= read -r name; do
+              case "$name" in
+                neon-x86_64-pc-windows-msvc.zip|neon-x86_64-unknown-linux-gnu.tar.gz|neon-aarch64-apple-darwin.tar.gz|neon-x86_64-apple-darwin.tar.gz|SHA256SUMS.txt) ;;
+                *) echo "Unexpected draft asset: $name"; exit 1 ;;
+              esac
+            done < <(jq -r '.assets[].name' <<< "$draft")
             gh release upload "$TAG" "${assets[@]}" --clobber
             if [[ "$PRE" == "true" ]]; then
               gh release edit "$TAG" --title "$TITLE" --draft=false --prerelease --latest=false

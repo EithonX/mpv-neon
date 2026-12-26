@@ -338,7 +338,7 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
             }
             let tier = load_existing_config(paths)?.hardware.calibrated_tier;
             let generated = set_toml_leaf(
-                include_str!("bfabf07.toml"),
+                include_str!("legacy_v1_defaults.toml"),
                 "hardware",
                 "calibrated_tier",
                 &serde_json::to_string(&tier).map_err(|e| e.to_string())?,
@@ -346,7 +346,7 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             let updated = if raw == generated {
                 println!(
-                    "Matches the generated bfabf07 defaults. Equal values will follow future defaults."
+                    "Matches the legacy schema 1 defaults. Equal values will follow future defaults."
                 );
                 "schema_version = 2\n".to_owned()
             } else {

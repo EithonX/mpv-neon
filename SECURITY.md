@@ -1,30 +1,23 @@
-# Security Policy
+# Security
 
-## Supported Versions
+Security fixes ship in new releases; published versions are not rewritten.
 
-Only the latest tagged release on the `main` branch receives security updates.
+## Verify your installation
 
-## Supply-Chain and Runtime Safeguards
+Neon verifies pinned upstream assets and release archives with SHA-256.
+Checksums protect against mismatched downloads, not a compromised publisher.
+Review the [installers](scripts/) before executing them. Keep installation
+files writable only by trusted users.
 
-- **Pinned upstream assets:** Every shader, companion script, and font listed in `manifest.json` is verified against its SHA-256 digest before installation.
-- **Safe archive extraction:** `neon-cli` rejects `.zip` and `.7z` entries containing parent-directory traversal (`..`), absolute paths, symbolic links, or uncompressed payloads exceeding 512 MiB.
-- **Crash isolation:** The native C-plugin wraps its mpv entry point in `std::panic::catch_unwind` so Rust panics never unwind across the C ABI boundary.
-- **Zero shell injection in UI:** The Lua UI never spawns subprocesses or constructs shell command strings.
+Neon rejects unsafe archive paths and linked runtime files. The player UI
+does not launch external processes. Rust panics are contained at the mpv C
+entry point; this is not a security sandbox.
 
-Release checksums and Windows runtime digests come from GitHub. They detect mismatched downloads but cannot establish trust independently of the release account. Review the bootstrap scripts before running them. A release with missing asset hashes fails the packaging gate.
+New Neon history entries are local media paths only. Use `neon open --private`
+or disable history in Settings. Existing history is stored on your device.
 
-Snapshot inventories detect accidental changes. Keep the installation and snapshots writable only by trusted users. Replacement is per item. If a process is killed or power fails, preserve any `.neon-swap-*` directories and the last complete snapshot before repair.
+## Report privately
 
-Watch history can contain filenames and URLs. Set `save-watch-history=no` in `user.conf` to disable new entries.
-
-## Reporting a Vulnerability
-
-Do not open a public GitHub issue for security vulnerabilities. Report them privately through GitHub Security Advisories on `https://github.com/EithonX/mpv-neon/security/advisories/new`.
-
-Include:
-
-1. A clear description of the vulnerability and affected component (`neon-cli`, `neon-plugin`, `neon-ui`, or install scripts).
-2. Minimal steps to reproduce.
-3. Any suggested mitigation or patch.
-
-You can expect an initial acknowledgement within 5 business days.
+Use [GitHub private vulnerability reporting](https://github.com/EithonX/mpv-neon/security/advisories/new).
+Include the affected release, reproduction steps, and platform. Do not include
+credentials, private URLs, or personal media paths.

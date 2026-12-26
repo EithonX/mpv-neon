@@ -106,6 +106,7 @@ end)
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    (root / "neon.toml").write_text("schema_version=2\n")
     _, plugin = locate_binaries()
     clip = root / "Episode 02.mkv"
     driver = root / "queue.lua"

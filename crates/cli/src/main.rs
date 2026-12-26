@@ -171,6 +171,9 @@ enum Commands {
         /// Explicit audio container stream index.
         #[arg(long)]
         audio_stream: Option<i64>,
+        /// Choose a local metadata reader (default: mpv on Windows, FFprobe elsewhere).
+        #[arg(long, value_enum, default_value_t)]
+        metadata_source: inspect::MetadataSource,
         #[arg(long)]
         json: bool,
     },
@@ -376,10 +379,18 @@ fn main() -> ExitCode {
         file,
         display,
         audio_stream,
+        metadata_source,
         json,
     } = &cli.command
     {
-        return match inspect::run(&paths, file, *display, *audio_stream, *json) {
+        return match inspect::run(
+            &paths,
+            file,
+            *display,
+            *audio_stream,
+            *metadata_source,
+            *json,
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => ui::command_error(&e),
         };
@@ -900,7 +911,6 @@ fn open_args(
     media_paths: &[String],
     private: bool,
     safe: bool,
-    fallback: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "--player-operation-mode=pseudo-gui".to_string(),
@@ -918,8 +928,8 @@ fn open_args(
             "--no-resume-playback".to_string(),
         ]);
     }
-    if fallback {
-        args.push("--osd-playing-msg=Safe mode · Check neon.toml".to_string());
+    if safe {
+        args.push("--osd-playing-msg=Safe mode".to_string());
     }
     if private || safe {
         args.extend([
@@ -948,21 +958,17 @@ fn cmd_open(
     online_previews: bool,
 ) -> Result<(), String> {
     let private = private || std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
-    let mut fallback = false;
     if !safe
         && (atomic::has_transaction_journal(&paths.root_dir)
             || atomic::has_install_marker(&paths.root_dir, &paths.config_dir))
-        && let Err(error) = launch::sync(paths)
     {
-        let local =
-            !media_paths.is_empty() && media_paths.iter().all(|path| Path::new(path).is_file());
-        if !local || !matches!(error, launch::SyncError::InvalidSettings(_)) {
-            return Err(error.into());
-        }
-        eprintln!("{} Opening in safe mode.", String::from(error));
-        fallback = true;
+        launch::sync(paths).map_err(|error| match error {
+            launch::SyncError::InvalidSettings(message) => {
+                format!("{message} Use neon open --safe to play without Neon.")
+            }
+            launch::SyncError::Update(message) => message,
+        })?;
     }
-    let safe = safe || fallback;
     let mut cmd = Command::new(&paths.mpv_bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -975,7 +981,6 @@ fn cmd_open(
             media_paths,
             private,
             safe,
-            fallback,
         ));
     cmd.env(
         "NEON_PREVIEW_FFMPEG",
@@ -1807,7 +1812,6 @@ fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), Stri
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CalibrationApply {
-    Unchanged,
     Applied,
     Cancelled,
     TimedOut,
@@ -1858,8 +1862,8 @@ fn apply_calibration(
     };
     let mut cfg = load_existing_config(paths)?;
     if !result.used_live_benchmark {
-        ui::phase_info("Calibration", &result.summary_detail);
-        return Ok(CalibrationApply::Unchanged);
+        ui::phase_warn("Calibration", &result.summary_detail);
+        return Ok(CalibrationApply::Incomplete);
     }
     if current()? != initial {
         return Err("Settings changed during calibration. Run neon calibrate again.".into());
@@ -1950,10 +1954,6 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<ExitCode, String> {
     ui::header("Neon Calibrate");
     let hw = HardwareProfile::detect();
     match apply_calibration(paths, &hw)? {
-        CalibrationApply::Unchanged => {
-            ui::outro("No measurement. Settings unchanged.");
-            Ok(ExitCode::SUCCESS)
-        }
         CalibrationApply::Applied => {
             ui::outro("Calibration applied.");
             Ok(ExitCode::SUCCESS)
@@ -3833,7 +3833,7 @@ echo neon-compiled-v1
         let base = std::env::temp_dir().join("Neon Test Café");
         let paths = InstallPaths::resolve(Some(&base));
         let movie = vec!["D:\\Movies With Spaces\\film.mkv".to_string()];
-        let args = open_args(&paths, true, &movie, false, false, false);
+        let args = open_args(&paths, true, &movie, false, false);
         assert!(
             args.contains(&format!("--config-dir={}", paths.config_dir.display())),
             "{args:?}"
@@ -3848,7 +3848,7 @@ echo neon-compiled-v1
         let base = std::env::temp_dir().join("neon-safe-mode-check");
         let paths = InstallPaths::resolve(Some(&base));
         let movie = vec!["D:\\film.mkv".to_string()];
-        let args = open_args(&paths, true, &movie, false, true, true);
+        let args = open_args(&paths, true, &movie, false, true);
         for required in [
             "--no-config",
             "--load-scripts=no",

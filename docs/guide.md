@@ -158,7 +158,7 @@ The directories `scripts`, `script-opts`, `shaders` and `fonts` belong to Neon. 
 
 ### Settings in neon.toml
 
-Keep the top-level `schema_version`. Open `neon config edit` or use your own editor. On managed launches, `neon open` checks the resolved settings and `user-input.conf` and recompiles changed preferences offline. If `neon.toml` cannot be parsed, local files open in safe mode and your edits stay intact. Use `neon open --safe` to bypass the configuration or `neon apply` to see the error. Run `neon apply` before launching mpv directly.
+Keep the top-level `schema_version`. Open `neon config edit` or use your own editor. On managed launches, `neon open` checks the resolved settings and `user-input.conf` and recompiles changed preferences offline. If `neon.toml` cannot be parsed, launch stops with the error and preserves your edits. Use `neon open --safe` to explicitly bypass Neon or fix the settings and run `neon apply`. Run `neon apply` before launching mpv directly.
 
 | Section | Keys |
 | --- | --- |
@@ -182,7 +182,7 @@ A temporary HTTP failure on an active disk stream retries the same range up to t
 
 Run `python3 scripts/disk_smoke.py` after building the workspace to exercise the shipping plugin against a local HTTP server. It checks MKV and MP4 playback, seeking, a changed ETag, competing players and bypass modes.
 
-On Linux, run `python3 scripts/reader_probe/check.py` with mpv 0.42, Rust, Cargo and FFmpeg. It builds a separate example plugin and plays synthetic MKV and MP4 files against a loopback HTTP server. The reader starts with a 64 KiB range and coalesces sequential reads up to 256 KiB. It checks each range and strong ETag before caching data in a 256 KiB temporary disk ring. The default player uses RAM. Tests cover interrupted reads, changed files, ignored ranges and access errors. Normal builds and releases exclude this experiment.
+For regression testing, `python3 scripts/disk_smoke.py` exercises the shipping reader against a loopback origin, including interrupted reads, validator changes and private playback. It does not rely on a duplicate experimental plugin.
 
 Run `python3 scripts/signal_smoke.py` for tagged SDR, PQ and HLG playback with stereo, 5.1 and 7.1 PCM. Run `python3 scripts/recovery_smoke.py` for a seven-second stall, a truncated response, a failed reconnect in a queue and normal advance after recovery. Both use null outputs. Physical display and audio-device checks remain separate.
 
@@ -216,9 +216,10 @@ generated output is backed up when rebuilt. Conditional profiles, explicit
 launch options and session choices can supersede saved values.
 
 `neon inspect file.mkv --display 1920x1080` reads local metadata through
-FFprobe when available, otherwise through an isolated, paused mpv reader with
-null audio/video output and a forced local media demuxer. The Windows bundle
-can therefore inspect ordinary MKV and MP4 files without an extra download.
+FFprobe on Linux and macOS, or the bundled mpv reader on Windows. Choose
+`--metadata-source mpv` or `--metadata-source ffprobe` to use the other
+reader explicitly. A missing or failed reader returns an error. The mpv
+reader uses null audio/video output and a forced local media demuxer.
 The quality planner and subtitle selector are shared with the player.
 Container stream indexes are not mpv track IDs; the audio estimate can be
 overridden with `--audio-stream INDEX`. No remote provider lookup, visible playback,
@@ -226,16 +227,21 @@ audio output or GPU benchmark is performed. Actual output size, color qualificat
 external subtitles, load and launch overrides are not known until playback.
 
 `neon status` is offline; `neon check` compares with the selected channel.
+Both return a failure exit status for unverified local integrity or configuration
+drift. A network error is not reported as a current release.
 `neon repair` uses the exact recorded release tag and archive checksum rather
 than silently upgrading. `neon history` lists local records by stable ID;
 `neon history resume ID` opens the corresponding media if it remains available.
 `neon history clear` clears only Neon's own history log after confirmation.
+If the history log is corrupt, Neon reports the error and preserves the file
+rather than erasing it on the next save.
 `neon cache` reports the release download and shader cache; `neon cache clear`
 removes only a verified inactive release archive after review. Shader and
 temporary stream data are kept because they may still be in use.
 
 The calibration summary compares measured p95 render time against the 24 fps
-frame deadline. Failed shader activation or an unsustained Lite baseline never
-replaces the previous calibration with a fabricated performance result.
+frame deadline. An incomplete measurement, including missing assets, sample
+generation failure, unconfirmed shaders or an unsustained Lite baseline, exits
+with an error and leaves the previous settings unchanged.
 Portable preference import/export in Settings does not include device calibration;
 import is a draft until applied, and export never overwrites an existing file.

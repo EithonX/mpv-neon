@@ -1,13 +1,13 @@
 # Neon Architecture
 
-Neon is organized as a Rust 2024 Cargo workspace with three crates, a thin Lua ASS presentation package, platform bootstrappers, and GitHub Actions workflows.
+Neon is organized as a Rust 2024 Cargo workspace with three crates, a Lua presentation layer and platform installers.
 
 ## Workspace Layout
 
 ```text
 neon/
 ├── crates/
-│   ├── core/      # Pure Rust domain logic (zero FFI, zero OS syscalls)
+│   ├── core/      # Domain logic and configuration
 │   ├── plugin/    # Native mpv C-plugin (cdylib: neon.dll / libneon.so / libneon.dylib)
 │   └── cli/       # Single-binary manager (neon.exe / neon)
 ├── ui/neon_ui/    # Thin ASS Lua UI (presentation and input routing only)
@@ -19,7 +19,7 @@ neon/
 
 ### `crates/core` (`neon-core`)
 
-Contains deterministic decision logic with zero FFI or OS dependencies so every rule is unit-tested on any host:
+Contains domain logic and configuration, independent of the mpv ABI:
 
 - `config/`: `neon.toml` schema, validation, keybind presets (`default` and `potplayer`), and deterministic generation of `mpv.conf`, `input.conf`, and `script-opts`.
 - `quality.rs`: Bits-per-pixel (BPP) compression analyzer with codec efficiency factors (AV1, HEVC, VP9, H.264), content classification (anime vs. live action, HDR vs. SDR), and tier-gated shader stack selection.
@@ -44,18 +44,18 @@ Compiles to a native mpv C-plugin (`cdylib`) exporting `mpv_open_cplugin`:
 
 ### `crates/cli` (`neon-cli`)
 
-Single static-friendly binary (`neon` / `neon.exe`) handling lifecycle management:
+Native manager binary (`neon` / `neon.exe`) handling lifecycle management:
 
 - **Hardware detection (`hardware.rs`):** Detects CPU features for `x86_64-v3` builds, GPU vendor/tier, total RAM, and OS paths.
-- **Silicon calibration (`calibrate.rs`):** Runs a 60-frame mpv benchmark for each available tier against synthetic frames to select the sustainable shader tier.
+- **Playback calibration (`calibrate.rs`):** Measures frame deadlines and shader activation on the local GPU. An incomplete measurement does not replace a saved calibration.
 - **Safe provisioning (`provision.rs`):** Downloads grouped by URL, mandatory SHA-256 verification against `manifest.json`, and safe `.zip`/`.7z` extraction that rejects `../` traversal, absolute paths, symlinks, and archives exceeding 512 MiB.
 - **Update recovery (`atomic.rs`)** uses a manager lock, a separate staging tree and per-item renames with reverse-order recovery. Three completed snapshots are retained after successful updates. CLI and runtime files are included. An interrupted process can require manual recovery.
 - **Diagnostics (`doctor.rs`):** Checks mpv version, plugin presence, shaders, fonts, `yt-dlp`, and `deno`, outputting a table, JSON, or Markdown report.
 
 ## Automation and Release Model
 
-All builds and releases run in GitHub Actions:
+GitHub Actions runs the cross-platform checks and release pipeline:
 
-- `ci.yml`: Runs Linux checks (fmt, clippy, unit tests, Lua 5.2 syntax and UI smoke, manifest check, hygiene check, headless E2E), cached Rust 1.93 MSRV verification, Windows tests + PE export verification, and combined Apple Silicon + Intel macOS checks on a single macOS runner.
-- `release.yml`: Handles both `v*` stable/prerelease tags and weekly `beta` builds in a single pass without duplicate artifacts, building both macOS targets on one runner, generating `SHA256SUMS.txt`, and pruning stale assets before uploading.
-- `upstream-sync.yml`: Scheduled weekly check (`scripts/sync_upstream.py`) that opens a PR for eligible upstream releases and missing hashes. Pinned versions stay fixed.
+- `ci.yml`: Runs Linux checks (workflow validation, fmt, clippy, unit tests, Lua 5.2 syntax and UI smoke, manifest check, hygiene check, headless E2E), Rust 1.93 MSRV verification, Windows tests + PE export verification, and combined Apple Silicon + Intel macOS checks on a single macOS runner.
+- `release.yml`: Handles both `v*` stable/prerelease tags and manually requested beta builds in a single pass without duplicate artifacts, building both macOS targets on one runner, generating `SHA256SUMS.txt`, and verifying the exact candidate before publishing.
+- `upstream-sync.yml`: Scheduled weekly check (`scripts/sync_upstream.py`) that opens a PR for eligible upstream releases and missing hashes. Updates require a reviewed pull request.

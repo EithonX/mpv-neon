@@ -162,17 +162,15 @@ pub fn run_calibration(
     let balanced_shaders = tier_benchmark_shaders(&paths.config_dir, HardwareTier::Balanced);
     let high_shaders = tier_benchmark_shaders(&paths.config_dir, HardwareTier::High);
     if balanced_shaders.is_none() && high_shaders.is_none() {
-        return Ok(CalibrationOutcome::Completed(CalibrationResult {
-            profile: None,
-            battery: false,
-            chosen_tier: heuristic,
-            used_live_benchmark: false,
-            summary_detail: format!("heuristic for {} (benchmark shaders missing)", hw.gpu_name),
-        }));
+        return Ok(CalibrationOutcome::Incomplete(
+            "Benchmark shaders missing. Run neon repair.".into(),
+        ));
     }
     let temp_dir = create_calibration_dir()?;
     let _cleanup = crate::Cleanup(temp_dir.clone());
-    let shader_cache_dir = shader_cache_dir(paths, &temp_dir);
+    let shader_cache_dir = temp_dir.join("shader-cache");
+    std::fs::create_dir(&shader_cache_dir)
+        .map_err(|e| format!("Cannot create benchmark cache: {e}"))?;
     let sample_path = temp_dir.join("pattern_720p.mkv");
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
@@ -188,13 +186,9 @@ pub fn run_calibration(
         ChildOutcome::Success if valid_sample(&sample_path) => {}
         _ => {
             ui::clear_live();
-            return Ok(CalibrationOutcome::Completed(CalibrationResult {
-                profile: None,
-                battery: false,
-                chosen_tier: heuristic,
-                used_live_benchmark: false,
-                summary_detail: format!("heuristic for {} (sample generation failed)", hw.gpu_name),
-            }));
+            return Ok(CalibrationOutcome::Incomplete(
+                "Sample generation failed. Check FFmpeg with neon doctor.".into(),
+            ));
         }
     }
     if CANCELLED.load(Ordering::Relaxed) {
@@ -423,25 +417,6 @@ fn create_calibration_dir() -> Result<PathBuf, String> {
     Err("Could not create calibration directory: name collision".to_string())
 }
 
-fn shader_cache_dir(paths: &InstallPaths, temp_dir: &Path) -> PathBuf {
-    let cache = paths.config_dir.join("cache");
-    let shaders = cache.join("shaders");
-    let linked = [&cache, &shaders].iter().any(|path| {
-        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    });
-    if !linked
-        && std::fs::create_dir_all(&shaders).is_ok()
-        && shaders.is_dir()
-        && !std::fs::symlink_metadata(&shaders)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return shaders;
-    }
-    let fallback = temp_dir.join("shader-cache");
-    let _ = std::fs::create_dir_all(&fallback);
-    fallback
-}
-
 fn valid_sample(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
@@ -468,8 +443,8 @@ fn format_summary_detail(
     if !used_live_benchmark {
         let detail = window_note.or_else(|| note.map(str::to_string));
         return match detail {
-            Some(detail) => format!("heuristic for {gpu_name} ({detail})"),
-            None => format!("heuristic for {gpu_name}"),
+            Some(detail) => format!("No measurement for {gpu_name} ({detail})"),
+            None => format!("No measurement for {gpu_name}"),
         };
     }
     let mut parts = Vec::new();
@@ -547,8 +522,8 @@ fn kill_child_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn bounded_child(cmd: &mut Command, deadline: Instant) -> ChildOutcome {
-    if CANCELLED.load(Ordering::Relaxed) {
+fn bounded_child(cmd: &mut Command, deadline: Instant, cancelled: &AtomicBool) -> ChildOutcome {
+    if cancelled.load(Ordering::Relaxed) {
         return ChildOutcome::Cancelled;
     }
     if Instant::now() >= deadline {
@@ -566,7 +541,7 @@ fn bounded_child(cmd: &mut Command, deadline: Instant) -> ChildOutcome {
         return ChildOutcome::SpawnFailed;
     };
     loop {
-        if CANCELLED.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Relaxed) {
             kill_child_tree(&mut child);
             return ChildOutcome::Cancelled;
         }
@@ -622,7 +597,7 @@ fn generate_test_pattern(
             cmd.args(["-q:v", "2"]);
         }
         cmd.arg(out);
-        match bounded_child(&mut cmd, deadline) {
+        match bounded_child(&mut cmd, deadline, &CANCELLED) {
             ChildOutcome::Failed | ChildOutcome::SpawnFailed => {
                 if Instant::now() >= deadline {
                     return ChildOutcome::TimedOut;
@@ -1250,7 +1225,7 @@ fn benchmark_mpv(
     let args = build_mpv_benchmark_args(sample, os, shader_cache_dir, script_path);
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
-    let child_outcome = bounded_child(&mut cmd, deadline);
+    let child_outcome = bounded_child(&mut cmd, deadline, &CANCELLED);
     if CANCELLED.load(Ordering::Relaxed) {
         return Err(BenchReject::Aborted);
     }
@@ -1656,7 +1631,7 @@ mod tests {
                 None,
                 false,
             ),
-            "heuristic for GPU (benchmark window resized during test)"
+            "No measurement for GPU (benchmark window resized during test)"
         );
     }
 
@@ -1716,11 +1691,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bounded_child_times_out_and_reaps() {
-        CANCELLED.store(false, Ordering::Relaxed);
+        let cancelled = AtomicBool::new(false);
         let started = Instant::now();
         let outcome = bounded_child(
             Command::new("sleep").arg("5"),
             Instant::now() + Duration::from_millis(50),
+            &cancelled,
         );
         assert_eq!(outcome, ChildOutcome::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1732,12 +1708,12 @@ mod rate_tests {
     use super::*;
     #[test]
     fn x09_cancelled_calibration_never_promotes_incomplete_result() {
-        CANCELLED.store(true, Ordering::Relaxed);
+        let cancelled = AtomicBool::new(true);
         let outcome = bounded_child(
             &mut Command::new("does-not-matter"),
             Instant::now() + Duration::from_secs(5),
+            &cancelled,
         );
-        CANCELLED.store(false, Ordering::Relaxed);
         assert_eq!(outcome, ChildOutcome::Cancelled);
         assert!(matches!(cancelled_outcome(), CalibrationOutcome::Cancelled));
     }

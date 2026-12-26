@@ -47,6 +47,7 @@ end)
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    (root / "neon.toml").write_text("schema_version=2\n")
     _, plugin = locate_binaries()
     driver = root / "edition.lua"
     driver.write_text(DRIVER)
