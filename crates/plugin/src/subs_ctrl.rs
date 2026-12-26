@@ -33,10 +33,13 @@ impl TrackKey {
 
 pub struct RetrySelection {
     entry: i64,
+    path: String,
+    edition: Option<i64>,
     size: i64,
     duration: f64,
     keys: [Option<TrackKey>; 2],
     pins: [bool; 2],
+    visible: [Option<bool>; 2],
 }
 
 fn current_entry(mpv: &MpvHandle) -> Option<i64> {
@@ -45,41 +48,93 @@ fn current_entry(mpv: &MpvHandle) -> Option<i64> {
 }
 
 impl RetrySelection {
-    pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, pins: [bool; 2]) -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn verified_fixture() -> Self {
+        Self {
+            entry: 7,
+            path: "https://example.invalid/episode.mkv".into(),
+            edition: None,
+            size: 100000,
+            duration: 30.,
+            keys: [
+                Some(TrackKey {
+                    id: 2,
+                    lang: "spa".into(),
+                    title: "Spanish dialogue".into(),
+                    codec: "subrip".into(),
+                }),
+                None,
+            ],
+            pins: [true, false],
+            visible: [Some(true), Some(false)],
+        }
+    }
+
+    pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, mut pins: [bool; 2]) -> Option<Self> {
         if write.failed
             || !pins.contains(&true)
-            || !crate::cache_ctrl::is_network_path(&mpv.get_property_string("path")?)
+            || write.ids
+                != [
+                    mpv.get_property_i64("sid"),
+                    mpv.get_property_i64("secondary-sid"),
+                ]
         {
             return None;
         }
+        let path = mpv.get_property_string("path").filter(|p| !p.is_empty())?;
         let tracks = parse_track_list(mpv).2;
         let mut keys = [None, None];
         for (i, id) in write.ids.into_iter().enumerate() {
             if pins[i]
                 && let Some(id) = id
             {
-                keys[i] = Some(TrackKey::from_track(tracks.iter().find(|s| s.id == id)?)?);
+                keys[i] = tracks
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(TrackKey::from_track);
+                if keys[i].is_none() {
+                    // Never turn an unverified external or removed track into a pinned Off.
+                    pins[i] = false;
+                }
             }
+        }
+        if !pins.contains(&true) {
+            return None;
         }
         Some(Self {
             entry: current_entry(mpv)?,
+            path,
+            edition: mpv.get_property_i64("current-edition"),
             size: mpv.get_property_i64("file-size").filter(|v| *v > 0)?,
             duration: mpv
                 .get_property_f64("duration")
                 .filter(|d| d.is_finite() && *d > 0.)?,
             keys,
             pins,
+            visible: ["sub-visibility", "secondary-sub-visibility"]
+                .map(|p| mpv.get_property_flag(p)),
         })
     }
 
     pub fn restore(&self, mpv: &MpvHandle, pins: &mut [bool; 2]) -> bool {
-        if mpv.get_property_flag("user-data/neon/retrying") != Some(true)
-            || matches!(
-                mpv.get_property_json("user-data/neon/disk-identity")
-                    .as_ref()
-                    .and_then(serde_json::Value::as_str),
-                Some("changed" | "unverified")
-            )
+        let retrying = mpv.get_property_flag("user-data/neon/retrying") == Some(true)
+            && crate::cache_ctrl::is_network_path(&self.path);
+        let reloading = mpv
+            .get_property_json("user-data/neon/reload-entry")
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(|entry| entry.parse::<i64>().ok())
+            == Some(self.entry);
+        if !(retrying || reloading)
+            || mpv.get_property_string("path").as_deref() != Some(self.path.as_str())
+            || mpv.get_property_i64("current-edition") != self.edition
+            || (retrying
+                && matches!(
+                    mpv.get_property_json("user-data/neon/disk-identity")
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str),
+                    Some("changed" | "unverified")
+                ))
             || current_entry(mpv) != Some(self.entry)
             || mpv.get_property_i64("file-size") != Some(self.size)
             || !mpv
@@ -122,8 +177,20 @@ impl RetrySelection {
         if write_slots(mpv, ids, keep).failed {
             return false;
         }
-        for (p, saved) in pins.iter_mut().zip(self.pins) {
-            *p |= saved;
+        for (i, prop) in ["sub-visibility", "secondary-sub-visibility"]
+            .into_iter()
+            .enumerate()
+        {
+            if self.pins[i]
+                && !pins[i]
+                && let Some(visible) = self.visible[i]
+                && !["set-from-commandline", "set-locally"].iter().any(|flag| {
+                    mpv.get_property_flag(&format!("option-info/{prop}/{flag}")) == Some(true)
+                })
+            {
+                let _ = mpv.set_property_string(prop, if visible { "yes" } else { "no" });
+            }
+            pins[i] |= self.pins[i];
         }
         true
     }

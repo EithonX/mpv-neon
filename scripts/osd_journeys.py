@@ -1,0 +1,208 @@
+"""Measure actual rendered mpv OSD pixels on paused black video without a display."""
+import ctypes as C
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+from e2e_smoke import locate_binaries
+
+ROOT = Path(__file__).resolve().parent.parent
+P = C.c_void_p
+W, H = 640, 360
+
+
+class Param(C.Structure):
+    _fields_ = [("type", C.c_int), ("data", P)]
+
+
+class Player:
+    def __init__(self, config):
+        # The Linux mpv package includes libmpv 2 and its software render API.
+        self.lib = C.CDLL(os.environ.get("NEON_LIBMPV", "libmpv.so.2"), mode=C.RTLD_GLOBAL)
+        self.create = self.fn("mpv_create", P)
+        self.option = self.fn("mpv_set_option_string", C.c_int, P, C.c_char_p, C.c_char_p)
+        self.init = self.fn("mpv_initialize", C.c_int, P)
+        self.cmd = self.fn("mpv_command", C.c_int, P, C.POINTER(C.c_char_p))
+        self.get = self.fn("mpv_get_property_string", P, P, C.c_char_p)
+        self.free = self.fn("mpv_free", None, P)
+        self.wait = self.fn("mpv_wait_event", P, P, C.c_double)
+        self.destroy = self.fn("mpv_terminate_destroy", None, P)
+        self.rcreate = self.fn("mpv_render_context_create", C.c_int, C.POINTER(P), P, C.POINTER(Param))
+        self.render = self.fn("mpv_render_context_render", C.c_int, P, C.POINTER(Param))
+        self.update = self.fn("mpv_render_context_update", C.c_uint64, P)
+        self.rfree = self.fn("mpv_render_context_free", None, P)
+        self.handle = self.create()
+        self.context = P()
+        assert self.handle
+        try:
+            # Don't start a native window or hardware renderer. Load shipping code
+            # explicitly, retaining the real typed config directory.
+            for k, v in {
+                "config": "no", "config-dir": str(config), "vo": "libmpv",
+                "ao": "null", "hwdec": "no", "pause": "yes", "idle": "yes",
+                "ytdl": "no", "osd-font": "DejaVu Sans", "osd-font-size": "28",
+                "osd-level": "1", "load-scripts": "no", "input-default-bindings": "yes",
+                "input-conf": str(config / "input.conf"),
+            }.items():
+                self.check(self.option(self.handle, k.encode(), v.encode()), k)
+            self.check(self.init(self.handle), "initialize")
+            self.api = C.create_string_buffer(b"sw")
+            self.check(self.rcreate(C.byref(self.context), self.handle,
+                                    (Param * 2)(Param(1, C.cast(self.api, P)), Param(0, None))), "software render")
+            self.size = (C.c_int * 2)(W, H)
+            self.format = C.create_string_buffer(b"rgb0")
+            self.stride = C.c_size_t(W * 4)
+            self.surface = C.create_string_buffer(W * H * 4 + 64)
+            self.pixels = (C.addressof(self.surface) + 63) & ~63
+            self.nonblock = C.c_int(0)
+            # mpv/render.h: SW_SIZE, SW_FORMAT, SW_STRIDE, SW_POINTER, BLOCK_FOR_TARGET_TIME.
+            self.params = (Param * 6)(
+                Param(17, C.cast(self.size, P)), Param(18, C.cast(self.format, P)),
+                Param(19, C.cast(C.byref(self.stride), P)), Param(20, self.pixels),
+                Param(12, C.cast(C.byref(self.nonblock), P)), Param(0, None),
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def fn(self, name, restype, *args):
+        func = getattr(self.lib, name)
+        func.restype, func.argtypes = restype, args
+        return func
+
+    @staticmethod
+    def check(rc, action):
+        if rc < 0:
+            raise RuntimeError(f"{action}: mpv error {rc}")
+
+    def command(self, *args):
+        argv = (C.c_char_p * (len(args) + 1))(*(str(arg).encode() for arg in args), None)
+        self.check(self.cmd(self.handle, argv), args[0])
+
+    def prop(self, key):
+        value = self.get(self.handle, key.encode())
+        if not value:
+            return None
+        try:
+            return C.string_at(value).decode(errors="replace")
+        finally:
+            self.free(value)
+
+    def frame(self):
+        self.wait(self.handle, 0)
+        self.update(self.context)
+        self.check(self.render(self.context, self.params), "render")
+        data = C.string_at(self.pixels, W * H * 4)
+        # The fourth byte is undefined in rgb0; compare RGB only.
+        return sum(1 for i in range(0, len(data), 4) if
+                   data[i] > 120 and data[i + 1] > 120 and data[i + 2] > 120)
+
+    def until(self, predicate, seconds, context):
+        deadline = time.monotonic() + seconds
+        last = 0
+        while time.monotonic() < deadline:
+            last = self.frame()
+            if predicate(last):
+                return last
+            time.sleep(.04)
+        raise AssertionError(f"{context}: last visible pixels={last}; path={self.prop('path')}")
+
+    def settle(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.frame()
+            time.sleep(.04)
+
+    def transient(self, name, action, deadline=2.7):
+        self.until(lambda n: n < 10, 4, f"{name}: prior notice did not clear")
+        action()
+        peak = self.until(lambda n: n > 35, 1.5, f"{name}: notice never appeared")
+        self.until(lambda n: n < 10, deadline, f"{name}: notice remained")
+        self.settle(.2)
+        assert self.frame() < 10, f"{name}: notice reappeared"
+        print(f"{name}: rendered {peak} bright pixels, then cleared", flush=True)
+
+    def close(self):
+        if self.context:
+            self.rfree(self.context)
+            self.context = P()
+        if self.handle:
+            self.destroy(self.handle)
+            self.handle = None
+
+
+def main():
+    cli, plugin = locate_binaries()
+    os.environ["NEON_PRIVATE"] = "1"
+    os.environ["NEON_OFFLINE"] = "1"
+    os.environ["NEON_LANGUAGE"] = "en"
+    with tempfile.TemporaryDirectory(prefix="neon-render-osd-") as tmp:
+        cfg = Path(tmp)
+        settings = "schema_version=2\n[hardware]\ntier='lite'\n"
+        (cfg / "neon.toml").write_text(settings)
+        (cfg / "target-settings.toml").write_text(settings)
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+        ui = cfg / "neon_ui"
+        shutil.copytree(ROOT / "ui/neon_ui", ui)
+        media = cfg / "Black fixture.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=black:s=640x360:r=24:d=20", "-f", "lavfi", "-i",
+                        "anullsrc=d=20", "-c:v", "mpeg4", "-c:a", "aac", media],
+                       check=True, timeout=30)
+        driver = cfg / "notice_probe.lua"
+        driver.write_text("""local mp=require 'mp'
+package.path=os.getenv('NEON_TEST_OSD_UI')..'/?.lua;'..package.path
+local R=require 'renderer'
+mp.register_script_message('neon-test-invalid-notice',function()
+    R.notice('Invalid duration guard',1400)
+end)
+""")
+        os.environ["NEON_TEST_OSD_UI"] = str(ui)
+        p = Player(cfg)
+        try:
+            p.command("load-script", ui)
+            p.command("load-script", plugin)
+            p.command("load-script", driver)
+            p.command("loadfile", media)
+            p.until(lambda n: p.prop("vo-configured") == "yes"
+                    and p.prop("idle-active") == "no" and p.prop("user-data/neon/state") is not None,
+                    6, "player did not configure")
+            p.settle(1.2)
+            assert p.prop("pause") == "yes", "fixture must stay paused"
+            message = lambda *args: p.command("script-message", *args)
+            p.transient("locked notice", lambda: message("neon-lock-controls"))
+            p.transient("released lock notice", lambda: message("neon-lock-controls"))
+            p.transient("native plugin speed notice", lambda: message("neon-speed-toggle"))
+            p.transient("subtitle result notice", lambda: message("neon-sub-mode-cycle"))
+            p.transient("milliseconds passed to seconds guard", lambda: message("neon-test-invalid-notice"))
+            p.transient("generated native seek feedback", lambda: p.command("keypress", "RIGHT"))
+            assert abs(float(p.prop("time-pos"))-5)<1, "generated seek must move the actual position"
+            p.transient("generated native audio delay feedback", lambda: p.command("keypress", "Ctrl+Alt+UP"))
+            assert abs(float(p.prop("audio-delay"))-.1)<.001
+            p.transient("audio and primary subtitle delay reset", lambda: p.command("keypress", "Ctrl+Alt+BS"))
+            assert abs(float(p.prop("audio-delay")))<.001 and abs(float(p.prop("sub-delay")))<.001
+            message("neon-menu-open-standalone", "root")
+            p.until(lambda n: n > 200, 2, "menu did not render")
+            p.command("keypress", "q")
+            p.until(lambda n: n < 10, 2, "menu did not clear")
+            message("neon-sub-search-toggle")
+            p.until(lambda n: n > 35, 2, "search did not render")
+            p.command("keypress", "ESC")
+            p.until(lambda n: n < 10, 2, "search did not clear")
+            message("neon-hud-toggle")
+            p.until(lambda n: n > 35, 2, "HUD did not render")
+            p.settle(2)
+            assert p.frame() > 35, "explicit HUD should remain until toggled off"
+            message("neon-hud-toggle")
+            p.until(lambda n: n < 10, 2, "HUD did not clear")
+            assert p.prop("pause") == "yes", "notices cannot depend on playback progress"
+            print("Timed notices and explicit overlays verified from actual rendered frames", flush=True)
+        finally:
+            p.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -94,6 +94,10 @@ def main() -> int:
         ):
             violations.append(f"{rel}: UI scripts cannot run external processes")
 
+        if (rel.as_posix().startswith("ui/neon_ui/") and rel.name != "renderer.lua"
+                and re.search(r"\bmp\s*\.\s*osd_message\s*\(", text)):
+            violations.append(f"{rel}: use the bounded renderer.notice duration interface")
+
         for lineno, line in enumerate(text.splitlines(), start=1):
             if "\u2014" in line:
                 violations.append(f"{rel}:{lineno}: contains forbidden em dash")

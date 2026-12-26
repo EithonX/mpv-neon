@@ -1,6 +1,17 @@
 local assdraw = require "mp.assdraw"
+local mp = require "mp"
 
 local M = {}
+
+-- mpv Lua accepts seconds, unlike the input command and C plugin.
+-- Invalid durations fail back to a short notice rather than a stuck overlay.
+function M.notice(text, seconds)
+    if type(text) ~= "string" or text == "" then return end
+    if type(seconds) ~= "number" or seconds ~= seconds or seconds < 0.5 or seconds > 6 then
+        seconds = 1.5
+    end
+    mp.osd_message(text, seconds)
+end
 
 M.TOKENS = {
     panel = "#121214",

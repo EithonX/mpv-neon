@@ -113,14 +113,8 @@ impl PrefsStore {
         self.last_change = Some(Instant::now());
     }
 
-    pub fn toggle_speed(&mut self, current_speed: f64) -> f64 {
-        if !valid_speed(current_speed) {
-            return 1.0;
-        }
-        if (current_speed - 1.0).abs() > 0.01 {
-            self.state.saved_speed = Some(current_speed);
-            self.dirty[1] = true;
-            self.last_change = Some(Instant::now());
+    pub fn planned_speed(&self, current_speed: f64) -> f64 {
+        if !valid_speed(current_speed) || (current_speed - 1.0).abs() > 0.01 {
             1.0
         } else {
             self.state
@@ -128,6 +122,22 @@ impl PrefsStore {
                 .filter(|v| valid_speed(*v))
                 .unwrap_or(1.5)
         }
+    }
+
+    pub fn remember_applied_reset(&mut self, previous: f64, observed: f64) {
+        if valid_speed(previous) && (previous - 1.0).abs() > 0.01 && (observed - 1.0).abs() < 0.001
+        {
+            self.state.saved_speed = Some(previous);
+            self.dirty[1] = true;
+            self.last_change = Some(Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    fn toggle_speed(&mut self, current: f64) -> f64 {
+        let target = self.planned_speed(current);
+        self.remember_applied_reset(current, target);
+        target
     }
 
     pub fn flush_if_due(&mut self) {
@@ -228,6 +238,17 @@ impl PrefsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_speed_reset_does_not_overwrite_saved_preference() {
+        let mut store = PrefsStore::in_memory();
+        assert_eq!(store.toggle_speed(1.5), 1.);
+        assert_eq!(store.planned_speed(2.), 1.);
+        store.remember_applied_reset(2., 2.);
+        assert_eq!(store.planned_speed(1.), 1.5);
+        store.remember_applied_reset(2., 1.);
+        assert_eq!(store.planned_speed(1.), 2.);
+    }
 
     #[test]
     fn speed_toggle_and_atomic_persistence_work() {

@@ -33,7 +33,7 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 | Ctrl+Alt+Left / Right | Adjust subtitle delay by -100 / +100 ms |
 | Ctrl+Alt+Backspace | Reset both delays |
 | Esc / q | Quit during playback |
-| `Left` / `Right` | Seek -5s / +5s |
+| `Left` / `Right` | Seek -5s / +5s (native OSD shows the resulting playback position) |
 | `Ctrl+Left` / `Ctrl+Right` | Seek -30s / +30s |
 | `Shift+Left` / `Shift+Right` | Seek -1m 25s / +1m 25s |
 | `Alt+Left` / `Alt+Right` | Seek -1s / +1s exact |
@@ -49,6 +49,8 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 | `Ctrl+Shift+L` | Lock common playback controls. Hold Esc for 750 ms or use the shortcut again to release |
 | `Ctrl+Shift+R` | Retry an interrupted direct stream after automatic attempts run out |
 
+Short status notices use bounded durations and expire even while playback is paused. The optional Render HUD is a deliberate persistent overlay until toggled off.
+
 ## Returning to a video
 
 On the home screen, **Open file** accepts one path or URL (including paths with spaces), without requiring mpv command syntax. **Open Clipboard** accepts one path or URL. The file and subtitle pickers own their input until submitted or dismissed; file changes invalidate unsubmitted actions.
@@ -57,7 +59,7 @@ Select a recent file to continue. Right-click it, click the ellipsis or press Sh
 
 To keep saved positions off the home screen, set `show_recent = false` in `[ui]`. Open the file and choose **Playback > Saved position** to jump back. Set `hub_history = false` to stop recording as well. Private playback skips both. Neon saves local files longer than 30 seconds. The first five seconds protect an existing position from an accidental open. The final five seconds reset it.
 
-- **Playback > Reload Current** reopens the same playlist entry. Resume needs a seekable file with matching duration, edition and known size when available.
+- **Playback > Reload Current** reopens the same playlist entry. Resume needs a seekable file with matching duration, edition and known size when available. With known size and matching embedded track identity, pinned subtitle choices, visibility and per-slot delays are restored. Unverified external tracks are not restored; an explicit command-line selection still takes priority.
 - **Playback > Stop after this video** holds the last frame once. Choose the next item to continue.
 - **Playback > Go live** appears for network streams with a moving seek range and no known duration.
 - **Video > Editions** selects a cut when the file offers several. Neon uses local chapters and skips shared resume and external timing for these files.
@@ -77,7 +79,7 @@ Choose **Find subtitles** in either subtitle slot. The first two options work wi
 | Gestdown | `Breaking Bad S01E01 \| en` | Gestdown gets the title, then the selected show ID, season, episode and language |
 | OpenSubtitles API | `Interstellar \| en` | OpenSubtitles gets the title, language and any episode numbers. Requires `NEON_OPENSUBTITLES_KEY`. Downloads can use `NEON_OPENSUBTITLES_TOKEN` and count against quota |
 
-Check the suggested title before submitting. For a show, include the season. Pick a release to load its temporary SRT. Release matching stays local. With matching audio and subtitle languages, Primary favors signs or forced tracks and Dual favors explicit dub captions. For full subtitles even when you understand the spoken audio, set `neon config set subtitles.always_dialogue true`. Use `subtitles.prefer_accessibility` to favor eligible CC/SDH; `subtitles.dubtitles_only` requires explicit dub wording; `subtitles.allow_translation_second` opts into translation fallback. An empty `slang` delegates automatic language selection to mpv. CC or SDH alone does not establish a dub match. Unlabeled tracks show **Type unknown**.
+Check the suggested title before submitting. For a show, include the season. Pick a release to load its temporary SRT. Release matching stays local. With matching audio and subtitle languages, Primary favors signs or forced tracks and Dual favors explicit dub captions. For full subtitles even when you understand the spoken audio, set `neon config set subtitles.always_dialogue true`. Use `subtitles.prefer_accessibility` to favor eligible CC/SDH; `subtitles.dubtitles_only` requires explicit dub wording; `subtitles.allow_translation_second` opts into translation fallback. An empty `slang` delegates automatic language selection to mpv. Ctrl+L then switches between mpv automatic selection and Off; Dual requires preferred languages. CC or SDH alone does not establish a dub match. Unlabeled tracks show **Type unknown**.
 
 For networks using a private certificate authority, `NEON_SUBTITLE_CA_BUNDLE` accepts an absolute path to a trusted PEM bundle for online subtitle requests only. It replaces the default roots for those requests. Certificate and hostname verification stay enabled.
 

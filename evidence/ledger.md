@@ -14,6 +14,7 @@ Run `cargo build --locked --workspace` first. CI runs the following scripts agai
 
 | Check | Observations |
 | --- | --- |
+| `osd_journeys.py` | Actual libmpv software-rendered RGB frames: lock, release, speed/subtitle result, invalid notice duration, generated seek and delay feedback, menu/search removal and explicit HUD toggle on paused black video. |
 | `interaction_journeys.py` | Generated default and PotPlayer bindings through actual mpv input; valid single/double-click window, modal navigation and dismissal, path with spaces, portable preference restore, audio profile changes and external filter removal. |
 | `playback_journeys.py` | Generated config, selected audio/subtitle role transitions, late tracks, manual Off, actual locked input and local history. CI verifies and loads the pinned ModernZ Lua and icon font for the lock journey. |
 | `queue_smoke.py` | J02, J04 and part of J18. Eight duplicate entries with distinct IDs, exact reload at 18 seconds, pause, speed, one-shot stop, repeat restoration and an F8 reassignment. |

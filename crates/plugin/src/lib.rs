@@ -360,7 +360,6 @@ impl PluginRuntime {
         self.apply_quality_plan(mpv);
         self.apply_smart_cache(mpv, is_net);
         if let Some(saved) = self.retry_selection.take()
-            && is_net
             && saved.restore(mpv, &mut self.sub_pins)
         {
             self.retry_selection = Some(saved);
@@ -368,6 +367,7 @@ impl PluginRuntime {
         if mpv.get_property_flag("user-data/neon/retrying") == Some(true) {
             let _ = mpv.set_property_string("user-data/neon/retrying", "no");
         }
+        let _ = mpv.set_property_string("user-data/neon/reload-entry", "");
         self.apply_smart_subtitles(mpv);
         self.subs_ready_for_file = true;
         self.finder.catalog(mpv, self.gen_id);
@@ -409,6 +409,15 @@ impl PluginRuntime {
                 self.sub_pins[slot] = true;
                 if let Some(write) = &mut self.sub_write {
                     write.ids[slot] = id;
+                    if let Some(saved) =
+                        subs_ctrl::RetrySelection::snapshot(mpv, *write, self.sub_pins)
+                    {
+                        self.retry_selection = Some(saved);
+                    } else if id
+                        .is_some_and(|id| inventory.iter().any(|t| t.id == id && t.external))
+                    {
+                        self.retry_selection = None;
+                    }
                 }
             }
         }
@@ -651,6 +660,83 @@ impl PluginRuntime {
         );
         self.dual_available = dual;
         self.sub_write = Some(write);
+        // Automatic inventory changes may be demuxer teardown, including a
+        // partial track list. Only verified user choices refresh the snapshot.
+    }
+
+    fn request_sub_mode(&mut self, mpv: &MpvHandle, mode: SubtitleMode, announce: bool) {
+        if !self.cfg.subtitles.smart_subs {
+            mpv.show_text("Automatic subtitles disabled in settings", 1200);
+            return;
+        }
+        let delegated = self.cfg.subtitles.slang.is_empty();
+        if delegated && mode == SubtitleMode::Dual {
+            mpv.show_text("Dual needs preferred subtitle languages", 1500);
+            return;
+        }
+        self.finder.cancel();
+        self.sub_pins = [false; 2];
+        self.retry_selection = None;
+        let restore_mpv = delegated && mode == SubtitleMode::Primary;
+        self.sub_mode = mode;
+        if self.file_loaded_at.is_none() {
+            if restore_mpv {
+                let _ = mpv.set_property_string("options/sid", "auto");
+                let _ = mpv.set_property_string("options/sub-visibility", "yes");
+                let _ = mpv.set_property_string("options/secondary-sid", "no");
+            }
+            if announce {
+                mpv.show_text(
+                    match mode {
+                        SubtitleMode::Primary => "Primary subtitles for next file",
+                        SubtitleMode::Dual => "Dual subtitles for next file",
+                        SubtitleMode::Off => "Subtitles off for next file",
+                    },
+                    1200,
+                );
+            }
+            self.publish_telemetry(mpv);
+            return;
+        }
+        let mut restored = true;
+        if restore_mpv {
+            restored &= mpv.set_property_string("secondary-sid", "no") >= 0;
+            restored &= mpv.set_property_string("secondary-sub-visibility", "no") >= 0;
+            restored &= mpv.set_property_string("sid", "auto") >= 0;
+            restored &= mpv.set_property_string("sub-visibility", "yes") >= 0;
+        }
+        self.apply_smart_subtitles(mpv);
+        let ids = [
+            mpv.get_property_i64("sid"),
+            mpv.get_property_i64("secondary-sid"),
+        ];
+        let visible = [
+            mpv.get_property_flag("sub-visibility"),
+            mpv.get_property_flag("secondary-sub-visibility"),
+        ];
+        let failed = !restored
+            || self
+                .sub_write
+                .is_some_and(|write| write.status(ids, visible, true, self.sub_pins) != "applied");
+        let message = if failed {
+            "Subtitle selection not applied"
+        } else if delegated && mode == SubtitleMode::Primary {
+            "Subtitles: mpv language selection"
+        } else {
+            match (mode, ids) {
+                (SubtitleMode::Off, [None, None]) => "Subtitles: Off",
+                (SubtitleMode::Dual, [Some(_), Some(_)]) => "Subtitles: Dual",
+                (SubtitleMode::Dual, [Some(_), None]) | (SubtitleMode::Dual, [None, Some(_)]) => {
+                    "Dual · only one eligible track"
+                }
+                (_, [None, None]) => "No eligible subtitle track",
+                _ => "Subtitles: Primary",
+            }
+        };
+        if announce || failed {
+            mpv.show_text(message, 1200);
+        }
+        self.publish_telemetry(mpv);
     }
 
     fn init_skip_intervals(&mut self, mpv: &MpvHandle) {
@@ -822,18 +908,26 @@ impl PluginRuntime {
         match cmd {
             "neon-speed-toggle" => {
                 let cur = mpv.get_property_f64("speed").unwrap_or(1.0);
-                let next = self.prefs.toggle_speed(cur);
-                let _ = mpv.set_property_string("speed", &format!("{next:.2}"));
-                mpv.show_text(&format!("Speed: {next:.2}x"), 1200);
+                let next = self.prefs.planned_speed(cur);
+                if mpv.set_property_string("speed", &next.to_string()) >= 0
+                    && let Some(observed) = mpv.get_property_f64("speed")
+                    && (observed - next).abs() < 0.001
+                {
+                    self.prefs.remember_applied_reset(cur, observed);
+                    mpv.show_text(&format!("Speed: {observed:.2}x"), 1200);
+                } else {
+                    mpv.show_text("Speed change unavailable", 1500);
+                }
             }
             "neon-deband-toggle" => {
                 if self.shader_mode == ShaderMode::Purist
                     || self.governor.current_tier() == neon_core::config::HardwareTier::Purist
                 {
-                    mpv.show_text("Purist", 1000);
+                    mpv.show_text("Deband disabled by Purist mode", 1200);
                     return;
                 }
                 if !mpv.automatic_allowed("deband") {
+                    mpv.show_text("Deband controlled by custom settings", 1500);
                     return;
                 }
                 let cur = if self.ab_bypass {
@@ -842,15 +936,26 @@ impl PluginRuntime {
                     mpv.get_property_flag("deband").unwrap_or(false)
                 };
                 let next = !cur;
+                if !self.ab_bypass
+                    && (mpv.set_property_string("deband", if next { "yes" } else { "no" }) < 0
+                        || mpv.get_property_flag("deband") != Some(next))
+                {
+                    mpv.show_text("Deband change unavailable", 1500);
+                    return;
+                }
                 self.manual_deband = Some(next);
                 if let Some(plan) = &mut self.active_plan {
                     plan.deband = next;
                 }
-                if self.ab_bypass {
-                    return;
-                }
-                let _ = mpv.set_property_string("deband", if next { "yes" } else { "no" });
-                mpv.show_text(if next { "Deband: ON" } else { "Deband: OFF" }, 1200);
+                mpv.show_text(
+                    match (self.ab_bypass, next) {
+                        (true, true) => "Deband enabled after comparison",
+                        (true, false) => "Deband disabled after comparison",
+                        (false, true) => "Deband: ON",
+                        (false, false) => "Deband: OFF",
+                    },
+                    1200,
+                );
                 self.publish_telemetry(mpv);
             }
             "neon-select-sub" if self.subs_ready_for_file => {
@@ -894,54 +999,28 @@ impl PluginRuntime {
                 self.sub_pins = [false; 2];
                 self.retry_selection = None;
                 self.cfg.subtitles.always_dialogue = !self.cfg.subtitles.always_dialogue;
-                self.sub_mode = SubtitleMode::Primary;
                 self.apply_smart_subtitles(mpv);
                 self.publish_telemetry(mpv);
             }
             "neon-sub-mode-cycle" => {
-                if !self.cfg.subtitles.smart_subs {
-                    mpv.show_text("Automatic subtitles disabled in settings", 1200);
-                    return;
-                }
-                self.finder.cancel();
-                self.sub_pins = [false; 2];
-                self.retry_selection = None;
-                self.sub_mode = match self.sub_mode {
+                let mode = match self.sub_mode {
+                    SubtitleMode::Primary if self.cfg.subtitles.slang.is_empty() => {
+                        SubtitleMode::Off
+                    }
                     SubtitleMode::Primary => SubtitleMode::Dual,
                     SubtitleMode::Dual => SubtitleMode::Off,
                     SubtitleMode::Off => SubtitleMode::Primary,
                 };
-                self.apply_smart_subtitles(mpv);
-                mpv.show_text(
-                    if self.cfg.subtitles.smart_subs {
-                        match self.sub_mode {
-                            SubtitleMode::Primary => "Subtitles: Primary",
-                            SubtitleMode::Dual => "Subtitles: Dual",
-                            SubtitleMode::Off => "Subtitles: Off",
-                        }
-                    } else {
-                        "Automatic subtitles disabled in settings"
-                    },
-                    1200,
-                );
-                self.publish_telemetry(mpv);
+                self.request_sub_mode(mpv, mode, true);
             }
             "neon-set-sub-mode" => {
-                if !self.cfg.subtitles.smart_subs {
-                    return;
-                }
                 if let Some(mode) = match args.get(1).map(String::as_str) {
                     Some("primary") => Some(SubtitleMode::Primary),
                     Some("dual") => Some(SubtitleMode::Dual),
                     Some("off") => Some(SubtitleMode::Off),
                     _ => None,
                 } {
-                    self.finder.cancel();
-                    self.sub_pins = [false; 2];
-                    self.retry_selection = None;
-                    self.sub_mode = mode;
-                    self.apply_smart_subtitles(mpv);
-                    self.publish_telemetry(mpv);
+                    self.request_sub_mode(mpv, mode, false);
                 }
             }
             "neon-set-shader-mode" => {
@@ -1016,12 +1095,29 @@ impl PluginRuntime {
                     let _ = mpv.set_property_string("video-sync", "display-resample");
                     let _ = mpv.set_property_string("interpolation", "yes");
                     let _ = mpv.set_property_string("tscale", "oversample");
-                    mpv.show_text("Smooth Pans: ON", 1200);
+                    mpv.show_text(
+                        if mpv.get_property_flag("interpolation") == Some(true)
+                            && mpv.get_property_string("video-sync").as_deref()
+                                == Some("display-resample")
+                        {
+                            "Smooth pans configured"
+                        } else {
+                            "Smooth pans requested · not applied"
+                        },
+                        1500,
+                    );
                 } else {
                     self.pending_ac = None;
                     let _ = mpv.set_property_string("interpolation", "no");
                     let _ = mpv.set_property_string("video-sync", "audio");
-                    mpv.show_text("Smooth Pans: OFF", 1200);
+                    mpv.show_text(
+                        if mpv.get_property_flag("interpolation") == Some(false) {
+                            "Smooth pans: Off"
+                        } else {
+                            "Smooth pans off · change not applied"
+                        },
+                        1500,
+                    );
                 }
                 self.publish_telemetry(mpv);
             }
@@ -1993,6 +2089,12 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         let (audio, inventory) = PluginRuntime::subtitle_snapshot(&mpv);
                         if audio == rt.sub_audio && inventory == rt.sub_inventory {
                             rt.sub_pins[slot] = true;
+                            if let Some(write) = rt.sub_write
+                                && let Some(saved) =
+                                    subs_ctrl::RetrySelection::snapshot(&mpv, write, rt.sub_pins)
+                            {
+                                rt.retry_selection = Some(saved);
+                            }
                         }
                     }
                     rt.publish_telemetry(&mpv)
@@ -2216,6 +2318,20 @@ mod tests {
         assert_eq!(mock.prop("sid").as_deref(), Some("1"));
         assert!(rt.sub_pins[0]);
         assert!(!rt.sub_pins[1]);
+    }
+
+    #[test]
+    fn unavailable_track_observations_cannot_erase_verified_retry_selection() {
+        // This mock has no typed native properties. Represent a verified previous
+        // snapshot directly and exercise the unavailable-observation branch.
+        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.subs_ready_for_file = true;
+        rt.retry_selection = Some(subs_ctrl::RetrySelection::verified_fixture());
+        rt.sub_pins = [false, false];
+        rt.apply_smart_subtitles(mock.handle());
+        assert!(rt.retry_selection.is_some());
     }
 
     #[test]

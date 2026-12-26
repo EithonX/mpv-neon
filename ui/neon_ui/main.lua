@@ -10,6 +10,8 @@ local menu_ov = mp.create_osd_overlay("ass-events")
 local widget_ov = mp.create_osd_overlay("ass-events")
 
 local telemetry = nil
+local restore_pending_sub_timing = function() end
+local cancel_pending_sub_timing = function() end
 local skip_state = nil
 local history_entries = {}
 local search_state = nil
@@ -1094,7 +1096,7 @@ local function open_search()
         local slot,id=search_slot,search_id
         close_search()
         if not Pages.mark_line(slot,id,hit.start_sec,pos,local_text) then
-            mp.osd_message(T("Sync point unavailable"),1.4)
+            R.notice(T("Sync point unavailable"),1.4)
         end
     end
     mp.add_forced_key_binding("Ctrl+ENTER","neon-search-point",function() mark(search_hits[search_selected]) end)
@@ -1110,10 +1112,10 @@ local function open_search()
             or mp.get_property_number("sub-fps",0)~=0 then return end
         local offset = pos - cue_time(hit)
         if math.abs(offset) > 30 then
-            mp.osd_message(T("Choose a line within 30 seconds"), 1.6)
+            R.notice(T("Choose a line within 30 seconds"), 1.6)
         elseif Pages.adjust_delay(search_slot, search_id, offset) then
             close_search()
-            mp.osd_message(string.format("%+.0f ms", offset * 1000), 1.2)
+            R.notice(string.format("%+.0f ms", offset * 1000), 1.2)
         end
     end
     mp.add_forced_key_binding("Shift+ENTER", "neon-search-sync", function() align(search_hits[search_selected]) end)
@@ -1335,6 +1337,7 @@ mp.observe_property("user-data/neon/state", "native", function(_, val)
         return
     end
     telemetry = next_t
+    restore_pending_sub_timing()
     if menu_open then
         rebuild_panels()
         render_menus()
@@ -1429,6 +1432,7 @@ mp.observe_property("osd-dimensions", "native", function()
 end)
 
 local function reset_file_ui()
+    cancel_pending_sub_timing()
     Pages.cancel_input()
     Pages.cancel_find()
     clear_esc_swallow()
@@ -1471,7 +1475,7 @@ local function release_lock()
     if mp.get_property_native("user-data/osc/visibility") == "never" then
         mp.commandv("script-message", "osc-visibility", old_visibility, "no-osd")
     end
-    mp.osd_message("Unlocked", 0.85)
+    R.notice("Unlocked", 0.85)
 end
 
 mp.register_script_message("neon-lock-controls", function()
@@ -1491,7 +1495,7 @@ mp.register_script_message("neon-lock-controls", function()
     old_visibility = mp.get_property_native("user-data/osc/visibility", "auto")
     if old_visibility ~= "auto" and old_visibility ~= "always" and old_visibility ~= "never" then old_visibility = "auto" end
     mp.commandv("script-message", "osc-visibility", "never", "no-osd")
-    local function hint() mp.osd_message("Locked   ·   Hold Esc", 1.4) end
+    local function hint() R.notice("Locked   ·   Hold Esc", 1.4) end
     local seen = {}
     local function guard(key)
         if type(key) ~= "string" or key == "" or seen[key] then return end
@@ -1588,13 +1592,30 @@ mp.observe_property("user-data/neon/disk", "native", function(_,raw)
     if messages[disk.reason] then stream.failure = messages[disk.reason] end
 end)
 
+local function set_recovery(value)
+    if Pages.recovery==value then return end
+    Pages.recovery=value
+    if menu_open then
+        local top=panels[#panels]
+        local selected=top and top.items[top.selected]
+        -- A disappearing retry/cancel action must not arm a different action
+        -- under the user's current cursor or Enter key.
+        if not value and top and top.id=="tools" and selected and selected.recovery_action then
+            close_menu()
+        else
+            rebuild_panels()
+            render_menus()
+        end
+    end
+end
+
 local function clear_stream()
     if not stream then return end
     local s = stream
     stop_status(s)
     if s.holding and entry() == s.id then hold_queue(s, false) end
     stream = nil
-    Pages.recovery = nil
+    set_recovery(nil)
     mp.set_property_bool("user-data/neon/retrying", false)
     if s.timer then s.timer:kill() end
     if s.watch then s.watch:kill() end
@@ -1604,29 +1625,29 @@ end
 local function interrupted(s,manual)
     if s.timer or s.loading or not s.pos or s.pos + 12 >= s.duration then return end
     if s.watch then s.watch:kill() s.watch = nil end
-    Pages.recovery={
+    set_recovery({
         retry=function()
             if stream==s then mp.commandv("script-message","neon-retry") end
         end,
         cancel=function()
             if stream~=s or s.loading then return end
             clear_stream()
-            mp.osd_message("Reconnect cancelled",1.4)
+            R.notice("Reconnect cancelled",1.4)
         end,
-    }
+    })
     if s.failure and not manual then
         s.attempt = #delays + 1
-        mp.osd_message(s.failure .. "   ·   Ctrl+Shift+R", 4.5)
+        R.notice(s.failure .. "   ·   Ctrl+Shift+R", 4.5)
         return
     end
     s.failure = nil
     s.attempt = s.attempt + 1
     local delay = manual and 0 or delays[s.attempt]
     if not delay then
-        mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
+        R.notice(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
         return
     end
-    mp.osd_message(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1.6)
+    R.notice(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1.6)
     local wait_started
     local function sample_link()
         mp.set_property("user-data/neon/link","unknown")
@@ -1647,10 +1668,10 @@ local function interrupted(s,manual)
             if link == "down" then
                 if not wait_started then
                     wait_started = mp.get_time()
-                    mp.osd_message(T("Waiting for network"), 1.8)
+                    R.notice(T("Waiting for network"), 1.8)
                 elseif mp.get_time() - wait_started >= 600 then
                     s.attempt = #delays + 1
-                    mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
+                    R.notice(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
                     return
                 end
                 sample_link()
@@ -1658,7 +1679,7 @@ local function interrupted(s,manual)
                 return
             end
         end
-        Pages.recovery = nil
+        set_recovery(nil)
         s.loading = true
         if mp.enable_messages then
             s.listening = {}
@@ -1691,8 +1712,24 @@ local function capture_audio(s)
         end
     end
     s.audio_delay=mp.get_property_number("audio-delay")
-    s.sub_delay=mp.get_property_number("sub-delay")
-    s.second_delay=mp.get_property_number("secondary-sub-delay")
+    s.sub_timing={}
+    for _,slot in ipairs({"sid","secondary-sid"}) do
+        local sid=mp.get_property_number(slot)
+        local prop=slot=="sid" and "sub-delay" or "secondary-sub-delay"
+        if not sid or sid<=0 then
+            s.sub_timing[slot]={off=true,prop=prop,delay=mp.get_property_number(prop)}
+        else
+            for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+                if track.type=="sub" and track.id==sid then
+                    local key=track_signature(track)
+                    if key then
+                        s.sub_timing[slot]={key=key,prop=prop,delay=mp.get_property_number(prop)}
+                    end
+                    break
+                end
+            end
+        end
+    end
 end
 
 local function restore_audio(s)
@@ -1711,8 +1748,67 @@ local function restore_audio(s)
             end
         end
     end
-    if s.sub_delay then mp.set_property_number("sub-delay",s.sub_delay) end
-    if s.second_delay then mp.set_property_number("secondary-sub-delay",s.second_delay) end
+
+end
+
+local pending_timing
+local timing_timer
+
+cancel_pending_sub_timing = function()
+    pending_timing = nil
+    if timing_timer then timing_timer:kill(); timing_timer=nil end
+end
+
+restore_pending_sub_timing = function()
+    local pending=pending_timing
+    if not pending then return end
+    local saved=pending.saved
+    if entry()~=saved.id or mp.get_property("path")~=saved.path
+        or mp.get_property_number("file-size",0)~=saved.size
+        or math.abs(mp.get_property_number("duration",0)-saved.duration)>=1 then
+        cancel_pending_sub_timing(); return
+    end
+    if saved.generation and (not telemetry or not telemetry.generation or telemetry.generation<=saved.generation) then return end
+    -- Actual audio selection can trigger a new automatic subtitle decision.
+    if saved.aid and saved.aid~=mp.get_property("aid") then return end
+    for slot, item in pairs(pending.items) do
+        local current=mp.get_property_number(item.prop)
+        if current~=item.before then
+            pending.items[slot]=nil
+        elseif item.off then
+            if mp.get_property_number(slot,0)==0 then
+                if current~=item.delay then mp.set_property_number(item.prop,item.delay) end
+                pending.items[slot]=nil
+            end
+        elseif item.key and mp.get_property_number(slot)==item.key.id then
+            for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+                if track.type=="sub" and track.id==item.key.id then
+                    local key=track_signature(track)
+                    if key and key.lang==item.key.lang and key.title==item.key.title and key.codec==item.key.codec then
+                        if current~=item.delay then mp.set_property_number(item.prop,item.delay) end
+                        pending.items[slot]=nil
+                    end
+                    break
+                end
+            end
+        end
+    end
+    if not next(pending.items) then cancel_pending_sub_timing() end
+end
+
+local function queue_sub_timing(saved)
+    cancel_pending_sub_timing()
+    if saved.size<=0 or not saved.path or not saved.sub_timing then return end
+    local items={}
+    for slot,item in pairs(saved.sub_timing) do
+        if type(item.delay)=="number" and item.delay==item.delay and math.abs(item.delay)<=3600 then
+            items[slot]={key=item.key,off=item.off,prop=item.prop,delay=item.delay,before=mp.get_property_number(item.prop)}
+        end
+    end
+    if not next(items) then return end
+    pending_timing={saved=saved,items=items}
+    timing_timer=mp.add_timeout(2,cancel_pending_sub_timing)
+    restore_pending_sub_timing()
 end
 
 local reload
@@ -1773,14 +1869,17 @@ mp.register_script_message("neon-reload-current", function()
         edition=mp.get_property_number("edition"), stop=Pages.stop_after ~= nil}
     if not s.path or not s.pos or not s.duration or s.pos >= s.duration
         or not mp.get_property_bool("seekable") then
-        mp.osd_message(T("Resume unavailable"), 1.5)
+        R.notice(T("Resume unavailable"), 1.5)
         return
     end
+    s.generation=telemetry and telemetry.generation
     capture_audio(s)
     reload = s
+    mp.set_property("user-data/neon/reload-entry",tostring(id))
     if not mp.commandv("playlist-play-index", tostring(index), "yes") then
         reload = nil
-        mp.osd_message(T("Resume unavailable"), 1.5)
+        mp.set_property("user-data/neon/reload-entry","")
+        R.notice(T("Resume unavailable"), 1.5)
     end
 end)
 
@@ -1792,17 +1891,18 @@ local function finish_reload(id, duration, size)
         or math.abs(duration-s.duration) >= 1 or (s.size > 0 and s.size ~= size)
         or not mp.get_property_bool("seekable") then
         mp.set_property_bool("pause", true)
-        mp.osd_message(T("Resume unavailable"), 2)
+        R.notice(T("Resume unavailable"), 2)
         return
     end
     restore_audio(s)
+    queue_sub_timing(s)
     mp.set_property_number("speed", s.speed)
     if s.stop then stop_after(true) end
     if mp.commandv("seek", tostring(s.pos), "absolute+exact") then
         mp.set_property_bool("pause", s.paused)
     else
         mp.set_property_bool("pause", true)
-        mp.osd_message(T("Resume unavailable"), 2)
+        R.notice(T("Resume unavailable"), 2)
     end
 end
 
@@ -1816,6 +1916,7 @@ local function checkpoint(s)
     s.pos=pos
     s.paused=mp.get_property_bool("pause")
     s.speed=mp.get_property_number("speed",1)
+    s.generation=telemetry and telemetry.generation
     capture_audio(s)
 end
 
@@ -1869,7 +1970,10 @@ end)
 
 mp.register_event("end-file", function(e)
     reset_file_ui()
-    if reload and reload.started then reload = nil end
+    if reload and reload.started then
+        reload = nil
+        mp.set_property("user-data/neon/reload-entry","")
+    end
     Pages.stop_after, Pages.held = nil, nil
     local s = stream
     if s and e and s.loading and not s.started and e.reason == "stop" then return end
@@ -1922,7 +2026,11 @@ end
 mp.register_event("start-file", function(e)
     reset_file_ui()
     if reload then
-        if e and e.playlist_entry_id == reload.id then reload.started = true else reload = nil end
+        if e and e.playlist_entry_id == reload.id then reload.started = true
+        else
+            reload = nil
+            mp.set_property("user-data/neon/reload-entry","")
+        end
     end
     if stream and stream.loading and e and e.playlist_entry_id == stream.id then
         stream.started = true
@@ -1948,7 +2056,7 @@ mp.register_event("file-loaded", function()
             or math.abs(stream.duration - duration) >= 1 or (stream.size > 0 and size ~= stream.size) then
             clear_stream()
             mp.set_property_bool("pause", true)
-            mp.osd_message(identity=="unverified" and T("Resume unavailable") or "Stream changed   ·   Resume cancelled", 2.8)
+            R.notice(identity=="unverified" and T("Resume unavailable") or "Stream changed   ·   Resume cancelled", 2.8)
             return
         end
         local s = stream
@@ -1958,12 +2066,13 @@ mp.register_event("file-loaded", function()
         s.loading, s.started, s.ended = false, false, false
         s.resume, s.restarted = s.pos, false
         restore_audio(s)
+        queue_sub_timing(s)
         mp.commandv("seek", tostring(s.pos), "absolute+exact")
         mp.set_property_number("speed", s.speed)
         mp.set_property_bool("pause", s.paused)
     else
         clear_stream()
-        stream = {id=id, duration=duration, size=size, attempt=0}
+        stream = {id=id, path=mp.get_property("path"), duration=duration, size=size, attempt=0}
         local idle = mp.get_property("idle", "no")
         if idle ~= "yes" then
             stream.idle = idle

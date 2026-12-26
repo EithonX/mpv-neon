@@ -736,8 +736,25 @@ impl MpvHandle {
     }
 
     pub fn show_text(&self, text: &str, duration_ms: u32) {
-        let dur = duration_ms.to_string();
+        let dur = bounded_notice_ms(duration_ms).to_string();
         let _ = self.command(&["show-text", text, &dur]);
+    }
+}
+
+fn bounded_notice_ms(duration_ms: u32) -> u32 {
+    if (500..=6000).contains(&duration_ms) {
+        duration_ms
+    } else {
+        1500
+    }
+}
+
+#[test]
+fn notice_duration_is_bounded_in_milliseconds() {
+    assert_eq!(bounded_notice_ms(1400), 1400);
+    assert_eq!(bounded_notice_ms(6000), 6000);
+    for invalid in [0, 1, 499, 6001, u32::MAX] {
+        assert_eq!(bounded_notice_ms(invalid), 1500);
     }
 }
 

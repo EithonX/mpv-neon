@@ -83,7 +83,45 @@ mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("mpv delegation"); return end
     local s=state()
     if not s or s.generation==0 then return end
-    if mp.get_property_number("sid")==2 and s.subtitles.reason=="mpv_language_selection" then ok() end
+    if step==1 and mp.get_property_number("sid")==2 and s.subtitles.reason=="mpv_language_selection" then
+        next_step(); msg("neon-sub-mode-cycle")
+    elseif step==2 and selected(nil,nil) and s.sub_mode=="off" then
+        next_step(); msg("neon-sub-mode-cycle")
+    elseif step==3 and mp.get_property_number("sid")==2 and s.sub_mode=="primary"
+        and mp.get_property_bool("sub-visibility") then ok() end
+end)
+"""
+RELOAD = r"""
+local generation
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("local reload subtitle intent"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected(2,nil) then
+        generation=s.generation
+        next_step(); mp.set_property_number("sid",1)
+    elseif step==2 and mp.get_property_number("sid")==1 and s.subtitles.scope=="file" then
+        next_step(); msg("neon-select-sub","secondary-sid","3",tostring(s.generation))
+    elseif step==3 and selected(1,3) then
+        next_step()
+        mp.set_property_bool("sub-visibility",false)
+        mp.set_property_number("sub-delay",0.35)
+        mp.set_property_number("secondary-sub-delay",-0.2)
+        mp.set_property_number("speed",1.25)
+        mp.commandv("seek","18","absolute+exact")
+    elseif step==4 and math.abs(mp.get_property_number("time-pos",0)-18)<.1 and not mp.get_property_bool("seeking")
+        and not mp.get_property_bool("sub-visibility") and s.subtitles.scope=="file" then
+        next_step(); msg("neon-reload-current")
+    elseif step==5 and s.generation>generation and math.abs(mp.get_property_number("time-pos",0)-18)<.1
+        and not mp.get_property_bool("seeking") and mp.get_property_number("sid")==1
+        and mp.get_property_number("secondary-sid")==3 and not mp.get_property_bool("sub-visibility")
+        and mp.get_property_bool("secondary-sub-visibility")
+        and math.abs(mp.get_property_number("sub-delay",0)-0.35)<.001
+        and math.abs(mp.get_property_number("secondary-sub-delay",0)+0.2)<.001
+        and mp.get_property_bool("pause") and math.abs(mp.get_property_number("speed",0)-1.25)<.001 then
+        next_step(); generation=s.generation
+        mp.commandv("loadfile",os.getenv("NEON_NEXT"),"replace")
+    elseif step==6 and s.generation>generation and selected(2,nil) then ok() end
 end)
 """
 LOCK = r"""
@@ -202,12 +240,17 @@ def main():
                 raise SystemExit(f"{name}:\n{result.stdout}\n{result.stderr[-2000:]}")
             print(f"{name}: passed")
 
+        next_media = root / "next.mkv"
+        shutil.copyfile(clip, next_media)
+        os.environ["NEON_NEXT"] = str(next_media)
         run("audio_switch", SUBS, profile("switch", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1")
         run("late_translation", LATE, profile("late", "[subtitles]\ndefault_mode='primary'\n"), late_clip, "--aid=1")
         run("same_language_dialogue", OPTIONS,
             profile("options", "[subtitles]\nalways_dialogue=true\nprefer_accessibility=true\n"), clip, "--aid=2")
         run("empty_slang_delegates", DELEGATE, profile("delegate", "[subtitles]\nslang=[]\n"), clip,
             "--aid=1", "--slang=en")
+        run("reload_preserves_embedded_selection_visibility_and_timing", RELOAD,
+            profile("reload", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", ui=True)
         run("lock_real_input", LOCK, profile("lock", ""), clip, "--aid=1", ui=True)
         cfg = profile("history", "")
         run("first_save_portable_cwd", HISTORY, cfg, clip, private=False, cwd=cfg)

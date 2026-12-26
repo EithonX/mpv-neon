@@ -37,30 +37,30 @@ WHEEL_DOWN add volume -2
 UP add volume 2
 DOWN add volume -2
 
-RIGHT no-osd seek 5; show-text \">> 5s\" 1200
-LEFT no-osd seek -5; show-text \"<< 5s\" 1200
-Shift+RIGHT no-osd seek 85; show-text \">> 1m 25s\" 1200
-Shift+LEFT no-osd seek -85; show-text \"<< 1m 25s\" 1200
-Ctrl+RIGHT no-osd seek 30; show-text \">> 30s\" 1200
-Ctrl+LEFT no-osd seek -30; show-text \"<< 30s\" 1200
-Alt+RIGHT no-osd seek 1 exact; show-text \">> 1s exact\" 1200
-Alt+LEFT no-osd seek -1 exact; show-text \"<< 1s exact\" 1200
+RIGHT osd-msg seek 5
+LEFT osd-msg seek -5
+Shift+RIGHT osd-msg seek 85
+Shift+LEFT osd-msg seek -85
+Ctrl+RIGHT osd-msg seek 30
+Ctrl+LEFT osd-msg seek -30
+Alt+RIGHT osd-msg seek 1 exact
+Alt+LEFT osd-msg seek -1 exact
 
-PGUP no-osd add chapter 1; show-text \"Next Chapter\" 1200
-PGDWN no-osd add chapter -1; show-text \"Previous Chapter\" 1200
-Shift+PGUP no-osd seek 300; show-text \">> 5m\" 1200
-Shift+PGDWN no-osd seek -300; show-text \"<< 5m\" 1200
+PGUP osd-msg add chapter 1
+PGDWN osd-msg add chapter -1
+Shift+PGUP osd-msg seek 300
+Shift+PGDWN osd-msg seek -300
 
 x add speed -0.1
 c add speed 0.1
 z script-message neon-speed-toggle
 BS set speed 1.0
 
-Ctrl+Alt+UP no-osd add audio-delay 0.100; show-text \"Audio Delay: ${audio-delay}\" 1500
-Ctrl+Alt+DOWN no-osd add audio-delay -0.100; show-text \"Audio Delay: ${audio-delay}\" 1500
-Ctrl+Alt+LEFT no-osd add sub-delay -0.100; show-text \"Subtitle Delay: ${sub-delay}\" 1500
-Ctrl+Alt+RIGHT no-osd add sub-delay 0.100; show-text \"Subtitle Delay: ${sub-delay}\" 1500
-Ctrl+Alt+BS no-osd set audio-delay 0; no-osd set sub-delay 0; show-text \"Audio/Sub Delay Reset\" 1500
+Ctrl+Alt+UP osd-msg add audio-delay 0.100
+Ctrl+Alt+DOWN osd-msg add audio-delay -0.100
+Ctrl+Alt+LEFT osd-msg add sub-delay -0.100
+Ctrl+Alt+RIGHT osd-msg add sub-delay 0.100
+Ctrl+Alt+BS no-osd set audio-delay 0; no-osd set sub-delay 0; show-text \"Audio: ${audio-delay}  ·  Primary subtitle: ${sub-delay}\" 1500
 
 Tab script-message neon-skip-accept
 Ctrl+z script-message neon-skip-undo

@@ -1459,6 +1459,14 @@ do
     check("removed filter doesn't falsely show active",items[1].pill_active and not items[2].pill_active)
     props.af=nil
 end
+do
+    R.notice("bounded",1.4)
+    check("valid seconds preserved",commands[#commands][3]==1.4)
+    for _,invalid in ipairs({0,1400,math.huge,0/0,-1,"1.5"}) do
+        R.notice("bounded",invalid)
+        check("invalid notice duration falls back",commands[#commands][3]==1.5)
+    end
+end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

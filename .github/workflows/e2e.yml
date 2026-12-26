@@ -45,6 +45,8 @@ jobs:
           PY
       - name: Generated configuration playback journeys
         run: python3 scripts/playback_journeys.py
+      - name: Rendered status and overlay expiry
+        run: python3 scripts/osd_journeys.py
       - name: Native key, menu and preference journeys
         run: python3 scripts/interaction_journeys.py
       - name: Playlist and subtitle state
