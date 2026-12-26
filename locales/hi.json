@@ -21,6 +21,7 @@
   "Audio signal": "ऑडियो सिग्नल",
   "Auto": "अपने आप",
   "Automatic": "स्वचालित",
+  "Automatic subtitles disabled": "स्वचालित उपशीर्षक बंद",
   "Base picture": "मूल चित्र",
   "Battery": "बैटरी",
   "Buffer": "बफ़र",
@@ -92,6 +93,7 @@
   "Format": "फ़ॉर्मैट",
   "Forward limit": "आगे की सीमा",
   "Frame budget": "फ़्रेम समय सीमा",
+  "Full dialogue": "पूरा संवाद",
   "Fullscreen": "पूरी स्क्रीन",
   "Go live": "लाइव पर जाएँ",
   "Headphone Crossfeed": "हेडफ़ोन क्रॉसफ़ीड",
@@ -267,6 +269,7 @@
   "Worker drops": "छूटे कार्य",
   "Workload limit": "लोड के अनुसार सीमा",
   "Write failures": "लिखने में त्रुटियाँ",
+  "mpv language selection": "mpv का भाषा चयन",
   "overridden by": "बदला गया",
   "under 1m left": "एक मिनट से कम बाकी"
 }

@@ -15,6 +15,7 @@ pub struct TrackedMedia {
 pub struct HistoryState {
     pub save: bool,
     current: Option<TrackedMedia>,
+    pending: Vec<TrackedMedia>,
 }
 
 impl HistoryState {
@@ -22,11 +23,51 @@ impl HistoryState {
         Self {
             save,
             current: None,
+            pending: Vec::new(),
         }
     }
 
     pub fn track(&mut self, media: TrackedMedia) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|old| old.path != media.path)
+        {
+            self.finish();
+        }
         self.current = Some(media);
+    }
+
+    pub fn finish(&mut self) {
+        if let Some(old) = self.current.take() {
+            self.pending.retain(|entry| entry.path != old.path);
+            if self.pending.len() >= 16 {
+                self.pending.remove(0);
+            }
+            self.pending.push(old);
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn forget_pending(&mut self, path: Option<&str>) {
+        if let Some(path) = path {
+            self.pending.retain(|entry| entry.path != path);
+        } else {
+            self.pending.clear();
+        }
+    }
+
+    pub fn position(&mut self, time: f64) {
+        if let Some(media) = &mut self.current
+            && time.is_finite()
+            && time >= 0.0
+            && time <= media.duration + 0.5
+        {
+            media.time_pos = time;
+        }
     }
 
     pub fn retitle(&mut self, title: String) {
@@ -36,25 +77,30 @@ impl HistoryState {
     }
 
     pub fn persist(&mut self, config_dir: Option<&Path>) {
-        let Some(media) = &self.current else {
-            return;
-        };
-        if !self.save
-            || media.path.contains("://")
-            || media.path.is_empty()
-            || media.duration <= 0.0
-        {
+        if !self.save {
             self.current = None;
+            self.pending.clear();
             return;
         }
-        let Some(dir) = config_dir else {
-            return;
+        let eligible = |media: &TrackedMedia| {
+            !media.path.contains("://")
+                && !media.path.is_empty()
+                && media.duration.is_finite()
+                && media.duration > 30.0
+                && media.time_pos.is_finite()
+                && media.time_pos > 5.0
         };
-        if !dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == dir) {
+        if self.current.as_ref().is_some_and(|media| !eligible(media)) {
+            self.current = None;
+        }
+        self.pending.retain(eligible);
+        if self.current.is_none() && self.pending.is_empty() {
             return;
         }
-        let saved_pos = resume_pos(media.time_pos, media.duration);
-        let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
+        let Some(dir) = config_dir else { return };
+        if !valid_history_dir(dir) {
+            return;
+        }
         let Some(_history_lock) = HistoryLock::acquire(dir) else {
             return;
         };
@@ -69,17 +115,15 @@ impl HistoryState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return,
         };
-        if media.time_pos <= 5.
-            && parse_watch_history(&existing, 200).iter().any(|e| {
-                e.path == media.path && e.time_pos > 5. && (e.duration - media.duration).abs() < 1.
-            })
-        {
-            self.current = None;
-            return;
+        let mut updated = existing.clone();
+        for media in self.pending.iter().chain(self.current.iter()) {
+            let saved_pos = resume_pos(media.time_pos, media.duration);
+            let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
+            updated = append_capped_history(&updated, &line, 200);
         }
-        let updated = append_capped_history(&existing, &line, 200);
-        if Self::replace(dir, &updated) {
+        if updated == existing || Self::replace(dir, &updated) {
             self.current = None;
+            self.pending.clear();
         }
     }
 
@@ -114,7 +158,7 @@ impl HistoryState {
     }
 
     pub fn forget(dir: &Path, item: Option<(&str, f64, f64)>) -> bool {
-        if !dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == dir) {
+        if !valid_history_dir(dir) {
             return false;
         }
         let Some(_lock) = HistoryLock::acquire_with(dir, std::time::Duration::ZERO) else {
@@ -166,12 +210,20 @@ impl HistoryState {
                         local_path(&item.path).is_some()
                             && Path::new(&item.path).is_absolute()
                             && Path::new(&item.path).is_file()
+                            && resume_pos(item.time_pos, item.duration) > 0.0
                     })
                     .take(5)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
     }
+}
+
+fn valid_history_dir(dir: &Path) -> bool {
+    // A fallback path that is just the working directory is not necessarily a
+    // player configuration. A real portable config may legitimately be cwd.
+    dir.is_absolute()
+        && (!std::env::current_dir().is_ok_and(|cwd| cwd == dir) || dir.join("neon.toml").is_file())
 }
 
 pub fn local_path(raw: &str) -> Option<String> {
@@ -326,6 +378,29 @@ mod tests {
         assert!(state.current.is_none());
         let text = std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap();
         assert_eq!(parse_watch_history(&text, 10).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_previous_file_cannot_be_overwritten_by_next_file_position() {
+        let dir = std::env::temp_dir().join(format!("neon-history-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = |path: &str, pos| TrackedMedia {
+            path: path.to_owned(),
+            title: path.to_owned(),
+            time_pos: pos,
+            duration: 100.,
+        };
+        let mut state = HistoryState::new(true);
+        state.track(media("/a.mkv", 26.));
+        state.position(27.);
+        state.finish();
+        state.position(1.); // No current item, e.g. a network stream.
+        state.track(media("/b.mkv", 46.));
+        state.persist(Some(&dir));
+        assert_eq!(HistoryState::resume(&dir, "/a.mkv", 100.), Some(27.));
+        assert_eq!(HistoryState::resume(&dir, "/b.mkv", 100.), Some(46.));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -235,9 +235,9 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
         || data
             .lines()
             .any(|line| line.len() > 16384 || line.trim().eq_ignore_ascii_case("[events]"))
-        || !lines
+        || lines
             .next()
-            .is_some_and(|s| s.trim().parse::<u32>().is_ok())
+            .is_none_or(|s| s.trim().parse::<u32>().is_err())
         || !lines.next().is_some_and(|s| s.contains("-->"))
         || neon_core::subs::search::parse_subtitles(data).is_empty()
     {

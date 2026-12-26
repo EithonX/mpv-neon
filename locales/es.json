@@ -21,6 +21,7 @@
   "Audio signal": "Señal de audio",
   "Auto": "Automático",
   "Automatic": "Automático",
+  "Automatic subtitles disabled": "Subtítulos automáticos desactivados",
   "Base picture": "Imagen base",
   "Battery": "Batería",
   "Buffer": "Búfer",
@@ -92,6 +93,7 @@
   "Format": "Formato",
   "Forward limit": "Límite de avance",
   "Frame budget": "Tiempo por cuadro",
+  "Full dialogue": "Diálogo completo",
   "Fullscreen": "Pantalla completa",
   "Go live": "Ir al directo",
   "Headphone Crossfeed": "Mezcla para auriculares",
@@ -267,6 +269,7 @@
   "Worker drops": "Tareas descartadas",
   "Workload limit": "Límite por carga",
   "Write failures": "Errores de escritura",
+  "mpv language selection": "Selección de idioma de mpv",
   "overridden by": "reasignada por",
   "under 1m left": "Queda menos de 1 min"
 }

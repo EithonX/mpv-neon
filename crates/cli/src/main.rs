@@ -249,6 +249,21 @@ fn main() -> ExitCode {
         ));
         return ExitCode::FAILURE;
     }
+    if matches!(cli.command, Commands::Check) {
+        if atomic::has_transaction_journal(&paths.root_dir) {
+            ui::error_line(
+                "error: An update is incomplete. Run neon doctor or neon update to recover.",
+            );
+            return ExitCode::FAILURE;
+        }
+        return match check_update(&paths) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                ui::error_line(&format!("error: {e}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut guard = match atomic::lock(&paths.root_dir) {
         Ok(file) => Some(file),
         Err(e) => {
@@ -286,7 +301,7 @@ fn main() -> ExitCode {
                 no_header,
             },
         ),
-        Commands::Check => check_update(&paths),
+        Commands::Check => unreachable!("read-only check handled above"),
         Commands::Update {
             channel,
             offline,
@@ -1396,20 +1411,64 @@ fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
 
 fn check_update(paths: &InstallPaths) -> Result<(), String> {
     let cfg = load_existing_config(paths)?;
-    let release = provision::resolve_release(cfg.updates.channel)?;
     let versions = provision::Versions::load(paths, false);
-    if versions.source("neon") == Some(release.expected_hash.as_str())
-        && install_files_complete(paths)
-        && versions.intact(paths)
+    let channel = match cfg.updates.channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Beta => "beta",
+    };
+    println!("Neon manager    {}", env!("CARGO_PKG_VERSION"));
+    println!("Channel         {channel}");
+    println!(
+        "Installed       {}",
+        versions.release_tag().unwrap_or("Unknown release tag")
+    );
+    println!(
+        "Build receipt   {}",
+        versions
+            .source("neon")
+            .filter(|value| value.len() <= 64
+                && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
+            .unwrap_or("Missing or invalid")
+    );
+    let release = match provision::resolve_release(cfg.updates.channel) {
+        Ok(release) => release,
+        Err(err) => {
+            ui::clear_live();
+            return Err(format!("Unable to check the {channel} channel. {err}"));
+        }
+    };
+    ui::clear_live();
+    if atomic::has_transaction_journal(&paths.root_dir)
+        || provision::Versions::load(paths, false).source("neon") != versions.source("neon")
+        || load_existing_config(paths)?.updates.channel != cfg.updates.channel
     {
-        println!("Current release installed.");
-    } else if versions.source("neon") == Some(release.expected_hash.as_str()) {
-        println!("Installation needs repair. Run neon update.");
+        return Err("Installation changed during check. Run neon check again.".into());
+    }
+    println!("Available       {}", release.tag);
+    println!("Build checksum  {}", release.expected_hash);
+    if versions.source("neon") == Some(release.expected_hash.as_str()) {
+        if install_files_complete(paths)
+            && versions.intact(paths)
+            && launch::script_opts_intact(&paths.config_dir)
+            && !launch::drifted(&paths.config_dir.join("mpv.conf"))
+            && !launch::drifted(&paths.config_dir.join("input.conf"))
+        {
+            println!(
+                "Status          Current release installed ({})",
+                release.tag
+            );
+        } else {
+            println!(
+                "Status          Current release; installation or generated files need attention"
+            );
+            println!("Next            neon doctor, then neon update");
+        }
+    } else if versions.source("neon").is_none() {
+        println!("Status          Installed build cannot be verified");
+        println!("Next            neon doctor, then neon update");
     } else {
-        println!(
-            "Different release available on {:?}. Run neon update to install.",
-            cfg.updates.channel
-        );
+        println!("Status          Different release available on {channel}");
+        println!("Next            neon update");
     }
     Ok(())
 }

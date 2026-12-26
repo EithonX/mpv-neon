@@ -114,8 +114,7 @@ impl Seek for Remote {
         let SeekFrom::Start(pos) = to else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        if !pos.is_multiple_of(BLOCK as u64)
-            || !self.identity.as_ref().is_some_and(|v| pos < v.size)
+        if !pos.is_multiple_of(BLOCK as u64) || self.identity.as_ref().is_none_or(|v| pos >= v.size)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }

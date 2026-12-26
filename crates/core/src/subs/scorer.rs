@@ -18,7 +18,7 @@ pub struct AudioTrack {
     pub selected: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubTrack {
     pub id: i64,
     pub lang: String,
@@ -50,6 +50,7 @@ pub struct SubFeatures {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectionOptions {
+    pub always_dialogue: bool,
     pub prefer_accessibility: bool,
     pub allow_translation_second: bool,
     pub dubtitles_only: bool,
@@ -685,6 +686,7 @@ fn is_eligible_caption(ev: &TrackEvidence, options: &SelectionOptions) -> bool {
         return true;
     }
     if options.allow_translation_second
+        && !options.dubtitles_only
         && matches!(
             ev.coverage,
             TrackCoverage::Dialogue | TrackCoverage::Combined
@@ -763,7 +765,7 @@ pub fn select_subtitles_with_options(
     audio: Option<&AudioTrack>,
     tracks: &[SubTrack],
     current_sid: Option<i64>,
-    _current_secondary_sid: Option<i64>,
+    current_secondary_sid: Option<i64>,
     learner: &SessionSubLearner,
     preferred_langs: &[String],
     options: &SelectionOptions,
@@ -780,8 +782,8 @@ pub fn select_subtitles_with_options(
     if preferred.is_empty() {
         return SubSelection {
             mode,
-            primary_sid: None,
-            secondary_sid: None,
+            primary_sid: current_sid,
+            secondary_sid: current_secondary_sid,
         };
     }
 
@@ -846,6 +848,41 @@ pub fn select_subtitles_with_options(
         };
 
         if mode == SubtitleMode::Primary {
+            if options.always_dialogue
+                && let Some(best) = matching_lang
+                    .iter()
+                    .copied()
+                    .filter(|(_, _, ev)| {
+                        matches!(
+                            ev.coverage,
+                            TrackCoverage::Dialogue
+                                | TrackCoverage::Combined
+                                | TrackCoverage::Unknown
+                        ) && !ev.contradictory_forced_full
+                    })
+                    .max_by_key(|item| {
+                        let (idx, t, ev) = item;
+                        (
+                            u8::from(ev.lang.as_ref().is_some_and(|l| l.exact_match(first_pref))),
+                            if options.prefer_accessibility {
+                                accessibility_rank(ev, options)
+                            } else {
+                                0
+                            },
+                            caption_wording_rank(ev),
+                            u8::from(ev.coverage == TrackCoverage::Combined),
+                            u8::from(ev.coverage != TrackCoverage::Unknown),
+                            u8::from(t.default),
+                            std::cmp::Reverse(*idx),
+                        )
+                    })
+            {
+                return SubSelection {
+                    mode,
+                    primary_sid: Some(best.1.id),
+                    secondary_sid: None,
+                };
+            }
             return SubSelection {
                 mode,
                 primary_sid: pick_best_signs(&signs_candidates),
@@ -905,6 +942,11 @@ pub fn select_subtitles_with_options(
                         (Some(a), Some(b)) if a == b
                     );
                     let key = (
+                        if options.prefer_accessibility {
+                            accessibility_rank(&c.2, options)
+                        } else {
+                            0
+                        },
                         caption_wording_rank(&c.2),
                         accessibility_rank(&c.2, options),
                         u8::from(shared_source),
@@ -947,6 +989,11 @@ pub fn select_subtitles_with_options(
             let key = |item: &Candidate<'_>| {
                 let (idx, t, ev) = item;
                 (
+                    if options.prefer_accessibility {
+                        accessibility_rank(ev, options)
+                    } else {
+                        0
+                    },
                     caption_wording_rank(ev),
                     accessibility_rank(ev, options),
                     u8::from(ev.is_ass),
@@ -988,6 +1035,28 @@ pub fn select_subtitles_with_options(
 
         if cands.is_empty() {
             continue;
+        }
+        if audio_lang.is_none()
+            && cands.len() > 1
+            && !cands.iter().any(|(_, _, ev)| {
+                matches!(
+                    ev.coverage,
+                    TrackCoverage::Dialogue | TrackCoverage::Combined
+                ) && ev.wording == TrackWording::Translation
+            })
+        {
+            if cands.iter().any(|(_, t, _)| Some(t.id) == current_sid) {
+                return SubSelection {
+                    mode,
+                    primary_sid: current_sid,
+                    secondary_sid: None,
+                };
+            }
+            return SubSelection {
+                mode,
+                primary_sid: None,
+                secondary_sid: None,
+            };
         }
 
         let best = cands
@@ -1129,6 +1198,55 @@ mod tests {
         );
         assert_eq!(sel.primary_sid, Some(1));
         assert_eq!(sel.secondary_sid, None);
+    }
+
+    #[test]
+    fn full_dialogue_is_opt_in_for_matching_audio_and_empty_language_delegates() {
+        let tracks = [
+            sub(1, "eng", "Signs & Songs", "ass"),
+            sub(2, "eng", "Full Dialogue", "srt"),
+            sub(3, "eng", "English CC", "srt"),
+        ];
+        let audio = audio("eng", "");
+        let learner = SessionSubLearner::default();
+        let opts = SelectionOptions {
+            always_dialogue: true,
+            prefer_accessibility: true,
+            ..Default::default()
+        };
+        let d = select_subtitles_with_options(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &tracks,
+            None,
+            None,
+            &learner,
+            &["en".into()],
+            &opts,
+        );
+        assert_eq!(d.primary_sid, Some(3));
+        let d = select_subtitles_with_options(
+            SubtitleMode::Primary,
+            Some(&audio),
+            &tracks,
+            Some(2),
+            None,
+            &learner,
+            &[],
+            &opts,
+        );
+        assert_eq!(d.primary_sid, Some(2));
+        let d = select_subtitles_with_options(
+            SubtitleMode::Off,
+            Some(&audio),
+            &tracks,
+            Some(2),
+            None,
+            &learner,
+            &[],
+            &opts,
+        );
+        assert_eq!(d.primary_sid, None);
     }
 
     #[test]

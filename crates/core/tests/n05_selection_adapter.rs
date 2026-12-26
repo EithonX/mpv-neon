@@ -90,6 +90,7 @@ fn run_case(case: &SelectionCase, tracks: &[SubTrack]) -> ExpectedSlots {
         selected: true,
     };
     let opts = SelectionOptions {
+        always_dialogue: false,
         prefer_accessibility: case.options.prefer_accessibility,
         allow_translation_second: case.options.allow_translation_second,
         dubtitles_only: case.options.dubtitles_only,

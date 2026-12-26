@@ -43,7 +43,7 @@ package.loaded["mp"] = {
     set_property = function(k, v) props[k] = v return true end,
     set_property_bool = function(k, v) props[k] = v end,
     set_property_number = function(k, v) props[k] = v end,
-    osd_message = function(m) commands[#commands + 1] = { "osd", m } end,
+    osd_message = function(m, duration) commands[#commands + 1] = { "osd", m, duration } end,
     get_time = function() return now end,
     get_mouse_pos = function() return mouse_x, mouse_y end,
     add_timeout = function(delay, f)
@@ -1009,6 +1009,7 @@ do
     check("comparison ends on focus loss",commands[#commands][2]=="neon-ab-bypass" and commands[#commands][3]=="off")
     handlers["neon-lock-controls"]()
     check("guard blocks clicks", keys["neon-guard-1"] ~= nil)
+    check("lock notice duration", commands[#commands][1]=="osd" and commands[#commands][3]==1.4)
     keys["neon-release-lock"]({event="down"})
     advance(0.3)
     keys["neon-release-lock"]({event="up"})
@@ -1025,6 +1026,8 @@ do
     end
     keys["neon-release-lock"]({event="down"})
     advance(1)
+    check("hold escape releases guard", keys["neon-release-lock"]==nil)
+    check("release notice duration", commands[#commands][1]=="osd" and commands[#commands][3]==0.85)
     local mp=package.loaded.mp
     local tick
     mp.add_periodic_timer=function(_, cb) tick=cb return {kill=function() tick=nil end} end
@@ -1181,6 +1184,7 @@ do
     props["playlist/2/id"]=73
     action.action()
     check("live jump cannot affect next entry",commands[#commands][1]=="osd")
+    check("unavailable live edge notice duration",commands[#commands][3]==1.5)
     props.duration,props["partially-seekable"]=400,false
     check("no live jump for VOD",Pages.build_page("playback",{}).items[2].label~="Go live")
     props["current-tracks/video"]={albumart=true}
@@ -1338,6 +1342,11 @@ do
     check("Mode: Dual shows Unavailable instead of Waiting when ineligible", subs_unavail.items[2].value == "Unavailable")
     local subs_avail = Pages.build_page("subtitles", { sub_mode = "dual", dual_available = true })
     check("Mode: Dual clears Unavailable when eligible", subs_avail.items[2].value == nil)
+    local single = Pages.build_page("subtitles", { sub_mode="dual", dual_available=false, subtitles={applied="primary",automation_enabled=true}})
+    check("Dual keeps one available track rather than saying unavailable", single.items[2].value=="One track available")
+    local disabled = Pages.build_page("subtitles", { sub_mode="primary", subtitles={automation_enabled=false}})
+    check("Disabled automation exposes manual controls", disabled.items[1].disabled and disabled.items[2].disabled and disabled.items[3].disabled)
+    check("Full dialogue toggle exists", subs_avail.items[4].label=="Full dialogue")
     local saved_tl = props["track-list"]
     local saved_cat = props["user-data/neon/catalog"]
     local saved_sid, saved_sec = props.sid, props["secondary-sid"]

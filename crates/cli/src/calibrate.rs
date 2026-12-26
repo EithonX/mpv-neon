@@ -22,10 +22,13 @@ const SOURCE_WIDTH: u64 = 1280;
 const SOURCE_HEIGHT: u64 = 720;
 const MIN_BENCH_WIDTH: u64 = SOURCE_WIDTH * 13 / 10 + 1;
 const MIN_BENCH_HEIGHT: u64 = SOURCE_HEIGHT * 13 / 10 + 1;
-const HIGH_MAX_MS: f64 = 18.0;
-const BALANCED_MAX_MS: f64 = 26.0;
-const HIGH_PROBE_MAX_MS: f64 = 14.0;
-const MAX_BENCH_DROPS: u64 = 3;
+const CINEMA_BUDGET_MS: f64 = 1000.0 / 24.0;
+const HIGH_MAX_MS: f64 = CINEMA_BUDGET_MS * 0.70;
+const BALANCED_MAX_MS: f64 = CINEMA_BUDGET_MS * 0.75;
+const HIGH_P95_MS: f64 = CINEMA_BUDGET_MS * 0.82;
+const BALANCED_P95_MS: f64 = CINEMA_BUDGET_MS * 0.90;
+const HIGH_PROBE_MAX_MS: f64 = CINEMA_BUDGET_MS * 0.55;
+const MAX_BENCH_DROPS: u64 = 1;
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(60);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -173,7 +176,7 @@ pub fn run_calibration(
     let sample_path = temp_dir.join("pattern_720p.mkv");
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    ui::subtitle("GPU test · up to 60 seconds. Small displays may use a second, smaller sample.");
+    ui::subtitle("GPU test · up to 60 seconds. A smaller workload may be tested if needed.");
     ui::subtitle(
         "Click the test window, then press Esc to cancel, or press Ctrl+C here. Closing the window also cancels and leaves settings unchanged.",
     );
@@ -242,6 +245,62 @@ pub fn run_calibration(
             }
         }
     }
+    if source == NORMAL
+        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(20)
+        && let Ok(normal) = &result
+        && normal.fast.is_some()
+        && (normal.high.is_some() || normal.balanced.is_some())
+        && !normal
+            .high
+            .is_some_and(|sample| tier_accepted(HardwareTier::High, &sample))
+        && !normal
+            .balanced
+            .is_some_and(|sample| tier_accepted(HardwareTier::Balanced, &sample))
+    {
+        let mut normal_notes = Vec::new();
+        for (tier, sample) in [
+            (HardwareTier::High, normal.high),
+            (HardwareTier::Balanced, normal.balanced),
+        ] {
+            if let Some(sample) = sample {
+                let detail = format!("720p {}: {}", tier.as_str(), describe_sample(tier, &sample));
+                ui::detail(&detail);
+                normal_notes.push(detail);
+            }
+        }
+        ui::status_live("Calibration", "checking lighter content...");
+        match generate_test_pattern(
+            &ffmpeg_bin,
+            &sample_path,
+            deadline.min(Instant::now() + SAMPLE_TIMEOUT),
+            COMPACT,
+        ) {
+            ChildOutcome::Cancelled => return Ok(cancelled_outcome()),
+            ChildOutcome::TimedOut => return Ok(CalibrationOutcome::TimedOut),
+            ChildOutcome::Success if valid_sample(&sample_path) => match run(COMPACT) {
+                Ok(mut small)
+                    if small.fast.is_some()
+                        && (small
+                            .high
+                            .is_some_and(|sample| tier_accepted(HardwareTier::High, &sample))
+                            || small.balanced.is_some_and(|sample| {
+                                tier_accepted(HardwareTier::Balanced, &sample)
+                            })) =>
+                {
+                    small.note = Some(format!(
+                        "{}; higher tier qualified only for smaller source",
+                        normal_notes.join("; ")
+                    ));
+                    source = COMPACT;
+                    result = Ok(small);
+                }
+                Err(BenchReject::Aborted) => return Ok(cancelled_outcome()),
+                Err(BenchReject::TimedOut) => return Ok(CalibrationOutcome::TimedOut),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(BenchReject::Aborted) => return Ok(cancelled_outcome()),
@@ -288,15 +347,16 @@ pub fn run_calibration(
             "Shader passes could not be confirmed".into(),
         ));
     }
-    for (label, sample) in [
-        ("balanced", outcome.balanced),
-        ("high", outcome.high),
-        ("lite", outcome.lite),
+    for (tier, sample) in [
+        (HardwareTier::Balanced, outcome.balanced),
+        (HardwareTier::High, outcome.high),
+        (HardwareTier::Lite, outcome.lite),
     ] {
         if let Some(sample) = sample {
             ui::detail(&format!(
-                "{label} {:.1} ms/frame · p95 {:.1} ms · {} drops",
-                sample.ms_per_frame, sample.p95_ms, sample.drops
+                "{}: {}",
+                tier.as_str(),
+                describe_sample(tier, &sample)
             ));
         }
     }
@@ -407,9 +467,17 @@ fn format_summary_detail(
         };
     }
     let mut parts = Vec::new();
-    for (label, sample) in [("high", high), ("balanced", balanced), ("lite", lite)] {
-        if let Some(s) = sample {
-            parts.push(format!("{label} {:.1}ms", s.ms_per_frame));
+    for (tier, sample) in [
+        (HardwareTier::High, high),
+        (HardwareTier::Balanced, balanced),
+        (HardwareTier::Lite, lite),
+    ] {
+        if let Some(sample) = sample {
+            parts.push(format!(
+                "{}: {}",
+                tier.as_str(),
+                describe_sample(tier, sample)
+            ));
         }
     }
     if shader_failed {
@@ -701,7 +769,10 @@ local function finish_tier()
     local p95 = samples[math.ceil(#samples * 0.95)] or 0
     local drops = mp.get_property_number("frame-drop-count", 0)
     if baseline_drops then drops = math.max(0, drops - baseline_drops) end
-    if fast and (mp.get_time()-began > (last_sample-warmup)/54 or math.abs(mp.get_property_number("speed",0)-2.5)>0.001) then
+    local speed = fast and 2.5 or 1
+    local minimum_rate = 24 * speed * 0.9
+    if mp.get_time()-began > (last_sample-warmup)/minimum_rate
+        or math.abs(mp.get_property_number("speed",0)-speed)>0.001 then
         drops = drops + 10
     end
     results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f",
@@ -1072,20 +1143,43 @@ fn parse_run(
     Ok(outcome)
 }
 
-fn tier_accepted(tier: HardwareTier, sample: &BenchmarkSample) -> bool {
+fn tier_limits(tier: HardwareTier) -> Option<(f64, f64)> {
     match tier {
-        HardwareTier::High => {
-            sample.p95_ms < 32.
-                && sample.ms_per_frame < HIGH_MAX_MS
-                && sample.drops <= MAX_BENCH_DROPS
-        }
-        HardwareTier::Balanced => {
-            sample.p95_ms < 36.
-                && sample.ms_per_frame < BALANCED_MAX_MS
-                && sample.drops <= MAX_BENCH_DROPS
-        }
-        HardwareTier::Lite | HardwareTier::Purist => true,
+        HardwareTier::High => Some((HIGH_MAX_MS, HIGH_P95_MS)),
+        HardwareTier::Balanced => Some((BALANCED_MAX_MS, BALANCED_P95_MS)),
+        HardwareTier::Lite | HardwareTier::Purist => None,
     }
+}
+
+fn tier_accepted(tier: HardwareTier, sample: &BenchmarkSample) -> bool {
+    tier_limits(tier).is_none_or(|(median, tail)| {
+        sample.ms_per_frame < median && sample.p95_ms < tail && sample.drops <= MAX_BENCH_DROPS
+    })
+}
+
+fn describe_sample(tier: HardwareTier, sample: &BenchmarkSample) -> String {
+    let mut result = format!(
+        "{:.1} ms median · {:.1} ms p95 · {} drops",
+        sample.ms_per_frame, sample.p95_ms, sample.drops
+    );
+    if let Some((median, tail)) = tier_limits(tier) {
+        let mut reasons = Vec::new();
+        if sample.ms_per_frame >= median {
+            reasons.push(format!("median ≥ {median:.1} ms"));
+        }
+        if sample.p95_ms >= tail {
+            reasons.push(format!("p95 ≥ {tail:.1} ms"));
+        }
+        if sample.drops > MAX_BENCH_DROPS {
+            reasons.push(format!("drops > {MAX_BENCH_DROPS}"));
+        }
+        if reasons.is_empty() {
+            result.push_str(" · qualifies at 24 fps");
+        } else {
+            result.push_str(&format!(" · rejected ({})", reasons.join(", ")));
+        }
+    }
+    result
 }
 
 fn select_calibrated_tier(
@@ -1456,9 +1550,9 @@ mod tests {
             drops: 0,
         };
         let mid = BenchmarkSample {
-            ms_per_frame: 22.0,
-            p95_ms: 22.0,
-            drops: 2,
+            ms_per_frame: 30.0,
+            p95_ms: 36.0,
+            drops: 1,
         };
         let drop_heavy = BenchmarkSample {
             ms_per_frame: 15.0,
@@ -1466,8 +1560,8 @@ mod tests {
             drops: 4,
         };
         let slow = BenchmarkSample {
-            ms_per_frame: 30.0,
-            p95_ms: 30.0,
+            ms_per_frame: 40.0,
+            p95_ms: 40.0,
             drops: 0,
         };
         let lite = BenchmarkSample {
@@ -1537,7 +1631,7 @@ mod tests {
                 None,
                 false,
             ),
-            "balanced 49.6ms, lite 3.6ms"
+            "balanced: 49.6 ms median · 49.6 ms p95 · 2 drops · rejected (median ≥ 31.2 ms, p95 ≥ 37.5 ms, drops > 1), lite: 3.6 ms median · 3.6 ms p95 · 0 drops"
         );
         assert_eq!(
             format_summary_detail(

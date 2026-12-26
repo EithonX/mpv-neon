@@ -25,10 +25,10 @@ $env:NEON_CHANNEL = "beta"; irm https://raw.githubusercontent.com/EithonX/mpv-ne
 **Linux / macOS** (needs mpv 0.42+, FFmpeg, and Python 3 for beta; add yt-dlp and Deno if you stream):
 
 ```bash
-NEON_CHANNEL=beta curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash -s -- --beta
 ```
 
-Drop `NEON_CHANNEL=beta` for stable releases. During setup, press `Enter` for defaults, `C` to customize, `L` for local-only chapters, or `Q` to quit. Set `NEON_LANGUAGE` to `es`, `bn`, or `hi` for translated menus.
+For stable releases (once published), omit the beta option. During setup, press `Enter` for defaults, `C` to customize, `L` for local-only chapters, or `Q` to quit. Set `NEON_LANGUAGE` to `es`, `bn`, or `hi` for translated menus.
 
 ## Usage
 

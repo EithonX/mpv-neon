@@ -1,0 +1,214 @@
+"""Test the generated configuration and actual mpv controls, not just selector mocks."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from e2e_smoke import locate_binaries
+
+ROOT = Path(__file__).resolve().parent.parent
+COMMON = r"""
+local mp=require "mp"
+local utils=require "mp.utils"
+local start=mp.get_time()
+local step=1
+local function state()
+    return utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
+end
+local function msg(...) mp.commandv("script-message", ...) end
+local function fail(what)
+    print("FAIL",what,step,mp.get_property("sid"),mp.get_property("secondary-sid"),
+        mp.get_property("aid"),mp.get_property("pause"),mp.get_property("user-data/neon/state",""))
+    mp.commandv("quit","1")
+end
+local function next_step()
+    step=step+1
+    start=mp.get_time()
+end
+local function ok()
+    print("JOURNEY_OK")
+    mp.commandv("quit","0")
+end
+local function selected(a,b)
+    return mp.get_property_number("sid")==a and mp.get_property_number("secondary-sid")==b
+        and mp.get_property_bool("sub-visibility")== (a~=nil)
+        and mp.get_property_bool("secondary-sub-visibility")== (b~=nil)
+end
+"""
+SUBS = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("subtitles"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected(2,nil) then
+        next_step(); mp.set_property_number("aid",2)
+    elseif step==2 and selected(1,nil) and mp.get_property_number("aid")==2 then
+        next_step(); mp.set_property_number("aid",1)
+    elseif step==3 and selected(2,nil) and mp.get_property_number("aid")==1 then
+        next_step(); msg("neon-select-sub","sid","0",tostring(s.generation))
+    elseif step==4 and selected(nil,nil) and s.subtitles.scope=="file" then
+        next_step(); mp.set_property_number("aid",2)
+    elseif step==5 and mp.get_property_number("aid")==2 and selected(nil,nil) then
+        next_step(); msg("neon-set-sub-mode","primary")
+    elseif step==6 and selected(1,nil) then ok() end
+end)
+"""
+LATE = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("late subtitle"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected(nil,nil) then
+        next_step(); mp.commandv("sub-add",os.getenv("NEON_LATE"),"auto","English Full Dialogue","eng")
+    elseif step==2 and selected(2,nil) then ok() end
+end)
+"""
+OPTIONS = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("dialogue preferences"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected(3,nil) then
+        next_step(); msg("neon-toggle-full-dialogue")
+    elseif step==2 and selected(1,nil) then
+        next_step(); msg("neon-toggle-full-dialogue")
+    elseif step==3 and selected(3,nil) then ok() end
+end)
+"""
+DELEGATE = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("mpv delegation"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if mp.get_property_number("sid")==2 and s.subtitles.reason=="mpv_language_selection" then ok() end
+end)
+"""
+LOCK = r"""
+local held_at
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("lock controls"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and mp.get_property_bool("pause") then
+        next_step(); msg("neon-lock-controls")
+    elseif step==2 and mp.get_time()-start>.25 then
+        if os.getenv("NEON_EXPECT_MODERNZ")=="1" and mp.get_property_native("user-data/osc/visibility")~="never" then fail("OSC not hidden"); return end
+        next_step()
+        mp.commandv("keypress","SPACE")
+        msg("neon-primary-click","instant")
+        msg("neon-potplayer-rclick-dbl")
+        mp.commandv("keypress","Ctrl+Alt+UP")
+    elseif step==3 and mp.get_time()-start>.3 then
+        if not mp.get_property_bool("pause") or math.abs(mp.get_property_number("audio-delay",0))>.001 then
+            fail("input leaked while locked"); return
+        end
+        next_step(); mp.commandv("keydown","ESC"); mp.add_timeout(.2,function() mp.commandv("keyup","ESC") end)
+    elseif step==4 and mp.get_time()-start>1 then
+        if not mp.get_property_bool("pause") then fail("short escape"); return end
+        next_step(); mp.commandv("keydown","ESC")
+        mp.add_timeout(.9,function() mp.commandv("keyup","ESC") end)
+    elseif step==5 and mp.get_time()-start>1.1 then
+        if os.getenv("NEON_EXPECT_MODERNZ")=="1" and mp.get_property_native("user-data/osc/visibility")~="auto" then fail("OSC not restored"); return end
+        next_step(); mp.commandv("keypress","SPACE")
+    elseif step==6 and not mp.get_property_bool("pause") then ok() end
+end)
+"""
+HISTORY = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("history"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and mp.get_property_number("duration",0)>30 then
+        next_step(); mp.commandv("seek","21","absolute+exact")
+    elseif step==2 and math.abs(mp.get_property_number("time-pos",0)-21)<.1 and not mp.get_property_bool("seeking") then
+        ok()
+    end
+end)
+"""
+RESUME = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("resume record"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local resume=tonumber((mp.get_property_native("user-data/neon/resume")))
+    if resume and math.abs(resume-21)<.1 then ok() end
+end)
+"""
+
+
+def main():
+    cli, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory(prefix="neon-journeys-") as tmp:
+        root = Path(tmp)
+        signs, dialogue, cc = [root / f"{name}.srt" for name in ("signs", "dialogue", "cc")]
+        for path in (signs, dialogue, cc):
+            path.write_text(f"1\n00:00:00,000 --> 00:00:03,000\n{path.stem}\n")
+        clip, late_clip = root / "mixed.mkv", root / "late.mkv"
+        common = [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:r=24:d=40",
+            "-f", "lavfi", "-i", "anullsrc=d=40", "-f", "lavfi", "-i", "anullsrc=d=40",
+            "-i", signs, "-i", dialogue, "-i", cc, "-map", "0:v", "-map", "1:a",
+            "-map", "2:a", "-c:v", "mpeg4", "-c:a", "aac", "-metadata:s:a:0", "language=jpn",
+            "-metadata:s:a:1", "language=eng",
+        ]
+        subprocess.run([*common, "-map", "3:s", "-map", "4:s", "-map", "5:s", "-c:s", "srt",
+                        "-metadata:s:s", "language=eng", "-metadata:s:s:0", "title=Signs & Songs",
+                        "-metadata:s:s:1", "title=Full Dialogue", "-metadata:s:s:2", "title=English CC",
+                        "-disposition:s:0", "0", "-disposition:s:1", "default", clip],
+                       check=True, timeout=30)
+        subprocess.run([*common, "-map", "3:s", "-c:s", "srt", "-metadata:s:s", "language=eng",
+                        "-metadata:s:s:0", "title=Signs & Songs", late_clip], check=True, timeout=30)
+
+        def profile(name, settings):
+            cfg = root / name
+            cfg.mkdir()
+            text = "schema_version=2\n[hardware]\ntier='lite'\n" + settings
+            (cfg / "target-settings.toml").write_text(text)
+            (cfg / "neon.toml").write_text(text)
+            subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+            return cfg
+
+        def run(name, lua, cfg, media, *args, private=True, ui=False, cwd=None):
+            driver = cfg / f"{name}.lua"
+            driver.write_text(COMMON + lua)
+            modernz = os.environ.get("NEON_MODERNZ_LUA") if ui else None
+            if ui:
+                (cfg / "scripts").mkdir(exist_ok=True)
+                shutil.copytree(ROOT / "ui/neon_ui", cfg / "scripts/neon_ui", dirs_exist_ok=True)
+                if modernz:
+                    asset = next(a for a in json.loads((ROOT / "manifest.json").read_text())["assets"]
+                                 if a["id"] == "modernz_lua")
+                    assert hashlib.sha256(Path(modernz).read_bytes()).hexdigest() == asset["sha256"]
+                    shutil.copyfile(modernz, cfg / "scripts/modernz.lua")
+            result = subprocess.run(
+                ["mpv", f"--config-dir={cfg}", f"--script={plugin}", f"--script={driver}",
+                 "--vo=null", "--ao=null", "--hwdec=no", "--pause", "--sub-auto=no",
+                 "--term-status-msg=", "--ytdl=no", *args, str(media)],
+                capture_output=True, text=True, timeout=30, cwd=cwd,
+                env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="1" if private else "0",
+                         NEON_LATE=str(dialogue), NEON_EXPECT_MODERNZ="1" if modernz else "0"),
+            )
+            if result.returncode or "JOURNEY_OK" not in result.stdout or "Lua error" in result.stdout:
+                raise SystemExit(f"{name}:\n{result.stdout}\n{result.stderr[-2000:]}")
+            print(f"{name}: passed")
+
+        run("audio_switch", SUBS, profile("switch", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1")
+        run("late_translation", LATE, profile("late", "[subtitles]\ndefault_mode='primary'\n"), late_clip, "--aid=1")
+        run("same_language_dialogue", OPTIONS,
+            profile("options", "[subtitles]\nalways_dialogue=true\nprefer_accessibility=true\n"), clip, "--aid=2")
+        run("empty_slang_delegates", DELEGATE, profile("delegate", "[subtitles]\nslang=[]\n"), clip,
+            "--aid=1", "--slang=en")
+        run("lock_real_input", LOCK, profile("lock", ""), clip, "--aid=1", ui=True)
+        cfg = profile("history", "")
+        run("first_save_portable_cwd", HISTORY, cfg, clip, private=False, cwd=cfg)
+        lines = (cfg / "neon-history.jsonl").read_text().splitlines()
+        assert len(lines) == 1 and abs(json.loads(lines[0])["time_pos"] - 21) < .1, lines
+        run("resume_after_process_exit", RESUME, cfg, clip, private=False, cwd=cfg)
+        print("Actual compiled configuration, subtitle transitions, locked input, and local history passed")
+
+
+if __name__ == "__main__":
+    main()

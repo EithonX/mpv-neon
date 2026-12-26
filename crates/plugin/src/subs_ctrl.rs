@@ -1,6 +1,6 @@
 use neon_core::config::SubtitleMode;
 use neon_core::subs::scorer::{
-    AudioTrack, SessionSubLearner, SubTrack, is_dual_available, select_subtitles,
+    AudioTrack, SelectionOptions, SessionSubLearner, SubTrack, select_subtitles_with_options,
 };
 
 use crate::mpv_abi::MpvHandle;
@@ -143,11 +143,22 @@ pub fn refresh_dual_available(
     mpv: &MpvHandle,
     learner: &SessionSubLearner,
     slang: &[String],
+    options: &SelectionOptions,
 ) -> bool {
     let (audio, _, subs) = parse_track_list(mpv);
     let cur_sid = mpv.get_property_i64("sid");
     let cur_sec = mpv.get_property_i64("secondary-sid");
-    is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, learner, slang)
+    let selected = select_subtitles_with_options(
+        SubtitleMode::Dual,
+        audio.as_ref(),
+        &subs,
+        cur_sid,
+        cur_sec,
+        learner,
+        slang,
+        options,
+    );
+    !slang.is_empty() && selected.primary_sid.is_some() && selected.secondary_sid.is_some()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,12 +173,15 @@ impl SubtitleWrite {
         observed: [Option<i64>; 2],
         visible: [Option<bool>; 2],
         known: bool,
+        pinned: [bool; 2],
     ) -> &'static str {
         if self.failed {
             "partial_failure"
         } else if !known || visible.contains(&None) {
             "unknown"
-        } else if observed != self.ids || visible != self.ids.map(|id| Some(id.is_some())) {
+        } else if observed != self.ids
+            || (0..2).any(|slot| !pinned[slot] && visible[slot] != Some(self.ids[slot].is_some()))
+        {
             "mismatch"
         } else {
             "applied"
@@ -181,13 +195,25 @@ pub fn apply_smart_subtitles(
     learner: &mut SessionSubLearner,
     slang: &[String],
     pinned: [bool; 2],
+    options: &SelectionOptions,
 ) -> (bool, SubtitleWrite) {
     let (audio, _, subs) = parse_track_list(mpv);
     let cur_sid = mpv.get_property_i64("sid");
     let cur_sec = mpv.get_property_i64("secondary-sid");
-    let dual_available = is_dual_available(audio.as_ref(), &subs, cur_sid, cur_sec, learner, slang);
+    let dual = select_subtitles_with_options(
+        SubtitleMode::Dual,
+        audio.as_ref(),
+        &subs,
+        cur_sid,
+        cur_sec,
+        learner,
+        slang,
+        options,
+    );
+    let dual_available =
+        !slang.is_empty() && dual.primary_sid.is_some() && dual.secondary_sid.is_some();
 
-    let sel = select_subtitles(
+    let sel = select_subtitles_with_options(
         sub_mode,
         audio.as_ref(),
         &subs,
@@ -195,6 +221,7 @@ pub fn apply_smart_subtitles(
         cur_sec,
         learner,
         slang,
+        options,
     );
 
     let mut ids = [sel.primary_sid, sel.secondary_sid];
@@ -275,7 +302,34 @@ pub fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Ve
     let Some(val) = mpv.get_property_json("track-list") else {
         return (None, Vec::new(), Vec::new());
     };
-    parse_track_list_value(&val, mpv.get_property_string("path").as_deref())
+    let (mut selected, langs, tracks) =
+        parse_track_list_value(&val, mpv.get_property_string("path").as_deref());
+    if let Some(aid) = mpv.get_property_i64("aid") {
+        selected = val
+            .as_array()
+            .and_then(|items| {
+                items.iter().find(|item| {
+                    item.get("type").and_then(|v| v.as_str()) == Some("audio")
+                        && item.get("id").and_then(serde_json::Value::as_i64) == Some(aid)
+                })
+            })
+            .map(|item| AudioTrack {
+                id: aid,
+                lang: item
+                    .get("lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                selected: true,
+            })
+            .or(selected);
+    }
+    (selected, langs, tracks)
 }
 
 pub fn parse_track_list_value(
@@ -429,15 +483,24 @@ fn observed_mismatch_cannot_become_success() {
         failed: false,
     };
     let visible = [Some(true), Some(true)];
-    assert_eq!(write.status([Some(3), None], visible, true), "mismatch");
-    assert_eq!(write.status(write.ids, visible, false), "unknown");
-    assert_eq!(write.status(write.ids, visible, true), "applied");
+    assert_eq!(
+        write.status([Some(3), None], visible, true, [false; 2]),
+        "mismatch"
+    );
+    assert_eq!(
+        write.status(write.ids, visible, false, [false; 2]),
+        "unknown"
+    );
+    assert_eq!(
+        write.status(write.ids, visible, true, [false; 2]),
+        "applied"
+    );
     assert_eq!(
         SubtitleWrite {
             failed: true,
             ..write
         }
-        .status(write.ids, visible, true),
+        .status(write.ids, visible, true, [false; 2]),
         "partial_failure"
     );
 }
@@ -503,6 +566,7 @@ mod tests {
             &mut learner,
             &slang,
             [false; 2],
+            &SelectionOptions::default(),
         );
         assert_eq!(mock.prop("sid").as_deref(), Some("no"));
         assert_eq!(mock.prop("secondary-sid").as_deref(), Some("no"));

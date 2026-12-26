@@ -246,7 +246,7 @@ impl Shared {
             }
             let index = s.current();
             if s.cached(index) {
-                if !s.hot.as_ref().is_some_and(|(i, _)| *i == index) {
+                if s.hot.as_ref().is_none_or(|(i, _)| *i != index) {
                     let len = (self.size - index * BLOCK as u64).min(BLOCK as u64) as usize;
                     let mut data = s.hot.take().map_or_else(Vec::new, |(_, d)| d);
                     data.resize(len, 0);

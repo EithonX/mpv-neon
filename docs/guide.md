@@ -75,7 +75,7 @@ Choose **Find subtitles** in either subtitle slot. The first two options work wi
 | Gestdown | `Breaking Bad S01E01 \| en` | Gestdown gets the title, then the selected show ID, season, episode and language |
 | OpenSubtitles API | `Interstellar \| en` | OpenSubtitles gets the title, language and any episode numbers. Requires `NEON_OPENSUBTITLES_KEY`. Downloads can use `NEON_OPENSUBTITLES_TOKEN` and count against quota |
 
-Check the suggested title before submitting. For a show, include the season. Pick a release to load its temporary SRT. Release matching stays local. With matching audio and subtitle languages, primary favors signs or forced tracks and secondary favors explicit dub captions. CC or SDH alone does not establish a dub match. Unlabeled tracks show **Type unknown**.
+Check the suggested title before submitting. For a show, include the season. Pick a release to load its temporary SRT. Release matching stays local. With matching audio and subtitle languages, Primary favors signs or forced tracks and Dual favors explicit dub captions. For full subtitles even when you understand the spoken audio, set `neon config set subtitles.always_dialogue true`. Use `subtitles.prefer_accessibility` to favor eligible CC/SDH; `subtitles.dubtitles_only` requires explicit dub wording; `subtitles.allow_translation_second` opts into translation fallback. An empty `slang` delegates automatic language selection to mpv. CC or SDH alone does not establish a dub match. Unlabeled tracks show **Type unknown**.
 
 For networks using a private certificate authority, `NEON_SUBTITLE_CA_BUNDLE` accepts an absolute path to a trusted PEM bundle for online subtitle requests only. It replaces the default roots for those requests. Certificate and hostname verification stay enabled.
 
@@ -108,7 +108,7 @@ neon config import preferences.toml
 
 Import previews the replacement. Add `--apply` to confirm. Run `neon config reference` for available keys, `neon config show` for effective settings or `neon config edit` to open the file. Set `EDITOR` to an executable path to choose an editor.
 
-Recommended setup enables missing chapter lookup through Jikan and AniSkip. Press L to disable this lookup. Set `NEON_NONINTERACTIVE=1` for unattended setup. Unattended fresh installs leave lookup off. Local playback history excludes URLs. Private mode does not isolate third-party scripts or conceal playback from a media host.
+Recommended setup enables missing chapter lookup through Jikan and AniSkip. Press L to disable this lookup. Set `NEON_NONINTERACTIVE=1` for unattended setup. Unattended fresh installs leave lookup off. Local playback history excludes URLs, including authenticated streams. Only unfinished local media appears under Continue watching. Private mode does not isolate third-party scripts or conceal playback from a media host.
 
 The Playlist and Chapters menus open at the current item. Lists of 12 or more entries include a search action at the top. Press Home to reach it. Playlist search keeps the original order.
 
@@ -159,7 +159,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 | hardware | tier, calibrated_tier, battery_guard, drop_governor |
 | video | shader_mode, deband_mode, smooth_pans, icc_auto |
 | audio | acoustics, alang, default_volume |
-| subtitles | slang, smart_subs, default_mode, secondary_position, font, font_size |
+| subtitles | slang, smart_subs, always_dialogue, prefer_accessibility, allow_translation_second, dubtitles_only, default_mode, secondary_position, font, font_size |
 | cache | enabled, network_only, ram_override_mib, disk_buffer |
 | skip | enabled, aniskip, auto_skip |
 | ui | accent_color, idle_hub, hub_history, show_recent, render_hud |
@@ -168,7 +168,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 
 ## Calibration and cache testing
 
-The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. The 24 fps benchmark excludes High at 32 ms p95 and Balanced at 36 ms p95. A second pass targets 60 fps by playing the same sample at 2.5×. Schema 2 saves both tiers. Auto uses the active picture dimensions and playback rate to limit shader work. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
+The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced requires median below 31.25 ms and p95 below 37.5 ms, with at most one dropped frame. A 40 ms render has little headroom and will not qualify by itself. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A compact result never promotes larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. Schema 2 saves both tiers. Auto uses the active picture dimensions and playback rate to limit shader work. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
 
 **Tools > Session** shows the selected filters. **Configured** means mpv read back the expected asset. **Timed pass** means a matching render pass reported positive timing in the fresh frame data. Some backends omit pass labels.
 

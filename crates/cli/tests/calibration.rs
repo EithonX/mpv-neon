@@ -386,3 +386,35 @@ fn schema_two_retains_independent_rates_across_apply_and_interrupted_retest() {
     fs::write(dir.join("shaders/ArtCNN_C4F16.glsl"), "changed").unwrap();
     assert!(neon_core::workload::Workload::load(&dir).is_none());
 }
+
+#[test]
+fn compact_measured_when_normal_workload_misses_deadline() {
+    let f = Fixture::new("compact-after-normal");
+    f.shaders();
+    let dir = f.0.join("install");
+    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
+    let normal = "balanced 40 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 40\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5";
+    let compact = "balanced 22 0 40 1920 1080 gpu-next vulkan 1 854 480 9 0 27\nlite 3 0 40 1920 1080 gpu-next vulkan 1 854 480 3 0 4";
+    f.mpv_result(&format!(
+        r#"if grep -q 'source_width,source_height=854,480' "$script"; then
+printf '{compact}\nfast\n{compact}\n' > "$out"
+else
+printf '{normal}\nfast\n{normal}\n' > "$out"
+fi"#
+    ));
+    let result = f.run("calibrate");
+    assert!(result.status.success(), "{result:?}");
+    let profile = neon_core::workload::Workload::load(&dir).unwrap();
+    assert_eq!(profile.source, [854, 480]);
+    assert_eq!(profile.cinema, neon_core::config::HardwareTier::Balanced);
+    assert_eq!(profile.fast, neon_core::config::HardwareTier::Lite);
+    assert_eq!(
+        profile.limit([1280, 720], [1920, 1080], 24., "vulkan"),
+        Some(neon_core::config::HardwareTier::Lite)
+    );
+    let output = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        output.contains("rejected") && output.contains("720p"),
+        "{output}"
+    );
+}

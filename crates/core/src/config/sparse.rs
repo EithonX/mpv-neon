@@ -88,6 +88,10 @@ pub struct SparseAudioConfig {
 pub struct SparseSubtitlesConfig {
     pub slang: Option<Vec<String>>,
     pub smart_subs: Option<bool>,
+    pub always_dialogue: Option<bool>,
+    pub prefer_accessibility: Option<bool>,
+    pub allow_translation_second: Option<bool>,
+    pub dubtitles_only: Option<bool>,
     pub default_mode: Option<SubtitleMode>,
     pub secondary_position: Option<SecondarySubPosition>,
     pub font: Option<String>,
@@ -309,6 +313,30 @@ pub fn resolve_sparse(
         "subtitles.smart_subs",
         sparse.subtitles.smart_subs,
         defaults.subtitles.smart_subs
+    );
+    effective.subtitles.always_dialogue = resolve_field!(
+        traces,
+        "subtitles.always_dialogue",
+        sparse.subtitles.always_dialogue,
+        defaults.subtitles.always_dialogue
+    );
+    effective.subtitles.prefer_accessibility = resolve_field!(
+        traces,
+        "subtitles.prefer_accessibility",
+        sparse.subtitles.prefer_accessibility,
+        defaults.subtitles.prefer_accessibility
+    );
+    effective.subtitles.allow_translation_second = resolve_field!(
+        traces,
+        "subtitles.allow_translation_second",
+        sparse.subtitles.allow_translation_second,
+        defaults.subtitles.allow_translation_second
+    );
+    effective.subtitles.dubtitles_only = resolve_field!(
+        traces,
+        "subtitles.dubtitles_only",
+        sparse.subtitles.dubtitles_only,
+        defaults.subtitles.dubtitles_only
     );
     effective.subtitles.default_mode = resolve_field!(
         traces,
@@ -872,6 +900,42 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         accepted_values: "true | false",
         scope: "global",
         restart_behavior: "next_file_or_apply",
+    },
+    SettingDescriptor {
+        key: "subtitles.always_dialogue",
+        section: "subtitles",
+        field: "always_dialogue",
+        summary: "Prefer full subtitles in the selected speech language in Primary mode",
+        accepted_values: "true | false",
+        scope: "global",
+        restart_behavior: "restart_required",
+    },
+    SettingDescriptor {
+        key: "subtitles.prefer_accessibility",
+        section: "subtitles",
+        field: "prefer_accessibility",
+        summary: "Prefer accessibility cues among eligible captions",
+        accepted_values: "true | false",
+        scope: "global",
+        restart_behavior: "restart_required",
+    },
+    SettingDescriptor {
+        key: "subtitles.allow_translation_second",
+        section: "subtitles",
+        field: "allow_translation_second",
+        summary: "Allow full translations as a secondary track when explicitly requested",
+        accepted_values: "true | false",
+        scope: "global",
+        restart_behavior: "restart_required",
+    },
+    SettingDescriptor {
+        key: "subtitles.dubtitles_only",
+        section: "subtitles",
+        field: "dubtitles_only",
+        summary: "Require explicit dub wording for automatic secondary captions",
+        accepted_values: "true | false",
+        scope: "global",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "subtitles.default_mode",

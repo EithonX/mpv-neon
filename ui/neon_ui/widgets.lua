@@ -146,7 +146,7 @@ local function clipboard_action()
     if clip ~= "" then
         mp.commandv("loadfile", clip, "replace")
     else
-        mp.osd_message(T("Clipboard is empty"), 1500)
+        mp.osd_message(T("Clipboard is empty"), 1.5)
     end
 end
 

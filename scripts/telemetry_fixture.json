@@ -6,6 +6,8 @@
   "revision": 1,
   "action_id": "subtitles.mode_cycle",
   "subtitles": {
+    "always_dialogue": false,
+    "automation_enabled": true,
     "requested": "dual",
     "decided": "dual",
     "applied": "dual",

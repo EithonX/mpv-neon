@@ -62,15 +62,24 @@ jobs:
           for lang in es bn-BD hi_IN; do NEON_LANGUAGE="$lang" lua5.2 scripts/locale_smoke.lua; done
       - name: Preview isolation
         run: lua5.2 scripts/preview_smoke.lua
-      - name: Rust fmt, clippy, and unit tests
+      - name: Rust fmt and clippy
         run: |
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          python3 scripts/evidence.py
+      - name: Rust tests and evidence comparison
+        id: evidence
+        run: python3 scripts/evidence.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: neon-evidence
           path: target/neon-evidence/
+          if-no-files-found: error
+      - name: Upload mismatch evidence
+        if: ${{ failure() && steps.evidence.outcome == 'failure' && hashFiles('target/neon-evidence/actual.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: neon-evidence-mismatch
+          path: target/neon-evidence/actual.json
           if-no-files-found: error
       - name: Rust docs
         env:

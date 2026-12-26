@@ -127,7 +127,7 @@ local function play_entry(id, idx, filename)
     elseif list[idx+1] and list[idx+1].filename == filename then
         return mp.commandv("playlist-play-index", idx)
     end
-    mp.osd_message("Item no longer in playlist", 1400)
+    mp.osd_message("Item no longer in playlist", 1.4)
 end
 
 local function catalog(state)
@@ -160,7 +160,7 @@ local function move(from,to)
 end
 
 local function changed()
-    mp.osd_message(T("Playlist changed"),1400)
+    mp.osd_message(T("Playlist changed"),1.4)
 end
 
 function M.reset_queue()
@@ -344,7 +344,7 @@ local function build_chapters()
                     and now and now.time == ch.time and now.title == ch.title then
                     mp.set_property_number("chapter", idx)
                 else
-                    mp.osd_message(T("Chapters changed"), 1400)
+                    mp.osd_message(T("Chapters changed"), 1.4)
                 end
             end,
         }
@@ -363,9 +363,9 @@ local function build_chapters()
                     submit = function(line)
                         local id, ep = line:match("^%s*(%d+)%s+(%d+)%s*$")
                         if generation ~= (mp.get_property_native("user-data/neon/lookup") or "") then
-                            mp.osd_message("Video changed", 1400)
+                            mp.osd_message("Video changed", 1.4)
                         elseif not id or #id > 8 or tonumber(id) < 1 or tonumber(ep) < 1 or tonumber(ep) > 4999 then
-                            mp.osd_message("Enter an ID and episode number", 1800)
+                            mp.osd_message("Enter an ID and episode number", 1.8)
                         else
                             mp.commandv("script-message","neon-lookup-episode",generation,id,ep)
                         end
@@ -436,7 +436,7 @@ local function output_mode(items, device)
                     local restore = same_route() and mp.get_property("aid") == "no"
                     M.reset_output()
                     if restore then mp.set_property_number("aid",aid) end
-                    mp.osd_message(T("Exclusive output unavailable"),1800)
+                    mp.osd_message(T("Exclusive output unavailable"),1.8)
                 end)
             end,
         })
@@ -446,13 +446,13 @@ end
 local function request_device(name)
     if name == mp.get_property("audio-device","auto") then return end
     if name ~= "auto" and not device_present(mp.get_property_native("audio-device-list"),name) then
-        mp.osd_message("Device unavailable",1500)
+        mp.osd_message("Device unavailable",1.5)
         return
     end
     if mp.get_property_number("aid") then mp.set_property_bool("pause",true) end
     M.reset_output()
     local ok = mp.set_property("audio-device",name)
-    if not ok then mp.osd_message("Could not switch output",1600) end
+    if not ok then mp.osd_message("Could not switch output",1.6) end
 end
 
 local selected_device
@@ -466,7 +466,7 @@ mp.observe_property("audio-device-list","native",function(_,devices)
         M.reset_output()
         if mp.get_property_number("aid") and not mp.get_property_bool("idle-active") then
             mp.set_property_bool("pause",true)
-            mp.osd_message("Audio device disconnected",2000)
+            mp.osd_message("Audio device disconnected",2)
         end
     end
 end)
@@ -635,12 +635,12 @@ function M.mark_line(slot,id,cue,pos,local_text)
         anchors[slot]=set
     end
     if #set>0 and cue-set[#set].cue<60 then
-        mp.osd_message(T("Choose a later line"),1500)
+        mp.osd_message(T("Choose a later line"),1.5)
         return true
     end
     set[#set+1]={cue=cue,delta=pos-cue}
     if #set<3 then
-        mp.osd_message(string.format(T("Sync point %d/3"),#set),1200)
+        mp.osd_message(string.format(T("Sync point %d/3"),#set),1.2)
         return true
     end
     local a,b,c=set[1],set[2],set[3]
@@ -653,7 +653,7 @@ function M.mark_line(slot,id,cue,pos,local_text)
     elseif not (set.local_text and speed_allowed(slot,local_text)) or math.abs(slope)>0.05
         or math.abs(c.delta-a.delta)<0.35 or math.abs(offset+slope*b.cue-b.delta)>0.12 then
         anchors[slot]=nil
-        mp.osd_message(T("Inconsistent timing · unchanged"),1800)
+        mp.osd_message(T("Inconsistent timing · unchanged"),1.8)
         return true
     end
     local ratio=1+slope
@@ -866,12 +866,20 @@ end
 local function build_subtitles(state)
     local mode = (state and state.sub_mode) or "primary"
     local vis = mp.get_property_bool("sub-visibility", true)
+    local sub = state and state.subtitles or {}
+    local disabled = sub.automation_enabled == false
+    local delegated = sub.reason == "mpv_language_selection"
+    local dual_note = (state and state.dual_available == false) and T("Unavailable") or nil
+    if dual_note and sub.applied == "primary" then dual_note = T("One track available") end
+    if disabled then dual_note = T("Automatic subtitles disabled") end
+    if delegated then dual_note = T("mpv language selection") end
     return {
         title = T("Subtitles"),
         width = 370,
         items = {
             {
                 label = T("Mode: Primary"),
+                disabled = disabled,
                 pill = (mode == "primary") and "ON" or nil,
                 pill_active = (mode == "primary"),
                 keep_open = true,
@@ -879,7 +887,8 @@ local function build_subtitles(state)
             },
             {
                 label = T("Mode: Dual"),
-                value = (state and state.dual_available == false) and T("Unavailable") or nil,
+                value = dual_note,
+                disabled = disabled or delegated,
                 pill = (mode == "dual") and "ON" or nil,
                 pill_active = (mode == "dual"),
                 keep_open = true,
@@ -887,10 +896,19 @@ local function build_subtitles(state)
             },
             {
                 label = T("Mode: Off"),
+                disabled = disabled,
                 pill = (mode == "off") and "ON" or nil,
                 pill_active = (mode == "off"),
                 keep_open = true,
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "off") end,
+            },
+            {
+                label = T("Full dialogue"),
+                pill = sub.always_dialogue and "ON" or nil,
+                pill_active = sub.always_dialogue == true,
+                disabled = disabled or delegated,
+                keep_open = true,
+                action = function() mp.commandv("script-message", "neon-toggle-full-dialogue") end,
             },
             { kind = "separator" },
             { label = T("Primary Track"), submenu = "sub_primary" },
@@ -1134,7 +1152,7 @@ local function build_playback()
         table.insert(page.items,2,{label=T("Go live"),action=function()
             local target=live_target()
             if id~=active_entry() or not target or not mp.commandv("seek",tostring(target),"absolute+exact") then
-                mp.osd_message(T("Live edge unavailable"),1500)
+                mp.osd_message(T("Live edge unavailable"),1.5)
             end
         end})
     end
@@ -1343,6 +1361,7 @@ local session_labels = {
     off=T("Off"), primary=T("Primary"), dual=T("Dual"), secondary_only=T("Only secondary"),
     auto=T("Automatic"), anime="Anime", cinema="Cinema", purist="Purist", purist_configured="Purist",
     applied=T("Applied"), matched=T("Matched"), manual=T("Manual"), no_eligible_track=T("No match"),
+    automation_disabled=T("Automatic subtitles disabled"), mpv_language_selection=T("mpv language selection"),
     single_track=T("One track available"), partial_failure=T("Partially applied"), mismatch=T("Different selection"),
     observed=T("Timed pass"), passes_observed=T("Timed pass"), configured=T("Configured"),
     inactive=T("Inactive"), missing=T("Unavailable"), bypassed=T("Base picture"),
@@ -1436,20 +1455,20 @@ local function show_shortcuts()
     local actions = type(raw)=="string" and require("mp.utils").parse_json(raw)
     local bindings = mp.get_property_native("input-bindings")
     if not has_input or type(actions)~="table" or type(bindings)~="table" then
-        mp.osd_message(T("Shortcuts unavailable"),1500)
+        mp.osd_message(T("Shortcuts unavailable"),1.5)
         return
     end
     local labels = M.shortcuts(actions,bindings)
     input.select({prompt=T("Keyboard and mouse"),items=labels,submit=function(i)
-        if labels[i] then mp.osd_message(labels[i],2500) end
+        if labels[i] then mp.osd_message(labels[i],2.5) end
     end})
 end
 
 local function copy_text(value, notice)
     if value=="" or not mp.set_property("clipboard/text",value) then
-        mp.osd_message(T("Could not copy"),1500)
+        mp.osd_message(T("Could not copy"),1.5)
     else
-        mp.osd_message(notice,1200)
+        mp.osd_message(notice,1.2)
     end
 end
 
@@ -1466,7 +1485,7 @@ local function build_tools(state)
                     if text ~= "" then
                         mp.commandv("loadfile", text, "replace")
                     else
-                        mp.osd_message(T("Clipboard is empty"), 1500)
+                        mp.osd_message(T("Clipboard is empty"), 1.5)
                     end
                 end,
             },

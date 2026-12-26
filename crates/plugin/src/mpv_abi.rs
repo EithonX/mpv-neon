@@ -25,7 +25,7 @@ pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OwnedMpvEvent {
     Timeout,
     Shutdown,
@@ -36,6 +36,7 @@ pub enum OwnedMpvEvent {
     Seek,
     PlaybackRestart,
     PropertyChange(String),
+    HistoryPosition(f64),
     ClientMessage(Vec<String>),
     Other(c_int),
 }
@@ -468,7 +469,18 @@ unsafe fn decode_event(ev: Option<&MpvEvent>) -> Result<OwnedMpvEvent, ()> {
         MPV_EVENT_PLAYBACK_RESTART => OwnedMpvEvent::PlaybackRestart,
         // SAFETY: caller guarantees the data payload matches event_id per libmpv.
         MPV_EVENT_PROPERTY_CHANGE => {
-            OwnedMpvEvent::PropertyChange(unsafe { read_property_name(ev).unwrap_or_default() })
+            let name = unsafe { read_property_name(ev).unwrap_or_default() };
+            if name == "time-pos" && !ev.data.is_null() {
+                // SAFETY: mpv reports the actual format and supplies a double
+                // pointer only for available observations of MPV_FORMAT_DOUBLE.
+                let prop = unsafe { &*ev.data.cast::<MpvEventProperty>() };
+                if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() {
+                    return Ok(OwnedMpvEvent::HistoryPosition(unsafe {
+                        *prop.data.cast::<f64>()
+                    }));
+                }
+            }
+            OwnedMpvEvent::PropertyChange(name)
         }
         MPV_EVENT_CLIENT_MESSAGE => {
             OwnedMpvEvent::ClientMessage(unsafe { read_client_message(ev) })

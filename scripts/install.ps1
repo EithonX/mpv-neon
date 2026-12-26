@@ -214,8 +214,10 @@ try {
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline; $Downloading = $false }
     $PreviousDigest = $env:NEON_BUNDLE_SHA256
+    $PreviousTag = $env:NEON_BUNDLE_TAG
     try {
         $env:NEON_BUNDLE_SHA256 = $Actual
+        $env:NEON_BUNDLE_TAG = if ($Channel -eq "beta") { $BetaTag } else { $null }
         $InstallArgs = @("--dir", $Dir, "install", "--bundle-dir", $BundleDir)
         if ($ChannelExplicit) {
             $InstallArgs += @("--channel", $Channel)
@@ -223,6 +225,7 @@ try {
         & $StagedExe @InstallArgs
     } finally {
         $env:NEON_BUNDLE_SHA256 = $PreviousDigest
+        $env:NEON_BUNDLE_TAG = $PreviousTag
     }
     if ($LASTEXITCODE -ne 0) { throw "Neon setup failed ($LASTEXITCODE). The existing CLI and PATH were not changed." }
     Move-Item -LiteralPath $StagedExe -Destination $ExePath -Force

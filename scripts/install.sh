@@ -322,6 +322,7 @@ mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
 MANAGER_STAGE="$(mktemp -d "$BIN_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in $BIN_DIR"
 install -m 0755 "${BUNDLE_DIR}/neon" "${MANAGER_STAGE}/neon" || die "could not stage neon in $BIN_DIR"
 export NEON_BUNDLE_SHA256="$ACTUAL"
+export NEON_BUNDLE_TAG="${BETA_TAG:-}"
 export NEON_RELEASE_SUMMARY="${ARCHIVE} (sha256 ${ACTUAL:0:12})"
 if [[ "$IS_TTY" -eq 1 ]]; then printf '\r\033[2K' >&2; DOWNLOADING=0; fi
 install_args=(--dir "$INSTALL_DIR" install --channel "$CHANNEL" --bundle-dir "$BUNDLE_DIR")

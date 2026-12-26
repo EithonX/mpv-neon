@@ -433,6 +433,8 @@ pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Versions {
     files: BTreeMap<String, (String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_tag: Option<String>,
     #[serde(skip)]
     force: bool,
 }
@@ -471,6 +473,13 @@ impl Versions {
                 || env!("CARGO_PKG_VERSION").into(),
                 |s| s.to_ascii_lowercase(),
             );
+        self.release_tag = (source.len() == 64)
+            .then(|| {
+                std::env::var("NEON_BUNDLE_TAG")
+                    .ok()
+                    .filter(|tag| valid_release_tag(tag))
+            })
+            .flatten();
         self.record("neon", source, &exe)
     }
 
@@ -487,6 +496,12 @@ impl Versions {
 
     pub fn source(&self, key: &str) -> Option<&str> {
         self.files.get(key).map(|(source, _)| source.as_str())
+    }
+
+    pub fn release_tag(&self) -> Option<&str> {
+        self.release_tag
+            .as_deref()
+            .filter(|tag| valid_release_tag(tag))
     }
 
     pub fn record_bundle(&mut self, stage: &Path, plugin: &str) -> Result<(), String> {
@@ -849,6 +864,41 @@ fn valid_beta(tag: &str) -> bool {
         && version.split('.').all(numeric)
 }
 
+fn valid_release_tag(tag: &str) -> bool {
+    if valid_beta(tag) {
+        return true;
+    }
+    let Some(version) = tag.strip_prefix('v') else {
+        return false;
+    };
+    version.split('.').count() == 3
+        && version.split('.').all(|v| {
+            (1..=9).contains(&v.len())
+                && v.bytes().all(|c| c.is_ascii_digit())
+                && (v == "0" || !v.starts_with('0'))
+        })
+}
+
+fn resolve_latest_stable_tag() -> Result<String, String> {
+    let bytes = download_bytes("https://api.github.com/repos/EithonX/mpv-neon/releases/latest")
+        .map_err(|err| format!("Stable release lookup failed: {err}. If only betas are published, select beta explicitly."))?;
+    let release: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("Invalid latest release response: {err}"))?;
+    release
+        .get("tag_name")
+        .and_then(|tag| tag.as_str())
+        .filter(|tag| {
+            valid_release_tag(tag)
+                && !valid_beta(tag)
+                && release["prerelease"] == false
+                && release["draft"] == false
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            "No valid published stable release found. Select beta explicitly if desired.".into()
+        })
+}
+
 fn release_version_key(tag: &str) -> (u64, u64, u64, u64, String) {
     let core = tag.trim_start_matches('v');
     let (version, prerelease) = match core.split_once('-') {
@@ -913,6 +963,7 @@ fn resolve_latest_beta_tag() -> Result<String, String> {
 }
 
 pub struct ReleaseRef {
+    pub tag: String,
     base_url: String,
     archive_name: String,
     pub expected_hash: String,
@@ -921,20 +972,24 @@ pub struct ReleaseRef {
 pub fn resolve_release(channel: UpdateChannel) -> Result<ReleaseRef, String> {
     let (target, ext) = current_release_target();
     let archive_name = format!("neon-{target}.{ext}");
-    let base_url = match channel {
-        UpdateChannel::Stable => format!("{NEON_RELEASES_BASE}/latest/download"),
+    let tag = match channel {
+        UpdateChannel::Stable => {
+            ui::status_live("Release", "resolving latest stable...");
+            resolve_latest_stable_tag()?
+        }
         UpdateChannel::Beta => {
             ui::status_live("Release", "resolving latest beta...");
-            let tag = resolve_latest_beta_tag()?;
-            format!("{NEON_RELEASES_BASE}/download/{tag}")
+            resolve_latest_beta_tag()?
         }
     };
+    let base_url = format!("{NEON_RELEASES_BASE}/download/{tag}");
     ui::status_live("Release", "checking checksums...");
     let sums_bytes = download_bytes(&format!("{base_url}/SHA256SUMS.txt"))?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected_hash = parse_sha256sums(&sums_text, &archive_name)
         .ok_or_else(|| format!("SHA-256 entry for {archive_name} missing in SHA256SUMS.txt"))?;
     Ok(ReleaseRef {
+        tag,
         base_url,
         archive_name,
         expected_hash,
@@ -995,6 +1050,7 @@ pub fn fetch_and_stage_neon_release(
         ));
     }
     versions.record("neon", expected_hash.clone(), &dest_dir.join(bin))?;
+    versions.release_tag = Some(release.tag.clone());
     let _ = std::fs::remove_file(&archive_path);
     ui::clear_live();
     Ok(ProvisionSummary {

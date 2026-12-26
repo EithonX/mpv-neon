@@ -20,7 +20,7 @@ mp.add_periodic_timer(0.05,function()
     local items=utils.parse_json(data)
     if not items then return end
     if mode=="hidden" or mode=="private" or mode=="brief" then
-        local resume=tonumber(mp.get_property_native("user-data/neon/resume"))
+        local resume=tonumber((mp.get_property_native("user-data/neon/resume")))
         if not resume or not mp.get_property_number("time-pos") then return end
         if #items~=0 or resume~=(mode=="private" and 0 or 18) then return end
         if mode=="hidden" then

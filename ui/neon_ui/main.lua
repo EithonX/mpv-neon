@@ -16,6 +16,7 @@ local search_state = nil
 
 local panels = {}
 local locked, unlock_timer, old_visibility = false, nil, nil
+local lock_bindings = {}
 local menu_open = false
 local search_open = false
 local hub_keys_bound = false
@@ -705,6 +706,7 @@ local function handle_menu_click(ev)
 end
 
 local function open_menu(page_id, at_mouse)
+    if locked then return end
     close_search()
     close_menu()
     remove_hub_keys()
@@ -896,6 +898,7 @@ local function seek_result(hit)
 end
 
 local function open_search()
+    if locked then return end
     close_menu()
     remove_hub_keys()
     search_state = nil
@@ -1014,7 +1017,7 @@ local function open_search()
         local slot,id=search_slot,search_id
         close_search()
         if not Pages.mark_line(slot,id,hit.start_sec,pos,local_text) then
-            mp.osd_message(T("Sync point unavailable"),1400)
+            mp.osd_message(T("Sync point unavailable"),1.4)
         end
     end
     mp.add_forced_key_binding("Ctrl+ENTER","neon-search-point",function() mark(search_hits[search_selected]) end)
@@ -1029,10 +1032,10 @@ local function open_search()
         if not hit or not pos or not mp.get_property_bool("pause") or mp.get_property_bool("seeking") then return end
         local offset = pos - cue_time(hit)
         if math.abs(offset) > 30 then
-            mp.osd_message(T("Choose a line within 30 seconds"), 1600)
+            mp.osd_message(T("Choose a line within 30 seconds"), 1.6)
         elseif Pages.adjust_delay(search_slot, search_id, offset) then
             close_search()
-            mp.osd_message(string.format("%+.0f ms", offset * 1000), 1200)
+            mp.osd_message(string.format("%+.0f ms", offset * 1000), 1.2)
         end
     end
     mp.add_forced_key_binding("Shift+ENTER", "neon-search-sync", function() align(search_hits[search_selected]) end)
@@ -1076,6 +1079,7 @@ recent_menu = function(hit, pointer)
 end
 
 local function context_menu()
+    if locked then return end
     local mx,my = mp.get_mouse_pos()
     for _,hit in ipairs(hub_hits) do
         if R.point_in_rect(mx,my,hit) and recent_menu(hit,true) then return end
@@ -1108,6 +1112,7 @@ mp.register_script_message("neon-sub-search-toggle", function()
 end)
 
 mp.register_script_message("neon-potplayer-rclick-dbl", function()
+    if locked then return end
     if mp.get_time() < rclick_suppress_until then
         return
     end
@@ -1121,6 +1126,7 @@ mp.register_script_message("neon-potplayer-rclick-dbl", function()
 end)
 
 mp.register_script_message("neon-potplayer-rclick", function()
+    if locked then return end
     local now = mp.get_time()
     if now < rclick_suppress_until then
         return
@@ -1149,7 +1155,7 @@ end)
 
 -- Primary left-click handler bound via input.conf (neon-primary-click).
 mp.register_script_message("neon-primary-click", function(mode)
-    if menu_open or search_open then
+    if locked or menu_open or search_open then
         return
     end
     local mx, my = mp.get_mouse_pos()
@@ -1175,13 +1181,14 @@ mp.register_script_message("neon-primary-click", function(mode)
     local generation = ui_generation
     pause_timer = mp.add_timeout(0.18, function()
         pause_timer = nil
-        if generation == ui_generation and not menu_open and not search_open then
+        if generation == ui_generation and not locked and not menu_open and not search_open then
             mp.commandv("cycle", "pause")
         end
     end)
 end)
 
 mp.register_script_message("neon-primary-double", function()
+    if locked then return end
     if pause_timer then
         pause_timer:kill()
         pause_timer = nil
@@ -1381,12 +1388,13 @@ local function release_lock()
     locked = false
     render_widgets()
     cancel_unlock()
-    for i in ipairs(guarded) do mp.remove_key_binding("neon-guard-" .. i) end
+    for _, name in ipairs(lock_bindings) do mp.remove_key_binding(name) end
+    lock_bindings = {}
     mp.remove_key_binding("neon-release-lock")
-    if mp.get_property("user-data/osc/visibility") == "never" then
+    if mp.get_property_native("user-data/osc/visibility") == "never" then
         mp.commandv("script-message", "osc-visibility", old_visibility, "no-osd")
     end
-    mp.osd_message("Unlocked", 850)
+    mp.osd_message("Unlocked", 0.85)
 end
 
 mp.register_script_message("neon-lock-controls", function()
@@ -1396,12 +1404,29 @@ mp.register_script_message("neon-lock-controls", function()
     close_menu()
     end_compare()
     locked = true
+    ui_generation = ui_generation + 1
+    if rclick_timer then rclick_timer:kill() rclick_timer = nil end
+    if pause_timer then pause_timer:kill() pause_timer = nil end
     render_widgets()
-    old_visibility = mp.get_property("user-data/osc/visibility", "auto")
+    old_visibility = mp.get_property_native("user-data/osc/visibility", "auto")
+    if old_visibility ~= "auto" and old_visibility ~= "always" and old_visibility ~= "never" then old_visibility = "auto" end
     mp.commandv("script-message", "osc-visibility", "never", "no-osd")
-    local function hint() mp.osd_message("Locked   ·   Hold Esc", 1400) end
-    for i, key in ipairs(guarded) do
-        mp.add_forced_key_binding(key, "neon-guard-" .. i, hint)
+    local function hint() mp.osd_message("Locked   ·   Hold Esc", 1.4) end
+    local seen = {}
+    local function guard(key)
+        if type(key) ~= "string" or key == "" or seen[key] then return end
+        local upper = key:upper()
+        if upper == "ESC" or upper == "CTRL+SHIFT+L" or upper == "CLOSE_WIN"
+            or upper == "MOUSE_MOVE" or upper == "MOUSE_ENTER" or upper == "MOUSE_LEAVE" then return end
+        seen[key] = true
+        local name = "neon-guard-" .. (#lock_bindings + 1)
+        if pcall(mp.add_forced_key_binding, key, name, hint) then
+            lock_bindings[#lock_bindings + 1] = name
+        end
+    end
+    for _, key in ipairs(guarded) do guard(key) end
+    for _, binding in ipairs(mp.get_property_native("input-bindings") or {}) do
+        guard(binding.key)
     end
     mp.add_forced_key_binding("ESC", "neon-release-lock", function(e)
         if e.canceled or e.event == "up" then cancel_unlock()
@@ -1499,22 +1524,22 @@ local function interrupted(s,manual)
         cancel=function()
             if stream~=s or s.loading then return end
             clear_stream()
-            mp.osd_message("Reconnect cancelled",1400)
+            mp.osd_message("Reconnect cancelled",1.4)
         end,
     }
     if s.failure and not manual then
         s.attempt = #delays + 1
-        mp.osd_message(s.failure .. "   ·   Ctrl+Shift+R", 4500)
+        mp.osd_message(s.failure .. "   ·   Ctrl+Shift+R", 4.5)
         return
     end
     s.failure = nil
     s.attempt = s.attempt + 1
     local delay = manual and 0 or delays[s.attempt]
     if not delay then
-        mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4500)
+        mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
         return
     end
-    mp.osd_message(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1600)
+    mp.osd_message(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1.6)
     local wait_started
     local function sample_link()
         mp.set_property("user-data/neon/link","unknown")
@@ -1535,10 +1560,10 @@ local function interrupted(s,manual)
             if link == "down" then
                 if not wait_started then
                     wait_started = mp.get_time()
-                    mp.osd_message(T("Waiting for network"), 1800)
+                    mp.osd_message(T("Waiting for network"), 1.8)
                 elseif mp.get_time() - wait_started >= 600 then
                     s.attempt = #delays + 1
-                    mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4500)
+                    mp.osd_message(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
                     return
                 end
                 sample_link()
@@ -1658,14 +1683,14 @@ mp.register_script_message("neon-reload-current", function()
         edition=mp.get_property_number("edition"), stop=Pages.stop_after ~= nil}
     if not s.path or not s.pos or not s.duration or s.pos >= s.duration
         or not mp.get_property_bool("seekable") then
-        mp.osd_message(T("Resume unavailable"), 1500)
+        mp.osd_message(T("Resume unavailable"), 1.5)
         return
     end
     capture_audio(s)
     reload = s
     if not mp.commandv("playlist-play-index", tostring(index), "yes") then
         reload = nil
-        mp.osd_message(T("Resume unavailable"), 1500)
+        mp.osd_message(T("Resume unavailable"), 1.5)
     end
 end)
 
@@ -1677,7 +1702,7 @@ local function finish_reload(id, duration, size)
         or math.abs(duration-s.duration) >= 1 or (s.size > 0 and s.size ~= size)
         or not mp.get_property_bool("seekable") then
         mp.set_property_bool("pause", true)
-        mp.osd_message(T("Resume unavailable"), 2000)
+        mp.osd_message(T("Resume unavailable"), 2)
         return
     end
     restore_audio(s)
@@ -1687,7 +1712,7 @@ local function finish_reload(id, duration, size)
         mp.set_property_bool("pause", s.paused)
     else
         mp.set_property_bool("pause", true)
-        mp.osd_message(T("Resume unavailable"), 2000)
+        mp.osd_message(T("Resume unavailable"), 2)
     end
 end
 
@@ -1832,7 +1857,7 @@ mp.register_event("file-loaded", function()
             or math.abs(stream.duration - duration) >= 1 or (stream.size > 0 and size ~= stream.size) then
             clear_stream()
             mp.set_property_bool("pause", true)
-            mp.osd_message(identity=="unverified" and T("Resume unavailable") or "Stream changed   ·   Resume cancelled", 2800)
+            mp.osd_message(identity=="unverified" and T("Resume unavailable") or "Stream changed   ·   Resume cancelled", 2.8)
             return
         end
         local s = stream

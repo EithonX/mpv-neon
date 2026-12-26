@@ -321,6 +321,10 @@ impl Default for AudioConfig {
 pub struct SubtitlesConfig {
     pub slang: Vec<String>,
     pub smart_subs: bool,
+    pub always_dialogue: bool,
+    pub prefer_accessibility: bool,
+    pub allow_translation_second: bool,
+    pub dubtitles_only: bool,
     pub default_mode: SubtitleMode,
     pub secondary_position: SecondarySubPosition,
     pub font: String,
@@ -332,6 +336,10 @@ impl Default for SubtitlesConfig {
         Self {
             slang: vec!["en".to_string()],
             smart_subs: true,
+            always_dialogue: false,
+            prefer_accessibility: false,
+            allow_translation_second: false,
+            dubtitles_only: false,
             default_mode: SubtitleMode::Primary,
             secondary_position: SecondarySubPosition::Bottom,
             font: "Inter Medium".to_string(),

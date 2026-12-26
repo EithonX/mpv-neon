@@ -100,6 +100,12 @@ impl Workload {
             return None;
         }
         let pixels = |[w, h]: [u32; 2]| f64::from(w) * f64::from(h);
+        if self.source == [854, 480]
+            && (pixels(input) > (self.source[0] * self.source[1]) as f64
+                || pixels(output) > pixels([self.width, self.height]))
+        {
+            return Some(HardwareTier::Lite);
+        }
         let load = hz
             * (pixels(input) / (self.source[0] * self.source[1]) as f64)
                 .max(pixels(output) / pixels([self.width, self.height]))

@@ -111,6 +111,10 @@ impl TransitionLog {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleProtocolState {
+    #[serde(default)]
+    pub always_dialogue: bool,
+    #[serde(default)]
+    pub automation_enabled: bool,
     pub requested: String,
     pub decided: String,
     pub applied: String,
@@ -307,6 +311,8 @@ mod tests {
             revision: 1,
             action_id: Some("subtitles.mode_cycle".into()),
             subtitles: SubtitleProtocolState {
+                always_dialogue: false,
+                automation_enabled: true,
                 requested: "dual".into(),
                 decided: "dual".into(),
                 applied: "dual".into(),

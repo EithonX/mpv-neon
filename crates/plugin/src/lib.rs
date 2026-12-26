@@ -77,6 +77,8 @@ struct PluginRuntime {
     state_publisher: RefCell<StatePublisher>,
     last_action_id: Option<String>,
     sub_write: Option<subs_ctrl::SubtitleWrite>,
+    sub_audio: Option<i64>,
+    sub_inventory: Vec<neon_core::subs::scorer::SubTrack>,
     transitions: RefCell<state::TransitionLog>,
     clock: state::SystemClock,
     search: SubSearchState,
@@ -230,6 +232,8 @@ impl PluginRuntime {
             state_publisher: RefCell::new(StatePublisher::default()),
             last_action_id: None,
             sub_write: None,
+            sub_audio: None,
+            sub_inventory: Vec::new(),
             transitions: Default::default(),
             clock: Default::default(),
             search: SubSearchState::default(),
@@ -267,6 +271,9 @@ impl PluginRuntime {
         self.skip_request = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         self.sub_write = None;
+        self.sub_audio = None;
+        self.sub_inventory.clear();
+        self.sub_learner = SessionSubLearner::default();
         self.sub_pins = subs_ctrl::explicit_slots(mpv);
         self.last_action_id = None;
         self.search.invalidate();
@@ -338,11 +345,7 @@ impl PluginRuntime {
         if mpv.get_property_flag("user-data/neon/retrying") == Some(true) {
             let _ = mpv.set_property_string("user-data/neon/retrying", "no");
         }
-        if self.cfg.subtitles.smart_subs {
-            self.apply_smart_subtitles(mpv);
-        } else {
-            self.refresh_dual_available(mpv);
-        }
+        self.apply_smart_subtitles(mpv);
         self.subs_ready_for_file = true;
         self.finder.catalog(mpv, self.gen_id);
         self.init_skip_intervals(mpv);
@@ -350,36 +353,109 @@ impl PluginRuntime {
         self.publish_telemetry(mpv);
     }
 
+    fn subtitle_snapshot(mpv: &MpvHandle) -> (Option<i64>, Vec<neon_core::subs::scorer::SubTrack>) {
+        let (audio, _, mut tracks) = subs_ctrl::parse_track_list(mpv);
+        for track in &mut tracks {
+            track.selected = false;
+        }
+        tracks.sort_by_key(|track| track.id);
+        (audio.map(|track| track.id), tracks)
+    }
+
     fn on_sid_change(&mut self, mpv: &MpvHandle) {
         if self.search.slot() == "sid" && !self.search.current(mpv.get_property_i64("sid")) {
             self.search.invalidate();
         }
-        self.publish_telemetry(mpv);
-        let echo = self
-            .sub_write
-            .is_some_and(|w| w.ids[0] == mpv.get_property_i64("sid"));
-        if !echo
-            && !self.sub_pins[0]
-            && self.subs_ready_for_file
+        self.on_sub_slot_change(mpv, 0);
+    }
+
+    fn on_sub_slot_change(&mut self, mpv: &MpvHandle, slot: usize) {
+        let keys = ["sid", "secondary-sid"];
+        let id = mpv.get_property_i64(keys[slot]);
+        if self.subs_ready_for_file
             && self.cfg.subtitles.smart_subs
             && self.file_loaded_at.is_some()
-            && let Some(sid) = mpv.get_property_i64("sid")
+            && self
+                .sub_write
+                .is_some_and(|w| !w.failed && w.ids[slot] != id)
         {
-            let (audio, _, subs) = subs_ctrl::parse_track_list(mpv);
-            if let Some(track) = subs.iter().find(|s| s.id == sid) {
-                let cls = classify_audio(audio.as_ref());
-                self.sub_learner.on_user_sid_change(cls, track);
+            let (audio, inventory) = Self::subtitle_snapshot(mpv);
+            // mpv may change sid itself on an audio or inventory transition. It
+            // is not a manual selection and must not teach a new preference.
+            if audio == self.sub_audio && inventory == self.sub_inventory {
+                self.sub_pins[slot] = true;
+                if let Some(write) = &mut self.sub_write {
+                    write.ids[slot] = id;
+                }
             }
         }
+        self.publish_telemetry(mpv);
     }
 
     fn on_aid_change(&mut self, mpv: &MpvHandle) {
         if self.subs_ready_for_file
             && self.file_loaded_at.is_some()
             && self.cfg.subtitles.smart_subs
-            && self.subtitles_unchanged(mpv)
+            && Self::subtitle_snapshot(mpv).0 != self.sub_audio
         {
             self.apply_smart_subtitles(mpv);
+            self.publish_telemetry(mpv);
+        }
+    }
+
+    fn on_sub_inventory_change(&mut self, mpv: &MpvHandle) {
+        let (audio, inventory) = Self::subtitle_snapshot(mpv);
+        if audio == self.sub_audio && inventory == self.sub_inventory {
+            return;
+        }
+        let audio_changed = audio != self.sub_audio;
+        let old_dual = self.dual_available;
+        // Removed tracks cannot remain pinned. Explicitly pinned Off is
+        // represented by a missing id and stays pinned.
+        if let Some(write) = self.sub_write {
+            for (slot, pinned) in self.sub_pins.iter_mut().enumerate() {
+                if *pinned
+                    && write.ids[slot].is_some_and(|id| !inventory.iter().any(|t| t.id == id))
+                {
+                    *pinned = false;
+                }
+            }
+        }
+        self.refresh_dual_available(mpv);
+        let missing_primary = self.sub_write.is_none_or(|w| {
+            w.ids[0].is_none() || w.ids[0].is_some_and(|id| !inventory.iter().any(|t| t.id == id))
+        });
+        let changed_selected = self.sub_write.is_some_and(|w| {
+            w.ids.iter().enumerate().any(|(slot, id)| {
+                !self.sub_pins[slot]
+                    && id.is_some_and(|id| {
+                        inventory.iter().find(|t| t.id == id)
+                            != self.sub_inventory.iter().find(|t| t.id == id)
+                    })
+            })
+        });
+        let missing_secondary = self.sub_mode == SubtitleMode::Dual
+            && self.sub_write.is_some_and(|w| {
+                w.ids[1].is_none()
+                    || w.ids[1].is_some_and(|id| !inventory.iter().any(|t| t.id == id))
+            });
+        if self.cfg.subtitles.smart_subs
+            && (audio_changed
+                || changed_selected
+                || (missing_primary && !self.sub_pins[0])
+                || (missing_secondary && !self.sub_pins[1] && self.dual_available))
+        {
+            self.apply_smart_subtitles(mpv);
+        } else {
+            self.sub_audio = audio;
+            self.sub_inventory = inventory;
+        }
+        if old_dual != self.dual_available
+            || audio_changed
+            || changed_selected
+            || missing_primary
+            || missing_secondary
+        {
             self.publish_telemetry(mpv);
         }
     }
@@ -387,6 +463,7 @@ impl PluginRuntime {
     fn on_end_file(&mut self, mpv: &MpvHandle) {
         self.finder.reset(mpv);
         self.persist_current_history();
+        self.history.finish();
         mpv.restore_initial_properties(&[
             "glsl-shaders",
             "scale",
@@ -404,6 +481,8 @@ impl PluginRuntime {
         self.skip_request = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         self.sub_write = None;
+        self.sub_audio = None;
+        self.sub_inventory.clear();
         self.sub_pins = [false; 2];
         self.last_action_id = None;
         self.search.invalidate();
@@ -469,7 +548,10 @@ impl PluginRuntime {
                 .filter(|_| auto)
                 .and_then(measure)
         } else {
-            self.workload.as_ref().filter(|_| auto).and_then(measure)
+            self.workload
+                .as_ref()
+                .filter(|_| auto)
+                .map(|w| measure(w).unwrap_or(neon_core::config::HardwareTier::Lite))
         };
         self.governor
             .set_battery_limit(if dc { limit } else { None });
@@ -508,31 +590,41 @@ impl PluginRuntime {
             cache_ctrl::apply_decision(mpv, &self.cfg.cache, self.system_ram_mib, decision);
     }
 
-    fn subtitles_unchanged(&self, mpv: &MpvHandle) -> bool {
-        self.sub_write.is_some_and(|w| {
-            !w.failed
-                && w.ids
-                    == [
-                        mpv.get_property_i64("sid"),
-                        mpv.get_property_i64("secondary-sid"),
-                    ]
-                && mpv.get_property_flag("sub-visibility") == Some(w.ids[0].is_some())
-                && mpv.get_property_flag("secondary-sub-visibility") == Some(w.ids[1].is_some())
-        })
+    fn subtitle_options(&self) -> neon_core::subs::scorer::SelectionOptions {
+        neon_core::subs::scorer::SelectionOptions {
+            always_dialogue: self.cfg.subtitles.always_dialogue,
+            prefer_accessibility: self.cfg.subtitles.prefer_accessibility,
+            allow_translation_second: self.cfg.subtitles.allow_translation_second,
+            dubtitles_only: self.cfg.subtitles.dubtitles_only,
+        }
     }
 
     fn refresh_dual_available(&mut self, mpv: &MpvHandle) {
-        self.dual_available =
-            subs_ctrl::refresh_dual_available(mpv, &self.sub_learner, &self.cfg.subtitles.slang);
+        self.dual_available = subs_ctrl::refresh_dual_available(
+            mpv,
+            &self.sub_learner,
+            &self.cfg.subtitles.slang,
+            &self.subtitle_options(),
+        );
     }
 
     fn apply_smart_subtitles(&mut self, mpv: &MpvHandle) {
+        (self.sub_audio, self.sub_inventory) = Self::subtitle_snapshot(mpv);
+        if !self.cfg.subtitles.smart_subs
+            || (self.cfg.subtitles.slang.is_empty() && self.sub_mode != SubtitleMode::Off)
+        {
+            self.sub_write = None;
+            self.refresh_dual_available(mpv);
+            return;
+        }
+        let options = self.subtitle_options();
         let (dual, write) = subs_ctrl::apply_smart_subtitles(
             mpv,
             self.sub_mode,
             &mut self.sub_learner,
             &self.cfg.subtitles.slang,
             self.sub_pins,
+            &options,
         );
         self.dual_available = dual;
         self.sub_write = Some(write);
@@ -636,6 +728,18 @@ impl PluginRuntime {
             subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
         {
             self.retry_selection = subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
+            if slot == 0
+                && id > 0
+                && !write.failed
+                && self.cfg.subtitles.smart_subs
+                && mpv.get_property_i64("sid") == Some(id)
+            {
+                let (audio, _, tracks) = subs_ctrl::parse_track_list(mpv);
+                if let Some(track) = tracks.iter().find(|t| t.id == id) {
+                    self.sub_learner
+                        .on_user_sid_change(classify_audio(audio.as_ref()), track);
+                }
+            }
             self.sub_write = Some(write);
             self.publish_telemetry(mpv);
         }
@@ -664,6 +768,13 @@ impl PluginRuntime {
                     }
                     _ => false,
                 };
+                if ok {
+                    self.history.forget_pending(if args.len() == 4 {
+                        args.get(1).map(String::as_str)
+                    } else {
+                        None
+                    });
+                }
                 self.refresh_history(mpv);
                 if !ok {
                     mpv.show_text("History changed or busy", 1500);
@@ -748,7 +859,22 @@ impl PluginRuntime {
                     mpv.show_text(e, 1800);
                 }
             }
+            "neon-toggle-full-dialogue"
+                if self.cfg.subtitles.smart_subs && !self.cfg.subtitles.slang.is_empty() =>
+            {
+                self.finder.cancel();
+                self.sub_pins = [false; 2];
+                self.retry_selection = None;
+                self.cfg.subtitles.always_dialogue = !self.cfg.subtitles.always_dialogue;
+                self.sub_mode = SubtitleMode::Primary;
+                self.apply_smart_subtitles(mpv);
+                self.publish_telemetry(mpv);
+            }
             "neon-sub-mode-cycle" => {
+                if !self.cfg.subtitles.smart_subs {
+                    mpv.show_text("Automatic subtitles disabled in settings", 1200);
+                    return;
+                }
                 self.finder.cancel();
                 self.sub_pins = [false; 2];
                 self.retry_selection = None;
@@ -758,10 +884,24 @@ impl PluginRuntime {
                     SubtitleMode::Off => SubtitleMode::Primary,
                 };
                 self.apply_smart_subtitles(mpv);
-                mpv.show_text(&format!("Subtitles: {:?}", self.sub_mode), 1200);
+                mpv.show_text(
+                    if self.cfg.subtitles.smart_subs {
+                        match self.sub_mode {
+                            SubtitleMode::Primary => "Subtitles: Primary",
+                            SubtitleMode::Dual => "Subtitles: Dual",
+                            SubtitleMode::Off => "Subtitles: Off",
+                        }
+                    } else {
+                        "Automatic subtitles disabled in settings"
+                    },
+                    1200,
+                );
                 self.publish_telemetry(mpv);
             }
             "neon-set-sub-mode" => {
+                if !self.cfg.subtitles.smart_subs {
+                    return;
+                }
                 if let Some(mode) = match args.get(1).map(String::as_str) {
                     Some("primary") => Some(SubtitleMode::Primary),
                     Some("dual") => Some(SubtitleMode::Dual),
@@ -1165,11 +1305,14 @@ impl PluginRuntime {
                 .iter()
                 .any(|p| mpv.get_property_flag(p) == Some(true));
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
-            if self.pending_ac.is_some()
+            if idle && self.history.has_pending() {
+                self.persist_current_history();
+                self.refresh_history(mpv);
+            }
+            let resumed_ac = self.pending_ac.is_some()
                 && (idle || mpv.get_property_flag("pause") == Some(true))
-                && self.resume_ac(mpv)
-                && !idle
-            {
+                && self.resume_ac(mpv);
+            if resumed_ac && !idle {
                 self.apply_quality_plan(mpv);
                 self.publish_telemetry(mpv);
             }
@@ -1310,8 +1453,14 @@ impl PluginRuntime {
             .filter(|t| !t.trim().is_empty())
             .or_else(|| clean_local_basename(&path))
             .unwrap_or_else(|| path.clone());
-        let time_pos = mpv.get_property_f64("time-pos").unwrap_or(0.0).max(0.0);
-        let duration = mpv.get_property_f64("duration").unwrap_or(0.0).max(0.0);
+        let (Some(time_pos), Some(duration)) = (
+            mpv.get_property_f64("time-pos")
+                .filter(|value| value.is_finite() && *value >= 0.0),
+            mpv.get_property_f64("duration")
+                .filter(|value| value.is_finite() && *value > 0.0),
+        ) else {
+            return;
+        };
         self.history.track(TrackedMedia {
             path,
             title,
@@ -1382,9 +1531,9 @@ impl PluginRuntime {
             _ => "secondary_only",
         };
         let known = slots.iter().all(Option::is_some);
-        let status = self
-            .sub_write
-            .map_or("unmanaged", |w| w.status(observed, visible, known));
+        let status = self.sub_write.map_or("unmanaged", |w| {
+            w.status(observed, visible, known, self.sub_pins)
+        });
         let seekable = mpv.get_property_flag("seekable");
         let requested_sub = format!("{:?}", self.sub_mode).to_ascii_lowercase();
         let applied_sub = if !known || visible.contains(&None) {
@@ -1456,6 +1605,8 @@ impl PluginRuntime {
             revision: 0,
             action_id: self.last_action_id.clone(),
             subtitles: SubtitleProtocolState {
+                always_dialogue: self.cfg.subtitles.always_dialogue,
+                automation_enabled: self.cfg.subtitles.smart_subs,
                 requested: requested_sub.clone(),
                 decided: if self.sub_write.is_some() {
                     layout(desired)
@@ -1482,6 +1633,8 @@ impl PluginRuntime {
                         "single_track"
                     }
                     "applied" => "matched",
+                    "unmanaged" if !self.cfg.subtitles.smart_subs => "automation_disabled",
+                    "unmanaged" if self.cfg.subtitles.slang.is_empty() => "mpv_language_selection",
                     other => other,
                 }
                 .into(),
@@ -1660,6 +1813,9 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
 
     let mut rt = PluginRuntime::new(&mpv);
+    if rt.history.save {
+        mpv.observe_property(15, "time-pos", MPV_FORMAT_DOUBLE);
+    }
     let mut reader = buffer::Reader::install(
         handle,
         rt.cfg.cache.enabled && rt.config_error.is_none(),
@@ -1721,6 +1877,10 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             OwnedMpvEvent::PlaybackRestart => {
                 rt.update_tracked_media(&mpv);
             }
+            OwnedMpvEvent::HistoryPosition(pos) if rt.file_loaded_at.is_some() => {
+                rt.history.position(pos);
+            }
+            OwnedMpvEvent::HistoryPosition(_) => {}
             OwnedMpvEvent::PropertyChange(name) => match name.as_str() {
                 "speed"
                     if (rt.workload.is_some() || rt.battery_workload.is_some())
@@ -1766,35 +1926,34 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     }
                 }
                 "sid" => rt.on_sid_change(&mpv),
-                "secondary-sid"
+                "secondary-sid" => {
                     if rt.search.slot() == "secondary-sid"
-                        && !rt.search.current(mpv.get_property_i64("secondary-sid")) =>
-                {
-                    rt.search.invalidate();
-                    rt.publish_telemetry(&mpv);
+                        && !rt.search.current(mpv.get_property_i64("secondary-sid"))
+                    {
+                        rt.search.invalidate();
+                    }
+                    rt.on_sub_slot_change(&mpv, 1);
                 }
-                "secondary-sid" | "sub-visibility" | "secondary-sub-visibility"
-                    if rt.subs_ready_for_file =>
-                {
+                "sub-visibility" | "secondary-sub-visibility" if rt.subs_ready_for_file => {
+                    let slot = usize::from(name == "secondary-sub-visibility");
+                    if rt.cfg.subtitles.smart_subs
+                        && rt.sub_write.is_some_and(|w| {
+                            !w.failed
+                                && mpv
+                                    .get_property_flag(&name)
+                                    .is_some_and(|visible| visible != w.ids[slot].is_some())
+                        })
+                    {
+                        let (audio, inventory) = PluginRuntime::subtitle_snapshot(&mpv);
+                        if audio == rt.sub_audio && inventory == rt.sub_inventory {
+                            rt.sub_pins[slot] = true;
+                        }
+                    }
                     rt.publish_telemetry(&mpv)
                 }
                 "track-list" if rt.subs_ready_for_file && rt.file_loaded_at.is_some() => {
                     rt.finder.catalog(&mpv, rt.gen_id);
-                    let old = rt.dual_available;
-                    rt.refresh_dual_available(&mpv);
-                    if rt.cfg.subtitles.smart_subs
-                        && rt.sub_mode == SubtitleMode::Dual
-                        && rt.dual_available
-                        && rt.subtitles_unchanged(&mpv)
-                        && rt.sub_write.is_some_and(|w| w.ids[1].is_none())
-                        && !old
-                        && !rt.sub_pins[1]
-                    {
-                        rt.apply_smart_subtitles(&mpv);
-                    }
-                    if old != rt.dual_available {
-                        rt.publish_telemetry(&mpv);
-                    }
+                    rt.on_sub_inventory_change(&mpv);
                 }
                 "aid" => rt.on_aid_change(&mpv),
                 "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
