@@ -1,0 +1,76 @@
+{
+  "P01": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [
+      "~~/shaders/CfL_Prediction.glsl"
+    ],
+    "scale": "ewa_lanczossharp"
+  },
+  "P02": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [
+      "~~/shaders/CfL_Prediction.glsl"
+    ],
+    "scale": "ewa_lanczossharp"
+  },
+  "P03": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [
+      "~~/shaders/CfL_Prediction.glsl"
+    ],
+    "scale": "ewa_lanczossharp"
+  },
+  "P04": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [
+      "~~/shaders/CfL_Prediction.glsl",
+      "~~/shaders/ArtCNN_C4F32.glsl"
+    ],
+    "scale": "ewa_lanczossharp"
+  },
+  "P05-444": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [],
+    "scale": "ewa_lanczossharp"
+  },
+  "P05-rgb": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [],
+    "scale": "ewa_lanczossharp"
+  },
+  "P05-unknown": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [],
+    "scale": "ewa_lanczossharp"
+  },
+  "P06": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [
+      "~~/shaders/CfL_Prediction.glsl"
+    ],
+    "scale": "ewa_lanczossharp"
+  },
+  "P12": {
+    "deband": false,
+    "dscale": "hermite",
+    "linear": true,
+    "planned": [],
+    "scale": "spline36"
+  }
+}

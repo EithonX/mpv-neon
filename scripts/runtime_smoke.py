@@ -129,5 +129,115 @@ def main():
         print("Playlist, late captions, manual off, compare and Purist passed")
 
 
+PICTURE_DRIVER = r"""
+local mp=require "mp"
+local utils=require "mp.utils"
+local step,start=1,mp.get_time()
+local function msg(...) mp.commandv("script-message",...) end
+local function advance() step=step+1; start=mp.get_time() end
+local function read(key)
+    return utils.parse_json(mp.get_property_native("user-data/neon/"..key,"") or "")
+end
+local function fail(reason)
+    print("FAIL",step,reason,mp.get_property("deband"),mp.get_property_native("user-data/neon/state"))
+    mp.commandv("quit","1")
+end
+mp.add_periodic_timer(.035,function()
+    if mp.get_time()-start>5 then return fail("timeout") end
+    local state=read("state")
+    if not state or state.generation==0 or not mp.get_property_number("time-pos") then return end
+    local gen=tostring(state.generation)
+    local sid=mp.get_property_number("sid")
+    local deband=mp.get_property_bool("deband")
+    if step==1 and sid then
+        if (mp.get_property_native("user-data/neon/lookup") or "")~="" then return fail("offline lookup enabled") end
+        if deband then return fail("unexpected initial deband") end
+        advance(); msg("neon-deband-toggle")
+    elseif step==2 and deband then
+        advance(); msg("neon-ab-bypass","on")
+    elseif step==3 and state.ab_bypass and not deband then
+        advance(); msg("neon-ab-bypass","off")
+    elseif step==4 and not state.ab_bypass and deband then
+        advance(); msg("neon-ab-bypass","on")
+    elseif step==5 and state.ab_bypass and not deband then
+        advance(); mp.set_property_bool("deband",true)
+    elseif step==6 and not state.ab_bypass and deband then
+        advance()
+        msg("neon-sub-search","hello","sid",tostring(state.generation+1),tostring(sid),"1")
+        msg("neon-sub-search","hello","sid",gen,tostring(sid+20),"2")
+    elseif step==7 and mp.get_time()-start>.25 then
+        local stale=read("search_results")
+        if stale and (stale.request==1 or stale.request==2) then return fail("stale search accepted") end
+        advance()
+        msg("neon-sub-search","hello","sid",gen,tostring(sid),"3")
+        msg("neon-sub-search","world","sid",gen,tostring(sid),"4")
+    elseif step==8 then
+        local result=read("search_results")
+        if result and result.request==4 and result.status=="ready" then
+            if not result.results[1] or not result.results[1].snippet:find("world") then return fail("wrong query result") end
+            advance()
+            mp.set_property_number("ab-loop-a",2.5)
+            mp.set_property_number("ab-loop-b",4.2)
+            msg("neon-export-ab-clip",tostring(state.generation+1))
+        end
+    elseif step==9 and mp.get_time()-start>.25 then
+        if state.clip_exporting then return fail("stale export accepted") end
+        advance()
+        msg("neon-export-ab-clip",gen)
+        msg("neon-export-ab-clip",gen)
+    elseif step==10 then
+        if state.clip_exporting then advance() end
+    elseif step==11 and not state.clip_exporting then
+        print("PICTURE_CLIP_OK")
+        mp.commandv("quit","0")
+    end
+end)
+"""
+
+
+def picture_clip_journey():
+    _, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory(prefix="neon-picture-clip-") as tmp:
+        root = Path(tmp)
+        (root / "neon.toml").write_text(
+            'schema_version=2\n[skip]\nenabled=true\naniskip=true\n'
+            '[video]\ndeband_mode="off"\n')
+        driver = root / "journey.lua"
+        driver.write_text(PICTURE_DRIVER)
+        subtitle = root / "dialogue.srt"
+        subtitle.write_text("1\n00:00:00,100 --> 00:00:02,000\nhello\n\n"
+                            "2\n00:00:03,000 --> 00:00:04,000\nworld\n")
+        clip = root / "source clip.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=160x90:rate=24:duration=8", "-c:v", "libx264",
+                        "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                        "-pix_fmt", "yuv420p", str(clip)], check=True, timeout=20)
+        result = subprocess.run(
+            ["mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
+             "--vo=null", "--ao=null", "--pause", "--sub-auto=no", f"--sub-file={subtitle}",
+             "--sid=1", "--term-status-msg=", str(clip)],
+            env=dict(os.environ, HOME=str(root), USERPROFILE=str(root), NEON_OFFLINE="1"),
+            capture_output=True, text=True, timeout=25)
+        if result.returncode or "PICTURE_CLIP_OK" not in result.stdout:
+            raise SystemExit(result.stdout + result.stderr)
+        output = root / "Videos/neon-clips"
+        exported = output / "source clip_2.5-4.2.mkv"
+        assert set(output.iterdir()) == {exported}, list(output.iterdir())
+        probe = json.loads(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_streams", "-show_format",
+             "-of", "json", str(exported)]))
+        assert probe["streams"][0]["codec_name"] == "h264"
+        assert float(probe["format"]["duration"]) > 1.7
+        def frame_hash(path, offset=None):
+            args = ["ffmpeg", "-v", "error"]
+            if offset is not None:
+                args += ["-ss", str(offset)]
+            output = subprocess.check_output(args + ["-i", str(path), "-frames:v", "1", "-f", "framemd5", "-"], text=True)
+            return output.splitlines()[-1].split(",")[-1].strip()
+        assert frame_hash(exported) == frame_hash(clip, 2)
+        print("Confirmed comparison, external override, stale search rejection, offline lookup, and collision-free keyframe clip export passed")
+
+
 if __name__ == "__main__":
     main()
+    picture_clip_journey()

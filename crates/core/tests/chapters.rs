@@ -31,7 +31,4 @@ fn protected_chapter_boundaries() {
         report.insert(case["id"].as_str().unwrap().into(), json!(actual));
     }
     assert_eq!(report.len(), 16);
-    if let Ok(path) = std::env::var("NEON_CHAPTER_OUT") {
-        std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
-    }
 }

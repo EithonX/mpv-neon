@@ -2,21 +2,35 @@ use std::time::{Duration, Instant};
 
 use neon_core::subs::search::SubtitleCue;
 
+pub type SourceIdentity = (Option<String>, usize, bool);
+
 #[derive(Default)]
 pub struct SubSearchState {
     generation: u64,
     source: Option<(&'static str, i64)>,
+    identity: Option<SourceIdentity>,
     cached_cues: Option<Vec<SubtitleCue>>,
     pending_query: Option<String>,
+    pending_ticket: u64,
     pending_since: Option<Instant>,
 }
 
 impl SubSearchState {
+    #[cfg(test)]
     pub fn select(&mut self, slot: &'static str, id: i64) {
-        if self.source != Some((slot, id)) {
+        self.select_source(slot, id, None);
+    }
+
+    pub fn select_source(&mut self, slot: &'static str, id: i64, identity: Option<SourceIdentity>) {
+        if self.source != Some((slot, id)) || self.identity != identity {
             self.invalidate();
             self.source = Some((slot, id));
+            self.identity = identity;
         }
+    }
+
+    pub fn matches_identity(&self, id: Option<i64>, identity: Option<&SourceIdentity>) -> bool {
+        self.current(id) && self.identity.as_ref() == identity
     }
     pub fn slot(&self) -> &'static str {
         self.source.map_or("sid", |p| p.0)
@@ -34,8 +48,10 @@ impl SubSearchState {
     pub fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.source = None;
+        self.identity = None;
         self.cached_cues = None;
         self.pending_query = None;
+        self.pending_ticket = 0;
         self.pending_since = None;
     }
 
@@ -47,7 +63,13 @@ impl SubSearchState {
         self.cached_cues = Some(cues);
     }
 
+    #[cfg(test)]
     pub fn begin(&mut self, query: String, now: Instant) -> bool {
+        self.begin_query(query, 0, now)
+    }
+
+    pub fn begin_query(&mut self, query: String, ticket: u64, now: Instant) -> bool {
+        self.pending_ticket = ticket;
         if self.pending_query.replace(query).is_some() {
             return false;
         }
@@ -55,19 +77,32 @@ impl SubSearchState {
         true
     }
 
+    #[cfg(test)]
     pub fn take_pending(&mut self) -> String {
-        self.pending_since = None;
-        self.pending_query.take().unwrap_or_default()
+        self.take_pending_request().0
     }
 
+    pub fn take_pending_request(&mut self) -> (String, u64) {
+        self.pending_since = None;
+        (
+            self.pending_query.take().unwrap_or_default(),
+            std::mem::take(&mut self.pending_ticket),
+        )
+    }
+
+    #[cfg(test)]
     pub fn expire(&mut self, now: Instant) -> Option<String> {
+        self.expire_request(now).map(|(query, _)| query)
+    }
+
+    pub fn expire_request(&mut self, now: Instant) -> Option<(String, u64)> {
         if self.pending_query.is_some()
             && self
                 .pending_since
                 .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(60))
         {
             self.generation = self.generation.wrapping_add(1);
-            Some(self.take_pending())
+            Some(self.take_pending_request())
         } else {
             None
         }
@@ -93,6 +128,20 @@ mod tests {
         state.select("secondary-sid", 3);
         assert_ne!(second, state.generation());
     }
+    #[test]
+    fn reused_track_id_with_different_source_invalidates_pending_cues() {
+        let mut state = SubSearchState::default();
+        state.select_source("sid", 1, Some((Some("first.srt".into()), 0, false)));
+        let epoch = state.generation();
+        assert!(state.begin_query("hello".into(), 4, Instant::now()));
+        state.select_source("sid", 1, Some((Some("second.srt".into()), 0, false)));
+        assert_ne!(state.generation(), epoch);
+        assert!(!state.matches_identity(Some(1), Some(&(Some("first.srt".into()), 0, false))));
+        assert!(state.begin_query("hello".into(), 5, Instant::now()));
+        assert!(!state.begin_query("hello again".into(), 6, Instant::now()));
+        assert_eq!(state.take_pending_request(), ("hello again".into(), 6));
+    }
+
     #[test]
     fn second_begin_replaces_query_but_keeps_original_deadline() {
         let t0 = Instant::now();

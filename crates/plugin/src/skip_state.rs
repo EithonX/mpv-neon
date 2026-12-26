@@ -51,10 +51,6 @@ impl SkipState {
         self.scene = neon_core::skip::post_credits_scene(chapters, duration);
     }
 
-    pub fn count(&self) -> usize {
-        self.intervals.len()
-    }
-
     pub fn missing_theme(&self) -> bool {
         ["Skip Opening", "Skip Ending"]
             .iter()
@@ -74,7 +70,7 @@ impl SkipState {
         for x in items {
             if !x.start_secs.is_finite()
                 || !x.end_secs.is_finite()
-                || x.start_secs <= pos
+                || x.end_secs <= pos
                 || x.end_secs >= duration
                 || !(15.0..=150.).contains(&(x.end_secs - x.start_secs))
             {
@@ -102,6 +98,51 @@ impl SkipState {
         }
     }
 
+    pub fn replace_remote(
+        &mut self,
+        items: Vec<SkipInterval>,
+        duration: f64,
+        chapters: &[neon_core::skip::Chapter],
+        pos: f64,
+    ) -> bool {
+        let mut candidate = Self::default();
+        candidate.load_chapters(chapters, duration);
+        candidate.merge(items, duration, chapters, pos);
+        if candidate.intervals.len() <= candidate.local_count {
+            return false;
+        }
+        self.intervals = candidate.intervals;
+        self.local_count = candidate.local_count;
+        self.scene = candidate.scene;
+        true
+    }
+
+    fn hide(&mut self, mpv: &MpvHandle) {
+        if self.last_key.take().is_some() {
+            publish(
+                mpv,
+                "user-data/neon/skip",
+                &SkipTelemetry {
+                    active: false,
+                    label: String::new(),
+                    end_time: 0.,
+                },
+            );
+        }
+    }
+
+    fn show(&mut self, mpv: &MpvHandle, label: String, end_secs: f64) {
+        publish(
+            mpv,
+            "user-data/neon/skip",
+            &SkipTelemetry {
+                active: true,
+                label,
+                end_time: end_secs,
+            },
+        );
+    }
+
     pub fn accept(&mut self, mpv: &MpvHandle) {
         if let Some(pos) = mpv.get_property_f64("time-pos") {
             self.accept_at(mpv, pos);
@@ -111,23 +152,34 @@ impl SkipState {
     fn accept_at(&mut self, mpv: &MpvHandle, pos: f64) {
         if let Some(interval) = self.active_at(pos) {
             let key = format!("{}:{:.1}", interval.label, interval.end_secs);
-            self.auto_skipped_keys.insert(key);
-            self.jump(mpv, pos, interval.end_secs);
+            if self.jump(mpv, pos, interval.end_secs) {
+                self.auto_skipped_keys.insert(key);
+                self.hide(mpv);
+            } else {
+                mpv.show_text("Skip unavailable on this source", 1500);
+            }
         }
     }
 
-    fn jump(&mut self, mpv: &MpvHandle, pos: f64, end: f64) {
+    fn jump(&mut self, mpv: &MpvHandle, pos: f64, end: f64) -> bool {
         if mpv.command(&["seek", &format!("{end:.3}"), "absolute+exact"]) >= 0 {
             self.undo = Some((std::time::Instant::now(), pos));
             mpv.show_text("Skipped   Ctrl+Z to undo", 1700);
+            true
+        } else {
+            false
         }
     }
 
     pub fn undo(&mut self, mpv: &MpvHandle) {
-        if let Some((when, pos)) = self.undo.take()
-            && when.elapsed().as_secs_f64() <= 5.
-        {
-            let _ = mpv.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]);
+        if let Some((when, pos)) = self.undo {
+            if when.elapsed().as_secs_f64() > 5.
+                || mpv.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]) >= 0
+            {
+                self.undo = None;
+            } else {
+                mpv.show_text("Undo seek unavailable", 1500);
+            }
         }
     }
 
@@ -176,27 +228,34 @@ impl SkipState {
 
     pub fn check(&mut self, mpv: &MpvHandle, enabled: bool, auto_skip: bool) {
         if !enabled || self.intervals.is_empty() {
+            self.hide(mpv);
             return;
         }
-        let pos = mpv.get_property_f64("time-pos").unwrap_or(0.0);
+        let Some(pos) = mpv
+            .get_property_f64("time-pos")
+            .filter(|v| v.is_finite() && *v >= 0.)
+        else {
+            return;
+        };
+        let auto_skip = auto_skip && mpv.get_property_flag("seekable") == Some(true);
         match self.poll(pos, auto_skip) {
-            SkipAction::Seek { end_secs, .. } => self.jump(mpv, pos, end_secs),
-            SkipAction::Show { label, end_secs } => publish(
-                mpv,
-                "user-data/neon/skip",
-                &SkipTelemetry {
-                    active: true,
-                    label,
-                    end_time: end_secs,
-                },
-            ),
+            SkipAction::Seek { label, end_secs } => {
+                if self.jump(mpv, pos, end_secs) {
+                    self.hide(mpv);
+                } else {
+                    self.last_key = Some(format!("{label}:{end_secs:.1}"));
+                    self.show(mpv, label, end_secs);
+                    mpv.show_text("Automatic skip unavailable", 1500);
+                }
+            }
+            SkipAction::Show { label, end_secs } => self.show(mpv, label, end_secs),
             SkipAction::Hide => publish(
                 mpv,
                 "user-data/neon/skip",
                 &SkipTelemetry {
                     active: false,
                     label: String::new(),
-                    end_time: 0.0,
+                    end_time: 0.,
                 },
             ),
             SkipAction::None => {}
@@ -207,6 +266,20 @@ impl SkipState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_lookup_accepts_current_opening_and_preserves_existing_on_failure() {
+        let mut s = SkipState::default();
+        let interval = SkipInterval {
+            label: "Skip Opening".into(),
+            start_secs: 10.,
+            end_secs: 90.,
+        };
+        assert!(s.replace_remote(vec![interval.clone()], 1440., &[], 25.));
+        assert_eq!(s.active_at(40.), Some(interval.clone()));
+        assert!(!s.replace_remote(vec![], 1440., &[], 40.));
+        assert_eq!(s.active_at(40.), Some(interval));
+    }
 
     #[test]
     fn chapter_410569_preserves_intro_and_part_c() {

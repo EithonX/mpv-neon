@@ -62,6 +62,7 @@
   "accent_color": "#FF8232",
   "hud_visible": true,
   "ab_bypass": false,
+  "clip_exporting": false,
   "hwdec": "nvdec",
   "resolution": "1920x1080",
   "cache": {

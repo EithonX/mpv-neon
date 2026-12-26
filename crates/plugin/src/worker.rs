@@ -42,6 +42,7 @@ pub enum WorkerTask {
         mpv_dir: Option<PathBuf>,
     },
     ExportAbClip {
+        request: u64,
         media_path: String,
         start_secs: f64,
         end_secs: f64,
@@ -68,6 +69,7 @@ pub enum WorkerResult {
         cues: Result<Vec<SubtitleCue>, String>,
     },
     ClipExported {
+        request: u64,
         result: Result<PathBuf, String>,
     },
 }
@@ -275,6 +277,7 @@ fn spawn_lane(
                     wakeup_if_running(&stop, &waker);
                 }
                 WorkerTask::ExportAbClip {
+                    request,
                     media_path,
                     start_secs,
                     end_secs,
@@ -291,7 +294,7 @@ fn spawn_lane(
                     );
                     send_result(
                         &res_tx,
-                        WorkerResult::ClipExported { result },
+                        WorkerResult::ClipExported { request, result },
                         &stop,
                         &dropped,
                         Duration::from_secs(5),
@@ -432,11 +435,11 @@ fn read_external(path: &str) -> Result<Vec<SubtitleCue>, String> {
     if path.starts_with("http://") || path.starts_with("https://") {
         return Err("Remote subtitle tracks cannot be searched".into());
     }
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > MAX_SUBS {
+    let local = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+    let file = crate::state_io::open_read(&local).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_SUBS {
         return Err("Expected a subtitle file of at most 8 MiB".into());
     }
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     read_subs(file)
 }
 
@@ -517,18 +520,42 @@ fn extract_embedded_subs(
     )
 }
 
-fn run_ffmpeg_status(cmd: &mut Command, stop: &AtomicBool, timeout: u64) -> Result<(), String> {
+fn run_ffmpeg_status(
+    cmd: &mut Command,
+    stop: &AtomicBool,
+    timeout: u64,
+    error_log: &Path,
+) -> Result<(), String> {
+    let stderr = crate::state_io::create_private(error_log)
+        .map_err(|e| format!("Cannot create clip log: {e}"))?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr))
         .spawn()
         .map_err(|e| format!("ffmpeg unavailable: {e}"))?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("ffmpeg exited with {status}")),
+            Ok(Some(status)) => {
+                let detail = crate::state_io::read_text(error_log, 64 * 1024)
+                    .ok()
+                    .and_then(|text| {
+                        text.lines()
+                            .find(|line| !line.trim().is_empty())
+                            .map(|line| {
+                                line.chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(180)
+                                    .collect::<String>()
+                            })
+                    });
+                return Err(detail.map_or_else(
+                    || format!("ffmpeg exited with {status}"),
+                    |detail| format!("ffmpeg exited with {status}: {detail}"),
+                ));
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -561,32 +588,14 @@ fn resolve_ffmpeg(mpv_dir: Option<&Path>) -> PathBuf {
 }
 
 fn publish_clip_no_clobber(src: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    crate::state_io::move_regular_vacant(src, dest)
+}
 
-        let src_w: Vec<u16> = src
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dest_w: Vec<u16> = dest
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), 0) };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::hard_link(src, dest)
-    }
+fn clip_stamp(seconds: f64) -> String {
+    format!("{seconds:.3}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 fn export_ab_clip(
@@ -609,7 +618,7 @@ fn export_ab_clip(
     }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("Cannot create clip directory: {e}"))?;
 
-    let src = Path::new(media_path);
+    let src = std::path::absolute(media_path).map_err(|e| format!("Invalid media path: {e}"))?;
     let raw_stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let safe_stem: String = raw_stem
         .chars()
@@ -621,23 +630,42 @@ fn export_ab_clip(
             }
         })
         .collect();
-    let stem = safe_stem.trim();
-    let stem = if stem.is_empty() { "clip" } else { stem };
+    let mut stem = String::new();
+    for ch in safe_stem.trim().chars() {
+        if stem.len() + ch.len_utf8() > 160 {
+            break;
+        }
+        stem.push(ch);
+    }
+    let stem = if stem.trim().is_empty() {
+        "clip"
+    } else {
+        stem.trim()
+    };
     let base_name = format!(
-        "{}_{:.0}-{:.0}",
+        "{}_{}-{}",
         stem,
-        start_secs.max(0.0),
-        end_secs.max(0.0)
+        clip_stamp(start_secs),
+        clip_stamp(end_secs)
     );
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let staging = out_dir.join(format!(".neon-clip-{}-{serial}", std::process::id()));
-    std::fs::create_dir(&staging).map_err(|e| format!("Cannot stage clip: {e}"))?;
+    let mut options = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        options.mode(0o700);
+    }
+    options
+        .create(&staging)
+        .map_err(|e| format!("Cannot stage clip: {e}"))?;
     struct PartialClip(PathBuf);
     impl Drop for PartialClip {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
             if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_file(parent.join("ffmpeg.log"));
                 let _ = std::fs::remove_dir(parent);
             }
         }
@@ -648,14 +676,20 @@ fn export_ab_clip(
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-n",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
         "-protocol_whitelist",
         "file,pipe",
         "-ss",
         &format!("{start_secs:.3}"),
-        "-to",
-        &format!("{end_secs:.3}"),
         "-i",
-        media_path,
+    ])
+    .arg(&src)
+    .args([
+        "-t",
+        &format!("{:.3}", end_secs - start_secs),
         "-map",
         "0:v?",
         "-map",
@@ -672,9 +706,17 @@ fn export_ab_clip(
         "make_zero",
     ])
     .arg(&partial.0);
-    run_ffmpeg_status(&mut cmd, stop, 180)?;
-    if !std::fs::metadata(&partial.0).is_ok_and(|m| m.len() > 0) || stop.load(Ordering::Relaxed) {
+    run_ffmpeg_status(&mut cmd, stop, 180, &staging.join("ffmpeg.log"))?;
+    if !std::fs::symlink_metadata(&partial.0).is_ok_and(|m| m.is_file() && m.len() > 0)
+        || stop.load(Ordering::Relaxed)
+    {
         return Err("Clip export incomplete".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&partial.0, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Cannot protect exported clip: {e}"))?;
     }
     for index in 1..=1000 {
         let name = if index == 1 {
@@ -715,6 +757,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&next).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "prior");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clip_names_keep_requested_subsecond_boundaries() {
+        assert_eq!(clip_stamp(0.), "0");
+        assert_eq!(clip_stamp(1.05), "1.05");
+        assert_eq!(clip_stamp(12.345), "12.345");
+        assert_eq!(clip_stamp(2.), "2");
     }
 
     #[cfg(unix)]
@@ -825,6 +875,7 @@ mod tests {
         let (res_tx, _res_rx) = mpsc::sync_channel(1);
         res_tx
             .try_send(WorkerResult::ClipExported {
+                request: 1,
                 result: Ok(PathBuf::from("a.mkv")),
             })
             .unwrap();
@@ -833,6 +884,7 @@ mod tests {
         assert!(!send_result(
             &res_tx,
             WorkerResult::ClipExported {
+                request: 2,
                 result: Ok(PathBuf::from("b.mkv")),
             },
             &stop,

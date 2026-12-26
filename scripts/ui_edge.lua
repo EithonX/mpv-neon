@@ -477,6 +477,8 @@ for _, stt in ipairs({"loading","error","ready"}) do
     local a=Widgets.render_search_overlay("x",{status=stt,results={}},1,640,360,state)
     check("search state "..stt, a~="")
 end
+props.seekable=true
+props.sid,props["secondary-sid"]=101,0
 handlers["neon-sub-search-toggle"]()
 for i=1,600 do keys["neon-search-unicode"]({event="press",key_text="あ"}) end
 check("search query capped", commands[#commands][3] and #commands[#commands][3]<=520, commands[#commands][3] and #commands[#commands][3])
@@ -625,6 +627,9 @@ props["sub-delay"], props["secondary-sub-delay"], props["sub-speed"] = 0, 0, 1
 
 set_osd(1920,1080)
 mouse_x,mouse_y=960,260
+set_tracks(2,2,false)
+props.seekable=true
+props.sid,props["secondary-sid"]=101,0
 handlers["neon-sub-search-toggle"]()
 mock_json={query="",status="ready",results={{start_sec=10,text="one"},{start_sec=20,text="two"},{start_sec=30,text="three"}}}
 observers["user-data/neon/search_results"]("x","{}")
@@ -717,7 +722,7 @@ check("search malformed results no error", pcall(Widgets.render_search_overlay,
 check("hub malformed entries no error", pcall(Widgets.render_idle_hub,42,1,640,360,state))
 local _,bad_hits=Widgets.render_search_overlay("x",{status="ready",results={
     {timestamp_str="00:01",snippet="x",start_sec={}}}},1,640,360,state)
-check("search malformed start_sec sanitized", bad_hits[1] and bad_hits[1].start_sec==0)
+check("search malformed start_sec is not clickable", bad_hits[1]==nil)
 check("tools hostile cache no error", pcall(Pages.build_page,"tools",
     {cache={active=true,forward_mib="x",bitrate_mbps="y"}}))
 props["chapter-list"]={{title="Nan",time=0/0}}
@@ -876,6 +881,9 @@ act(function() keys["neon-menu-move"]({event="press"}) end)
 check("standalone open real move hovers", top().selected==2, top().selected)
 close_all() Pages.build_page=orig_build
 mouse_x,mouse_y=700,270
+set_tracks(2,2,false)
+props.seekable=true
+props.sid,props["secondary-sid"]=101,0
 handlers["neon-sub-search-toggle"]()
 mock_json={query="",status="ready",results={{start_sec=10,snippet="one"},{start_sec=20,snippet="two"}}}
 observers["user-data/neon/search_results"]("x","{}") mock_json=nil
@@ -945,6 +953,8 @@ do
     props.speed=0
     check("unknown speed", Pages.buffer_summary()=="–")
     props.sid, props["secondary-sid"], props["secondary-sub-delay"] = 1, 2, 0.5
+    props.seekable=true
+    props["track-list"]={{id=1,type="sub",codec="ass"},{id=2,type="sub",codec="subrip"}}
     handlers["neon-sub-search-toggle"]()
     check("search opens on captions",commands[#commands][4]=="secondary-sid")
     keys["neon-search-slot"]()

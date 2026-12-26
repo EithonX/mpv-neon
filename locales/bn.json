@@ -84,6 +84,8 @@
   "Exclusive requested": "একক আউটপুট চাওয়া হয়েছে",
   "Export A-B Clip": "A-B ক্লিপ সংরক্ষণ করুন",
   "Export Lossless A-B Clip": "মূল মানে এ-বি ক্লিপ সংরক্ষণ",
+  "Exporting clip": "ক্লিপ সংরক্ষণ হচ্ছে",
+  "Keyframe-aligned cut": "কীফ্রেম অনুযায়ী কাট",
   "External": "বাইরের ফাইল",
   "File Info": "ফাইলের তথ্য",
   "File unavailable": "ফাইল পাওয়া যায়নি",
@@ -275,5 +277,6 @@
   "Write failures": "লেখার ত্রুটি",
   "mpv language selection": "mpv-এর ভাষা নির্বাচন",
   "overridden by": "পরিবর্তন করেছে",
-  "under 1m left": "১ মিনিটের কম বাকি"
+  "under 1m left": "১ মিনিটের কম বাকি",
+  "Subtitle jump unavailable": "সাবটাইটেল লাইনে যাওয়া সম্ভব নয়"
 }

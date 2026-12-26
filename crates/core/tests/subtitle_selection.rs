@@ -69,11 +69,7 @@ struct SelectionCase {
 }
 
 fn load_cases() -> Vec<SelectionCase> {
-    let raw = match std::env::var("NEON_SELECTION_JSON") {
-        Ok(path) => std::fs::read_to_string(&path).expect("read NEON_SELECTION_JSON"),
-        Err(_) => include_str!("fixtures/selection.json").to_string(),
-    };
-    serde_json::from_str(&raw).expect("parse selection.json")
+    serde_json::from_str(include_str!("fixtures/selection.json")).expect("parse selection.json")
 }
 
 fn run_case(case: &SelectionCase, tracks: &[SubTrack]) -> ExpectedSlots {
@@ -131,7 +127,7 @@ fn to_sub_tracks(case: &SelectionCase) -> Vec<SubTrack> {
 }
 
 #[test]
-fn n05_matches_all_48_selection_oracles() {
+fn matches_all_48_selection_oracles() {
     let cases = load_cases();
     assert_eq!(cases.len(), 48, "expected 48 selection cases");
 
@@ -150,10 +146,7 @@ fn n05_matches_all_48_selection_oracles() {
         report.insert(case.id.clone(), actual);
     }
 
-    if let Ok(out_path) = std::env::var("NEON_SELECTION_OUT") {
-        let json = serde_json::to_string_pretty(&report).expect("serialize report");
-        std::fs::write(&out_path, json).expect("write NEON_SELECTION_OUT");
-    }
+    assert_eq!(report.len(), cases.len(), "duplicate selection case ID");
 
     assert!(
         failures.is_empty(),
@@ -164,7 +157,7 @@ fn n05_matches_all_48_selection_oracles() {
 }
 
 #[test]
-fn n05_determinism_permutation_and_id_renumbering_invariance() {
+fn determinism_permutation_and_id_renumbering_invariance() {
     let cases = load_cases();
     for case in &cases {
         let tracks = to_sub_tracks(case);

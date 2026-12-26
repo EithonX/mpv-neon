@@ -283,9 +283,9 @@ mp.add_timeout(12,function() mp.commandv("quit","1") end)
 """, encoding="utf-8")
     output = root / "Videos/neon-clips"
     output.mkdir(parents=True)
-    original = output / "dual_sub_anime_0-1.mkv"
+    original = output / "dual_sub_anime_0.05-0.85.mkv"
     original.write_bytes(b"original")
-    expected = output / "dual_sub_anime_0-1_2.mkv"
+    expected = output / "dual_sub_anime_0.05-0.85_2.mkv"
     result = subprocess.run(["mpv", f"--config-dir={cfg}", f"--script={helper}",
                              "--pause=yes", "--vo=null", "--ao=null", "--hwdec=no", clip],
                             env={**os.environ, "HOME": str(root), "USERPROFILE": str(root),

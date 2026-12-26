@@ -1152,6 +1152,8 @@ local function build_video(state)
     local deband = mp.get_property_bool("deband", false)
     local bpp_str = (state and type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
+    local smooth_applied = mp.get_property_bool("interpolation") and
+        mp.get_property("video-sync")=="display-resample" and mp.get_property("tscale")=="oversample"
     local page = {
         title = T("Video"),
         width = 370,
@@ -1173,7 +1175,7 @@ local function build_video(state)
             },
             {
                 label = T("Smooth Pans"),
-                value = smooth and not mp.get_property_bool("interpolation") and
+                value = smooth and not smooth_applied and
                     ((state.power=="BAT" or (state.picture and state.picture.pending_ac)) and T("Suspended") or T("Not applied")) or nil,
                 disabled = not state,
                 pill = smooth and "ON" or nil,
@@ -1654,10 +1656,12 @@ local function build_tools(state)
             { kind = "separator" },
             {
                 label = T("Export Lossless A-B Clip"),
-                disabled = mp.get_property("path","")=="" or mp.get_property("path",""):find("://",1,true)~=nil
+                value = (state and state.clip_exporting) and T("Exporting clip") or T("Keyframe-aligned cut"),
+                disabled = not state or state.clip_exporting or not mp.get_property_bool("seekable")
+                    or mp.get_property("path","")=="" or mp.get_property("path",""):find("://",1,true)~=nil
                     or not (mp.get_property_number("ab-loop-a",-1)>=0
                         and mp.get_property_number("ab-loop-b",-1)>mp.get_property_number("ab-loop-a",-1)),
-                action = function() mp.commandv("script-message", "neon-export-ab-clip") end,
+                action = function() mp.commandv("script-message", "neon-export-ab-clip", string.format("%.0f", state.generation)) end,
             },
             {
                 label = T("Render HUD"),

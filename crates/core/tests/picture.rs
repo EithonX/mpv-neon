@@ -73,7 +73,7 @@ fn picture_contracts() {
         }
         results.insert(id,json!({"planned":plan.shaders,"linear":plan.linear_downscaling,"deband":plan.deband,"scale":plan.scale,"dscale":plan.dscale}));
     }
-    if let Some(path) = std::env::var_os("NEON_PICTURE_OUT") {
-        std::fs::write(path, serde_json::to_vec(&results).unwrap()).unwrap();
-    }
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/picture.json")).unwrap();
+    assert_eq!(serde_json::to_value(results).unwrap(), expected);
 }

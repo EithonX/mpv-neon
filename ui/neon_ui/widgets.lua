@@ -409,11 +409,13 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
                     color = R.TOKENS.text,
                     clip = { snippet_x, ry, snippet_right, ry + row_h },
                 })
-            hit_rows[i] = {
-                x = x + R.scaled(10, scale), y = ry - R.scaled(3, scale),
-                w = w - R.scaled(20, scale), h = row_h - R.scaled(4, scale),
-                start_sec = type(r.start_sec) == "number" and r.start_sec == r.start_sec and r.start_sec or 0,
-            }
+            if type(r.start_sec)=="number" and r.start_sec==r.start_sec and r.start_sec>=0 and r.start_sec<math.huge then
+                hit_rows[i] = {
+                    x = x + R.scaled(10, scale), y = ry - R.scaled(3, scale),
+                    w = w - R.scaled(20, scale), h = row_h - R.scaled(4, scale),
+                    start_sec = r.start_sec,
+                }
+            end
         end
     end
 

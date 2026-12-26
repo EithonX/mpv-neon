@@ -4,6 +4,7 @@ mod connectivity;
 mod discovery;
 mod history;
 mod mpv_abi;
+mod picture_compare;
 mod power;
 #[path = "../../power_source.rs"]
 mod power_source;
@@ -49,6 +50,13 @@ use crate::state::{
 };
 use crate::worker::{BackgroundWorker, WorkerResult, WorkerTask};
 
+struct SkipRequest {
+    id: u64,
+    manual: bool,
+    duration: f64,
+    started: Instant,
+}
+
 struct PluginRuntime {
     pending_ac: Option<neon_core::config::HardwareTier>,
     battery_workload: Option<neon_core::workload::Workload>,
@@ -73,7 +81,8 @@ struct PluginRuntime {
     cache_readjust: cache_ctrl::CacheController,
     finder: discovery::Finder,
     gen_id: u64,
-    skip_request: Option<(u64, bool)>,
+    skip_request: Option<SkipRequest>,
+    clip_export: Option<(u64, Instant)>,
     epochs: Epochs,
     state_publisher: RefCell<StatePublisher>,
     last_action_id: Option<String>,
@@ -95,7 +104,7 @@ struct PluginRuntime {
     subs_ready_for_file: bool,
     manual_deband: Option<bool>,
     hud_visible: bool,
-    ab_bypass: bool,
+    comparison: Option<picture_compare::Comparison>,
     plan_since: Instant,
 
     active_plan: Option<QualityPlan>,
@@ -147,8 +156,10 @@ impl PluginRuntime {
         }
 
         let private = std::env::var("NEON_PRIVATE").as_deref() == Ok("1") || config_error.is_some();
-        if private {
+        if private || std::env::var("NEON_OFFLINE").as_deref() == Ok("1") {
             cfg.skip.aniskip = false;
+        }
+        if private {
             cfg.ui.hub_history = false;
         }
         let prefs = config_dir
@@ -182,8 +193,7 @@ impl PluginRuntime {
         } = governor.on_power_update(initial_power, cfg.video.smooth_pans)
             && cfg.video.smooth_pans
         {
-            mpv.set_automatic("interpolation", "no");
-            mpv.set_automatic("video-sync", "audio");
+            let _ = quality_ctrl::configure_smooth_pans(mpv, false);
         }
         let system_ram_mib = power::probe_total_ram_mib();
         let constrained = (1..=8192).contains(&system_ram_mib)
@@ -256,6 +266,7 @@ impl PluginRuntime {
             cache_readjust: cache_ctrl::CacheController::default(),
             gen_id: 0,
             skip_request: None,
+            clip_export: None,
             epochs: Epochs::default(),
             state_publisher: RefCell::new(StatePublisher::default()),
             last_action_id: None,
@@ -267,7 +278,7 @@ impl PluginRuntime {
             search: SubSearchState::default(),
             played: None,
             manual_deband: None,
-            ab_bypass: false,
+            comparison: None,
             plan_since: now,
             active_plan: None,
             active_cache: CacheDecision::inactive(),
@@ -309,7 +320,7 @@ impl PluginRuntime {
         self.pressure_label = "Settling";
         let _ = mpv.set_property_string("user-data/neon/pressure", self.pressure_label);
         self.manual_deband = None;
-        self.ab_bypass = false;
+        self.comparison = None;
 
         self.file_loaded_at = Some(Instant::now());
         self.pending_resize_at = None;
@@ -441,6 +452,17 @@ impl PluginRuntime {
     }
 
     fn on_sub_inventory_change(&mut self, mpv: &MpvHandle) {
+        let search_id = mpv.get_property_i64(self.search.slot());
+        if self.search.track_id() > 0
+            && !self.search.matches_identity(
+                search_id,
+                search_id
+                    .and_then(|id| subs_ctrl::active_sub_extract_info(mpv, id))
+                    .as_ref(),
+            )
+        {
+            self.search.invalidate();
+        }
         let (audio, inventory) = Self::subtitle_snapshot(mpv);
         if audio == self.sub_audio && inventory == self.sub_inventory {
             return;
@@ -523,7 +545,7 @@ impl PluginRuntime {
         self.sub_pins = [false; 2];
         self.last_action_id = None;
         self.search.invalidate();
-        self.ab_bypass = false;
+        self.comparison = None;
         let _ = mpv.set_property_string("user-data/neon/search_results", "");
         self.played = None;
         self.active_plan = None;
@@ -550,13 +572,15 @@ impl PluginRuntime {
     }
 
     fn resume_ac(&mut self, mpv: &MpvHandle) -> bool {
-        if self.pending_ac.take().is_none() {
+        if self.governor.power_source() != neon_core::governor::PowerSource::Ac
+            || self.pending_ac.take().is_none()
+        {
             return false;
         }
-        if self.smooth_pans {
-            mpv.set_automatic("video-sync", "display-resample");
-            mpv.set_automatic("interpolation", "yes");
-            mpv.set_automatic("tscale", "oversample");
+        if self.smooth_pans
+            && let Err(reason) = quality_ctrl::configure_smooth_pans(mpv, true)
+        {
+            mpv.show_text(reason, 1500);
         }
         true
     }
@@ -610,7 +634,7 @@ impl PluginRuntime {
             self.shader_mode,
             self.cfg.video.deband_mode,
             self.manual_deband,
-            self.ab_bypass,
+            self.comparison.is_some(),
         ));
     }
 
@@ -825,10 +849,13 @@ impl PluginRuntime {
             episode,
             duration_secs,
         }) {
-            self.skip_request = Some((gen_id, manual));
+            self.skip_request = Some(SkipRequest {
+                id: gen_id,
+                manual,
+                duration: duration_secs,
+                started: Instant::now(),
+            });
             if manual {
-                self.skip
-                    .load_chapters(&quality_ctrl::parse_chapters(mpv), duration_secs);
                 mpv.show_text("Checking AniSkip", 1200);
             }
         } else if manual {
@@ -935,13 +962,17 @@ impl PluginRuntime {
                     mpv.show_text("Deband controlled by custom settings", 1500);
                     return;
                 }
-                let cur = if self.ab_bypass {
+                if self.comparison.as_ref().is_some_and(|state| !state.held) {
+                    mpv.show_text("Comparison restoration pending", 1500);
+                    return;
+                }
+                let cur = if self.comparison.is_some() {
                     self.active_plan.as_ref().is_some_and(|plan| plan.deband)
                 } else {
                     mpv.get_property_flag("deband").unwrap_or(false)
                 };
                 let next = !cur;
-                if !self.ab_bypass
+                if self.comparison.is_none()
                     && (mpv.set_property_string("deband", if next { "yes" } else { "no" }) < 0
                         || mpv.get_property_flag("deband") != Some(next))
                 {
@@ -953,7 +984,7 @@ impl PluginRuntime {
                     plan.deband = next;
                 }
                 mpv.show_text(
-                    match (self.ab_bypass, next) {
+                    match (self.comparison.is_some(), next) {
                         (true, true) => "Deband enabled after comparison",
                         (true, false) => "Deband disabled after comparison",
                         (false, true) => "Deband: ON",
@@ -1086,43 +1117,25 @@ impl PluginRuntime {
                 }
             }
             "neon-toggle-smooth-pans" => {
-                self.smooth_pans = !self.smooth_pans;
-                let suspended = self.smooth_pans
+                let requested = !self.smooth_pans;
+                let suspended = requested
                     && self.cfg.hardware.battery_guard
                     && self.governor.power_source() == neon_core::governor::PowerSource::Battery;
-                if suspended {
-                    self.pending_ac = Some(self.governor.current_tier());
-                    mpv.set_automatic("interpolation", "no");
-                    mpv.set_automatic("video-sync", "audio");
-                    mpv.show_text("Smooth pans · suspended on battery", 1600);
-                } else if self.smooth_pans {
-                    self.pending_ac = None;
-                    let _ = mpv.set_property_string("video-sync", "display-resample");
-                    let _ = mpv.set_property_string("interpolation", "yes");
-                    let _ = mpv.set_property_string("tscale", "oversample");
-                    mpv.show_text(
-                        if mpv.get_property_flag("interpolation") == Some(true)
-                            && mpv.get_property_string("video-sync").as_deref()
-                                == Some("display-resample")
-                        {
-                            "Smooth pans configured"
-                        } else {
-                            "Smooth pans requested · not applied"
-                        },
-                        1500,
-                    );
-                } else {
-                    self.pending_ac = None;
-                    let _ = mpv.set_property_string("interpolation", "no");
-                    let _ = mpv.set_property_string("video-sync", "audio");
-                    mpv.show_text(
-                        if mpv.get_property_flag("interpolation") == Some(false) {
-                            "Smooth pans: Off"
-                        } else {
-                            "Smooth pans off · change not applied"
-                        },
-                        1500,
-                    );
+                match quality_ctrl::configure_smooth_pans(mpv, requested && !suspended) {
+                    Ok(()) => {
+                        self.smooth_pans = requested;
+                        mpv.show_text(
+                            if suspended {
+                                "Smooth pans · suspended on battery"
+                            } else if requested {
+                                "Smooth pans configured"
+                            } else {
+                                "Smooth pans: Off"
+                            },
+                            1500,
+                        );
+                    }
+                    Err(reason) => mpv.show_text(reason, 1500),
                 }
                 self.publish_telemetry(mpv);
             }
@@ -1137,78 +1150,142 @@ impl PluginRuntime {
             }
             "neon-skip-accept" => self.skip.accept(mpv),
             "neon-skip-undo" => self.skip.undo(mpv),
-            "neon-ab-bypass" => {
-                let on = args.get(1).is_some_and(|v| v == "on");
-                if on && !self.ab_bypass {
-                    if !mpv.automatic_allowed("glsl-shaders") || !mpv.automatic_allowed("deband") {
-                        mpv.show_text("Custom video settings active", 1400);
+            "neon-ab-bypass" => match args.get(1).map(String::as_str) {
+                Some("on") if self.comparison.is_none() => {
+                    if self.file_loaded_at.is_none() {
                         return;
                     }
-                    self.ab_bypass = true;
-                    let _ = mpv.set_property_string("glsl-shaders", "");
-                    let _ = mpv.set_property_string("deband", "no");
-                    self.publish_telemetry(mpv);
-                } else if !on && self.ab_bypass {
-                    self.ab_bypass = false;
-                    self.plan_since = Instant::now();
-                    if let Some(plan) = &self.active_plan {
-                        quality_ctrl::apply_plan_to_mpv(mpv, plan);
+                    match picture_compare::Comparison::begin(mpv, self.active_plan.as_ref()) {
+                        picture_compare::Begin::Active(state) => {
+                            self.comparison = Some(state);
+                        }
+                        picture_compare::Begin::Refused(reason) => mpv.show_text(reason, 1400),
+                        picture_compare::Begin::Partial(mut state) => {
+                            state.release();
+                            self.comparison = Some(state);
+                            self.service_comparison(mpv);
+                            mpv.show_text(
+                                "Comparison unavailable: picture change not applied",
+                                1500,
+                            );
+                        }
                     }
                     self.publish_telemetry(mpv);
                 }
-            }
+                Some("off") => {
+                    if let Some(state) = self.comparison.as_mut() {
+                        state.release();
+                        self.service_comparison(mpv);
+                    }
+                }
+                _ => {}
+            },
             "neon-hud-toggle" => {
                 self.hud_visible = !self.hud_visible;
                 self.publish_telemetry(mpv);
             }
             "neon-export-ab-clip" => {
+                if self.clip_export.is_some() {
+                    mpv.show_text("Clip export already running", 1500);
+                    return;
+                }
+                if args
+                    .get(1)
+                    .is_some_and(|generation| generation.parse::<u64>() != Ok(self.gen_id))
+                {
+                    return;
+                }
                 let a = mpv.get_property_f64("ab-loop-a");
                 let b = mpv.get_property_f64("ab-loop-b");
                 let path = mpv.get_property_string("path").unwrap_or_default();
                 match (a, b) {
-                    (Some(start), Some(end)) if end > start && !path.is_empty() => {
-                        match default_clips_dir() {
-                            Some(out_dir) => {
-                                let mpv_dir = current_mpv_dir();
-                                mpv.show_text("Exporting lossless A-B clip...", 1500);
-                                self.epochs.next_request();
-                                if !self.worker.send(WorkerTask::ExportAbClip {
-                                    media_path: path,
-                                    start_secs: start,
-                                    end_secs: end,
-                                    out_dir,
-                                    mpv_dir,
-                                }) {
-                                    mpv.show_text("Clip export unavailable: worker busy", 2200);
-                                    self.publish_telemetry(mpv);
-                                }
+                    (Some(start), Some(end))
+                        if self.file_loaded_at.is_some()
+                            && start.is_finite()
+                            && end.is_finite()
+                            && start >= 0.
+                            && end > start
+                            && end - start >= 0.001
+                            && !path.is_empty()
+                            && !mpv
+                                .get_property_f64("duration")
+                                .is_some_and(|d| d.is_finite() && d > 0. && end > d + 0.1) =>
+                    {
+                        if history::local_path(&path).is_none()
+                            || mpv.get_property_flag("seekable") != Some(true)
+                        {
+                            mpv.show_text("Clip export requires a seekable local file", 1800);
+                            return;
+                        }
+                        if let Some(out_dir) = default_clips_dir() {
+                            let request = self.epochs.next_request();
+                            if self.worker.send(WorkerTask::ExportAbClip {
+                                request,
+                                media_path: path,
+                                start_secs: start,
+                                end_secs: end,
+                                out_dir,
+                                mpv_dir: current_mpv_dir(),
+                            }) {
+                                self.clip_export = Some((request, Instant::now()));
+                                mpv.show_text(
+                                    "Exporting lossless clip: keyframe-aligned cut",
+                                    1800,
+                                );
+                            } else {
+                                mpv.show_text("Clip export unavailable: worker busy", 2200);
                             }
-                            None => {
-                                mpv.show_text("Cannot export clip: no home directory", 2200);
-                            }
+                            self.publish_telemetry(mpv);
+                        } else {
+                            mpv.show_text("Cannot export clip: no home directory", 2200);
                         }
                     }
-                    _ => {
-                        mpv.show_text("Set A-B loop points first (Playback -> A-B Loop)", 1800);
-                    }
+                    _ => mpv.show_text("Set valid A-B loop points first", 1800),
                 }
             }
             "neon-sub-search" => {
+                if self.file_loaded_at.is_none() || !self.subs_ready_for_file {
+                    return;
+                }
                 let query = args.get(1).cloned().unwrap_or_default();
+                if query.len() > 512 || query.chars().any(char::is_control) {
+                    return;
+                }
                 let slot = if args.get(2).is_some_and(|s| s == "secondary-sid") {
                     "secondary-sid"
                 } else {
                     "sid"
                 };
-                self.handle_sub_search(mpv, query, slot);
+                let ticket = if args.len() > 3 {
+                    if args.get(3).and_then(|s| s.parse::<u64>().ok()) != Some(self.gen_id)
+                        || args.get(4).and_then(|s| s.parse::<i64>().ok())
+                            != Some(mpv.get_property_i64(slot).unwrap_or(-1))
+                    {
+                        return;
+                    }
+                    let Some(ticket) = args.get(5).and_then(|s| s.parse::<u64>().ok()) else {
+                        return;
+                    };
+                    ticket
+                } else {
+                    0
+                };
+                self.handle_sub_search(mpv, query, slot, ticket);
             }
             _ => {}
         }
     }
 
-    fn handle_sub_search(&mut self, mpv: &MpvHandle, query: String, slot: &'static str) {
+    fn handle_sub_search(
+        &mut self,
+        mpv: &MpvHandle,
+        query: String,
+        slot: &'static str,
+        ticket: u64,
+    ) {
         let sid = mpv.get_property_i64(slot).unwrap_or(-1);
-        self.search.select(slot, sid);
+        let identity = subs_ctrl::active_sub_extract_info(mpv, sid);
+        self.search.select_source(slot, sid, identity.clone());
         if let Some(cues) = self.search.cached_cues() {
             let results = search_cues(cues, &query, 12);
             publish(
@@ -1216,6 +1293,7 @@ impl PluginRuntime {
                 "user-data/neon/search_results",
                 &SearchTelemetry {
                     generation: self.gen_id,
+                    request: ticket,
                     track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
@@ -1226,18 +1304,20 @@ impl PluginRuntime {
             return;
         }
 
-        if !self.search.begin(query.clone(), Instant::now()) {
+        if !self
+            .search
+            .begin_query(query.clone(), ticket, Instant::now())
+        {
             return;
         }
-        let Some((external_path, stream_index, is_bitmap)) =
-            subs_ctrl::active_sub_extract_info(mpv, sid)
-        else {
-            self.search.take_pending();
+        let Some((external_path, stream_index, is_bitmap)) = identity else {
+            self.search.take_pending_request();
             publish(
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
                     generation: self.gen_id,
+                    request: ticket,
                     track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
@@ -1251,7 +1331,7 @@ impl PluginRuntime {
             && !is_bitmap
             && external_path.as_ref().is_none_or(|p| p.contains("://"))
         {
-            self.search.take_pending();
+            self.search.take_pending_request();
             let cues = lines[usize::from(slot == "secondary-sid")].cues(sid);
             let results = search_cues(cues, &query, 12);
             publish(
@@ -1259,6 +1339,7 @@ impl PluginRuntime {
                 "user-data/neon/search_results",
                 &SearchTelemetry {
                     generation: self.gen_id,
+                    request: ticket,
                     track_id: self.search.track_id(),
                     slot,
                     query,
@@ -1274,6 +1355,7 @@ impl PluginRuntime {
             "user-data/neon/search_results",
             &SearchTelemetry {
                 generation: self.gen_id,
+                request: ticket,
                 track_id: self.search.track_id(),
                 slot: self.search.slot(),
                 query,
@@ -1291,12 +1373,13 @@ impl PluginRuntime {
             mpv_dir: current_mpv_dir(),
         });
         if !queued {
-            let query = self.search.take_pending();
+            let (query, ticket) = self.search.take_pending_request();
             publish(
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
                     generation: self.gen_id,
+                    request: ticket,
                     track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
@@ -1325,34 +1408,47 @@ impl PluginRuntime {
                     self.history.retitle(title);
                 }
                 WorkerResult::AniSkip { gen_id, intervals }
-                    if self.skip_request.is_some_and(|(id, _)| id == gen_id) =>
+                    if self
+                        .skip_request
+                        .as_ref()
+                        .is_some_and(|request| request.id == gen_id) =>
                 {
-                    let manual = self.skip_request.take().is_some_and(|(_, manual)| manual);
-                    let before = self.skip.count();
-                    self.skip.merge(
-                        intervals,
-                        mpv.get_property_f64("duration").unwrap_or_default(),
-                        &quality_ctrl::parse_chapters(mpv),
-                        mpv.get_property_f64("time-pos").unwrap_or_default(),
-                    );
-                    if manual {
+                    let request = self.skip_request.take().unwrap();
+                    let duration = mpv.get_property_f64("duration").unwrap_or_default();
+                    if !duration.is_finite() || (duration - request.duration).abs() > 1. {
+                        if request.manual {
+                            mpv.show_text("Media changed: lookup discarded", 1500);
+                        }
+                        continue;
+                    }
+                    let chapters = quality_ctrl::parse_chapters(mpv);
+                    let pos = mpv.get_property_f64("time-pos").unwrap_or_default();
+                    if request.manual {
+                        let updated = self
+                            .skip
+                            .replace_remote(intervals, duration, &chapters, pos);
                         mpv.show_text(
-                            if self.skip.count() > before {
+                            if updated {
                                 "Skip times updated"
                             } else {
-                                "No usable skip times"
+                                "No usable skip times; previous times kept"
                             },
                             1600,
                         );
+                    } else {
+                        self.skip.merge(intervals, duration, &chapters, pos);
                     }
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
                     if gen_id == self.search.generation()
-                        && self
-                            .search
-                            .current(mpv.get_property_i64(self.search.slot())) =>
+                        && self.search.matches_identity(
+                            mpv.get_property_i64(self.search.slot()),
+                            mpv.get_property_i64(self.search.slot())
+                                .and_then(|id| subs_ctrl::active_sub_extract_info(mpv, id))
+                                .as_ref(),
+                        ) =>
                 {
-                    let q = self.search.take_pending();
+                    let (q, ticket) = self.search.take_pending_request();
                     match cues {
                         Ok(parsed) => {
                             let results = search_cues(&parsed, &q, 12);
@@ -1362,6 +1458,7 @@ impl PluginRuntime {
                                 "user-data/neon/search_results",
                                 &SearchTelemetry {
                                     generation: self.gen_id,
+                                    request: ticket,
                                     track_id: self.search.track_id(),
                                     slot: self.search.slot(),
                                     query: q,
@@ -1376,6 +1473,7 @@ impl PluginRuntime {
                                 "user-data/neon/search_results",
                                 &SearchTelemetry {
                                     generation: self.gen_id,
+                                    request: ticket,
                                     track_id: self.search.track_id(),
                                     slot: self.search.slot(),
                                     query: q,
@@ -1386,30 +1484,93 @@ impl PluginRuntime {
                         }
                     }
                 }
-                WorkerResult::ClipExported { result } => match result {
-                    Ok(path) => {
-                        let name = path.file_name().map_or_else(
-                            || path.to_string_lossy().into_owned(),
-                            |n| n.to_string_lossy().into_owned(),
-                        );
-                        mpv.show_text(&format!("Saved clip: {name}"), 2500);
+                WorkerResult::ClipExported { request, result } => {
+                    if self.clip_export.is_some_and(|(id, _)| id == request) {
+                        self.clip_export = None;
                     }
-                    Err(e) => {
-                        mpv.show_text(&e, 2500);
+                    match result {
+                        Ok(path) => {
+                            let name = path.file_name().map_or_else(
+                                || path.to_string_lossy().into_owned(),
+                                |n| n.to_string_lossy().into_owned(),
+                            );
+                            mpv.show_text(&format!("Saved keyframe clip: {name}"), 2500);
+                        }
+                        Err(e) => mpv.show_text(&e, 2500),
                     }
-                },
+                    self.publish_telemetry(mpv);
+                }
                 _ => {}
             }
         }
     }
 
+    fn service_comparison(&mut self, mpv: &MpvHandle) {
+        let Some(state) = self.comparison.as_mut() else {
+            return;
+        };
+        if state.held && state.observed(mpv) == Some(false) {
+            state.release();
+            mpv.show_text("Comparison ended: picture settings changed", 1500);
+        }
+        let now = Instant::now();
+        if !state.due(now) {
+            return;
+        }
+        let restored = state.restore(mpv, now);
+        let exhausted = state.exhausted();
+        let incomplete = state.incomplete();
+        let changed = state.plan_changed(self.active_plan.as_ref());
+        if restored || exhausted {
+            self.comparison = None;
+            self.plan_since = now;
+            if restored && !incomplete && changed && self.file_loaded_at.is_some() {
+                self.apply_quality_plan(mpv);
+            }
+            if !restored {
+                mpv.show_text(
+                    "Comparison restore incomplete: select picture mode again",
+                    2300,
+                );
+            }
+        }
+        self.publish_telemetry(mpv);
+    }
+
     fn periodic_tick(&mut self, mpv: &MpvHandle) {
-        if let Some(query) = self.search.expire(Instant::now()) {
+        self.service_comparison(mpv);
+        if self.finder.expire(Instant::now()) {
+            mpv.show_text("Discovery timed out: try again", 1800);
+        }
+        if self
+            .skip_request
+            .as_ref()
+            .is_some_and(|request| request.started.elapsed() >= Duration::from_secs(45))
+            && self
+                .skip_request
+                .take()
+                .is_some_and(|request| request.manual)
+        {
+            mpv.show_text("AniSkip lookup timed out; previous times kept", 1800);
+        }
+        if self
+            .clip_export
+            .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(190))
+        {
+            self.clip_export = None;
+            mpv.show_text(
+                "Clip export status unavailable: check Videos/neon-clips",
+                2500,
+            );
+            self.publish_telemetry(mpv);
+        }
+        if let Some((query, ticket)) = self.search.expire_request(Instant::now()) {
             publish(
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
                     generation: self.gen_id,
+                    request: ticket,
                     track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
@@ -1484,13 +1645,13 @@ impl PluginRuntime {
             }
             if self.governor.can_recover() {
                 let stable = pressure == "Stable"
-                    && !self.ab_bypass
+                    && self.comparison.is_none()
                     && self.shader_mode == ShaderMode::Auto
                     && quality_ctrl::has_headroom(mpv);
                 self.governor.record_headroom(self.elapsed_secs(), stable);
             }
             let frozen = paused
-                || self.ab_bypass
+                || self.comparison.is_some()
                 || !matches!(pressure, "Stable" | "Rendering")
                 || self
                     .active_plan
@@ -1553,8 +1714,7 @@ impl PluginRuntime {
                 } => {
                     self.pending_ac = None;
                     if disable_interpolation && self.smooth_pans {
-                        mpv.set_automatic("interpolation", "no");
-                        mpv.set_automatic("video-sync", "audio");
+                        let _ = quality_ctrl::configure_smooth_pans(mpv, false);
                     }
                     if self.file_loaded_at.is_some() {
                         self.apply_quality_plan(mpv);
@@ -1690,10 +1850,11 @@ impl PluginRuntime {
         let observed_chain = mpv
             .get_property_json("glsl-shaders")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
-        let bypass_confirmed = self.ab_bypass
-            && observed_chain.as_ref().is_some_and(Vec::is_empty)
-            && mpv.get_property_flag("deband") == Some(false);
-        let passes = (!self.ab_bypass
+        let bypass_confirmed = self
+            .comparison
+            .as_ref()
+            .is_some_and(|state| state.held && state.observed(mpv) == Some(true));
+        let passes = (self.comparison.is_none()
             && !shaders.is_empty()
             && self.plan_since.elapsed() >= Duration::from_millis(500)
             && mpv.get_property_flag("seeking") != Some(true))
@@ -1704,7 +1865,7 @@ impl PluginRuntime {
                 self.config_dir.as_deref(),
                 asset.as_deref(),
                 observed_chain.as_deref(),
-                self.ab_bypass,
+                bypass_confirmed,
                 self.shader_mode,
             );
             let (status, reason) = if status == "configured"
@@ -1789,7 +1950,9 @@ impl PluginRuntime {
                 decided: tier_str.clone(),
                 applied: if bypass_confirmed {
                     "bypassed"
-                } else if self.ab_bypass {
+                } else if self.comparison.as_ref().is_some_and(|state| !state.held) {
+                    "bypass_restoring"
+                } else if self.comparison.is_some() {
                     "bypass_unconfirmed"
                 } else if self.shader_mode == ShaderMode::Purist
                     && observed_chain.as_ref().is_some_and(Vec::is_empty)
@@ -1835,6 +1998,7 @@ impl PluginRuntime {
             accent_color: self.cfg.ui.accent_color.clone(),
             hud_visible: self.hud_visible,
             ab_bypass: bypass_confirmed,
+            clip_exporting: self.clip_export.is_some(),
             hwdec,
             resolution,
             cache: self.active_cache.clone(),
@@ -2009,7 +2173,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.epochs.next_seek();
                 let drops = mpv.frame_drops();
                 if rt.file_loaded_at.is_some()
-                    && !rt.ab_bypass
+                    && rt.comparison.is_none()
                     && rt.shader_mode == ShaderMode::Auto
                     && mpv.get_property_flag("pause") == Some(true)
                     && mpv.get_property_flag("paused-for-cache") != Some(true)
@@ -2235,20 +2399,54 @@ mod tests {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("interpolation", "no"),
             ("video-sync", "audio"),
+            ("tscale", "linear"),
         ]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.cfg.hardware.battery_guard = true;
-        rt.governor = Governor::new(neon_core::config::HardwareTier::Balanced, true, true);
+        rt.smooth_pans = false;
         rt.governor
             .on_power_update(neon_core::governor::PowerSource::Battery, false);
         rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
         assert!(rt.smooth_pans);
-        assert!(rt.pending_ac.is_some());
+        assert!(rt.pending_ac.is_none());
         assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
-        assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
+        // A paused frame or file load on battery must not restore interpolation.
+        rt.pending_ac = Some(rt.governor.current_tier());
+        assert!(!rt.resume_ac(mock.handle()));
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        rt.governor
+            .on_power_update(neon_core::governor::PowerSource::Ac, true);
         assert!(rt.resume_ac(mock.handle()));
+        assert!(rt.pending_ac.is_none());
         assert_eq!(mock.prop("interpolation").as_deref(), Some("yes"));
         assert_eq!(mock.prop("video-sync").as_deref(), Some("display-resample"));
+        assert_eq!(mock.prop("tscale").as_deref(), Some("oversample"));
+    }
+
+    #[test]
+    fn smooth_pans_failed_apply_restores_prior_picture_settings() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("interpolation", "no"),
+            ("video-sync", "audio"),
+            ("tscale", "linear"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.governor
+            .on_power_update(neon_core::governor::PowerSource::Ac, false);
+        rt.smooth_pans = false;
+        mock.fail_property("interpolation", -8);
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert!(!rt.smooth_pans);
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
+        assert_eq!(mock.prop("tscale").as_deref(), Some("linear"));
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        mock.fail_writes(0);
+        mock.mark_local_option("video-sync");
+        // Explicit user options remain authoritative.
+        mock.set_prop("video-sync", "display-vdrop");
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert!(!rt.smooth_pans);
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("display-vdrop"));
     }
 
     #[test]
@@ -2275,8 +2473,9 @@ mod tests {
         ]);
         mock.mark_local_option("glsl-shaders");
         let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
         rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
-        assert!(!rt.ab_bypass);
+        assert!(rt.comparison.is_none());
         assert_eq!(
             mock.prop("glsl-shaders").as_deref(),
             Some("~~/shaders/user.glsl")
@@ -2289,12 +2488,75 @@ mod tests {
             .set_automatic("glsl-shaders", "~~/shaders/CfL_Prediction_Lite.glsl");
         auto_mock.handle().set_automatic("deband", "yes");
         let mut auto_rt = PluginRuntime::new(auto_mock.handle());
+        auto_rt.file_loaded_at = Some(Instant::now());
         auto_rt.handle_client_message(auto_mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
-        assert!(auto_rt.ab_bypass);
+        assert!(auto_rt.comparison.is_some());
         assert_eq!(auto_mock.prop("glsl-shaders").as_deref(), Some(""));
         assert_eq!(auto_mock.prop("deband").as_deref(), Some("no"));
         auto_rt.on_end_file(auto_mock.handle());
-        assert!(!auto_rt.ab_bypass);
+        assert!(auto_rt.comparison.is_none());
+    }
+
+    #[test]
+    fn comparison_restores_actual_values_after_rejected_second_write() {
+        let mut mock =
+            mpv_abi::test_support::MockMpv::new(&[("glsl-shaders", ""), ("deband", "no")]);
+        mock.handle()
+            .set_automatic("glsl-shaders", "~~/shaders/CfL_Prediction_Lite.glsl");
+        mock.handle().set_automatic("deband", "yes");
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        mock.fail_property("deband", -8);
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(rt.comparison.is_none());
+        assert_eq!(
+            mock.prop("glsl-shaders").as_deref(),
+            Some("~~/shaders/CfL_Prediction_Lite.glsl")
+        );
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+        mock.fail_writes(0);
+        mock.ignore_property(Some("glsl-shaders"));
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(rt.comparison.is_none());
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn comparison_release_preserves_external_override_and_restores_other_field() {
+        let mut mock =
+            mpv_abi::test_support::MockMpv::new(&[("glsl-shaders", ""), ("deband", "no")]);
+        mock.handle()
+            .set_automatic("glsl-shaders", "~~/shaders/CfL_Prediction_Lite.glsl");
+        mock.handle().set_automatic("deband", "yes");
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(rt.comparison.as_ref().is_some_and(|state| state.held));
+        mock.set_prop("glsl-shaders", "~~/shaders/manual.glsl");
+        rt.service_comparison(mock.handle());
+        assert!(rt.comparison.is_none());
+        assert_eq!(
+            mock.prop("glsl-shaders").as_deref(),
+            Some("~~/shaders/manual.glsl")
+        );
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn comparison_restoration_retries_without_claiming_active_bypass() {
+        let mut mock =
+            mpv_abi::test_support::MockMpv::new(&[("glsl-shaders", ""), ("deband", "yes")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        mock.ignore_property(Some("deband"));
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "off".into()]);
+        assert!(rt.comparison.as_ref().is_some_and(|state| !state.held));
+        assert_eq!(mock.prop("deband").as_deref(), Some("no"));
+        mock.ignore_property(None);
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "off".into()]);
+        assert!(rt.comparison.is_none());
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
     }
 
     #[test]
@@ -2421,7 +2683,12 @@ mod tests {
             ],
         );
         assert!(rt.skip_request.is_none());
-        rt.skip_request = Some((5, true));
+        rt.skip_request = Some(SkipRequest {
+            id: 5,
+            manual: true,
+            duration: 1440.,
+            started: Instant::now(),
+        });
         rt.on_end_file(mock.handle());
         assert!(rt.skip_request.is_none());
         assert_ne!(rt.gen_id, 5);

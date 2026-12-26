@@ -186,6 +186,8 @@ pub struct LiveTelemetry {
     pub accent_color: String,
     pub hud_visible: bool,
     pub ab_bypass: bool,
+    #[serde(default)]
+    pub clip_exporting: bool,
     pub hwdec: String,
     pub resolution: String,
     pub cache: CacheDecision,
@@ -241,6 +243,8 @@ pub struct SkipTelemetry {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchTelemetry {
     pub generation: u64,
+    #[serde(default)]
+    pub request: u64,
     pub track_id: i64,
     pub slot: &'static str,
     pub query: String,
@@ -375,6 +379,7 @@ mod tests {
             accent_color: "#FF8232".into(),
             hud_visible: true,
             ab_bypass: false,
+            clip_exporting: false,
             hwdec: "nvdec".into(),
             resolution: "1920x1080".into(),
             cache: CacheDecision {

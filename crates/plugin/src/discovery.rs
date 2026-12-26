@@ -6,6 +6,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 mod provider;
 mod public;
@@ -302,6 +303,7 @@ pub struct Finder {
     prompt: &'static str,
     selection: [Option<i64>; 2],
     request: Option<u64>,
+    started: Option<Instant>,
     ui_ticket: Option<String>,
     slot: usize,
     choices: Vec<Choice>,
@@ -334,8 +336,20 @@ impl Finder {
     }
     pub fn cancel(&mut self) {
         self.request = None;
+        self.started = None;
         self.ui_ticket = None;
         self.choices.clear();
+    }
+
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.started.is_some_and(|started| {
+            now.saturating_duration_since(started) >= Duration::from_secs(90)
+        }) {
+            self.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn cancel_ui(&mut self, ticket: &str) {
@@ -515,6 +529,7 @@ impl Finder {
             return Err("Busy · Try again");
         }
         self.request = Some(request);
+        self.started = Some(Instant::now());
         self.ui_ticket = ticket;
         mpv.show_text("Loading…", 1000);
         Ok(())
@@ -614,6 +629,23 @@ mod tests {
         finder.cancel_ui("new");
         assert_eq!(finder.request, None);
         assert!(finder.ui_ticket.is_none());
+    }
+
+    #[test]
+    fn dropped_discovery_result_cannot_block_finder_forever() {
+        let start = Instant::now();
+        let mut finder = Finder {
+            request: Some(42),
+            started: Some(start),
+            ui_ticket: Some("old".into()),
+            ..Default::default()
+        };
+        assert!(!finder.expire(start + Duration::from_secs(89)));
+        assert!(finder.expire(start + Duration::from_secs(90)));
+        assert!(finder.request.is_none());
+        assert!(finder.ui_ticket.is_none());
+        finder.request = Some(43); // completed choices do not expire while the user is deciding
+        assert!(!finder.expire(start + Duration::from_secs(200)));
     }
 
     #[test]

@@ -881,6 +881,8 @@ pub(crate) mod test_support {
         pub(crate) props: HashMap<String, String>,
         pub(crate) handle: *const MpvHandle,
         pub(crate) fail_rc: c_int,
+        pub(crate) fail_key: Option<String>,
+        pub(crate) ignore_key: Option<String>,
         pub(crate) writes: usize,
     }
 
@@ -898,6 +900,8 @@ pub(crate) mod test_support {
                     .collect(),
                 handle: core::ptr::null(),
                 fail_rc: 0,
+                fail_key: None,
+                ignore_key: None,
                 writes: 0,
             });
             let handle = MpvHandle {
@@ -915,7 +919,18 @@ pub(crate) mod test_support {
 
         pub(crate) fn fail_writes(&mut self, rc: c_int) {
             self.host.fail_rc = rc;
+            self.host.fail_key = None;
         }
+
+        pub(crate) fn fail_property(&mut self, name: &str, rc: c_int) {
+            self.host.fail_rc = rc;
+            self.host.fail_key = Some(name.into());
+        }
+
+        pub(crate) fn ignore_property(&mut self, name: Option<&str>) {
+            self.host.ignore_key = name.map(str::to_string);
+        }
+
         pub(crate) fn prop(&self, key: &str) -> Option<String> {
             self.host.props.get(key).cloned()
         }
@@ -986,12 +1001,14 @@ pub(crate) mod test_support {
             let _ = handle.overridden_properties();
             let _ = handle.property_failures();
         }
-        if host.fail_rc != 0 {
-            return host.fail_rc;
-        }
         if let (Ok(k), Ok(v)) = (key.to_str(), value.to_str()) {
+            if host.fail_rc != 0 && host.fail_key.as_deref().is_none_or(|name| name == k) {
+                return host.fail_rc;
+            }
             host.writes += 1;
-            host.props.insert(k.to_string(), v.to_string());
+            if host.ignore_key.as_deref() != Some(k) {
+                host.props.insert(k.to_string(), v.to_string());
+            }
         }
         0
     }
@@ -1019,8 +1036,18 @@ pub(crate) mod test_support {
                 }
                 if items.as_slice() == ["change-list", "glsl-shaders", "clr", ""] {
                     let host = &mut *(raw.cast::<MockHost>());
+                    if host.fail_rc != 0
+                        && host
+                            .fail_key
+                            .as_deref()
+                            .is_none_or(|name| name == "glsl-shaders")
+                    {
+                        return host.fail_rc;
+                    }
                     host.writes += 1;
-                    host.props.insert("glsl-shaders".to_string(), String::new());
+                    if host.ignore_key.as_deref() != Some("glsl-shaders") {
+                        host.props.insert("glsl-shaders".to_string(), String::new());
+                    }
                 }
             }
             0
@@ -1263,6 +1290,8 @@ mod tests {
             ]),
             handle: core::ptr::null(),
             fail_rc: 0,
+            fail_key: None,
+            ignore_key: None,
             writes: 0,
         });
         let handle = MpvHandle {

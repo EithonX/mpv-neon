@@ -952,9 +952,30 @@ local function open_menu(page_id, at_mouse)
     render_widgets()
 end
 
+local search_ticket = 0
+local search_identity
+local function subtitle_identity(slot)
+    local id = mp.get_property_number(slot, 0)
+    if id <= 0 then return nil end
+    for _, track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type == "sub" and track.id == id then
+            return table.concat({tostring(id), tostring(track["external-filename"] or ""),
+                tostring(track["ff-index"] or ""), tostring(track.codec or "")}, "\0")
+        end
+    end
+end
+
 local function request_search()
     search_id = mp.get_property_number(search_slot, 0)
-    mp.commandv("script-message", "neon-sub-search", search_query, search_slot)
+    search_identity = subtitle_identity(search_slot)
+    search_ticket = search_ticket + 1
+    if telemetry and type(telemetry.generation)=="number" then
+        mp.commandv("script-message", "neon-sub-search", search_query, search_slot,
+            string.format("%.0f", telemetry.generation), tostring(search_id > 0 and search_id or -1),
+            tostring(search_ticket))
+    else
+        mp.commandv("script-message", "neon-sub-search", search_query, search_slot)
+    end
 end
 
 local function cue_time(hit)
@@ -962,9 +983,20 @@ local function cue_time(hit)
 end
 
 local function seek_result(hit)
-    if mp.get_property_number(search_slot, 0) ~= search_id or mp.get_property_number("sub-fps",0) ~= 0 then return end
+    if mp.get_property_number(search_slot, 0) ~= search_id or not search_identity
+        or subtitle_identity(search_slot) ~= search_identity
+        or mp.get_property_number("sub-fps",0) ~= 0 or not mp.get_property_bool("seekable") then
+        R.notice(T("Subtitle jump unavailable"), 1.4)
+        return false
+    end
     local delay = mp.get_property_number(search_slot == "sid" and "sub-delay" or "secondary-sub-delay", 0)
-    mp.commandv("seek", tostring(math.max(0, cue_time(hit) + delay)), "absolute+exact")
+    local target = cue_time(hit) + delay
+    if target~=target or target==math.huge or target==-math.huge
+        or not mp.commandv("seek", tostring(math.max(0, target)), "absolute+exact") then
+        R.notice(T("Subtitle jump unavailable"), 1.4)
+        return false
+    end
+    return true
 end
 
 local function open_search()
@@ -1013,8 +1045,7 @@ local function open_search()
     local function accept_search()
         note_keyboard_input()
         local hit = search_hits[search_selected]
-        if hit then
-            seek_result(hit)
+        if hit and seek_result(hit) then
             close_search()
         end
     end
@@ -1090,7 +1121,11 @@ local function open_search()
         end
     end, { complex = true })
     local function mark(hit)
-        if not hit or not search_state or not mp.get_property_bool("pause") then return end
+        if not hit or not search_state or not mp.get_property_bool("pause")
+            or not search_identity or subtitle_identity(search_slot) ~= search_identity then
+            R.notice(T("Sync point unavailable"),1.4)
+            return
+        end
         local pos=mp.get_property_number("time-pos")
         local local_text=search_state.status=="ready"
         local slot,id=search_slot,search_id
@@ -1109,7 +1144,11 @@ local function open_search()
     local function align(hit)
         local pos = mp.get_property_number("time-pos")
         if not hit or not pos or not mp.get_property_bool("pause") or mp.get_property_bool("seeking")
-            or mp.get_property_number("sub-fps",0)~=0 then return end
+            or mp.get_property_number("sub-fps",0)~=0 or not search_identity
+            or subtitle_identity(search_slot) ~= search_identity then
+            R.notice(T("Sync point unavailable"),1.4)
+            return
+        end
         local offset = pos - cue_time(hit)
         if math.abs(offset) > 30 then
             R.notice(T("Choose a line within 30 seconds"), 1.6)
@@ -1131,8 +1170,7 @@ local function open_search()
         local mx, my = mp.get_mouse_pos()
         for _, hit in pairs(search_hits) do
             if R.point_in_rect(mx, my, hit) then
-                seek_result(hit)
-                close_search()
+                if seek_result(hit) then close_search() end
                 return
             end
         end
@@ -1383,6 +1421,7 @@ mp.observe_property("user-data/neon/search_results", "native", function(_, val)
         return
     end
     if (next_state.slot or "sid") ~= search_slot then return end
+    if next_state.request ~= nil and next_state.request ~= search_ticket then return end
     if next_state.track_id ~= nil and next_state.track_id ~= (search_id > 0 and search_id or -1) then return end
     if next_state.generation ~= nil and (not telemetry or next_state.generation ~= telemetry.generation) then return end
     search_state = next_state
@@ -1399,12 +1438,13 @@ for _, prop in ipairs({
     "audio-device", "video-aspect-override", "video-rotate",
     "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
     "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "keep-open", "media-title",
-    "af", "interpolation",
+    "af", "interpolation", "video-sync", "tscale",
     "user-data/neon/resume", "user-data/neon/catalog",
 }) do
     mp.observe_property(prop, "native", function()
         if prop=="sid" or prop=="secondary-sid" then Pages.track_changed() end
-        if search_open and prop == search_slot and mp.get_property_number(prop, 0) ~= search_id then
+        if search_open and ((prop == search_slot and mp.get_property_number(prop, 0) ~= search_id)
+            or (prop=="track-list" and subtitle_identity(search_slot) ~= search_identity)) then
             search_state, search_hits, search_selected = nil, {}, 1
             request_search()
             render_widgets()

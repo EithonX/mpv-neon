@@ -84,6 +84,8 @@
   "Exclusive requested": "एकल आउटपुट का अनुरोध किया",
   "Export A-B Clip": "A-B क्लिप निर्यात करें",
   "Export Lossless A-B Clip": "मूल गुणवत्ता में ए-बी क्लिप सहेजें",
+  "Exporting clip": "क्लिप सहेजी जा रही है",
+  "Keyframe-aligned cut": "कीफ़्रेम के अनुसार कट",
   "External": "बाहरी",
   "File Info": "फ़ाइल विवरण",
   "File unavailable": "फ़ाइल उपलब्ध नहीं",
@@ -275,5 +277,6 @@
   "Write failures": "लिखने में त्रुटियाँ",
   "mpv language selection": "mpv का भाषा चयन",
   "overridden by": "बदला गया",
-  "under 1m left": "एक मिनट से कम बाकी"
+  "under 1m left": "एक मिनट से कम बाकी",
+  "Subtitle jump unavailable": "सबटाइटल पर जाना उपलब्ध नहीं है"
 }

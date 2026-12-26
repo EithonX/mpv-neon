@@ -250,6 +250,56 @@ pub fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
     mpv.set_automatic("deband", if plan.deband { "yes" } else { "no" });
 }
 
+pub fn configure_smooth_pans(mpv: &MpvHandle, enabled: bool) -> Result<(), &'static str> {
+    let targets: &[(&str, &str)] = if enabled {
+        &[
+            ("video-sync", "display-resample"),
+            ("tscale", "oversample"),
+            ("interpolation", "yes"),
+        ]
+    } else {
+        &[("interpolation", "no"), ("video-sync", "audio")]
+    };
+    let mut previous = Vec::new();
+    for &(name, target) in targets {
+        let Some(value) = mpv.get_property_string(name) else {
+            return Err("Smooth pans unavailable");
+        };
+        if value != target && !mpv.automatic_allowed(name) {
+            return Err("Smooth pans controlled by custom settings");
+        }
+        previous.push((name, target, value));
+    }
+    let mut writes = Vec::new();
+    for (name, target, old) in previous {
+        if old == target {
+            continue;
+        }
+        let rc = mpv.set_property_string(name, target);
+        let observed = mpv.get_property_string(name);
+        if rc >= 0 && observed.as_deref() == Some(target) {
+            writes.push((name, target, old));
+        } else {
+            let mut restored = true;
+            for (name, target, old) in writes.into_iter().rev() {
+                if mpv.get_property_string(name).as_deref() == Some(target)
+                    && mpv.automatic_allowed(name)
+                    && (mpv.set_property_string(name, &old) < 0
+                        || mpv.get_property_string(name).as_deref() != Some(old.as_str()))
+                {
+                    restored = false;
+                }
+            }
+            return Err(if restored {
+                "Smooth pans change not applied"
+            } else {
+                "Smooth pans restoration incomplete"
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn observed_pass(name: &str, passes: &serde_json::Value) -> bool {
     let Some(fresh) = passes.get("fresh").and_then(serde_json::Value::as_array) else {
         return false;

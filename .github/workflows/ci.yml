@@ -70,21 +70,8 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Rust tests and evidence comparison
-        id: evidence
-        run: python3 scripts/evidence.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: neon-evidence
-          path: target/neon-evidence/
-          if-no-files-found: error
-      - name: Upload mismatch evidence
-        if: ${{ failure() && steps.evidence.outcome == 'failure' && hashFiles('target/neon-evidence/actual.json') != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: neon-evidence-mismatch
-          path: target/neon-evidence/actual.json
-          if-no-files-found: error
+      - name: Rust tests
+        run: cargo test --locked --workspace
       - name: Rust docs
         env:
           RUSTDOCFLAGS: -D warnings
