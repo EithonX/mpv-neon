@@ -62,6 +62,7 @@ struct PluginRuntime {
     battery_workload: Option<neon_core::workload::Workload>,
     workload: Option<neon_core::workload::Workload>,
     config_dir: Option<PathBuf>,
+    settings_child: Option<std::process::Child>,
     volume_initialized: bool,
     history: HistoryState,
     cfg: NeonConfig,
@@ -237,6 +238,7 @@ impl PluginRuntime {
                 .as_deref()
                 .and_then(neon_core::workload::Workload::load_battery),
             config_dir,
+            settings_child: None,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
             shader_mode: cfg.video.shader_mode,
@@ -886,10 +888,61 @@ impl PluginRuntime {
         }
     }
 
+    fn open_settings(&mut self, page: &str) -> Result<(), String> {
+        if let Some(child) = self.settings_child.as_mut()
+            && child.try_wait().map_err(|e| e.to_string())?.is_none()
+        {
+            return Ok(());
+        }
+        let dir = self
+            .config_dir
+            .as_deref()
+            .filter(|dir| dir.is_absolute() && dir.join("neon.toml").is_file())
+            .ok_or("Settings require an installed Neon configuration.")?;
+        let root = if cfg!(windows) {
+            if !dir
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("portable_config"))
+            {
+                return Err("Invalid portable configuration directory.".into());
+            }
+            dir.parent().ok_or("Missing install directory")?
+        } else {
+            dir
+        };
+        let manager = root.join(if cfg!(windows) { "neon.exe" } else { "neon" });
+        state_io::open_read(&manager).map_err(|e| format!("Neon manager unavailable: {e}"))?;
+        let mut command = std::process::Command::new(manager);
+        command
+            .arg("--dir")
+            .arg(root)
+            .args(["settings", "--page", page])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        self.settings_child = Some(command.spawn().map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
     fn handle_client_message(&mut self, mpv: &MpvHandle, args: &[String]) {
         let Some(cmd) = args.first().map(String::as_str) else {
             return;
         };
+        if cmd == "neon-open-settings" {
+            if let [_, page] = args
+                && matches!(page.as_str(), "playback" | "about")
+                && let Err(error) = self.open_settings(page)
+            {
+                eprintln!("neon: {error}");
+                mpv.show_text("Could not open Neon Settings", 1800);
+            }
+            return;
+        }
         if cmd == "neon-history-forget" {
             if self.history.save
                 && self.cfg.ui.show_recent
@@ -1538,6 +1591,13 @@ impl PluginRuntime {
     }
 
     fn periodic_tick(&mut self, mpv: &MpvHandle) {
+        if self
+            .settings_child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+        {
+            self.settings_child = None;
+        }
         self.service_comparison(mpv);
         if self.finder.expire(Instant::now()) {
             mpv.show_text("Discovery timed out: try again", 1800);

@@ -195,3 +195,47 @@ Click the ellipsis, right-click a row or press Right to open its actions. Choose
 With up to 8 GiB of detected RAM and at least six available logical processors, Neon sets five software decoder threads for a single 4K HEVC video at 20–30.1 fps including playback speed at open. A positive thread count in `user.conf` or an explicit command-line value takes priority. Use `--vd-lavc-threads=0` to test mpv's automatic choice. Calibration can use an 854×480 pattern on smaller displays.
 
 For direct streams, buffer capacity estimates how much time could fit at the average bitrate. Actual buffered time varies. Disk buffering skips long token-like directories and needs a strong validator to resume separate byte ranges safely. Playback can still use mpv's RAM cache.
+
+## Settings and media preflight
+
+Run `neon settings` or choose Settings in the player menu. The window runs only
+when opened. On a machine without a graphical session, use
+`neon settings --terminal` or the scriptable `neon config` commands.
+
+Settings are held as a draft until Apply. Custom values are pinned by intent;
+Follow default removes the override. Review lists the before and after values,
+including explicit pins equal to a default. If the source or generated
+configuration changes outside Settings, Reload merges only non-conflicting
+field edits. Conflicts leave the draft and disk untouched. Preferences that
+mpv reads on startup take effect when the player is reopened.
+
+Configuration shows the actual files. Use `user.conf` for persistent mpv
+options and `user-input.conf` for personal bindings. Generated `mpv.conf`
+and `input.conf` can also be opened directly with confirmation, and modified
+generated output is backed up when rebuilt. Conditional profiles, explicit
+launch options and session choices can supersede saved values.
+
+`neon inspect file.mkv --display 1920x1080` reads local metadata through
+FFprobe when available, otherwise through an isolated, paused mpv reader with
+null audio/video output and a forced local media demuxer. The Windows bundle
+can therefore inspect ordinary MKV and MP4 files without an extra download.
+The quality planner and subtitle selector are shared with the player.
+Container stream indexes are not mpv track IDs; the audio estimate can be
+overridden with `--audio-stream INDEX`. No remote provider lookup, visible playback,
+audio output or GPU benchmark is performed. Actual output size, color qualification,
+external subtitles, load and launch overrides are not known until playback.
+
+`neon status` is offline; `neon check` compares with the selected channel.
+`neon repair` uses the exact recorded release tag and archive checksum rather
+than silently upgrading. `neon history` lists local records by stable ID;
+`neon history resume ID` opens the corresponding media if it remains available.
+`neon history clear` clears only Neon's own history log after confirmation.
+`neon cache` reports the release download and shader cache; `neon cache clear`
+removes only a verified inactive release archive after review. Shader and
+temporary stream data are kept because they may still be in use.
+
+The calibration summary compares measured p95 render time against the 24 fps
+frame deadline. Failed shader activation or an unsustained Lite baseline never
+replaces the previous calibration with a fabricated performance result.
+Portable preference import/export in Settings does not include device calibration;
+import is a draft until applied, and export never overwrites an existing file.

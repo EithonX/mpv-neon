@@ -1,0 +1,120 @@
+"""Exercise the actual terminal manager; no network or real installation."""
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+BIN = Path(sys.argv[1]).resolve()
+
+
+def terminal(args, steps, width=96, height=28):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.pop("CI", None)
+        os.environ.pop("NEON_NONINTERACTIVE", None)
+        os.environ.update(TERM="xterm-256color", NO_COLOR="1")
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+        os.execv(BIN, [str(BIN), *args])
+    transcript = bytearray()
+    deadline = time.monotonic() + 12
+    index = 0
+    try:
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([fd], [], [], 0.2)
+            if not readable:
+                continue
+            try:
+                chunk = os.read(fd, 8192)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            transcript.extend(chunk)
+            if index < len(steps):
+                expected, key = steps[index]
+                if expected in transcript:
+                    os.write(fd, key)
+                    index += 1
+                    transcript.clear()
+        else:
+            raise AssertionError(f"Terminal interaction timed out; last output: {transcript!r}")
+        assert index == len(steps), (index, transcript)
+        _, status = os.waitpid(pid, 0)
+        pid = None
+        return os.waitstatus_to_exitcode(status), bytes(transcript)
+    finally:
+        os.close(fd)
+        if pid:
+            try:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            except ProcessLookupError:
+                pass
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="neon-cli-journey-") as temporary:
+        base = Path(temporary)
+        install = base / "new"
+        code, output = terminal(["--dir", str(install), "install"], [
+            (b"Install Neon", b"\x03"),
+        ])
+        assert code == 130 and b"cancelled" in output.lower(), output
+        assert not install.exists(), "Cancelled installation created a directory"
+        code, output = terminal(["--plain", "--dir", str(install), "install"], [
+            (b"Choose", b"q\n"),
+        ], width=40, height=12)
+        assert code == 130 and not install.exists(), output
+        root = base / "existing"
+        root.mkdir()
+        (root / "neon.toml").write_text("schema_version = 2\n")
+        before = set(root.iterdir())
+        result = subprocess.run([BIN, "--dir", root, "config", "preview", "--json"], check=True, capture_output=True)
+        assert b"release_default" in result.stdout
+        assert set(root.iterdir()) == before, "Read-only preview mutated installation"
+        result = subprocess.run([BIN, "--dir", root, "inspect", "https://example.invalid/video"], capture_output=True)
+        assert result.returncode != 0 and b"local media file" in result.stderr
+        assert set(root.iterdir()) == before
+        result = subprocess.run([BIN, "--dir", install, "status", "--json"], capture_output=True)
+        assert result.returncode != 0 and json.loads(result.stdout)["status"] == "error"
+        result = subprocess.run([BIN, "--dir", root, "inspect", "https://example.invalid/video", "--json"], capture_output=True)
+        assert result.returncode != 0 and json.loads(result.stdout)["status"] == "error"
+        media = base / "movie.mkv"
+        media.write_bytes(b"untouched media")
+        history = root / "neon-history.jsonl"
+        history.write_text(json.dumps({"path": str(media), "title": "Movie", "time_pos": 50, "duration": 100}) + "\n")
+        result = subprocess.run([BIN, "--dir", root, "history", "--json"], check=True, capture_output=True)
+        rows = json.loads(result.stdout)
+        assert rows[0]["id"] == hashlib.sha256(str(media).encode()).hexdigest()[:12]
+        denied = subprocess.run([BIN, "--dir", root, "history", "clear"], capture_output=True, stdin=subprocess.DEVNULL)
+        assert denied.returncode != 0 and history.exists()
+        subprocess.run([BIN, "--dir", root, "history", "clear", "--yes"], check=True, capture_output=True)
+        assert not history.exists() and media.read_bytes() == b"untouched media"
+        archive = root / ".neon-release"
+        archive.write_bytes(b"cached release")
+        hash_value = hashlib.sha256(archive.read_bytes()).hexdigest()
+        receipt = root / "installed-versions.json"
+        receipt.write_text(json.dumps({"files": {"neon": [hash_value, hash_value]}, "release_tag": "v0.1.0"}))
+        result = subprocess.run([BIN, "--dir", root, "cache", "--json"], check=True, capture_output=True)
+        assert json.loads(result.stdout)["release_verified"]
+        denied = subprocess.run([BIN, "--dir", root, "cache", "clear"], capture_output=True, stdin=subprocess.DEVNULL)
+        assert denied.returncode != 0 and archive.exists()
+        subprocess.run([BIN, "--dir", root, "cache", "clear", "--yes"], check=True, capture_output=True)
+        assert not archive.exists() and receipt.exists()
+    print("CLI journeys passed")
+
+
+if __name__ == "__main__":
+    main()

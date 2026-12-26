@@ -237,6 +237,18 @@ pub fn print_text(text: &str) {
     write_to(&mut io::stdout().lock(), text);
 }
 
+pub fn command_error(text: &str) -> std::process::ExitCode {
+    if options().machine {
+        println!(
+            "{}",
+            serde_json::json!({"status": "error", "error": sanitize_text(text)})
+        );
+    } else {
+        error_line(text);
+    }
+    std::process::ExitCode::FAILURE
+}
+
 pub fn error_line(text: &str) {
     clear_live();
     stderr(&format!("{}\n", sanitize_text(text)));
@@ -335,6 +347,36 @@ fn phase(phase: &str, summary: &str, kind: &str) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     live.phase.clear();
     live.details.clear();
+}
+
+/// A measured percentile against a real frame deadline, never a quality score.
+pub fn frame_budget(measured_ms: f64, deadline_ms: f64) -> String {
+    if !measured_ms.is_finite()
+        || !deadline_ms.is_finite()
+        || measured_ms < 0.0
+        || deadline_ms <= 0.0
+    {
+        return "frame budget unknown".into();
+    }
+    let remaining = deadline_ms - measured_ms;
+    let text = if remaining >= 0.0 {
+        format!("{remaining:.1} ms remaining of {deadline_ms:.1} ms")
+    } else {
+        format!("{:.1} ms beyond {deadline_ms:.1} ms", -remaining)
+    };
+    if options().plain || !is_tty() || terminal_width().unwrap_or(0) < 70 {
+        return text;
+    }
+    let slots = 12_usize;
+    let position =
+        ((measured_ms / deadline_ms).clamp(0.0, 1.0) * (slots - 1) as f64).round() as usize;
+    let rail = format!(
+        "{}{}{}",
+        glyph("─", "-").repeat(position),
+        glyph("│", "|"),
+        glyph("─", "-").repeat(slots - 1 - position)
+    );
+    format!("{rail} {text}")
 }
 
 pub fn phase_done(phase_name: &str, summary: &str) {

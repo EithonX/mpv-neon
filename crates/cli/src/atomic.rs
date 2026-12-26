@@ -489,14 +489,16 @@ pub fn lock(root: &Path) -> Result<ManagerLock, String> {
     lock_file(&root.join(".neon-manager"))
 }
 
-fn lock_file(path: &Path) -> Result<ManagerLock, String> {
+pub(crate) fn lock_file(path: &Path) -> Result<ManagerLock, String> {
     regular_file_metadata(path).map_err(|e| e.to_string())?;
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {

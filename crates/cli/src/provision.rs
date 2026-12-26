@@ -1177,8 +1177,6 @@ pub struct ReleaseRef {
 }
 
 pub fn resolve_release(channel: UpdateChannel) -> Result<ReleaseRef, String> {
-    let (target, ext) = current_release_target();
-    let archive_name = format!("neon-{target}.{ext}");
     let tag = match channel {
         UpdateChannel::Stable => {
             ui::status_live("Release", "resolving latest stable...");
@@ -1189,6 +1187,16 @@ pub fn resolve_release(channel: UpdateChannel) -> Result<ReleaseRef, String> {
             resolve_latest_beta_tag()?
         }
     };
+    resolve_release_tag(&tag)
+}
+
+/// Resolve only the named release, never the channel's current release.
+pub fn resolve_release_tag(tag: &str) -> Result<ReleaseRef, String> {
+    if !valid_release_tag(tag) {
+        return Err("Invalid installed release tag".into());
+    }
+    let (target, ext) = current_release_target();
+    let archive_name = format!("neon-{target}.{ext}");
     let base_url = format!("{NEON_RELEASES_BASE}/download/{tag}");
     ui::status_live("Release", "checking checksums...");
     let sums_bytes = download_bytes(&format!("{base_url}/SHA256SUMS.txt"))?;
@@ -1196,7 +1204,7 @@ pub fn resolve_release(channel: UpdateChannel) -> Result<ReleaseRef, String> {
     let expected_hash = parse_sha256sums(&sums_text, &archive_name)
         .ok_or_else(|| format!("SHA-256 entry for {archive_name} missing in SHA256SUMS.txt"))?;
     Ok(ReleaseRef {
-        tag,
+        tag: tag.to_owned(),
         base_url,
         archive_name,
         expected_hash,

@@ -8,7 +8,7 @@
 
 mpv, configured properly and kept intact.
 
-Neon ships as a small Rust CLI, a native mpv C plugin, and a Lua menu overlay. It pairs signs with captions when you watch dubbed anime, scales shaders to your actual GPU, recovers dropped HTTP streams without losing your place, and updates atomically with rollback if anything goes wrong.
+Neon ships as a Rust manager with native Settings, a native mpv C plugin, and a Lua menu overlay. It pairs signs with captions when you watch dubbed anime, scales shaders to your actual GPU, recovers dropped HTTP streams without losing your place, and updates atomically with rollback if anything goes wrong.
 
 No Electron, no background daemon, no telemetry. Upstream mpv and ModernZ stay untouched.
 
@@ -36,10 +36,14 @@ Right-click in mpv for menus. `Tools > Session` shows what Neon actually applied
 
 ```text
 neon open [file]       launch mpv (--private, --safe, --disk-buffer, --online-previews)
-neon calibrate         benchmark your GPU and tune shader tiers (Esc cancels)
+neon settings          preferences, configuration files, and About
+neon inspect file      preview picture and subtitles from local metadata
+neon history           browse or resume local viewing history
+neon status            inspect the local installation without network access
 neon check / update    check or update the active channel
-neon config preview    inspect active config (neon config undo reverts the last edit)
-neon doctor --share    print an allowlisted local diagnostic JSON (sends nothing)
+neon repair            restore managed files from the installed release
+neon calibrate         measure playback capabilities
+neon doctor --share    print a local diagnostic report (sends nothing)
 ```
 
 ## Contributing

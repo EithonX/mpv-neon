@@ -18,6 +18,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 permissions:
   contents: read
 
@@ -38,10 +41,10 @@ jobs:
         with:
           key: linux-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install Lua 5.2
+      - name: Install Lua and desktop smoke dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends lua5.2
+          sudo apt-get install -y -qq --no-install-recommends lua5.2 xvfb xauth xdotool libgl1-mesa-dri libxkbcommon-x11-0
       - name: Lua syntax
         run: |
           for f in ui/neon_ui/*.lua; do
@@ -56,6 +59,7 @@ jobs:
           python3 scripts/sync_upstream.py --check
           python3 scripts/sync_dispatch_test.py
           python3 scripts/hygiene_check.py
+          python3 scripts/dependency_notices.py --check
           python3 scripts/locale_check.py
           python3 scripts/release_check.py --test
       - name: Revalidate upstream sync downloads
@@ -79,6 +83,10 @@ jobs:
           cargo doc --locked -p neon-core -p neon-cli --no-deps
           cargo doc --locked -p neon-plugin --no-deps
       - run: cargo build --locked --workspace
+      - name: Terminal interactions
+        run: python3 scripts/cli_journeys.py target/debug/neon
+      - name: Native Settings smoke
+        run: xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/settings_smoke.py target/debug/neon
 
   e2e:
     uses: ./.github/workflows/e2e.yml

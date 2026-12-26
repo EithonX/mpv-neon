@@ -37,6 +37,10 @@ local function current_track_label(kind, prop)
     return "Off"
 end
 
+local function open_preferences(page)
+    mp.commandv("script-message", "neon-open-settings", page or "playback")
+end
+
 local function build_root(state)
     if mp.get_property_bool("idle-active") then
         local items = {
@@ -45,6 +49,7 @@ local function build_root(state)
             {label=T("Playlist"),submenu="playlist"},
             {label=T("Window"),submenu="window"},
             {label=T("Tools"),submenu="tools"},
+            {label=T("Settings"),disabled=not state,action=function() open_preferences() end},
             {kind="separator"},
             {label=T("Quit"),action=function() mp.commandv("quit") end},
         }
@@ -69,6 +74,7 @@ local function build_root(state)
             { label = T("Playback"), value = string.format("%.2fx", mp.get_property_number("speed", 1.0)), submenu = "playback" },
             { label = T("Window"), submenu = "window" },
             { label = T("Tools"), submenu = "tools" },
+            { label = T("Settings"), disabled = not state, action = function() open_preferences() end },
             { kind = "separator" },
             { label = T("Lock controls"), disabled = mp.get_property_bool("idle-active"), action = function() mp.commandv("script-message", "neon-lock-controls") end },
             { label = T("Quit"), action = function() mp.commandv("quit") end },
@@ -1678,6 +1684,7 @@ local function build_tools(state)
             },
             { kind = "separator" },
             {label = T("Keyboard and mouse"), action = show_shortcuts},
+            {label = T("About Neon"), disabled = not state, action = function() open_preferences("about") end},
             {label = T("Session"), submenu = "session"},
             {
                 label = T("Stats Overlay"),

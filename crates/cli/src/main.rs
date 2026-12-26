@@ -4,7 +4,9 @@ mod calibrate;
 mod check;
 mod doctor;
 mod hardware;
+mod inspect;
 mod launch;
+mod local_data;
 mod notice;
 mod platform;
 #[path = "../../power_source.rs"]
@@ -12,6 +14,7 @@ mod power_source;
 mod proc;
 mod provision;
 mod settings;
+mod settings_window;
 mod setup;
 mod ui;
 
@@ -29,7 +32,13 @@ use crate::platform::InstallPaths;
 use crate::provision::EMBEDDED_MANIFEST;
 
 #[derive(Parser)]
-#[command(name = "neon", version, about = "Neon mpv distribution manager")]
+#[command(
+    name = "neon",
+    version,
+    about = "mpv, configured properly and kept intact.",
+    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
+    disable_help_subcommand = true
+)]
 struct Cli {
     /// Override installation root directory.
     #[arg(long, global = true)]
@@ -133,6 +142,12 @@ enum Commands {
         #[arg(long, hide = true)]
         no_header: bool,
     },
+    /// Restore managed files from the exact installed release.
+    Repair {
+        /// Confirm replacing managed files; retain personal files.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Launch Neon in GUI mode with optional files or URLs.
     Open {
         #[arg(long)]
@@ -146,6 +161,43 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["safe", "private"])]
         online_previews: bool,
         paths: Vec<String>,
+    },
+    /// Preview media treatment using local container metadata.
+    Inspect {
+        file: PathBuf,
+        /// Hypothetical display dimensions, e.g. 1920x1080.
+        #[arg(long, value_parser = inspect::parse_display)]
+        display: Option<[u32; 2]>,
+        /// Explicit audio container stream index.
+        #[arg(long)]
+        audio_stream: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse your local viewing history.
+    History {
+        /// Filter by title or path.
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<local_data::HistoryAction>,
+    },
+    /// Inspect managed cache storage.
+    Cache {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<local_data::CacheAction>,
+    },
+    /// Open Neon preferences in a desktop window.
+    Settings {
+        /// Edit preferences in the terminal instead.
+        #[arg(long, conflicts_with = "page")]
+        terminal: bool,
+        #[arg(long, value_enum)]
+        page: Option<settings_window::Page>,
     },
     /// Inspect, edit and transfer preferences.
     Config {
@@ -206,7 +258,13 @@ fn main() -> ExitCode {
             &cli.command,
             Commands::Check { json: true }
                 | Commands::Status { json: true }
+                | Commands::Inspect { json: true, .. }
+                | Commands::History { json: true, .. }
+                | Commands::Cache { json: true, .. }
                 | Commands::Doctor { json: true, .. }
+                | Commands::Config {
+                    action: settings::Action::Preview { json: true, .. }
+                }
         ),
     });
     if let Commands::CompileBundle { stage } = &cli.command {
@@ -229,8 +287,7 @@ fn main() -> ExitCode {
     let explicit_dir = cli.dir.is_some();
     let paths = InstallPaths::resolve(cli.dir.as_deref());
     if let Some(error) = &paths.resolve_error {
-        ui::error_line(&format!("error: {error}"));
-        return ExitCode::FAILURE;
+        return ui::command_error(&format!("error: {error}"));
     }
 
     if matches!(cli.command, Commands::ProbeUpdate) {
@@ -265,22 +322,17 @@ fn main() -> ExitCode {
             *online_previews,
         ) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                ui::error_line(&format!("error: {e}"));
-                ExitCode::FAILURE
-            }
+            Err(e) => ui::command_error(&format!("error: {e}")),
         };
     }
     if let Err(e) = paths.validate_target_dir() {
-        ui::error_line(&format!("error: {e}"));
-        return ExitCode::FAILURE;
+        return ui::command_error(&format!("error: {e}"));
     }
     if let Err(e) = atomic::validate_destination_ancestors(
         &paths.root_dir,
         &atomic::ownership_path(&paths.config_dir),
     ) {
-        ui::error_line(&format!("error: {e}"));
-        return ExitCode::FAILURE;
+        return ui::command_error(&format!("error: {e}"));
     }
     let is_install = matches!(cli.command, Commands::Install { .. });
     let is_uninstall = matches!(cli.command, Commands::Uninstall { .. });
@@ -290,37 +342,89 @@ fn main() -> ExitCode {
         && !atomic::has_transaction_journal(&paths.root_dir)
         && atomic::list_snapshots(&paths.root_dir).is_empty()
     {
-        ui::error_line(&format!(
-            "error: No Neon installation found at {}; run neon install first",
+        return ui::command_error(&format!(
+            "No Neon installation found at {}; run neon install first",
             paths.root_dir.display()
         ));
-        return ExitCode::FAILURE;
+    }
+    if let Commands::History {
+        action,
+        search,
+        json,
+    } = &cli.command
+    {
+        if action.is_some() && (search.is_some() || *json) {
+            return ui::command_error(
+                "--search and --json are only available when listing history.",
+            );
+        }
+        return match local_data::history(&paths, action.as_ref(), search.as_deref(), *json) {
+            Ok(code) => code,
+            Err(error) => ui::command_error(&error),
+        };
+    }
+    if let Commands::Cache { action, json } = &cli.command {
+        if action.is_some() && *json {
+            return ui::command_error("--json is only available when inspecting cache.");
+        }
+        return match local_data::cache(&paths, *action, *json) {
+            Ok(code) => code,
+            Err(error) => ui::command_error(&error),
+        };
+    }
+    if let Commands::Inspect {
+        file,
+        display,
+        audio_stream,
+        json,
+    } = &cli.command
+    {
+        return match inspect::run(&paths, file, *display, *audio_stream, *json) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => ui::command_error(&e),
+        };
+    }
+    if let Commands::Settings { terminal, page } = &cli.command {
+        return match if *terminal {
+            settings_window::terminal(&paths)
+        } else {
+            settings_window::open(&paths, page.unwrap_or_default())
+        } {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => ui::command_error(&e),
+        };
     }
     if let Commands::Config { action } = &cli.command
         && let Some(result) = settings::file_action(&paths, action)
     {
         return match result {
             Ok(code) => code,
-            Err(e) => {
-                ui::error_line(&e);
-                ExitCode::FAILURE
-            }
+            Err(e) => ui::command_error(&e),
+        };
+    }
+    if let Commands::Config { action } = &cli.command
+        && action.read_only()
+    {
+        if atomic::has_transaction_journal(&paths.root_dir) {
+            return ui::command_error(
+                "An update is incomplete. Run neon doctor to inspect or neon update to recover.",
+            );
+        }
+        return match settings::run(&paths, action.clone()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => ui::command_error(&e),
         };
     }
     if let Commands::Check { json } | Commands::Status { json } = &cli.command {
         let remote = matches!(&cli.command, Commands::Check { .. });
         if atomic::has_transaction_journal(&paths.root_dir) {
-            ui::error_line(
+            return ui::command_error(
                 "An update is incomplete. Run neon doctor to inspect or neon update to recover.",
             );
-            return ExitCode::FAILURE;
         }
         return match check::run(&paths, remote, *json) {
             Ok(code) => code,
-            Err(e) => {
-                ui::error_line(&format!("error: {e}"));
-                ExitCode::FAILURE
-            }
+            Err(e) => ui::command_error(&format!("error: {e}")),
         };
     }
 
@@ -449,7 +553,12 @@ fn main() -> ExitCode {
                 setup: install_setup,
             },
         ),
-        Commands::Check { .. } | Commands::Status { .. } => {
+        Commands::Check { .. }
+        | Commands::Status { .. }
+        | Commands::Settings { .. }
+        | Commands::Inspect { .. }
+        | Commands::History { .. }
+        | Commands::Cache { .. } => {
             unreachable!("read-only check handled above")
         }
         Commands::Update {
@@ -466,6 +575,16 @@ fn main() -> ExitCode {
             force,
             no_header,
             yes,
+            mutation.as_ref(),
+        ),
+        Commands::Repair { .. } => cmd_update_reviewed(
+            &paths,
+            explicit_dir,
+            None,
+            false,
+            false,
+            false,
+            true,
             mutation.as_ref(),
         ),
         Commands::Config { action } => settings::run(&paths, action),
@@ -1499,12 +1618,17 @@ fn cmd_update_reviewed(
             CliChannel::Beta => UpdateChannel::Beta,
         };
     }
+    let repair = matches!(mutation, Some(MutationPlan::Update { repair: true, .. }));
     let ch_label = match cfg.updates.channel {
         UpdateChannel::Stable => "stable",
         UpdateChannel::Beta => "beta",
     };
     if !suppress_header(no_header) {
-        ui::header("Updating Neon");
+        ui::header(if repair {
+            "Repairing Neon"
+        } else {
+            "Updating Neon"
+        });
         ui::subtitle(&format!(
             "{} · {}",
             provision::current_release_target().0,
@@ -1533,6 +1657,7 @@ fn cmd_update_reviewed(
     };
     if let Some(release) = &resolved
         && !force
+        && !repair
         && channel.is_none()
     {
         let versions = provision::Versions::load(paths, false);
@@ -1647,7 +1772,11 @@ fn cmd_update_reviewed(
         }
     }
 
-    ui::outro("Update complete.");
+    ui::outro(if repair {
+        "Neon repaired. Your preferences are intact."
+    } else {
+        "Update complete."
+    });
     Ok(())
 }
 
@@ -2085,6 +2214,7 @@ enum MutationPlan {
         settings: String,
         inputs: launch::UpdateInputs,
         versions: provision::Versions,
+        repair: bool,
     },
 }
 
@@ -2223,6 +2353,17 @@ fn update_requires_consent(
             == Some(std::cmp::Ordering::Greater)
 }
 
+fn repair_identity(versions: &provision::Versions) -> Result<(&str, &str), String> {
+    let tag = versions
+        .release_tag()
+        .ok_or("The installed release tag is unknown. Run neon doctor.")?;
+    let hash = versions
+        .source("neon")
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("The installed release checksum is missing or invalid. Run neon doctor.")?;
+    Ok((tag, hash))
+}
+
 fn mutation_review(
     paths: &InstallPaths,
     command: &mut Commands,
@@ -2303,6 +2444,48 @@ fn mutation_review(
                 versions,
             })
         }
+        Commands::Repair { yes } => {
+            if pending {
+                return Err(
+                    "An update is incomplete. Recover it with neon update before repair.".into(),
+                );
+            }
+            let original = settings::read(&paths.neon_toml_path())?;
+            let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
+            let versions = provision::Versions::read_receipt(paths)?
+                .ok_or("No installed release receipt. Run neon doctor.")?;
+            let (tag, hash) = repair_identity(&versions)?;
+            let result = provision::resolve_release_tag(tag);
+            ui::clear_live();
+            let release = result?;
+            if !hash.eq_ignore_ascii_case(&release.expected_hash) {
+                return Err("The published checksum does not match the installed receipt. No repair was performed.".into());
+            }
+            let lines = [
+                format!("Release: {}", release.tag),
+                format!("Target: {}", paths.root_dir.display()),
+                "Restore managed components from this exact release, not the latest channel."
+                    .into(),
+                "Keep preferences, personal overrides and media files.".into(),
+                "Modified generated configuration is backed up before replacement.".into(),
+            ];
+            if !approval::confirm(
+                "Repair this installation?",
+                &lines,
+                "Repair Neon",
+                *yes,
+                false,
+            )? {
+                return Ok(Some(ReviewDecision::Cancelled));
+            }
+            approved(MutationPlan::Update {
+                release,
+                settings: original,
+                inputs,
+                versions,
+                repair: true,
+            })
+        }
         Commands::Update {
             channel,
             offline: false,
@@ -2347,6 +2530,7 @@ fn mutation_review(
                 settings: original,
                 inputs,
                 versions,
+                repair: false,
             })
         }
         Commands::Update {

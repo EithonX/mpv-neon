@@ -334,6 +334,33 @@ mp.add_timeout(4, function() mp.commandv("quit", "1") end)
             raise RuntimeError(f"Lookup menu failed, private={private}: {result.stderr[-400:]}")
 
 
+def inspect_media(cli_bin: Path, install_dir: Path, clip: Path, tmp: Path) -> None:
+    """Both local metadata readers feed the same production subtitle and picture planner."""
+    cmd = [str(cli_bin), "--dir", str(install_dir), "inspect", str(clip), "--display", "1920x1080", "--json"]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
+    ffprobe = json.loads(result.stdout)
+    assert ffprobe["metadata_source"] == "ffprobe", ffprobe
+    assert ffprobe["width"] == 1280 and ffprobe["height"] == 720, ffprobe
+    assert ffprobe["primary"] is not None, ffprobe
+    # Linux CI and macOS can isolate PATH to exercise the built-in mpv fallback
+    # without uninstalling FFprobe or changing the host.
+    if sys.platform != "win32":
+        tools = tmp / "inspect-tools"
+        tools.mkdir()
+        mpv = shutil.which("mpv")
+        assert mpv is not None
+        (tools / "mpv").symlink_to(Path(mpv).resolve())
+        env = os.environ.copy()
+        env["PATH"] = str(tools)
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True, timeout=30)
+        local = json.loads(result.stdout)
+        assert local["metadata_source"] == "mpv", local
+        for key in ("width", "height", "predicted_audio"):
+            assert local[key] == ffprobe[key], (key, local, ffprobe)
+        assert local["primary"]["stream"] == ffprobe["primary"]["stream"], (local, ffprobe)
+        assert local["primary"]["language"] == ffprobe["primary"]["language"], (local, ffprobe)
+
+
 def main() -> int:
     before = set(ROOT.iterdir())
     status = smoke()
@@ -345,7 +372,7 @@ def main() -> int:
 
 
 def smoke() -> int:
-    for tool in ("mpv", "ffmpeg"):
+    for tool in ("mpv", "ffmpeg", "ffprobe"):
         if shutil.which(tool) is None:
             print(f"error: required tool '{tool}' not found on PATH", file=sys.stderr)
             return 1
@@ -366,6 +393,8 @@ def smoke() -> int:
         helper_lua.write_text(LUA_ASSERT_HELPER, encoding="utf-8")
 
         clips = generate_synthetic_clips(tmp)
+        if sys.platform != "win32":
+            inspect_media(cli_bin, install_dir, next(path for path, label in clips if label == "dual_sub_anime"), tmp)
 
         exercise_lookup_menu(tmp, plugin_bin, clips[0][0])
         for clip, label in clips:

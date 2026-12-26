@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum State {
+pub enum State {
     LocalVerified,
     LocalAttention,
     Current,
@@ -22,18 +22,18 @@ enum State {
 }
 
 #[derive(Serialize)]
-struct Report {
-    status: State,
-    manager_version: &'static str,
-    channel: &'static str,
-    installed: Option<String>,
-    available: Option<String>,
-    installed_checksum: Option<String>,
-    available_checksum: Option<String>,
-    managed_files_verified: bool,
-    configuration_matches: bool,
-    quality_profile: String,
-    remote_error: Option<String>,
+pub struct Report {
+    pub status: State,
+    pub manager_version: &'static str,
+    pub channel: &'static str,
+    pub installed: Option<String>,
+    pub available: Option<String>,
+    pub installed_checksum: Option<String>,
+    pub available_checksum: Option<String>,
+    pub managed_files_verified: bool,
+    pub configuration_matches: bool,
+    pub quality_profile: String,
+    pub remote_error: Option<String>,
 }
 
 fn verified_hash(raw: Option<&str>) -> Option<&str> {
@@ -68,7 +68,7 @@ fn classify(
 }
 
 impl Report {
-    fn title(&self) -> &'static str {
+    pub fn title(&self) -> &'static str {
         match self.status {
             State::LocalVerified => "Neon is ready.",
             State::LocalAttention => "Neon needs attention.",
@@ -123,7 +123,7 @@ impl Report {
             }
             State::ConfigDrift => out.push_str("\nRun neon apply to rebuild configuration.\n"),
             _ if !self.managed_files_verified || self.status == State::UnverifiedBuild => {
-                out.push_str("\nRun neon doctor to inspect and repair the installation.\n")
+                out.push_str("\nRun neon doctor to inspect installation health, or neon repair to restore a verified release.\n")
             }
             _ if !self.configuration_matches => {
                 out.push_str("\nRun neon apply to rebuild configuration.\n")
@@ -146,11 +146,14 @@ impl Report {
     }
 }
 
-pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, String> {
+pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
+    if crate::atomic::has_transaction_journal(&paths.root_dir) {
+        return Err("An update is incomplete. Recover with neon update.".into());
+    }
     let original = settings::read(&paths.neon_toml_path())?;
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let cfg = load_existing_config(paths)?;
-    let versions = provision::Versions::load(paths, false);
+    let versions = provision::Versions::read_receipt(paths)?.unwrap_or_default();
     let channel = match cfg.updates.channel {
         UpdateChannel::Stable => "stable",
         UpdateChannel::Beta => "beta",
@@ -159,8 +162,12 @@ pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, S
         && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
             .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()));
     let config = launch::generated_matches(paths, &cfg).unwrap_or(false);
+    let identity_verified =
+        versions.release_tag().is_some() && verified_hash(versions.source("neon")).is_some();
     let mut report = Report {
-        status: if files && config {
+        status: if !identity_verified {
+            State::UnverifiedBuild
+        } else if files && config {
             State::LocalVerified
         } else {
             State::LocalAttention
@@ -212,6 +219,11 @@ pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, S
     {
         return Err("Installation changed during inspection. Try again.".into());
     }
+    Ok(report)
+}
+
+pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, String> {
+    let report = report(paths, remote)?;
     let code = if report.status == State::RemoteUnavailable {
         ExitCode::FAILURE
     } else {

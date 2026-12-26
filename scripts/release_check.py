@@ -14,7 +14,7 @@ TARGETS = {
     "neon-x86_64-apple-darwin.tar.gz": ("neon", "libneon.dylib", b"\xcf\xfa\xed\xfe", b"\x07\x00\x00\x01"),
     "neon-aarch64-apple-darwin.tar.gz": ("neon", "libneon.dylib", b"\xcf\xfa\xed\xfe", b"\x0c\x00\x00\x01"),
 }
-DATA = ["manifest.json", "LICENSE"] + sorted(
+DATA = ["manifest.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"] + sorted(
     p.relative_to(ROOT).as_posix() for p in (ROOT / "ui/neon_ui").glob("*.lua")
 )
 

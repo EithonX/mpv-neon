@@ -333,31 +333,37 @@ pub fn run_calibration(
             "Power or shaders changed during calibration".into(),
         ));
     }
-    if outcome.shader_failed
-        && outcome.high.is_none()
-        && outcome.balanced.is_none()
-        && (if power == neon_core::governor::PowerSource::Battery {
-            neon_core::workload::Workload::load_battery(&paths.config_dir)
-        } else {
-            neon_core::workload::Workload::load(&paths.config_dir)
-        })
-        .is_some()
-    {
+    if outcome.shader_failed && outcome.high.is_none() && outcome.balanced.is_none() {
         return Ok(CalibrationOutcome::Incomplete(
-            "Shader passes could not be confirmed".into(),
+            "Shader passes could not be confirmed; previous recommendation kept".into(),
         ));
     }
+    let qualified_higher = outcome
+        .high
+        .is_some_and(|s| tier_accepted(HardwareTier::High, &s))
+        || outcome
+            .balanced
+            .is_some_and(|s| tier_accepted(HardwareTier::Balanced, &s));
+    if !qualified_higher && outcome.lite.is_some_and(|sample| !lite_sustained(&sample)) {
+        return Ok(CalibrationOutcome::Incomplete(
+            "Even the Lite baseline missed the 24 fps deadline; verify decoder, display and power conditions before recalibrating. Previous recommendation kept.".into(),
+        ));
+    }
+    ui::clear_live();
     for (tier, sample) in [
         (HardwareTier::Balanced, outcome.balanced),
         (HardwareTier::High, outcome.high),
         (HardwareTier::Lite, outcome.lite),
     ] {
         if let Some(sample) = sample {
-            ui::detail(&format!(
-                "{}: {}",
+            ui::phase_info(
                 tier.as_str(),
-                describe_sample(tier, &sample)
-            ));
+                &format!(
+                    "{} · {}",
+                    describe_sample(tier, &sample),
+                    ui::frame_budget(sample.p95_ms, CINEMA_BUDGET_MS)
+                ),
+            );
         }
     }
     ui::clear_live();
@@ -1182,11 +1188,17 @@ fn describe_sample(tier: HardwareTier, sample: &BenchmarkSample) -> String {
     result
 }
 
+fn lite_sustained(sample: &BenchmarkSample) -> bool {
+    sample.ms_per_frame < CINEMA_BUDGET_MS
+        && sample.p95_ms < CINEMA_BUDGET_MS
+        && sample.drops <= MAX_BENCH_DROPS
+}
+
 fn select_calibrated_tier(
     high: Option<&BenchmarkSample>,
     balanced: Option<&BenchmarkSample>,
     lite: Option<&BenchmarkSample>,
-    shader_failed: bool,
+    _shader_failed: bool,
     heuristic: HardwareTier,
 ) -> (HardwareTier, bool) {
     if high.is_some_and(|s| tier_accepted(HardwareTier::High, s)) {
@@ -1195,10 +1207,9 @@ fn select_calibrated_tier(
     if balanced.is_some_and(|s| tier_accepted(HardwareTier::Balanced, s)) {
         return (HardwareTier::Balanced, true);
     }
-    if high.is_some() || balanced.is_some() || shader_failed {
+    if (high.is_some() || balanced.is_some()) && lite.is_some_and(lite_sustained) {
         return (HardwareTier::Lite, true);
     }
-    let _ = lite;
     (heuristic, false)
 }
 
@@ -1605,7 +1616,7 @@ mod tests {
         );
         assert_eq!(
             select_calibrated_tier(None, None, Some(&lite), true, HardwareTier::High),
-            (HardwareTier::Lite, true)
+            (HardwareTier::High, false)
         );
         assert_eq!(
             select_calibrated_tier(None, None, None, false, HardwareTier::Balanced),
@@ -1665,11 +1676,31 @@ mod tests {
             select_calibrated_tier(None, None, Some(&lite_only), false, HardwareTier::High),
             (HardwareTier::High, false)
         );
+        assert_eq!(
+            select_calibrated_tier(None, None, Some(&lite_only), true, HardwareTier::High),
+            (HardwareTier::High, false)
+        );
+        let missed_baseline = BenchmarkSample {
+            ms_per_frame: 40.0,
+            p95_ms: 50.0,
+            drops: 3,
+        };
+        assert!(!lite_sustained(&missed_baseline));
         let slow_balanced = BenchmarkSample {
             ms_per_frame: 35.0,
             p95_ms: 35.0,
             drops: 5,
         };
+        assert_eq!(
+            select_calibrated_tier(
+                None,
+                Some(&slow_balanced),
+                Some(&missed_baseline),
+                false,
+                HardwareTier::Balanced
+            ),
+            (HardwareTier::Balanced, false)
+        );
         assert_eq!(
             select_calibrated_tier(
                 None,

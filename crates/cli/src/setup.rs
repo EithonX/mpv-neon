@@ -110,8 +110,13 @@ fn choose(
     let mut prompt = InlinePrompt::open().map_err(|e| format!("Cannot open setup: {e}"))?;
     let mut focus = focus.min(labels.len().saturating_sub(1));
     loop {
-        let (_, height) = InlinePrompt::size();
-        if height < 10 {
+        let (width, height) = InlinePrompt::size();
+        if height < 10
+            || summary.len() + 9 > height
+            || summary
+                .iter()
+                .any(|line| unicode_width::UnicodeWidthStr::width(line.as_str()) >= width)
+        {
             drop(prompt);
             return plain_choice(title, summary, labels, focus);
         }
@@ -172,7 +177,7 @@ fn choose(
     }
 }
 
-const LANGUAGES: &[(&str, &str)] = &[
+pub const LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
     ("ja", "Japanese"),
     ("bn", "Bengali"),
@@ -199,14 +204,14 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("sv", "Swedish"),
 ];
 
-fn language_name(code: &str) -> &str {
+pub fn language_name(code: &str) -> &str {
     LANGUAGES
         .iter()
         .find(|(key, _)| *key == code)
         .map_or(code, |(_, name)| *name)
 }
 
-fn language_summary(codes: &[String]) -> String {
+pub fn language_summary(codes: &[String]) -> String {
     if codes.is_empty() {
         return "mpv automatic".into();
     }
@@ -217,7 +222,7 @@ fn language_summary(codes: &[String]) -> String {
         .join(" → ")
 }
 
-fn valid_code(code: &str) -> bool {
+pub fn valid_code(code: &str) -> bool {
     (2..=3).contains(&code.len()) && code.bytes().all(|ch| ch.is_ascii_lowercase())
 }
 

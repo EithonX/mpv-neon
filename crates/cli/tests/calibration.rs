@@ -215,16 +215,34 @@ fn empty_sample_skips_benchmark_window() {
 }
 
 #[test]
-fn shader_failure_selects_lite_instead_of_heuristic() {
+fn unverified_shader_passes_leave_the_previous_calibration_untouched() {
     let f = Fixture::new("shader-failure");
     f.shaders();
     f.mpv_result("printf 'balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    let before = f.config();
     let result = f.run("calibrate");
-    assert!(result.status.success());
+    assert_eq!(result.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("lite"), "{stderr}");
-    assert!(stderr.contains("shader failed"), "{stderr}");
-    assert!(String::from_utf8_lossy(&f.config()).contains("calibrated_tier = \"lite\""));
+    assert!(
+        stderr.contains("Shader passes could not be confirmed"),
+        "{stderr}"
+    );
+    assert_eq!(f.config(), before);
+}
+
+#[test]
+fn unsustained_lite_baseline_does_not_replace_previous_calibration() {
+    let f = Fixture::new("lite-missed-deadline");
+    f.shaders();
+    f.mpv_result("printf 'balanced 45.0 3 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 50\\nlite 43.0 3 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 49\\n' > \"$out\"");
+    let before = f.config();
+    let result = f.run("calibrate");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("Lite baseline missed the 24 fps deadline")
+    );
+    assert_eq!(f.config(), before);
 }
 
 #[test]

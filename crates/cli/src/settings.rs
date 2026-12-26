@@ -4,7 +4,7 @@ use neon_core::config::sparse::{
 };
 use std::fs;
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 pub enum Action {
     Migrate {
         #[arg(long)]
@@ -57,6 +57,22 @@ pub enum Action {
     },
 }
 
+impl Action {
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Reference
+                | Self::Show
+                | Self::Preview { .. }
+                | Self::Explain { .. }
+                | Self::Export { .. }
+                | Self::Migrate { apply: false }
+                | Self::Undo { apply: false }
+                | Self::Import { apply: false, .. }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum ConfigFile {
     #[value(name = "neon.toml")]
@@ -71,7 +87,7 @@ pub enum ConfigFile {
     Input,
 }
 impl ConfigFile {
-    fn filename(self) -> &'static str {
+    pub fn filename(self) -> &'static str {
         match self {
             Self::Neon => "neon.toml",
             Self::User => "user.conf",
@@ -80,7 +96,7 @@ impl ConfigFile {
             Self::Input => "input.conf",
         }
     }
-    fn generated(self) -> bool {
+    pub fn generated(self) -> bool {
         matches!(self, Self::Mpv | Self::Input)
     }
 }
@@ -236,6 +252,15 @@ pub fn content_sha256(content: &str) -> String {
 }
 
 fn commit(paths: &InstallPaths, original: &str, updated: &str) -> Result<(), String> {
+    commit_reviewed(paths, original, updated, None)
+}
+
+fn commit_reviewed(
+    paths: &InstallPaths,
+    original: &str,
+    updated: &str,
+    revision: Option<&Revision>,
+) -> Result<(), String> {
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let expected_digest = content_sha256(original);
     let mut cfg =
@@ -273,6 +298,11 @@ fn commit(paths: &InstallPaths, original: &str, updated: &str) -> Result<(), Str
         || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
     {
         return Err("Settings changed. Retry the edit.".into());
+    }
+    if let Some(expected) = revision
+        && Revision::capture(paths)? != *expected
+    {
+        return Err("Installation changed during settings compilation. Review again.".into());
     }
     atomic::apply_staged_config_with_guard(
         &stage,
@@ -418,11 +448,7 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
             commit(paths, &raw, &updated)?;
         }
         Action::Export { file } => {
-            use std::io::Write;
-            let portable = neon_core::config::sparse::portable(&raw).map_err(|e| e.to_string())?;
-            fs::File::create_new(file)
-                .and_then(|mut f| f.write_all(portable.as_bytes()))
-                .map_err(|e| e.to_string())?;
+            export_portable(&raw, &file)?;
         }
         Action::Import { file, apply } => {
             let updated =
@@ -435,4 +461,360 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn export_portable(raw: &str, file: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let portable = neon_core::config::sparse::portable(raw).map_err(|e| e.to_string())?;
+    let mut output = fs::File::create_new(file).map_err(|e| {
+        format!(
+            "Create {}: {e}. Existing files are not overwritten.",
+            file.display()
+        )
+    })?;
+    output
+        .write_all(portable.as_bytes())
+        .and_then(|()| output.sync_all())
+        .map_err(|e| format!("Write {}: {e}", file.display()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Revision {
+    raw: String,
+    related: Vec<Option<String>>,
+}
+
+impl Revision {
+    fn capture(paths: &InstallPaths) -> Result<Self, String> {
+        if atomic::has_transaction_journal(&paths.root_dir) {
+            return Err("An update is incomplete. Recover it before changing preferences.".into());
+        }
+        let raw = read(&paths.neon_toml_path())?;
+        let mut related = Vec::new();
+        for name in [
+            "user.conf",
+            "user-input.conf",
+            "mpv.conf",
+            "input.conf",
+            "neon-calibration.json",
+            "neon-battery.json",
+            "installed-versions.json",
+            "neon.previous.toml",
+        ] {
+            let path = paths.config_dir.join(name);
+            atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+            let hash = atomic::regular_file_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .map(|_| provision::digest(&path))
+                .transpose()?;
+            related.push(hash);
+        }
+        Ok(Self { raw, related })
+    }
+}
+
+/// A settings draft is a format-preserving document plus the revision that was
+/// reviewed. Views never write the installation directly.
+pub struct Draft {
+    baseline: Revision,
+    raw: String,
+    pub paths: InstallPaths,
+}
+
+impl Draft {
+    pub fn open(paths: &InstallPaths) -> Result<Self, String> {
+        paths.validate_target_dir()?;
+        check_missing_config(paths)?;
+        let baseline = Revision::capture(paths)?;
+        NeonConfig::from_install(&baseline.raw, &paths.config_dir).map_err(|e| e.to_string())?;
+        Ok(Self {
+            raw: baseline.raw.clone(),
+            baseline,
+            paths: paths.clone(),
+        })
+    }
+
+    pub fn resolved(&self) -> Result<neon_core::config::sparse::ResolvedConfig, String> {
+        self.resolve(&self.raw)
+    }
+
+    fn resolve(&self, raw: &str) -> Result<neon_core::config::sparse::ResolvedConfig, String> {
+        let sparse = SparseConfig::from_toml_str(raw).map_err(|e| e.to_string())?;
+        let cfg =
+            NeonConfig::from_install(raw, &self.paths.config_dir).map_err(|e| e.to_string())?;
+        let mut defaults = NeonConfig::default();
+        if sparse.schema_version == 2 {
+            defaults.hardware.calibrated_tier = cfg.hardware.calibrated_tier;
+        }
+        resolve_sparse(&sparse, &defaults).map_err(|e| e.to_string())
+    }
+
+    pub fn edit(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
+        let (section, field) = key.split_once('.').ok_or("Use section.key")?;
+        if key == "hardware.calibrated_tier" {
+            return Err("Calibration is machine state. Run neon calibrate.".into());
+        }
+        let candidate = match value {
+            Some(value) => set_toml_leaf(&self.raw, section, field, value),
+            None => reset_toml_leaf(&self.raw, section, field),
+        }
+        .map_err(|e| e.to_string())?;
+        self.resolve(&candidate)?;
+        self.raw = candidate;
+        Ok(())
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.raw != self.baseline.raw
+    }
+
+    pub fn discard(&mut self) {
+        self.raw.clone_from(&self.baseline.raw);
+    }
+
+    pub fn changes(&self) -> Result<Vec<Change>, String> {
+        let before = self.resolve(&self.baseline.raw)?;
+        let after = self.resolved()?;
+        Ok(before
+            .traces
+            .into_iter()
+            .filter_map(|(key, from)| {
+                let to = after.traces.get(&key)?;
+                (from != *to).then(|| Change {
+                    from,
+                    to: to.clone(),
+                })
+            })
+            .collect())
+    }
+
+    pub fn external_change(&self) -> Result<bool, String> {
+        Ok(Revision::capture(&self.paths)? != self.baseline)
+    }
+
+    /// Rebase only non-conflicting leaf edits onto the latest source document.
+    /// Same-field edits are surfaced for explicit review instead of overwritten.
+    pub fn reload_preserving_changes(&mut self) -> Result<(), String> {
+        let next = Self::open(&self.paths)?;
+        let current = next.resolved()?;
+        let changes = self.changes()?;
+        let mut rebased = next;
+        for change in changes {
+            let key = &change.from.key;
+            let now = current.traces.get(key).ok_or("Setting removed by update")?;
+            if now == &change.to {
+                continue;
+            }
+            if now != &change.from {
+                return Err(format!(
+                    "Conflict in {key}: disk {}, your draft {}. Copy your preference or discard the draft to reload.",
+                    now.explain(),
+                    change.to.explain()
+                ));
+            }
+            let value = match change.to.source {
+                neon_core::config::sparse::SettingSource::ReleaseDefault
+                | neon_core::config::sparse::SettingSource::MigratedInherited => None,
+                _ => Some(change.to.effective.as_str()),
+            };
+            rebased.edit(key, value)?;
+        }
+        *self = rebased;
+        Ok(())
+    }
+
+    pub fn apply(&mut self) -> Result<(), String> {
+        if !self.dirty() {
+            return Ok(());
+        }
+        self.paths.validate_target_dir()?;
+        let _lock = atomic::lock(&self.paths.root_dir)?;
+        if self.external_change()? {
+            return Err(
+                "Settings or installation files changed. Reload and review before applying.".into(),
+            );
+        }
+        commit_reviewed(
+            &self.paths,
+            &self.baseline.raw,
+            &self.raw,
+            Some(&self.baseline),
+        )?;
+        *self = Self::open(&self.paths)?;
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<(), String> {
+        if self.dirty() {
+            return Err("Apply or discard your draft before undoing a saved edit.".into());
+        }
+        if self.external_change()? {
+            return Err("Installation changed. Reload before undoing.".into());
+        }
+        let previous = read(&self.paths.config_dir.join("neon.previous.toml"))?;
+        self.resolve(&previous)?;
+        self.raw = previous;
+        Ok(())
+    }
+
+    /// Load portable preferences into the draft, never directly into the installation.
+    pub fn import(&mut self, file: &Path) -> Result<(), String> {
+        let candidate =
+            neon_core::config::sparse::portable(&read(file)?).map_err(|e| e.to_string())?;
+        self.resolve(&candidate)?;
+        self.raw = candidate;
+        Ok(())
+    }
+
+    /// Export the draft (including intentional pins), excluding device calibration.
+    pub fn export(&self, file: &Path) -> Result<(), String> {
+        export_portable(&self.raw, file)
+    }
+
+    pub fn view_file(&self, file: ConfigFile) -> Result<String, String> {
+        let path = self.paths.config_dir.join(file.filename());
+        atomic::validate_destination_ancestors(&self.paths.root_dir, &path)?;
+        read(&path)
+    }
+}
+
+#[derive(Debug)]
+pub struct Change {
+    pub from: neon_core::config::sparse::SettingTrace,
+    pub to: neon_core::config::sparse::SettingTrace,
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use neon_core::config::sparse::SettingSource;
+    fn fixture(name: &str) -> (InstallPaths, Cleanup) {
+        let root = std::env::temp_dir().join(format!("neon-draft-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.neon_toml_path(),
+            "schema_version = 2\n# Keep this comment\n",
+        )
+        .unwrap();
+        (paths, Cleanup(root))
+    }
+
+    #[test]
+    fn explicit_default_is_a_real_pin_and_reset_inherits() {
+        let (paths, _cleanup) = fixture("pin");
+        let mut draft = Draft::open(&paths).unwrap();
+        let key = "hardware.tier";
+        let value = draft.resolved().unwrap().traces[key].effective.clone();
+        draft.edit(key, Some(&value)).unwrap();
+        assert!(draft.dirty());
+        let change = draft.changes().unwrap();
+        assert_eq!(change.len(), 1);
+        assert_eq!(change[0].from.source, SettingSource::ReleaseDefault);
+        assert_eq!(change[0].to.source, SettingSource::UserPin);
+        draft.edit(key, None).unwrap();
+        assert_eq!(
+            draft.resolved().unwrap().traces[key].source,
+            SettingSource::ReleaseDefault
+        );
+        assert!(!read(&paths.neon_toml_path()).unwrap().contains("hardware"));
+    }
+
+    #[test]
+    fn portable_transfer_is_reviewed_and_does_not_overwrite() {
+        let (paths, _cleanup) = fixture("transfer");
+        let imported = paths.root_dir.join("import.toml");
+        fs::write(
+            &imported,
+            "schema_version = 2\n[hardware]\ntier = \"high\"\ncalibrated_tier = \"lite\"\n",
+        )
+        .unwrap();
+        let mut draft = Draft::open(&paths).unwrap();
+        draft.import(&imported).unwrap();
+        assert!(draft.dirty());
+        assert_eq!(
+            draft.resolved().unwrap().effective.hardware.tier,
+            TierSetting::High
+        );
+        assert!(!read(&paths.neon_toml_path()).unwrap().contains("hardware"));
+        let exported = paths.root_dir.join("export.toml");
+        draft.export(&exported).unwrap();
+        assert!(!read(&exported).unwrap().contains("calibrated_tier"));
+        assert!(draft.export(&exported).is_err());
+        let before = draft.raw.clone();
+        fs::write(&imported, "not a config").unwrap();
+        assert!(draft.import(&imported).is_err());
+        assert_eq!(draft.raw, before);
+    }
+
+    #[test]
+    fn nonconflicting_edit_rebases_without_losing_disk_comments() {
+        let (paths, _cleanup) = fixture("merge");
+        let mut draft = Draft::open(&paths).unwrap();
+        draft.edit("hardware.tier", Some("\"high\"")).unwrap();
+        fs::write(
+            paths.neon_toml_path(),
+            "schema_version = 2\n# External comment\n[audio]\ndefault_volume = 35\n",
+        )
+        .unwrap();
+        assert!(draft.apply().is_err());
+        draft.reload_preserving_changes().unwrap();
+        let resolved = draft.resolved().unwrap();
+        assert_eq!(resolved.effective.hardware.tier, TierSetting::High);
+        assert_eq!(resolved.effective.audio.default_volume, 35);
+        assert!(draft.raw.contains("# External comment"));
+    }
+
+    #[test]
+    fn same_field_conflict_preserves_draft_and_disk() {
+        let (paths, _cleanup) = fixture("conflict");
+        let mut draft = Draft::open(&paths).unwrap();
+        draft.edit("hardware.tier", Some("\"high\"")).unwrap();
+        fs::write(
+            paths.neon_toml_path(),
+            "schema_version = 2\n[hardware]\ntier = \"lite\"\n",
+        )
+        .unwrap();
+        assert!(
+            draft
+                .reload_preserving_changes()
+                .unwrap_err()
+                .contains("hardware.tier")
+        );
+        assert_eq!(
+            draft.resolved().unwrap().effective.hardware.tier,
+            TierSetting::High
+        );
+        assert!(read(&paths.neon_toml_path()).unwrap().contains("lite"));
+    }
+
+    #[test]
+    fn generated_edit_is_a_revision_boundary_and_commit_preserves_user_file() {
+        let (paths, _cleanup) = fixture("revision");
+        fs::write(paths.config_dir.join("user.conf"), "volume=21\n").unwrap();
+        let mut draft = Draft::open(&paths).unwrap();
+        draft.edit("hardware.tier", Some("\"high\"")).unwrap();
+        fs::write(paths.config_dir.join("mpv.conf"), "vo=gpu\n").unwrap();
+        assert!(draft.apply().is_err());
+        draft.reload_preserving_changes().unwrap();
+        draft.apply().unwrap();
+        assert!(!draft.dirty());
+        assert_eq!(
+            read(&paths.config_dir.join("user.conf")).unwrap(),
+            "volume=21\n"
+        );
+        assert!(fs::read_dir(&paths.config_dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("mpv.conf.saved-")
+        }));
+        draft.undo().unwrap();
+        assert!(draft.dirty());
+        assert_eq!(
+            draft.resolved().unwrap().effective.hardware.tier,
+            TierSetting::Auto
+        );
+    }
 }
