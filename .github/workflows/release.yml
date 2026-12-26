@@ -150,6 +150,8 @@ jobs:
           lua5.2 scripts/ui_smoke.lua
           lua5.2 scripts/ui_edge.lua
           python3 scripts/sync_upstream.py --check
+          python3 scripts/sync_upstream.py --verify
+          python3 scripts/sync_dispatch_test.py
           python3 scripts/hygiene_check.py
           python3 scripts/install_edge.py
           python3 scripts/release_check.py --test

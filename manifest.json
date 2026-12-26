@@ -7,14 +7,14 @@
       "v3_pattern": "mpv-x86_64-v3-",
       "baseline_pattern": "mpv-x86_64-",
       "v3": {
-        "version": "2026-12-17-af46702b05",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/mpv-x86_64-v3-20261217-git-af46702b05.7z",
-        "sha256": "e827c4e51727ca4aedab12bdb88c6c06eff3b5e30b19d177917c4cba2a929090"
+        "version": "2026-12-26-b7b815eabe",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/mpv-x86_64-v3-20261226-git-b7b815eabe.7z",
+        "sha256": "d3a0c95ef11cf34fa4033e79843fe65848fe8ce7124aeb904f4f61b46f6068ec"
       },
       "baseline": {
-        "version": "2026-12-17-af46702b05",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/mpv-x86_64-20261217-git-af46702b05.7z",
-        "sha256": "42b1c2373b9eced6dd22fb89d9a8b6073a63d621f19fc63cc964fe9ee4277d89"
+        "version": "2026-12-26-b7b815eabe",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/mpv-x86_64-20261226-git-b7b815eabe.7z",
+        "sha256": "4673ac2a457ee3ea6e180002fc3d4063f2c241377a73db0e221094a209669d87"
       },
       "fallback_v3": {
         "version": "20261210",
@@ -33,14 +33,14 @@
       "v3_pattern": "ffmpeg-x86_64-v3-",
       "baseline_pattern": "ffmpeg-x86_64-",
       "v3": {
-        "version": "2026-12-17-af46702b05",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/ffmpeg-x86_64-v3-git-56e11dfd4.7z",
-        "sha256": "1ea0025597d6e19a453ddafd14feadb6b6be7006ca482a8da325a37b32c8c0fa"
+        "version": "2026-12-26-b7b815eabe",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/ffmpeg-x86_64-v3-git-e14354e60.7z",
+        "sha256": "36e911ff3a3769df5a05394813c76bfbb26d7ac4cc0cb20daaf956ba6a05426e"
       },
       "baseline": {
-        "version": "2026-12-17-af46702b05",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-17-af46702b05/ffmpeg-x86_64-git-56e11dfd4.7z",
-        "sha256": "354e6d3c6198ab2b0f7a4caa8254a393e0026b208a05875673463e1859adc2c0"
+        "version": "2026-12-26-b7b815eabe",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/ffmpeg-x86_64-git-e14354e60.7z",
+        "sha256": "53ae48898cd098c98c4bc0ae8780d1f78ab1be37a2dbe3a8a7e989e29139a777"
       },
       "fallback_v3": {
         "version": "20261210",
@@ -59,9 +59,9 @@
       "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
     },
     "deno_windows": {
-      "version": "v2.9.9",
-      "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip",
-      "sha256": "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade"
+      "version": "v2.9.10",
+      "url": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip",
+      "sha256": "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d"
     }
   },
   "assets": [
