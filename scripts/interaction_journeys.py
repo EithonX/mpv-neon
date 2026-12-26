@@ -1,0 +1,235 @@
+"""Run user input through generated Neon bindings, real mpv and its console."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from e2e_smoke import locate_binaries
+from playback_journeys import COMMON
+
+ROOT = Path(__file__).resolve().parent.parent
+MEDIA = r"""
+local function key(name) mp.commandv("keypress",name) end
+local function binding(name)
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority >= 0 and b.cmd and b.cmd:find(name,1,true) then return true end
+    end
+    return false
+end
+local function wait(seconds) return mp.get_time()-start>=seconds end
+mp.add_periodic_timer(.025,function()
+    if wait(5) then fail("media interactions"); return end
+    local s=state()
+    if not s or s.generation==0 or not mp.get_property_number("time-pos") then return end
+    if step==1 and mp.get_property_bool("pause") then
+        next_step(); key("MBTN_LEFT")
+    elseif step==2 and wait(.24) then
+        if not mp.get_property_bool("pause") then fail("single action leaked before double click"); return end
+        next_step(); key("MBTN_LEFT_DBL")
+    elseif step==3 and wait(.4) then
+        if not mp.get_property_bool("pause") then fail("double click paused"); return end
+        next_step(); key("MBTN_LEFT")
+    elseif step==4 and wait(.45) then
+        if mp.get_property_bool("pause") then fail("single click did not resume"); return end
+        mp.set_property_bool("pause",true)
+        next_step(); key("MBTN_RIGHT")
+    elseif step==5 and binding("neon-menu-esc") then
+        next_step(); key("TAB"); key("Ctrl+RIGHT"); key("q")
+    elseif step==6 and wait(.25) and not binding("neon-menu-esc") then
+        if not mp.get_property_bool("pause") or mp.get_property_number("time-pos",0)>1 then
+            fail("menu leaked playback shortcut or q did not dismiss"); return
+        end
+        next_step(); key("Ctrl+f")
+    elseif step==7 and binding("neon-search-esc") then
+        next_step(); key("q"); key("SPACE"); key("x"); key("LEFT")
+    elseif step==8 and wait(.25) then
+        local results=utils.parse_json(mp.get_property_native("user-data/neon/search_results","") or "")
+        if not results or results.query~="q x" then return end
+        if mp.get_property_number("time-pos",0)>1 or not mp.get_property_bool("pause") then
+            fail("search typed keys leaked or wrong query"); return
+        end
+        next_step(); mp.commandv("keydown","ESC")
+        mp.add_timeout(.9,function() mp.commandv("keyup","ESC") end)
+    elseif step==9 and wait(1.1) then
+        if binding("neon-search-esc") or not mp.get_property_bool("pause") then fail("held search escape"); return end
+        next_step(); mp.set_property_number("volume",47); mp.set_property_number("speed",1.35); key("z")
+    elseif step==10 and wait(.4) then
+        if math.abs(mp.get_property_number("speed",0)-1)>.001 then fail("speed toggle"); return end
+        next_step(); ok()
+    end
+end)
+"""
+PREFS = r"""
+mp.add_periodic_timer(.025,function()
+    if mp.get_time()-start>5 then fail("preferences not restored"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 then
+        if mp.get_property_number("volume")~=47 then fail("volume not restored"); return end
+        next_step(); mp.commandv("keypress","z")
+    elseif mp.get_property_number("speed",0)>1.34 and mp.get_property_number("speed",0)<1.36 then ok() end
+end)
+"""
+IDLE = r"""
+local function key(name) mp.commandv("keypress",name) end
+local function binding(name)
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority >= 0 and b.cmd and b.cmd:find(name,1,true) then return true end
+    end
+    return false
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>10 then fail("idle path picker"); return end
+    if step==1 and binding("neon-hub-enter") then
+        next_step(); key("ENTER")
+    elseif step==2 and mp.get_time()-start>.25 then
+        if binding("neon-hub-enter") then fail("hub captured native picker"); return end
+        next_step()
+        local path=os.getenv("NEON_OPEN_FIXTURE")
+        local index=1
+        local function type_next()
+            if index>#path then key("ENTER"); return end
+            local char=path:sub(index,index)
+            key(char==" " and "SPACE" or char)
+            index=index+1
+            mp.add_timeout(.05,type_next)
+        end
+        type_next()
+    elseif step==3 and mp.get_property("path")==os.getenv("NEON_OPEN_FIXTURE")
+        and not mp.get_property_bool("idle-active") then ok() end
+end)
+"""
+
+POTPLAYER = r"""
+local function key(name) mp.commandv("keypress",name) end
+local function menu()
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find("neon-menu-esc",1,true) then return true end
+    end
+    return false
+end
+mp.add_periodic_timer(.025,function()
+    local age=mp.get_time()-start
+    if age>5 then fail("potplayer preset"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 then next_step(); key("MBTN_RIGHT")
+    elseif step==2 and age>.24 then
+        if menu() then fail("right single preempted double"); return end
+        next_step(); key("MBTN_RIGHT_DBL")
+    elseif step==3 and age>.45 then
+        if menu() then fail("double opened context menu"); return end
+        next_step(); key("MBTN_RIGHT")
+    elseif step==4 and age>.45 and menu() then
+        next_step(); key("q")
+    elseif step==5 and age>.15 then
+        if menu() then fail("q did not dismiss"); return end
+        next_step(); key("a")
+    elseif step==6 and menu() then
+        next_step(); key("q")
+    elseif step==7 and age>.15 then next_step(); key("l")
+    elseif step==8 and menu() then
+        next_step(); key("q")
+    elseif step==9 and age>.15 then next_step(); key("h")
+    elseif step==10 and menu() then
+        next_step(); key("q")
+    elseif step==11 and age>.2 then next_step(); key("MBTN_LEFT")
+    elseif step==12 and age>.1 then
+        if mp.get_property_bool("pause") then fail("potplayer instant click"); return end
+        next_step(); ok()
+    end
+end)
+"""
+AUDIO = r"""
+local function has_filter(label)
+    for _,f in ipairs(mp.get_property_native("af") or {}) do
+        if f.label==label and f.enabled then return true end
+    end
+    return false
+end
+mp.add_periodic_timer(.05,function()
+    local age=mp.get_time()-start
+    if age>5 then fail("acoustics"); return end
+    local s=state()
+    if not s or s.generation==0 or not mp.get_property_number("aid") then return end
+    if step==1 then
+        if not mp.commandv("af","add","@user:lavfi=[volume=0.8]") then fail("user filter"); return end
+        next_step(); msg("neon-set-acoustics","night")
+    elseif step==2 and s.acoustics_applied=="night" then
+        if not has_filter("neon") or not has_filter("user") then fail("night replaced user filter"); return end
+        next_step(); msg("neon-set-acoustics","headphones")
+    elseif step==3 and (s.acoustics_applied=="headphones" or age>1) then
+        if not has_filter("neon") or not has_filter("user") or
+            (s.acoustics_applied~="headphones" and s.acoustics_applied~="night") then
+            fail("profile failure lost previous filter"); return
+        end
+        next_step(); msg("neon-set-acoustics","night")
+    elseif step==4 and s.acoustics_applied=="night" then
+        next_step(); mp.commandv("af","remove","@neon")
+    elseif step==5 and s.acoustics_applied=="reference" then
+        if s.acoustics~="night" or not has_filter("user") then fail("external removal state"); return end
+        next_step(); msg("neon-set-acoustics","night")
+    elseif step==6 and s.acoustics_applied=="night" then
+        next_step(); msg("neon-set-acoustics","reference")
+    elseif step==7 and s.acoustics_applied=="reference" then
+        if has_filter("neon") or not has_filter("user") then fail("reference failed restore"); return end
+        next_step(); ok()
+    end
+end)
+"""
+
+
+def main():
+    cli, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory(prefix="neon-interactions-") as tmp:
+        root = Path(tmp)
+        cfg = root / "portable config"
+        cfg.mkdir()
+        fixture = root / "Film With Spaces.mkv"
+        srt = root / "dialogue.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:05,000\nq x\n")
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:r=24:d=40",
+            "-f", "lavfi", "-i", "anullsrc=d=40", "-i", srt,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "mpeg4", "-c:a", "aac",
+            "-c:s", "srt", "-metadata:s:a:0", "language=jpn", "-metadata:s:s:0", "language=eng",
+            "-metadata:s:s:0", "title=English Full Dialogue", fixture,
+        ], check=True, timeout=30)
+        text = "schema_version=2\n[hardware]\ntier='lite'\n"
+        (cfg / "target-settings.toml").write_text(text)
+        (cfg / "neon.toml").write_text(text)
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+        shutil.copytree(ROOT / "ui/neon_ui", cfg / "scripts/neon_ui", dirs_exist_ok=True)
+
+        def run(name, script, *paths, private=False):
+            driver = root / f"{name}.lua"
+            driver.write_text(COMMON + script)
+            result = subprocess.run([
+                "mpv", f"--config-dir={cfg}", f"--script={plugin}", f"--script={driver}",
+                "--vo=null", "--ao=null", "--hwdec=no", "--pause", "--sub-auto=no", "--idle=yes",
+                "--input-doubleclick-time=300", "--term-status-msg=", "--ytdl=no", *map(str, paths)
+            ], cwd=cfg, capture_output=True, text=True, timeout=20,
+                env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE=str(int(private)),
+                         NEON_OPEN_FIXTURE=str(fixture), NEON_LANGUAGE="en"))
+            out = result.stdout + result.stderr
+            if result.returncode or "JOURNEY_OK" not in out or "Lua error" in out or f"[{name}] FAIL" in out:
+                raise RuntimeError(f"{name}:\n{out[-6000:]}")
+            print(f"{name}: passed")
+
+        run("controls_and_preferences", MEDIA, fixture)
+        prefs = json.loads((cfg / "neon-state.json").read_text())
+        assert prefs["volume"] == 47 and abs(prefs["saved_speed"]-1.35) < .001, prefs
+        run("portable_preferences_restore", PREFS, fixture)
+        run("idle_path_with_spaces", IDLE, private=True)
+        run("audio_profiles_and_external_filter_change", AUDIO, fixture, private=True)
+        text += "[input]\npreset='potplayer'\n"
+        (cfg / "target-settings.toml").write_text(text)
+        (cfg / "neon.toml").write_text(text)
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+        run("potplayer_mouse_and_keyboard", POTPLAYER, fixture, private=True)
+
+
+if __name__ == "__main__":
+    main()

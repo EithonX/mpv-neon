@@ -8,7 +8,7 @@ Pass `--dir <path>` before any subcommand to target a custom install directory.
 | :--- | :--- |
 | `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then register desktop launchers |
 | `neon update [--channel <stable\|beta>] [--offline\|--force]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
-| `neon check` | Compare the selected channel with the installed release without installing it |
+| `neon check` | Compare the selected channel with the installed release; inspect managed files and generated settings without installing anything |
 | `neon open [--private] [--safe] [--disk-buffer] [--online-previews] [paths...]` | Start the player. Private suppresses Neon history, preferences, chapter lookups and title requests. Safe also bypasses scripts and user configuration |
 | `neon rollback [snapshot]` | Restore the latest or named snapshot without touching user overrides |
 | `neon calibrate` | Run the 60-frame mpv benchmark per available tier and save the machine tier |
@@ -51,6 +51,8 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 
 ## Returning to a video
 
+On the home screen, **Open file** accepts one path or URL (including paths with spaces), without requiring mpv command syntax. **Open Clipboard** accepts one path or URL. The file and subtitle pickers own their input until submitted or dismissed; file changes invalidate unsubmitted actions.
+
 Select a recent file to continue. Right-click it, click the ellipsis or press Shift+Enter to restart, remove one entry or clear saved positions. Clearing affects only Neon history. An open player can still save its own position when you close it.
 
 To keep saved positions off the home screen, set `show_recent = false` in `[ui]`. Open the file and choose **Playback > Saved position** to jump back. Set `hub_history = false` to stop recording as well. Private playback skips both. Neon saves local files longer than 30 seconds. The first five seconds protect an existing position from an accidental open. The final five seconds reset it.
@@ -87,7 +89,7 @@ No automatic provider requests. Private mode, `NEON_OFFLINE=1` and `NEON_ONLINE_
 
 When playing a single recognized local episode, **Playlist → More episodes** lists later episodes in the same folder and season. Queueing stops at the first gap or duplicate. Pick an individual release to append it.
 
-Local text tracks can be searched across the file. For direct HTTP playback, Played searches up to 1,024 recently displayed text cues per slot in memory. The list clears when the file closes. Bitmap subtitles have no text index.
+Moving to another menu cancels an unfinished online search or release chooser; a subtitle already selected for download still finishes if the video and tracks have not changed. Local text tracks can be searched across the file. For direct HTTP playback, Played searches up to 1,024 recently displayed text cues per slot in memory. The list clears when the file closes. Bitmap subtitles have no text index.
 
 Clip export keeps audio, video, subtitles and attachments when compatible with Matroska. It starts near a keyframe. Publishing requires a filesystem with hard links. If a filename is taken, Neon appends a number.
 
@@ -138,7 +140,7 @@ Leave this off for single-use links. A failed range check can cause mpv to open 
 - Switching to battery keeps automatic quality active. Set `hardware.battery_guard` to `true` to cap the player at Lite and suspend smoothing on battery.
 - **Audio > Signal** shows input and output rates, channel counts, filters and sync. **Audio > Fine sync** adjusts delay in 10, 25 or 100 ms steps. Reset returns to zero.
 - **Audio > Output device > Request exclusive output** is available for PCM on WASAPI, CoreAudio, AudioUnit and PipeWire. Confirm to pause and request the device for this file. Other apps may go silent. Choose **Return to shared output** to release it. An invalid route at the follow-up check cancels the request. A request cannot prove bit-perfect output.
-- Switching devices pauses active audio. Neon also pauses if an explicitly selected device disappears from mpv's list. Automatic OS routing can change without notice. Check the output before resuming. Saved volume above 100% is capped at 100% on launch.
+- Switching devices pauses active audio. Neon also pauses if an explicitly selected device disappears from mpv's list. Automatic OS routing can change without notice. Check the output before resuming. Saved volume above 100% is capped at 100% on launch. Portable launches retain preferences; two running players merge independently changed volume and speed preferences. The audio profile indicator reflects the configured Neon filter read back from mpv; that is not proof of physical output fidelity.
 - Neon leaves its custom shaders off for unrecognized transfer functions, PQ, HLG, wide-gamut sources, quarter-turn rotation and still images. A configured shader list describes the request. The display and driver determine the final output.
 
 `mpv.conf` and `input.conf` are generated deterministically from `neon.toml`. Put personal overrides in:

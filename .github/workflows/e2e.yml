@@ -27,8 +27,26 @@ jobs:
         run: cargo build --locked --workspace
       - name: E2e smoke
         run: python3 scripts/e2e_smoke.py
+      - name: Fetch checksum-pinned ModernZ test asset
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, urllib.request
+          manifest = json.load(open("manifest.json"))
+          for asset_id, env_name in (("modernz_lua", "NEON_MODERNZ_LUA"), ("modernz_icons", "NEON_MODERNZ_ICONS")):
+              asset = next(a for a in manifest["assets"] if a["id"] == asset_id)
+              target = pathlib.Path(os.environ["RUNNER_TEMP"]) / pathlib.Path(asset["dest"]).name
+              with urllib.request.urlopen(asset["url"], timeout=30) as response:
+                  data = response.read(2 * 1024 * 1024)
+              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+                  raise SystemExit(f"{asset_id} checksum mismatch")
+              target.write_bytes(data)
+              with open(os.environ["GITHUB_ENV"], "a") as out:
+                  out.write(f"{env_name}={target}\n")
+          PY
       - name: Generated configuration playback journeys
         run: python3 scripts/playback_journeys.py
+      - name: Native key, menu and preference journeys
+        run: python3 scripts/interaction_journeys.py
       - name: Playlist and subtitle state
         run: python3 scripts/runtime_smoke.py
       - name: Reload and one-shot stop

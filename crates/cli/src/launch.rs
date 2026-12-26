@@ -136,6 +136,49 @@ pub fn script_opts_intact(dir: &Path) -> bool {
     })
 }
 
+/// Compare the generated artifacts to the actual typed settings, rather than
+/// treating a non-empty script options file or an old valid checksum as current.
+pub fn generated_matches(paths: &InstallPaths, cfg: &NeonConfig) -> Result<bool, String> {
+    let dir = &paths.config_dir;
+    let bindings = optional(&dir.join("user-input.conf"))?;
+    let expected = neon_core::config::compiler::compile_all(
+        cfg,
+        neon_core::config::TargetOs::current(),
+        bindings.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mpv = format!(
+        "{}\n{}",
+        stamp(cfg, bindings.as_deref())?,
+        generated(&expected.mpv_conf)
+    );
+    if optional(&dir.join("mpv.conf"))?.as_deref() != Some(mpv.as_str())
+        || optional(&dir.join("input.conf"))?.as_deref()
+            != Some(generated(&expected.input_conf).as_str())
+    {
+        return Ok(false);
+    }
+    for (name, content) in expected.script_opts {
+        if optional(&dir.join("script-opts").join(name))?.as_deref() != Some(content.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn script_opts_match(dir: &Path, cfg: &NeonConfig) -> bool {
+    neon_core::config::compiler::compile_all(cfg, neon_core::config::TargetOs::current(), None)
+        .is_ok_and(|expected| {
+            expected.script_opts.into_iter().all(|(name, content)| {
+                optional(&dir.join("script-opts").join(name))
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(content.as_str())
+            })
+        })
+}
+
 fn source(paths: &InstallPaths) -> Result<(NeonConfig, String), SyncError> {
     settings::check_missing_config(paths).map_err(SyncError::InvalidSettings)?;
     let raw = settings::read(&paths.neon_toml_path())?;
@@ -230,6 +273,36 @@ mod tests {
             old
         );
         assert!(!drifted(&mpv) && !drifted(&input));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_health_detects_nonempty_corruption_and_valid_but_stale_settings() {
+        let root =
+            std::env::temp_dir().join(format!("neon-generated-health-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        let dir = &paths.config_dir;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
+        fs::write(dir.join("installed-versions.json"), "{}").unwrap();
+        assert!(sync(&paths).unwrap());
+        let cfg = crate::load_existing_config(&paths).unwrap();
+        assert!(generated_matches(&paths, &cfg).unwrap());
+        let osc = dir.join("script-opts/modernz.conf");
+        fs::write(&osc, "broken-but-nonempty").unwrap();
+        assert!(script_opts_intact(dir));
+        assert!(!script_opts_match(dir, &cfg));
+        assert!(!generated_matches(&paths, &cfg).unwrap());
+        fs::write(
+            paths.neon_toml_path(),
+            "schema_version = 2\n[audio]\nalang=['ja']",
+        )
+        .unwrap();
+        let new_cfg = crate::load_existing_config(&paths).unwrap();
+        assert!(!generated_matches(&paths, &new_cfg).unwrap());
+        assert!(sync(&paths).unwrap());
+        assert!(generated_matches(&paths, &new_cfg).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

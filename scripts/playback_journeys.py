@@ -183,6 +183,13 @@ def main():
                                  if a["id"] == "modernz_lua")
                     assert hashlib.sha256(Path(modernz).read_bytes()).hexdigest() == asset["sha256"]
                     shutil.copyfile(modernz, cfg / "scripts/modernz.lua")
+                    icons = os.environ.get("NEON_MODERNZ_ICONS")
+                    if icons:
+                        asset = next(a for a in json.loads((ROOT / "manifest.json").read_text())["assets"]
+                                     if a["id"] == "modernz_icons")
+                        assert hashlib.sha256(Path(icons).read_bytes()).hexdigest() == asset["sha256"]
+                        (cfg / "fonts").mkdir(exist_ok=True)
+                        shutil.copyfile(icons, cfg / "fonts/modernz-icons.ttf")
             result = subprocess.run(
                 ["mpv", f"--config-dir={cfg}", f"--script={plugin}", f"--script={driver}",
                  "--vo=null", "--ao=null", "--hwdec=no", "--pause", "--sub-auto=no",

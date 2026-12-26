@@ -41,13 +41,13 @@ fn preserve_corrupt_state(path: &Path) -> Option<PathBuf> {
 pub struct PrefsStore {
     path: Option<PathBuf>,
     state: PersistedPrefs,
-    dirty: bool,
+    dirty: [bool; 2],
     last_change: Option<Instant>,
 }
 
 impl PrefsStore {
     pub fn load(config_dir: &Path) -> Self {
-        if !config_dir.is_absolute() || std::env::current_dir().is_ok_and(|cwd| cwd == config_dir) {
+        if !crate::history::valid_state_dir(config_dir) {
             return Self::in_memory();
         }
         let path = config_dir.join("neon-state.json");
@@ -78,7 +78,7 @@ impl PrefsStore {
         Self {
             path: writable.then_some(path),
             state,
-            dirty: false,
+            dirty: [false; 2],
             last_change: None,
         }
     }
@@ -87,7 +87,7 @@ impl PrefsStore {
         Self {
             path: None,
             state: PersistedPrefs::default(),
-            dirty: false,
+            dirty: [false; 2],
             last_change: None,
         }
     }
@@ -109,7 +109,7 @@ impl PrefsStore {
             return;
         }
         self.state.volume = Some(clamped);
-        self.dirty = true;
+        self.dirty[0] = true;
         self.last_change = Some(Instant::now());
     }
 
@@ -119,7 +119,7 @@ impl PrefsStore {
         }
         if (current_speed - 1.0).abs() > 0.01 {
             self.state.saved_speed = Some(current_speed);
-            self.dirty = true;
+            self.dirty[1] = true;
             self.last_change = Some(Instant::now());
             1.0
         } else {
@@ -131,7 +131,7 @@ impl PrefsStore {
     }
 
     pub fn flush_if_due(&mut self) {
-        if !self.dirty {
+        if !self.dirty.contains(&true) {
             return;
         }
         if let Some(t) = self.last_change
@@ -142,34 +142,84 @@ impl PrefsStore {
     }
 
     pub fn flush_now(&mut self) {
-        if !self.dirty {
+        if !self.dirty.contains(&true) {
             return;
         }
         let Some(ref path) = self.path else {
-            self.dirty = false;
+            self.dirty = [false; 2];
             self.last_change = None;
             return;
         };
-        let Ok(json) = serde_json::to_string_pretty(&self.state) else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        use std::io::Write;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let result = std::fs::File::create_new(&tmp).and_then(|mut file| {
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
+        let mut merged = None;
+        let result = (|| -> std::io::Result<()> {
+            let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+            std::fs::create_dir_all(parent)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(parent.join("neon-state.json.lock"))?;
+            let deadline = Instant::now() + std::time::Duration::from_millis(150);
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(std::io::ErrorKind::WouldBlock.into());
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                }
+            }
+            // Each player only owns the fields it changed. Do not overwrite a
+            // speed preference from another window merely to save this one's volume.
+            let mut latest = match std::fs::read_to_string(path) {
+                Ok(raw) => match serde_json::from_str::<PersistedPrefs>(&raw) {
+                    Ok(state) => state,
+                    Err(e) if preserve_corrupt_state(path).is_some() => {
+                        eprintln!("Neon preserved malformed preferences: {e}");
+                        PersistedPrefs::default()
+                    }
+                    Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedPrefs::default(),
+                Err(e) => return Err(e),
+            };
+            latest.sanitize();
+            if self.dirty[0] {
+                latest.volume = self.state.volume;
+            }
+            if self.dirty[1] {
+                latest.saved_speed = self.state.saved_speed;
+            }
+            let json = serde_json::to_string_pretty(&latest).map_err(std::io::Error::other)?;
+            use std::io::Write;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let tmp = path.with_extension(format!("json.{}.{stamp}.tmp", std::process::id()));
+            let mut file = std::fs::File::create_new(&tmp)?;
+            let write = file
+                .write_all(json.as_bytes())
+                .and_then(|()| file.sync_all());
             drop(file);
-            std::fs::rename(&tmp, path)
-        });
+            if let Err(e) = write.and_then(|()| std::fs::rename(&tmp, path)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            merged = Some(latest);
+            Ok(())
+        })();
         if let Err(e) = result {
-            let _ = std::fs::remove_file(tmp);
             self.last_change = Some(Instant::now());
             eprintln!("Neon preferences pending: {e}");
         } else {
-            self.dirty = false;
+            if let Some(latest) = merged {
+                self.state = latest;
+            }
+            self.dirty = [false; 2];
             self.last_change = None;
         }
     }
@@ -269,11 +319,27 @@ mod tests {
     }
 
     #[test]
+    fn two_instances_merge_independently_changed_preferences() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = PrefsStore::load(&dir);
+        let mut b = PrefsStore::load(&dir);
+        a.toggle_speed(1.65);
+        b.set_volume(42.);
+        a.flush_now();
+        b.flush_now();
+        let mut reopened = PrefsStore::load(&dir);
+        assert_eq!(reopened.volume(), Some(42.));
+        assert_eq!(reopened.toggle_speed(1.), 1.65);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn in_memory_store_tracks_state_without_disk_writes() {
         let mut store = PrefsStore::in_memory();
         store.set_volume(65.0);
         assert_eq!(store.volume(), Some(65.0));
         store.flush_now();
-        assert!(!store.dirty);
+        assert_eq!(store.dirty, [false; 2]);
     }
 }

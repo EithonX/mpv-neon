@@ -38,6 +38,18 @@ local function current_track_label(kind, prop)
 end
 
 local function build_root(state)
+    if mp.get_property_bool("idle-active") then
+        local items = {
+            {label=T("Open file"),action=function() M.open_file() end},
+            {label=T("Open Clipboard"),action=function() M.open_clipboard() end},
+            {label=T("Playlist"),submenu="playlist"},
+            {label=T("Window"),submenu="window"},
+            {label=T("Tools"),submenu="tools"},
+            {kind="separator"},
+            {label=T("Quit"),action=function() mp.commandv("quit") end},
+        }
+        return {width=320,items=items}
+    end
     local playlist = mp.get_property_native("playlist") or {}
     local chapters = mp.get_property_native("chapter-list") or {}
     local chapter = mp.get_property_number("chapter", -1)
@@ -58,7 +70,7 @@ local function build_root(state)
             { label = T("Window"), submenu = "window" },
             { label = T("Tools"), submenu = "tools" },
             { kind = "separator" },
-            { label = T("Lock controls"), action = function() mp.commandv("script-message", "neon-lock-controls") end },
+            { label = T("Lock controls"), disabled = mp.get_property_bool("idle-active"), action = function() mp.commandv("script-message", "neon-lock-controls") end },
             { label = T("Quit"), action = function() mp.commandv("quit") end },
         },
     }
@@ -71,6 +83,98 @@ local function build_root(state)
 end
 
 local has_input, input = pcall(require, "mp.input")
+local active_input
+local finder_sequence, pending_finder = 0, nil
+
+function M.input_active()
+    return active_input ~= nil
+end
+
+local function input_changed()
+    if M.on_input_change then M.on_input_change() end
+end
+
+function M.cancel_input()
+    if not active_input then return end
+    local current = active_input
+    active_input = nil
+    if input.terminate then input.terminate() end
+    if current.cancel then current.cancel() end
+    input_changed()
+end
+
+function M.open_input(kind, options)
+    if not has_input then return false end
+    M.cancel_input()
+    local ticket = {cancel=options.cancel}
+    active_input = ticket
+    local submit, closed = options.submit, options.closed
+    options.cancel = nil
+    options.submit = function(...)
+        if active_input ~= ticket then return end
+        active_input = nil
+        if submit then submit(...) end
+        input_changed()
+    end
+    options.closed = function(...)
+        if active_input ~= ticket then return end
+        active_input = nil
+        if ticket.cancel then ticket.cancel() end
+        if closed then closed(...) end
+        input_changed()
+    end
+    input[kind](options)
+    input_changed()
+    return true
+end
+
+function M.cancel_find()
+    local pending = pending_finder
+    pending_finder = nil
+    if pending then
+        mp.commandv("script-message", "neon-find-cancel", pending.ticket)
+    end
+end
+
+function M.finder_result(data)
+    if not pending_finder or data.ui_ticket ~= pending_finder.ticket
+        or data.generation ~= pending_finder.generation then return false end
+    local pending = pending_finder
+    return M.open_input("select", {
+        prompt = data.episodes and T("More episodes") or data.prompt or "OpenSubtitles",
+        items = data.items,
+        cancel = M.cancel_find,
+        submit = function(index)
+            if pending_finder ~= pending then return end
+            -- A final selection has been committed. Opening another menu
+            -- must not cancel the subtitle download or queue append.
+            if type(data.commits)=="table" and data.commits[index] then pending_finder=nil end
+            mp.commandv("script-message", "neon-find", string.format("%.0f", data.generation),
+                "pick", string.format("%.0f", data.request), tostring(index), pending.ticket)
+        end,
+    })
+end
+
+function M.open_clipboard()
+    local path=R.clean_clipboard_path(mp.get_property("clipboard/text"))
+    if path=="" then
+        mp.osd_message(T("Clipboard is empty"),1.5)
+    elseif not mp.commandv("loadfile",path,"replace") then
+        mp.osd_message(T("Could not open file"),1.6)
+    end
+end
+
+function M.open_file()
+    if not M.open_input("get", {
+        prompt=T("Open file"),
+        submit=function(value)
+            local path=R.clean_clipboard_path(value)
+            if path ~= "" and not mp.commandv("loadfile",path,"replace") then
+                mp.osd_message(T("Could not open file"),1.6)
+            end
+        end,
+    }) then mp.osd_message(T("Open Clipboard"),1.5) end
+end
 
 local function safe_label(value)
     if type(value) ~= "string" or #value > 1024 then return nil end
@@ -103,14 +207,19 @@ end
 local function add_find(items, current, prompt)
     if not has_input or #items < 12 then return 0 end
     local labels, actions = {}, {}
+    local default_item = 1
     for i, row in ipairs(items) do
-        labels[i], actions[i] = i .. "   " .. row.label, row.action
+        if row.action and not row.disabled then
+            labels[#labels+1], actions[#actions+1] = i .. "   " .. row.label, row.action
+            if i <= current+1 then default_item = #labels end
+        end
     end
+    if #labels == 0 then return 0 end
     table.insert(items, 1, {
         label = prompt,
         action = function()
-            input.select({
-                prompt = prompt, items = labels, default_item = math.max(1,current+1),
+            M.open_input("select", {
+                prompt = prompt, items = labels, default_item = default_item,
                 submit = function(i) if actions[i] then actions[i]() end end,
             })
         end,
@@ -140,7 +249,11 @@ local function catalog(state)
 end
 
 local function discover(generation, kind, value, slot)
-    mp.commandv("script-message", "neon-find", string.format("%.0f", generation), kind, value or "", slot or "")
+    M.cancel_find()
+    finder_sequence = finder_sequence + 1
+    pending_finder = {ticket=tostring(finder_sequence), generation=generation}
+    mp.commandv("script-message", "neon-find", string.format("%.0f", generation), kind, value or "", slot or "", pending_finder.ticket)
+    if kind=="local" then pending_finder=nil end
 end
 
 local undo, pending_clear
@@ -243,7 +356,7 @@ local function item_page()
                 end
                 items[#items+1]={label=T("Remove from playlist"),action=function() edit(id,"remove",expected) end}
             end
-            if pos<#list and #list-pos<=200 then
+            if i==pos and pos<#list and #list-pos<=200 then
                 items[#items+1]={label=T("Clear upcoming"),submenu="clear_upcoming",snapshot=expected}
             end
             break
@@ -274,6 +387,7 @@ local function build_playlist(state)
         local idx, id, filename = i-1, entry.id, entry.filename
         items[#items + 1] = {
             label = playlist_label(entry, i),
+            key = entry.id and ("playlist:"..entry.id) or ("playlist-index:"..i..":"..(filename or "")),
             queue_id = #pl>1 and id or nil,
             value = #pl>1 and id and "…" or nil,
             pill = (idx == pos) and "NOW" or nil,
@@ -300,10 +414,12 @@ local function build_playlist(state)
     local loop_pl = mp.get_property("loop-playlist", "no")
     items[#items + 1] = {
         label = T("Previous Item"),
+        disabled = #pl < 2 or (pos <= 0 and loop_pl == "no"),
         action = function() mp.commandv("playlist-prev", "weak") end,
     }
     items[#items + 1] = {
         label = T("Next Item"),
+        disabled = #pl < 2 or (pos >= #pl-1 and loop_pl == "no"),
         action = function() mp.commandv("playlist-next", "weak") end,
     }
     items[#items + 1] = {
@@ -315,10 +431,12 @@ local function build_playlist(state)
     }
     items[#items + 1] = {
         label = T("Shuffle Playlist"),
+        disabled = #pl < 2,
         action = function() mp.commandv("playlist-shuffle") end,
     }
     items[#items + 1] = {
         label = T("Unshuffle Playlist"),
+        disabled = #pl < 2,
         action = function() mp.commandv("playlist-unshuffle") end,
     }
     return { title = T("Playlist"), focus = pos >= 0 and pos+1+offset or nil, width = 400, items = items }
@@ -334,6 +452,7 @@ local function build_chapters()
         local idx = i - 1
         items[#items + 1] = {
             label = safe_label(ch.title) or ("Chapter " .. i),
+            key = "chapter:"..i..":"..tostring(ch.time),
             value = format_time(ch.time),
             pill = (idx == cur) and "NOW" or nil,
             pill_active = (idx == cur),
@@ -358,7 +477,7 @@ local function build_chapters()
         items[#items+1] = {
             label = T("Set AniSkip episode"),
             action = function()
-                input.get({
+                M.open_input("get", {
                     prompt = T("MyAnimeList ID and episode  (52991  3)"),
                     submit = function(line)
                         local id, ep = line:match("^%s*(%d+)%s+(%d+)%s*$")
@@ -420,7 +539,7 @@ local function output_mode(items, device)
         return device == mp.get_property("audio-device","auto") and epoch == output_epoch
     end
     items[#items+1] = {label=T("Request exclusive output"), action=function()
-        input.select({
+        M.open_input("select", {
             prompt=T("Exclusive output may silence other apps"),
             items={T("Keep shared output"),T("Request exclusive output")},
             submit=function(index)
@@ -485,6 +604,7 @@ local function build_audio_devices()
         local active = (dev.name == cur)
         items[#items + 1] = {
             label = (dev.description and dev.description ~= "") and dev.description or dev.name,
+            key = "device:"..dev.name,
             pill = active and "SET" or nil,
             pill_active = active,
             action = function() request_device(dev.name) end,
@@ -499,7 +619,7 @@ local function build_audio_devices()
 end
 
 local function build_acoustics(state)
-    local cur = (state and state.acoustics) or "reference"
+    local cur = state and state.acoustics_applied
     local modes = {
         { id = "reference", label = T("Reference") },
         { id = "night", label = T("Night Cinema") },
@@ -512,6 +632,8 @@ local function build_acoustics(state)
             label = m.label,
             pill = active and "ON" or nil,
             pill_active = active,
+            value = not active and state and state.acoustics==m.id and T("Not applied") or nil,
+            disabled = not state,
             keep_open = true,
             action = function() mp.commandv("script-message", "neon-set-acoustics", m.id) end,
         }
@@ -535,17 +657,24 @@ local function build_audio(state)
             if t["demux-channel-count"] then meta[#meta + 1] = tostring(t["demux-channel-count"]) .. "ch" end
             items[#items + 1] = {
                 label = label,
+                key = "audio:"..t.id,
                 value = (#meta > 0) and table.concat(meta, " · ") or nil,
                 checked = active,
                 action = function() mp.set_property_number("aid", t.id) end,
             }
         end
     end
+    if #items>0 then
+        items[#items+1]={label=T("None"),key="audio:off",checked=aid==0,
+            action=function() mp.set_property("aid","no") end}
+    else
+        items[#items+1]={label=T("No audio tracks"),disabled=true}
+    end
     items[#items + 1] = { kind = "separator" }
     items[#items + 1] = { label = T("Output Device"), submenu = "audio_devices" }
     items[#items + 1] = {
         label = T("Acoustics"),
-        value = (state and state.acoustics) or "reference",
+        value = (state and state.acoustics_applied) or T("Unavailable"),
         submenu = "acoustics",
     }
     local muted = mp.get_property_bool("mute", false)
@@ -608,6 +737,9 @@ local function undo_correction()
 end
 
 function M.track_changed()
+    for slot, change in pairs(timing) do
+        if mp.get_property_number(slot,0) ~= change.id then timing[slot] = nil end
+    end
     for slot, set in pairs(anchors) do
         if mp.get_property_number(slot,0) ~= set.id then anchors[slot] = nil end
     end
@@ -659,7 +791,7 @@ function M.mark_line(slot,id,cue,pos,local_text)
     local ratio=1+slope
     local action=drift and string.format(T("Adjust drift · %.5f×"),ratio)
         or string.format(T("Apply offset · %+.0f ms"),offset*1000)
-    input.select({
+    M.open_input("select", {
         prompt=string.format("%+.0f  /  %+.0f  /  %+.0f ms",a.delta*1000,b.delta*1000,c.delta*1000),
         items={T("Keep current timing"),action},
         submit=function(index)
@@ -765,6 +897,7 @@ local function build_sub_tracks(is_secondary, state)
             local occupied = t.id == other
             items[#items + 1] = {
                 label = label,
+                key = "subtitle:"..t.id,
                 disabled = occupied and not (state and state.generation),
                 value = occupied and (cur > 0 and T("Swap") or T("Move")) or detail,
                 pill = active and "ON" or nil,
@@ -780,7 +913,7 @@ local function build_sub_tracks(is_secondary, state)
         items[#items + 1] = {
             label = T("Load subtitle file"),
             action = function()
-                input.get({
+                M.open_input("get", {
                     prompt = T("Subtitle file path"),
                     submit = function(path) discover(data.generation, "local", path, prop) end,
                 })
@@ -798,7 +931,7 @@ local function build_sub_tracks(is_secondary, state)
             local function edit(index)
                 local id = ids[index]
                 if not id then return end
-                input.get({
+                M.open_input("get", {
                     prompt = sources[index] .. "   " .. T("Title | language"),
                     default_text = (safe_label(data.hint) or "") .. " | " .. (data.language or "en"),
                     submit = function(text) discover(data.generation, id, text, prop) end,
@@ -808,7 +941,7 @@ local function build_sub_tracks(is_secondary, state)
                 label = T("Find subtitles"), value = (data.language or "en"):upper(),
                 action = function()
                     if #sources == 1 then edit(1) else
-                        input.select({prompt = T("Find subtitles"), items = sources, submit = edit})
+                        M.open_input("select", {prompt = T("Find subtitles"), items = sources, submit = edit})
                     end
                 end,
             }
@@ -867,7 +1000,7 @@ local function build_subtitles(state)
     local mode = (state and state.sub_mode) or "primary"
     local vis = mp.get_property_bool("sub-visibility", true)
     local sub = state and state.subtitles or {}
-    local disabled = sub.automation_enabled == false
+    local disabled = not state or sub.automation_enabled == false
     local delegated = sub.reason == "mpv_language_selection"
     local dual_note = (state and state.dual_available == false) and T("Unavailable") or nil
     if dual_note and sub.applied == "primary" then dual_note = T("One track available") end
@@ -1025,11 +1158,13 @@ local function build_video(state)
         items = {
             {
                 label = T("Shader Mode"),
-                value = (state and state.shader_mode) or "auto",
+                disabled = not state,
+                value = (state and state.shader_mode) or T("Unavailable"),
                 submenu = "shader_modes",
             },
             {
                 label = T("Deband"),
+                disabled = not state,
                 value = bpp_str,
                 pill = deband and "ON" or nil,
                 pill_active = deband,
@@ -1038,6 +1173,9 @@ local function build_video(state)
             },
             {
                 label = T("Smooth Pans"),
+                value = smooth and not mp.get_property_bool("interpolation") and
+                    ((state.power=="BAT" or (state.picture and state.picture.pending_ac)) and T("Suspended") or T("Not applied")) or nil,
+                disabled = not state,
                 pill = smooth and "ON" or nil,
                 pill_active = smooth,
                 keep_open = true,
@@ -1046,10 +1184,15 @@ local function build_video(state)
             { kind = "separator" },
             {
                 label = T("Cycle Aspect Ratio"),
+                value = mp.get_property_number("video-aspect-override",-1)>0 and
+                    string.format("%.2f",mp.get_property_number("video-aspect-override")) or T("Auto"),
+                keep_open = true,
                 action = function() mp.commandv("cycle-values", "video-aspect-override", "16:9", "4:3", "2.35:1", "-1") end,
             },
             {
                 label = T("Rotate 90 deg"),
+                value = tostring(mp.get_property_number("video-rotate",0)).."°",
+                keep_open = true,
                 action = function() mp.commandv("cycle-values", "video-rotate", "90", "180", "270", "0") end,
             },
             {
@@ -1136,12 +1279,15 @@ local function build_playback()
             },
             {
                 label = T("Reload Current"),
+                disabled = not mp.get_property_bool("seekable") or mp.get_property_number("duration",0)<=0,
                 action = function() mp.commandv("script-message", "neon-reload-current") end,
             },
             {
                 label = T("Stop after this video"),
                 pill = M.stop_after and "ON" or nil,
                 pill_active = M.stop_after ~= nil,
+                disabled = mp.get_property_bool("idle-active") or mp.get_property_bool("eof-reached"),
+                keep_open = true,
                 action = function() mp.commandv("script-message", "neon-stop-after") end,
             },
         },
@@ -1459,7 +1605,7 @@ local function show_shortcuts()
         return
     end
     local labels = M.shortcuts(actions,bindings)
-    input.select({prompt=T("Keyboard and mouse"),items=labels,submit=function(i)
+    M.open_input("select", {prompt=T("Keyboard and mouse"),items=labels,submit=function(i)
         if labels[i] then mp.osd_message(labels[i],2.5) end
     end})
 end
@@ -1480,40 +1626,42 @@ local function build_tools(state)
         items = {
             {
                 label = T("Open Clipboard"),
-                action = function()
-                    local text = R.clean_clipboard_path(mp.get_property("clipboard/text"))
-                    if text ~= "" then
-                        mp.commandv("loadfile", text, "replace")
-                    else
-                        mp.osd_message(T("Clipboard is empty"), 1.5)
-                    end
-                end,
+                action = M.open_clipboard,
             },
             {
                 label = T("Copy Path / URL"),
+                disabled = mp.get_property("path","")=="",
                 action = function()
                     copy_text(mp.get_property("path", ""), T("Copied path"))
                 end,
             },
             {
                 label = T("Copy Title"),
+                disabled = mp.get_property("media-title","")=="",
                 action = function()
                     copy_text(mp.get_property("media-title", ""), T("Copied title"))
                 end,
             },
             {
                 label = T("Copy Subtitle"),
+                disabled = mp.get_property("sub-text","")=="" and mp.get_property("secondary-sub-text","")=="",
                 action = function()
-                    copy_text(mp.get_property("sub-text", ""), T("Copied subtitle"))
+                    local text=mp.get_property("sub-text", "")
+                    if text=="" then text=mp.get_property("secondary-sub-text","") end
+                    copy_text(text, T("Copied subtitle"))
                 end,
             },
             { kind = "separator" },
             {
                 label = T("Export Lossless A-B Clip"),
+                disabled = mp.get_property("path","")=="" or mp.get_property("path",""):find("://",1,true)~=nil
+                    or not (mp.get_property_number("ab-loop-a",-1)>=0
+                        and mp.get_property_number("ab-loop-b",-1)>mp.get_property_number("ab-loop-a",-1)),
                 action = function() mp.commandv("script-message", "neon-export-ab-clip") end,
             },
             {
                 label = T("Render HUD"),
+                disabled = not state,
                 pill = hud and "ON" or nil,
                 pill_active = hud,
                 keep_open = true,

@@ -14,6 +14,8 @@ Run `cargo build --locked --workspace` first. CI runs the following scripts agai
 
 | Check | Observations |
 | --- | --- |
+| `interaction_journeys.py` | Generated default and PotPlayer bindings through actual mpv input; valid single/double-click window, modal navigation and dismissal, path with spaces, portable preference restore, audio profile changes and external filter removal. |
+| `playback_journeys.py` | Generated config, selected audio/subtitle role transitions, late tracks, manual Off, actual locked input and local history. CI verifies and loads the pinned ModernZ Lua and icon font for the lock journey. |
 | `queue_smoke.py` | J02, J04 and part of J18. Eight duplicate entries with distinct IDs, exact reload at 18 seconds, pause, speed, one-shot stop, repeat restoration and an F8 reassignment. |
 | `history_smoke.py` | Local subset of J05. Private launch, accidental reopen, hidden recents with a seek, deletion by identity, clear and unchanged media files. |
 | `edition_smoke.py` | Part of J19. Select the second Matroska edition through the page action and observe the chapter title and generation change. No live provider call. |

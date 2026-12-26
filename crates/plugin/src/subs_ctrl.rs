@@ -75,8 +75,9 @@ impl RetrySelection {
     pub fn restore(&self, mpv: &MpvHandle, pins: &mut [bool; 2]) -> bool {
         if mpv.get_property_flag("user-data/neon/retrying") != Some(true)
             || matches!(
-                mpv.get_property_string("user-data/neon/disk-identity")
-                    .as_deref(),
+                mpv.get_property_json("user-data/neon/disk-identity")
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str),
                 Some("changed" | "unverified")
             )
             || current_entry(mpv) != Some(self.entry)

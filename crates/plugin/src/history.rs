@@ -98,7 +98,7 @@ impl HistoryState {
             return;
         }
         let Some(dir) = config_dir else { return };
-        if !valid_history_dir(dir) {
+        if !valid_state_dir(dir) {
             return;
         }
         let Some(_history_lock) = HistoryLock::acquire(dir) else {
@@ -158,7 +158,7 @@ impl HistoryState {
     }
 
     pub fn forget(dir: &Path, item: Option<(&str, f64, f64)>) -> bool {
-        if !valid_history_dir(dir) {
+        if !valid_state_dir(dir) {
             return false;
         }
         let Some(_lock) = HistoryLock::acquire_with(dir, std::time::Duration::ZERO) else {
@@ -219,7 +219,7 @@ impl HistoryState {
     }
 }
 
-fn valid_history_dir(dir: &Path) -> bool {
+pub(crate) fn valid_state_dir(dir: &Path) -> bool {
     // A fallback path that is just the working directory is not necessarily a
     // player configuration. A real portable config may legitimately be cwd.
     dir.is_absolute()

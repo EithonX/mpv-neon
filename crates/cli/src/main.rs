@@ -1430,6 +1430,24 @@ fn check_update(paths: &InstallPaths) -> Result<(), String> {
                 && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.'))
             .unwrap_or("Missing or invalid")
     );
+    let files_ok = install_files_complete(paths) && versions.intact(paths);
+    let config_ok = launch::generated_matches(paths, &cfg).unwrap_or(false);
+    println!(
+        "Managed files   {}",
+        if files_ok {
+            "Verified"
+        } else {
+            "Missing or modified; run neon doctor"
+        }
+    );
+    println!(
+        "Generated config {}",
+        if config_ok {
+            "Matches settings"
+        } else {
+            "Stale or modified; run neon apply"
+        }
+    );
     let release = match provision::resolve_release(cfg.updates.channel) {
         Ok(release) => release,
         Err(err) => {
@@ -1447,12 +1465,7 @@ fn check_update(paths: &InstallPaths) -> Result<(), String> {
     println!("Available       {}", release.tag);
     println!("Build checksum  {}", release.expected_hash);
     if versions.source("neon") == Some(release.expected_hash.as_str()) {
-        if install_files_complete(paths)
-            && versions.intact(paths)
-            && launch::script_opts_intact(&paths.config_dir)
-            && !launch::drifted(&paths.config_dir.join("mpv.conf"))
-            && !launch::drifted(&paths.config_dir.join("input.conf"))
-        {
+        if files_ok && config_ok {
             println!(
                 "Status          Current release installed ({})",
                 release.tag
@@ -1526,6 +1539,7 @@ fn cmd_update(
             && install_files_complete(paths)
             && versions.intact(paths)
             && launch::script_opts_intact(&paths.config_dir)
+            && launch::script_opts_match(&paths.config_dir, &cfg)
             && !launch::drifted(&paths.config_dir.join("mpv.conf"))
             && !launch::drifted(&paths.config_dir.join("input.conf"))
         {
@@ -2094,7 +2108,9 @@ fn uninstall_plan(
             "user.conf",
             "user-input.conf",
             "neon-state.json",
+            "neon-state.json.lock",
             "neon-history.jsonl",
+            "neon-history.jsonl.lock",
             "watch-history",
             "watch_later",
         ]
@@ -2681,7 +2697,7 @@ echo neon-compiled-v1
                 .contains(&paths.config_dir.join("scripts/neon_ui"))
         );
         assert!(plan.managed.contains(&paths.root_dir.join("mpv.exe")));
-        assert_eq!(plan.user.len(), 6);
+        assert_eq!(plan.user.len(), 8);
         assert!(plan.user.contains(&paths.config_dir.join("watch_later")));
         assert_eq!(
             plan.deferred[2],

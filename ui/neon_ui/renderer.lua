@@ -34,17 +34,23 @@ local width_cache = {}
 local width_cache_count = 0
 local WIDTH_CACHE_LIMIT = 4096
 
-function M.clean_clipboard_path(text)
-    if not text then
-        return ""
-    end
+function M.clean_clipboard_path(text, windows)
+    if type(text) ~= "string" then return "" end
+    if windows == nil then windows = package.config:sub(1,1) == "\\" end
     local trimmed = text:match("^%s*(.-)%s*$") or ""
     trimmed = trimmed:match('^"(.*)"$') or trimmed:match("^'(.*)'$") or trimmed
-    if trimmed:sub(1, 7) == "file://" then
-        local path = trimmed:sub(8)
-        if path:sub(1, 10) == "localhost/" then path = path:sub(10) end
-        path = path:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
-        return path
+    if trimmed:find("%c") then return "" end
+    if trimmed:sub(1,7):lower()=="file://" then
+        local host, path = trimmed:sub(8):match("^([^/]*)(/.*)$")
+        if not path then return "" end
+        if host~="" and host:lower()~="localhost" then
+            if not windows or not host:match("^[%w%.%-_]+$") then return "" end
+            path="//"..host..path
+        elseif windows and path:match("^/[a-zA-Z]:/") then
+            path=path:sub(2)
+        end
+        path=path:gsub("%%(%x%x)",function(hex) return string.char(tonumber(hex,16)) end)
+        return path:find("%c") and "" or path
     end
     return trimmed
 end

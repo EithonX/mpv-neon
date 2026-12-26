@@ -137,17 +137,11 @@ local function format_remaining(entry)
 end
 
 local function open_file_action()
-    mp.commandv("script-binding", "console/enable")
-    mp.commandv("script-message-to", "console", "type", "loadfile \"\"")
+    require("pages").open_file()
 end
 
 local function clipboard_action()
-    local clip = R.clean_clipboard_path(mp.get_property("clipboard/text"))
-    if clip ~= "" then
-        mp.commandv("loadfile", clip, "replace")
-    else
-        mp.osd_message(T("Clipboard is empty"), 1.5)
-    end
+    require("pages").open_clipboard()
 end
 
 function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)

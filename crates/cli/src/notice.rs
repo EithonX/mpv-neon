@@ -14,7 +14,13 @@ impl Cache {
     fn fresh(&self, channel: UpdateChannel, installed: &str, now: u64) -> bool {
         self.channel == channel
             && self.installed == installed
-            && now.checked_sub(self.checked).is_some_and(|age| age < 86400)
+            && now.checked_sub(self.checked).is_some_and(|age| {
+                age < if self.candidate.as_deref().is_some_and(valid_hash) {
+                    86400
+                } else {
+                    300
+                }
+            })
     }
     fn available(&self) -> bool {
         self.candidate
@@ -143,13 +149,15 @@ mod tests {
             checked: 100,
             candidate: None,
         };
-        assert!(c.fresh(UpdateChannel::Stable, &hash, 86499));
-        assert!(!c.fresh(UpdateChannel::Stable, &hash, 86500));
+        assert!(c.fresh(UpdateChannel::Stable, &hash, 399));
+        assert!(!c.fresh(UpdateChannel::Stable, &hash, 400));
         assert!(!c.fresh(UpdateChannel::Stable, &hash, 99));
         assert!(!c.fresh(UpdateChannel::Beta, &hash, 101));
         assert!(!c.fresh(UpdateChannel::Stable, "other", 101));
         assert!(!c.available());
-        c.candidate = Some(hash);
+        c.candidate = Some(hash.clone());
+        assert!(c.fresh(UpdateChannel::Stable, &hash, 86499));
+        assert!(!c.fresh(UpdateChannel::Stable, &hash, 86500));
         assert!(!c.available());
         c.candidate = Some("b".repeat(64));
         assert!(c.available());

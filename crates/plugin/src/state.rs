@@ -176,6 +176,8 @@ pub struct LiveTelemetry {
     pub drops: u64,
     pub power: String,
     pub acoustics: String,
+    #[serde(default)]
+    pub acoustics_applied: Option<String>,
     pub smooth_pans: bool,
     pub sub_mode: String,
     pub dual_available: bool,
@@ -238,6 +240,8 @@ pub struct SkipTelemetry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchTelemetry {
+    pub generation: u64,
+    pub track_id: i64,
     pub slot: &'static str,
     pub query: String,
     pub status: String,
@@ -362,6 +366,7 @@ mod tests {
             drops: 3,
             power: "AC".into(),
             acoustics: "reference".into(),
+            acoustics_applied: Some("reference".into()),
             smooth_pans: false,
             sub_mode: "dual".into(),
             dual_available: true,

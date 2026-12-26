@@ -104,6 +104,29 @@ struct PluginRuntime {
     config_error: Option<String>,
 }
 
+fn applied_acoustics(mpv: &MpvHandle) -> Option<AcousticsMode> {
+    let filters = mpv.get_property_json("af")?;
+    let filter = filters.as_array()?.iter().find(|f| {
+        f.get("label").and_then(serde_json::Value::as_str) == Some("neon")
+            && f.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
+    });
+    let Some(filter) = filter else {
+        return Some(AcousticsMode::Reference);
+    };
+    if filter.get("name").and_then(serde_json::Value::as_str) != Some("lavfi") {
+        return None;
+    }
+    let graph = filter.get("params")?.get("graph")?.as_str()?;
+    [AcousticsMode::Night, AcousticsMode::Headphones]
+        .into_iter()
+        .find(|mode| {
+            acoustics::lavfi_filter(*mode)
+                .and_then(|s| s.strip_prefix("lavfi=["))
+                .and_then(|s| s.strip_suffix(']'))
+                == Some(graph)
+        })
+}
+
 impl PluginRuntime {
     fn new(mpv: &MpvHandle) -> Self {
         let config_dir = mpv
@@ -848,6 +871,11 @@ impl PluginRuntime {
                 }
                 self.select_sub(mpv, slot, id);
             }
+            "neon-find-cancel" => {
+                if let Some(ticket) = args.get(1) {
+                    self.finder.cancel_ui(ticket);
+                }
+            }
             "neon-find"
                 if self.subs_ready_for_file
                     && args.get(1).and_then(|s| s.parse().ok()) == Some(self.gen_id) =>
@@ -939,7 +967,7 @@ impl PluginRuntime {
                     Some("headphones") => Some(AcousticsMode::Headphones),
                     _ => None,
                 } {
-                    if mode == self.acoustics_mode {
+                    if mode == self.acoustics_mode && applied_acoustics(mpv) == Some(mode) {
                         return;
                     }
                     if let Some(filter) = acoustics::lavfi_filter(mode) {
@@ -955,9 +983,8 @@ impl PluginRuntime {
                             mpv.show_text(msg, 1800);
                             return;
                         }
-                        if self.acoustics_mode != AcousticsMode::Reference {
-                            let _ = mpv.command(&["af", "remove", "@neon"]);
-                        }
+                        // Adding the same label replaces that filter atomically;
+                        // mpv rolls back the original chain if reinitialization fails.
                         if mpv.command(&["af", "add", &format!("@neon:{filter}")]) < 0 {
                             mpv.show_text("Audio profile unavailable", 1200);
                             return;
@@ -1087,6 +1114,8 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    generation: self.gen_id,
+                    track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
                     status: "ready".to_string(),
@@ -1107,6 +1136,8 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    generation: self.gen_id,
+                    track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
                     status: "No active subtitle track".to_string(),
@@ -1126,6 +1157,8 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    generation: self.gen_id,
+                    track_id: self.search.track_id(),
                     slot,
                     query,
                     status: "played".into(),
@@ -1139,6 +1172,8 @@ impl PluginRuntime {
             mpv,
             "user-data/neon/search_results",
             &SearchTelemetry {
+                generation: self.gen_id,
+                track_id: self.search.track_id(),
                 slot: self.search.slot(),
                 query,
                 status: "loading".to_string(),
@@ -1160,6 +1195,8 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    generation: self.gen_id,
+                    track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
                     status: "Subtitle search unavailable: worker busy, try again".to_string(),
@@ -1223,6 +1260,8 @@ impl PluginRuntime {
                                 mpv,
                                 "user-data/neon/search_results",
                                 &SearchTelemetry {
+                                    generation: self.gen_id,
+                                    track_id: self.search.track_id(),
                                     slot: self.search.slot(),
                                     query: q,
                                     status: "ready".to_string(),
@@ -1235,6 +1274,8 @@ impl PluginRuntime {
                                 mpv,
                                 "user-data/neon/search_results",
                                 &SearchTelemetry {
+                                    generation: self.gen_id,
+                                    track_id: self.search.track_id(),
                                     slot: self.search.slot(),
                                     query: q,
                                     status: msg,
@@ -1267,6 +1308,8 @@ impl PluginRuntime {
                 mpv,
                 "user-data/neon/search_results",
                 &SearchTelemetry {
+                    generation: self.gen_id,
+                    track_id: self.search.track_id(),
                     slot: self.search.slot(),
                     query,
                     status: "Subtitle search timed out, try again".to_string(),
@@ -1681,6 +1724,8 @@ impl PluginRuntime {
             drops,
             power: power_str.to_string(),
             acoustics: format!("{:?}", self.acoustics_mode).to_ascii_lowercase(),
+            acoustics_applied: applied_acoustics(mpv)
+                .map(|mode| format!("{mode:?}").to_ascii_lowercase()),
             smooth_pans: self.smooth_pans,
             sub_mode: requested_sub,
             dual_available: self.dual_available,
@@ -1790,6 +1835,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         return -1;
     }
 
+    mpv.observe_property(16, "af", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(14, "speed", MPV_FORMAT_DOUBLE);
     mpv.observe_property(1, "volume", MPV_FORMAT_DOUBLE);
     mpv.observe_property(2, "sid", MPV_FORMAT_INT64);
@@ -1956,6 +2002,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     rt.on_sub_inventory_change(&mpv);
                 }
                 "aid" => rt.on_aid_change(&mpv),
+                "af" => rt.publish_telemetry(&mpv),
                 "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
                     rt.refresh_history(&mpv);
                 }

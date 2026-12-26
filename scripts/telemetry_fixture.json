@@ -53,6 +53,7 @@
   "drops": 3,
   "power": "AC",
   "acoustics": "reference",
+  "acoustics_applied": "reference",
   "smooth_pans": false,
   "sub_mode": "dual",
   "dual_available": true,

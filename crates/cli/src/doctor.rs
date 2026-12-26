@@ -389,6 +389,15 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         }
     };
 
+    if let Some(cfg) = &cfg
+        && !crate::launch::generated_matches(paths, cfg).unwrap_or(false)
+    {
+        checks.push(CheckItem {
+            component: "generated configuration".into(),
+            status: CheckStatus::Warn,
+            detail: "Generated player/input/script options differ from current settings. Run neon apply after backing up any direct edits.".into(),
+        });
+    }
     let (manifest, manifest_check) = manifest_check(EMBEDDED_MANIFEST);
     checks.push(manifest_check);
     if let Some(manifest) = &manifest {

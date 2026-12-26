@@ -74,7 +74,7 @@ mp.register_event("file-loaded", function()
                 assert(result.episodes and #result.items==4 and result.items[1]=="Queue next 2 episodes",
                     utils.format_json(result))
                 for _,gen in ipairs({data.generation+1,data.generation,data.generation}) do
-                    mp.commandv("script-message","neon-find",tostring(gen),"pick",tostring(result.request),"1")
+                    mp.commandv("script-message","neon-find",tostring(gen),"pick",tostring(result.request),"1",result.ui_ticket or "")
                 end
                 wait_for(function()
                     local list=mp.get_property_native("playlist")

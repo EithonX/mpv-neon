@@ -21,6 +21,9 @@ impl SubSearchState {
     pub fn slot(&self) -> &'static str {
         self.source.map_or("sid", |p| p.0)
     }
+    pub fn track_id(&self) -> i64 {
+        self.source.map_or(-1, |p| p.1)
+    }
     pub fn current(&self, id: Option<i64>) -> bool {
         self.source.is_some_and(|p| Some(p.1) == id)
     }

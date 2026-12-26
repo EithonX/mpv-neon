@@ -72,7 +72,8 @@ end
 
 local R = require "renderer"
 local picker
-package.loaded["mp.input"] = {get=function(t) picker=t end,select=function(t) picker=t end}
+package.loaded["mp.input"] = {get=function(t) picker=t end,select=function(t) picker=t end,
+    terminate=function() end}
 local Pages = require "pages"
 do
     local rows = Pages.build_page("session", {
@@ -108,6 +109,7 @@ do
     picker.submit(1)
     check("queue follows id",commands[#commands][1]=="playlist-play-index" and commands[#commands][2]==1)
     table.remove(props.playlist,2)
+    page.items[1].action()
     picker.submit(1)
     check("removed item cancels",commands[#commands][1]=="osd")
     props.playlist={} props["playlist-pos"]=nil
@@ -116,8 +118,10 @@ do
     rows[#rows].action()
     picker.submit("52991 3")
     check("episode override",commands[#commands][2]=="neon-lookup-episode" and commands[#commands][3]=="88" and commands[#commands][5]=="3")
+    rows[#rows].action()
     picker.submit("52991 0")
     check("invalid episode",commands[#commands][1]=="osd")
+    rows[#rows].action()
     props["user-data/neon/lookup"]=nil
     picker.submit("52991 3")
     check("stale correction",commands[#commands][2]=="Video changed")
@@ -306,7 +310,7 @@ act(function() keys["neon-menu-pgdn"]() end) check("PgDn at end clamps", top().s
 act(function() keys["neon-menu-home"]() end) check("Home first selectable", top().selected==3, top().selected)
 act(function() keys["neon-menu-pgup"]() end) check("PgUp at start clamps", top().selected==3, top().selected)
 now=now+2
-act(function() keys["neon-menu-typeahead"]({event="press",key_text="q"}) end)
+act(function() keys["neon-menu-typeahead"]({event="press",key_text="w"}) end)
 check("typeahead no match keeps selection", top().selected==3, top().selected)
 now=now+2
 act(function() keys["neon-menu-typeahead"]({event="press",key_text="z"}) end)
@@ -1127,14 +1131,28 @@ do
     mock_json={generation=9099,request=19,items={"Stale"}}
     observers["user-data/neon/finder"]("x","{}")
     check("ignore old discovery",picker==nil)
-    mock_json={generation=9100,request=20,items={"English · SDH"}}
+    mock_json={generation=9100,request=20,items={"Unsolicited"}}
+    observers["user-data/neon/finder"]("x","{}")
+    check("ignore unsolicited finder",picker==nil)
+    props["user-data/neon/catalog"]="{}"
+    mock_json={generation=9100,tracks={},online=true,stremio=true,hint="Show"}
+    for _,row in ipairs(Pages.build_page("sub_secondary",{generation=9100}).items) do
+        if row.label=="Find subtitles" then row.action() break end
+    end
+    picker.submit("Show | en")
+    local ticket=commands[#commands][7]
+    picker=nil
+    mock_json={generation=9100,request=20,items={"English · SDH"},ui_ticket=ticket,commits={true}}
     observers["user-data/neon/finder"]("x","{}")
     check("discovery prompt",picker and picker.prompt=="OpenSubtitles")
     if picker then
         picker.submit(1)
         local command=commands[#commands]
         check("choice bound to request",command[2]=="neon-find" and command[3]=="9100"
-            and command[4]=="pick" and command[5]=="20" and command[6]=="1")
+            and command[4]=="pick" and command[5]=="20" and command[6]=="1" and command[7]==ticket)
+        local n=#commands
+        Pages.cancel_find()
+        check("committed download is not cancelled by navigation",#commands==n)
         mock_json={generation=9101,revision=1}
         observers["user-data/neon/state"]("x","{}")
         local count=#commands
@@ -1371,6 +1389,75 @@ do
     props.sid, props["secondary-sid"] = saved_sid, saved_sec
     check("sub_primary shortens PGS codec label", sub_page.items[2].value == "PGS")
     check("sub_primary shortens SRT codec label", sub_page.items[3].value == "SRT")
+end
+do
+    close_all()
+    idle=false
+    props["input-doubleclick-time"]=300
+    commands={}
+    handlers["neon-primary-click"]()
+    advance(0.24)
+    check("single click waits for real double click threshold",#commands==0)
+    handlers["neon-primary-double"]()
+    advance(.4)
+    check("valid double click only toggles fullscreen",#commands==1 and commands[1][1]=="cycle" and commands[1][2]=="fullscreen")
+    commands={}
+    handlers["neon-primary-click"]()
+    advance(.4)
+    check("single click still pauses",#commands==1 and commands[1][1]=="cycle" and commands[1][2]=="pause")
+    handlers["neon-primary-click"]()
+    observers.focused("focused",false)
+    local n=#commands
+    advance(.4)
+    check("focus loss cancels deferred click",#commands==n)
+    handlers["neon-menu-open-here"]()
+    keys["neon-menu-typeahead"]({event="down",key_text="q"})
+    check("q dismisses menu instead of quitting",not keys["neon-menu-esc"])
+    handlers["neon-sub-search-toggle"]()
+    check("search guards ordinary playback navigation",keys["neon-search-guard-LEFT"]~=nil)
+    keys["neon-search-esc"]({event="down"})
+    check("search escape protected until release",keys["neon-esc-swallow"]~=nil)
+    keys["neon-esc-swallow"]({event="up"})
+    check("search escape removes swallow",not keys["neon-esc-swallow"])
+    Pages.open_file()
+    local pending=picker
+    check("idle open uses a path input",pending and pending.prompt=="Open file")
+    pending.submit('"/tmp/Film With Spaces.mkv"')
+    check("path is loaded as one argument",commands[#commands][1]=="loadfile" and commands[#commands][2]=="/tmp/Film With Spaces.mkv")
+    Pages.open_file()
+    pending=picker
+    handlers["neon-lock-controls"]()
+    n=#commands
+    pending.submit("/tmp/wrong.mkv")
+    check("lock invalidates pending native input",#commands==n)
+    handlers["neon-lock-controls"]()
+    Pages.open_file()
+    pending=picker
+    events["start-file"]({playlist_entry_id=901})
+    n=#commands
+    pending.submit("/tmp/wrong.mkv")
+    check("new media invalidates native input",#commands==n)
+    props["input-doubleclick-time"]=nil
+end
+
+do
+    check("Windows file URI path",R.clean_clipboard_path("file:///C:/Movies/A%20B.mkv",true)=="C:/Movies/A B.mkv")
+    check("Windows UNC file URI",R.clean_clipboard_path("file://server/share/a.mkv",true)=="//server/share/a.mkv")
+    check("POSIX rejects nonlocal URI",R.clean_clipboard_path("file://server/share/a.mkv",false)=="")
+    check("reject multiple clipboard paths",R.clean_clipboard_path("/tmp/a\n/tmp/b")=="")
+    check("reject encoded NUL",R.clean_clipboard_path("file:///tmp/a%00b")=="")
+    idle=true; props["idle-active"]=true
+    local root=Pages.build_page("root",state)
+    check("idle offers actual open action",root.items[1].label=="Open file" and root.items[1].action~=nil)
+    for _,row in ipairs(root.items) do
+        check("idle omits irrelevant playback controls",row.submenu~="subtitles" and row.submenu~="video")
+    end
+    idle=false; props["idle-active"]=false
+    local items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="headphones"}).items
+    check("audio status reflects actual filter not requested profile",items[3].pill_active and items[2].value=="Not applied")
+    items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="reference"}).items
+    check("removed filter doesn't falsely show active",items[1].pill_active and not items[2].pill_active)
+    props.af=nil
 end
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end

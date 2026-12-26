@@ -302,6 +302,7 @@ pub struct Finder {
     prompt: &'static str,
     selection: [Option<i64>; 2],
     request: Option<u64>,
+    ui_ticket: Option<String>,
     slot: usize,
     choices: Vec<Choice>,
     files: Vec<(i64, File)>,
@@ -333,8 +334,16 @@ impl Finder {
     }
     pub fn cancel(&mut self) {
         self.request = None;
+        self.ui_ticket = None;
         self.choices.clear();
     }
+
+    pub fn cancel_ui(&mut self, ticket: &str) {
+        if self.ui_ticket.as_deref() == Some(ticket) {
+            self.cancel();
+        }
+    }
+
     pub fn reset(&mut self, mpv: &MpvHandle) {
         self.cancel();
         self.files.clear();
@@ -393,12 +402,19 @@ impl Finder {
     ) -> Result<()> {
         let path = mpv.get_property_string("path").unwrap_or_default();
         let value = args.get(3).map_or("", |s| s.trim());
+        let ticket = args
+            .get(5)
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+            .cloned();
         if self.request.is_some() && self.choices.is_empty() {
             return Err("Already searching");
         }
         let job = match args.get(2).map(String::as_str) {
             Some("pick") => {
-                if value.parse().ok() != self.request || self.request.is_none() {
+                if value.parse().ok() != self.request
+                    || self.request.is_none()
+                    || ticket != self.ui_ticket
+                {
                     return Ok(());
                 }
                 let Some(i) = args
@@ -499,6 +515,7 @@ impl Finder {
             return Err("Busy · Try again");
         }
         self.request = Some(request);
+        self.ui_ticket = ticket;
         mpv.show_text("Loading…", 1000);
         Ok(())
     }
@@ -512,6 +529,7 @@ impl Finder {
         if self.request != Some(request) {
             return Ok(None);
         }
+        let ticket = self.ui_ticket.take();
         self.cancel();
         match result? {
             Answer::Choices(choices) => {
@@ -522,12 +540,20 @@ impl Finder {
                     return Ok(None);
                 }
                 let labels: Vec<_> = choices.iter().map(|c| &c.label).collect();
+                let commits: Vec<_> = choices
+                    .iter()
+                    .map(|c| match &c.action {
+                        Action::Append(_) | Action::Download(..) => true,
+                        Action::Public(task) => matches!(task.as_ref(), public::Task::Fetch { .. }),
+                    })
+                    .collect();
                 publish(
                     mpv,
                     "user-data/neon/finder",
-                    &json!({"generation":generation,"request":request,"items":labels,"episodes":episodes,"prompt":self.prompt}),
+                    &json!({"generation":generation,"request":request,"items":labels,"episodes":episodes,"prompt":self.prompt,"ui_ticket":ticket,"commits":commits}),
                 );
                 self.request = Some(request);
+                self.ui_ticket = ticket;
                 self.choices = choices;
                 Ok(None)
             }
@@ -575,6 +601,20 @@ impl Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_old_ui_ticket_cannot_cancel_newer_request() {
+        let mut finder = Finder {
+            request: Some(42),
+            ui_ticket: Some("new".into()),
+            ..Default::default()
+        };
+        finder.cancel_ui("old");
+        assert_eq!(finder.request, Some(42));
+        finder.cancel_ui("new");
+        assert_eq!(finder.request, None);
+        assert!(finder.ui_ticket.is_none());
+    }
 
     #[test]
     fn slot_ranking_keeps_release_and_timing_separate_from_caption_evidence() {
