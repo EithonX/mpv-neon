@@ -312,10 +312,67 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    #[cfg(unix)]
+    fn limit_buffer(socket: &impl std::os::fd::AsRawFd, receive: bool) {
+        let bytes = 4096_i32;
+        let option = if receive {
+            libc::SO_RCVBUF
+        } else {
+            libc::SO_SNDBUF
+        };
+        // SAFETY: socket is live and bytes is a valid integer option value.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const bytes).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "setsockopt: {}", io::Error::last_os_error());
+    }
+
+    #[cfg(windows)]
+    fn limit_buffer(socket: &impl std::os::windows::io::AsRawSocket, receive: bool) {
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, WSAGetLastError, setsockopt,
+        };
+        let bytes = 4096_i32;
+        let option = if receive { SO_RCVBUF } else { SO_SNDBUF };
+        // SAFETY: socket is live and bytes is a valid integer option value.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                option,
+                (&raw const bytes).cast(),
+                std::mem::size_of_val(&bytes) as i32,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "setsockopt: {}",
+            io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+        );
+    }
+
     fn connected() -> (Arc<Socket>, TcpStream) {
+        connected_with_limits(false)
+    }
+
+    fn connected_with_limits(limited: bool) -> (Arc<Socket>, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        if limited {
+            limit_buffer(&listener, true);
+        }
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
+        if limited {
+            limit_buffer(&stream, false);
+            limit_buffer(&peer, true);
+        }
         stream.set_nonblocking(true).unwrap();
         (
             Arc::new(Socket {
@@ -356,25 +413,74 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    #[test]
-    fn blocked_write_is_cancelled_without_replaying_partial_bytes() {
-        let (socket, _peer) = connected();
-        let current = socket.clone();
-        let worker = thread::spawn(move || {
-            let payload = vec![7u8; 16 * 1024 * 1024];
-            current.write_all(&payload, timeout(Duration::from_secs(5), Timeout::Global))
-        });
-        thread::sleep(Duration::from_millis(200));
+    fn wait_for_backpressure<T>(socket: &Socket, worker: &thread::JoinHandle<T>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while poll_socket(&socket.stream, true, 50).unwrap() {
+            assert!(!worker.is_finished(), "write finished before backpressure");
+            assert!(
+                Instant::now() < deadline,
+                "socket never became non-writable"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(
             !worker.is_finished(),
-            "fixture did not fill the socket send window"
+            "write was not pending at backpressure"
         );
+    }
+
+    #[test]
+    fn blocked_write_is_cancelled_without_replaying_partial_bytes() {
+        let (socket, mut peer) = connected_with_limits(true);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // A nonperiodic payload detects replay even at common buffer boundaries.
+        let payload = Arc::new(
+            (0..16 * 1024 * 1024)
+                .scan(0x7f4a7c15_u32, |state, _| {
+                    *state ^= *state << 13;
+                    *state ^= *state >> 17;
+                    *state ^= *state << 5;
+                    Some(state.to_le_bytes()[0])
+                })
+                .collect::<Vec<_>>(),
+        );
+        let current = socket.clone();
+        let data = payload.clone();
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let _ = result_tx
+                .send(current.write_all(&data, timeout(Duration::from_secs(5), Timeout::Global)));
+        });
+        wait_for_backpressure(&socket, &worker);
+        // Drain enough data for multiple small-buffer writes, then stop the peer
+        // and observe backpressure again before cancelling.
+        let mut received = vec![0; 64 * 1024];
+        peer.read_exact(&mut received).unwrap();
+        assert!(
+            received.as_slice() == &payload[..received.len()],
+            "partial write prefix mismatch"
+        );
+        wait_for_backpressure(&socket, &worker);
         let started = Instant::now();
         socket.stopped.store(true, Ordering::Release);
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocked write did not cancel");
         assert!(
-            matches!(worker.join().unwrap(), Err(Error::Io(error)) if error.kind()==io::ErrorKind::ConnectionAborted)
+            matches!(result, Err(Error::Io(error)) if error.kind()==io::ErrorKind::ConnectionAborted)
         );
+        worker.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
+        drop(socket);
+        peer.read_to_end(&mut received).unwrap();
+        assert!(
+            received.len() < payload.len(),
+            "cancelled write delivered entire payload"
+        );
+        assert!(
+            received.as_slice() == &payload[..received.len()],
+            "partial bytes were replayed or corrupted"
+        );
     }
 
     #[test]

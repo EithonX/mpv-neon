@@ -2,6 +2,15 @@ local calls, observers, events, timers, jobs, painted = {}, {}, {}, {}, {}, {}
 local props = {path="https://cdn.example/movie.mkv", seekable=true, duration=200, speed=1,
     ["user-data/neon/pressure"]="Stable", ["stream-open-filename"]="neonbuf://ticket",
     ["demuxer-cache-duration"]=18, ["user-data/neon/disk"]={metered=false,ahead=2097152}}
+local inherited_env = {"PATH=/fixture/bin", "GITHUB_TOKEN=fixture", "gh_token=fixture",
+    "GH_ENTERPRISE_TOKEN=fixture", "GITHUB_ENTERPRISE_TOKEN=fixture", "NEON_HISTORY_RESUME=fixture",
+    "NEON_OPENSUBTITLES_KEY=fixture", "NEON_OPENSUBTITLES_TOKEN=fixture", "NEON_SUBDL_KEY=fixture",
+    "SAFE_VALUE=a=b", "GITHUB_TOKEN_HINT=not-a-secret"}
+local function assert_clean_env(env)
+    assert(type(env)=="table" and #env==3)
+    assert(env[1]=="PATH=/fixture/bin" and env[2]=="SAFE_VALUE=a=b"
+        and env[3]=="GITHUB_TOKEN_HINT=not-a-secret")
+end
 local function read(k,d) if props[k]~=nil then return props[k] end return d end
 local mp = {
     find_config_file=function() return "fixture" end,
@@ -14,7 +23,14 @@ local mp = {
         timers[#timers+1]=t
         return t
     end,
+    command_native=function(request)
+        if request.name=="subprocess" then
+            assert_clean_env(request.env)
+        end
+        return request
+    end,
     command_native_async=function(request,cb)
+        assert_clean_env(request.env)
         assert(not table.concat(request.args," "):find("cdn.example",1,true))
         local manifest
         if request.stdin_data then
@@ -44,7 +60,10 @@ local mp = {
     end
 }
 package.loaded.mp=mp
-package.loaded["mp.utils"]={parse_json=function(v) return v end,format_json=function(v) return v end}
+package.loaded["mp.utils"]={
+    parse_json=function(v) return v end,format_json=function(v) return v end,
+    get_env_list=function() return inherited_env end
+}
 local original_env,original_dofile=os.getenv,dofile
 os.getenv=function(k)
     if k=="NEON_ONLINE_PREVIEWS" then return "1" end
@@ -114,4 +133,9 @@ props.path="local.mkv"
 events["file-loaded"]()
 calls.thumb(1,1,1)
 assert(delegated)
+local explicit = mp.command_native({name="subprocess",args={"fixture"},env=inherited_env})
+assert_clean_env(explicit.env)
+assert(#inherited_env==11 and inherited_env[2]=="GITHUB_TOKEN=fixture")
+local unrelated = {name="get_property", args={"path"}}
+assert(mp.command_native(unrelated)==unrelated and unrelated.env==nil)
 print("Preview isolation passed")
