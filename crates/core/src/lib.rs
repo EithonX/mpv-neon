@@ -5,6 +5,7 @@ pub mod config;
 pub mod governor;
 pub mod history;
 pub mod manifest;
+pub mod moments;
 pub mod quality;
 pub mod skip;
 pub mod subs;

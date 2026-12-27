@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -401,6 +402,70 @@ end)
             assert source.read_text() == invalid
 
 
+def exercise_uninstall_active(cli_bin: Path, plugin_bin: Path, tmp: Path) -> None:
+    if os.name != "posix":
+        return
+    install = tmp / "active-uninstall"
+    seed_install(install, plugin_bin)
+    ready, stop = tmp / "active.ready", tmp / "active.stop"
+    driver = tmp / "active.lua"
+    driver.write_text(r"""
+local mp = require "mp"
+local utils = require "mp.utils"
+local ready, stop = os.getenv("NEON_ACTIVE_READY"), os.getenv("NEON_ACTIVE_STOP")
+mp.add_periodic_timer(.05, function()
+    local state = mp.get_property_native("user-data/neon/state")
+    if state and state ~= "" and not utils.file_info(ready) then
+        local out = assert(io.open(ready, "w")); out:close()
+    end
+    if utils.file_info(stop) then mp.commandv("quit", "0") end
+end)
+""", encoding="utf-8")
+    history = install / "neon-history.jsonl"
+    history.write_text("temporary fixture\n", encoding="utf-8")
+    moments = install / "neon-moments.json"
+    moments.write_text('{"version":1,"media":[]}', encoding="utf-8")
+    protected = [install / "neon.toml", install / "scripts" / plugin_bin.name,
+                 install / ".neon-ownership.json", history, moments]
+    before = [p.read_bytes() for p in protected]
+    cmd = [str(cli_bin), "--dir", str(install)]
+    command = [*cmd, "uninstall", "--purge-user", "--yes"]
+    clear_commands = [[*cmd, data, "clear", "--yes"] for data in ("history", "moments")]
+    with subprocess.Popen([
+        "mpv", f"--config-dir={install}", f"--script={driver}", "--vo=null", "--ao=null",
+        "--idle=yes", "--term-status-msg="
+    ], env=dict(os.environ, NEON_PRIVATE="1", NEON_OFFLINE="1",
+                NEON_ACTIVE_READY=str(ready), NEON_ACTIVE_STOP=str(stop)),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as player:
+        try:
+            deadline = time.monotonic() + 12
+            while not ready.exists() and player.poll() is None and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert ready.exists(), "active player did not initialize"
+            rejected = run(command)
+            assert rejected.returncode != 0 and "Close all Neon player windows" in rejected.stdout + rejected.stderr, rejected
+            for clear in clear_commands:
+                result = run(clear)
+                assert result.returncode != 0 and "Close all Neon player windows" in result.stdout + result.stderr, result
+            assert [p.read_bytes() for p in protected] == before
+            assert player.poll() is None
+            stop.touch()
+            output, _ = player.communicate(timeout=12)
+            assert player.returncode == 0, output
+        finally:
+            if player.poll() is None:
+                player.kill()
+                player.communicate(timeout=5)
+    for clear in clear_commands:
+        result = run(clear)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert not history.exists() and not moments.exists()
+    result = run(command)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not any(p.exists() for p in protected)
+    print("Active private mpv session blocks uninstall and data clearing; closed player releases it")
+
+
 def main() -> int:
     before = set(ROOT.iterdir())
     status = smoke()
@@ -423,6 +488,7 @@ def smoke() -> int:
         install_dir = tmp / "cfg"
         cfg_dir = config_root(install_dir)
         seed_install(install_dir, plugin_bin)
+        exercise_uninstall_active(cli_bin, plugin_bin, tmp)
 
         res = run([str(cli_bin), "--dir", str(install_dir), "apply"])
         if res.returncode != 0:

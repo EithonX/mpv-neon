@@ -109,10 +109,12 @@ Clip export keeps audio, video, subtitles and attachments when compatible with M
 
 Generated player configuration is verified against typed settings when `neon open` runs; detected drift is regenerated with a backup. Keep persistent advanced edits in `user.conf` and `user-input.conf`. Run `neon config preview --json` for the effective settings and their sources. Use `neon config undo` to inspect the previous settings from a CLI edit, then `neon config undo --apply` to swap them back. These edits use one small backup file, `neon.previous.toml`. The last three release snapshots stay available for `neon rollback`.
 
-New installs use schema 2. Absent settings follow the release. Explicit values stay pinned even if they currently match a default. Machine calibration lives in `neon-calibration.json` for schema 2. Legacy schema 1 uses its embedded calibrated tier (Balanced if omitted), independent of that file; migration carries that calibrated tier into machine state. For an existing installation, preview `neon config migrate` first. Only an exact match to the bundled legacy template, after accounting for calibration, qualifies for automatic removal of default values. Other documents keep their values. Applying a migration normalizes TOML formatting and saves the exact original in `neon.pre-migration.toml`.
+New installs use schema 2. Absent settings follow the release. Explicit values stay pinned even if they currently match a default. Machine calibration lives in `neon-calibration.json` for schema 2. Legacy schema 1, including files without a schema marker, uses its embedded calibrated tier (Balanced if omitted), independent of that file; migration carries that calibrated tier into machine state. For an existing installation, preview `neon config migrate` first. An exact match to the bundled legacy template, after accounting for calibration, can inherit current defaults. An edited full legacy template needs a choice: `--inherit-legacy-defaults` keeps differing values pinned and lets matching defaults follow releases; `--preserve-legacy-values` pins all supplied values, including old enabled online settings. Preview shows actual effective changes, including AniSkip and battery guard. Handwritten sparse legacy files keep their explicit choices. Import/export uses the same review; the settings window directs ambiguous legacy transfers to the CLI. Applying a migration normalizes TOML formatting and saves the exact original in `neon.pre-migration.toml`.
 
 ```sh
 neon config migrate --apply
+# For an edited generated legacy template, choose one policy first:
+neon config migrate --inherit-legacy-defaults --apply
 neon config set subtitles.default_mode dual
 neon config explain subtitles.default_mode
 neon config reset subtitles.default_mode
@@ -160,16 +162,16 @@ Leave this off for single-use links. A failed range check can cause mpv to open 
 - Switching devices pauses active audio. Neon also pauses if an explicitly selected device disappears from mpv's list. Automatic OS routing can change without notice. Check the output before resuming. Saved volume is restored within mpv’s configured volume limit. A lower session cap does not overwrite the saved preference. Portable launches retain preferences; two running players merge independently changed volume and speed preferences. The audio profile indicator reflects the configured Neon filter read back from mpv; that is not proof of physical output fidelity.
 - Neon leaves its custom shaders off for unrecognized transfer functions, PQ, HLG, wide-gamut sources, quarter-turn rotation and still images. A configured shader list describes the request. The display and driver determine the final output.
 
-`mpv.conf` and `input.conf` are generated deterministically from `neon.toml`. Put personal overrides in:
+`mpv.conf`, `input.conf` and the built-in `script-opts/*.conf` are generated deterministically from `neon.toml`. Put personal overrides in:
 
 - `user.conf` (included before conditional profiles in `mpv.conf`)
 - `user-input.conf` (appended to the end of `input.conf`)
 
 Open any of these files with `neon config edit user.conf`, `neon config edit user-input.conf`, or `neon config edit mpv.conf`. Generated output editing requires confirmation; add `--yes` only for intentional unattended access. `neon config path mpv.conf` prints the resolved file path.
 
-Both override files are preserved across updates and rollbacks. If you edited a generated file directly, `neon doctor` flags the change. Rebuilding saves the previous contents beside that file as `mpv.conf.saved-…` or `input.conf.saved-…`. Older files without a checksum get the same protection. Rollback recompiles your current settings and key bindings with the selected release. If its compiler rejects them, the current installation stays active.
+Both override files are preserved across updates and rollbacks. If you edited a generated file directly, `neon doctor` flags the change. Rebuilding saves changed contents beside each generated file as `<filename>.saved-…`, including the four built-in script options. Older files without a checksum get the same protection when their contents differ. Rollback recompiles your current settings and key bindings with the selected release. If its compiler rejects them, the current installation stays active.
 
-The directories `scripts`, `script-opts`, `shaders` and `fonts` belong to Neon. Back up any additions before an online update. Close mpv and its helpers first. A rollback restores the CLI, plugin, managed config, version records and Windows runtime files from a completed snapshot. Keep the installation in the same location. Older snapshots without an inventory cannot be selected.
+Neon manages its recorded files in `scripts`, `script-opts`, `shaders` and `fonts`. Keep personal modifications in the supported overrides; close mpv and its helpers before uninstalling or updating. A rollback restores the CLI, plugin, managed config, version records and Windows runtime files from a completed snapshot. Keep the installation in the same location. Older snapshots without an inventory cannot be selected.
 
 ### Settings in neon.toml
 
@@ -189,7 +191,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 
 ## Calibration and cache testing
 
-The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced normally requires median below 31.25 ms and p95 below 37.5 ms, with at most one renderer drop. A tight Balanced pass can qualify when median and p95 are below the actual 24 fps deadline (about 41.7 ms), playback is paced correctly, and both renderer and decoder report zero drops. Tight passes are limited to the measured 24 fps workload; a 40 ms render is not extrapolated to faster or larger unmeasured content. Missing drop telemetry or unpaced playback cannot qualify. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A compact result never promotes larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. The profile records both tiers and explicitly marks whether the fast workload met the deadline. If even Lite misses the fast deadline, Lite remains a safety cap, not a claim of smooth playback. Profile limits outside measured workload report unmatched instead of pretending the safe cap was measured. Auto uses the active picture dimensions and playback rate to limit shader work. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
+The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced normally requires median below 31.25 ms and p95 below 37.5 ms, with at most one renderer drop. A tight Balanced pass can qualify when median and p95 are below the actual 24 fps deadline (about 41.7 ms), playback is paced correctly, and both renderer and decoder report zero drops. Tight passes are limited to the measured 24 fps workload; a 40 ms render is not extrapolated to faster or larger unmeasured content. Missing drop telemetry or unpaced playback cannot qualify. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A compact result never promotes larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. The profile records both tiers and explicitly marks whether the fast workload met the deadline. If even Lite misses the fast deadline, Lite remains a safety cap, not a claim of smooth playback. Profile limits outside measured workload report unmatched instead of pretending the safe cap was measured. Auto checks the actual shader plan against the measured source and output dimensions and playback rate, without extrapolating to larger axes. A plan with no optional shaders needs no measured limit. With a stored measurement, Auto uses only the tested CfL and ArtCNN shader families; FSRCNNX and SSimDownscaler are not benchmarked, so those filters are left off rather than called measured. Explicitly selected GPU adapters and different rendering backends cannot reuse the stored result. mpv does not expose the active GPU name and driver as properties; run `neon doctor` after hardware or driver changes and recalibrate if needed. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
 
 **Tools > Session** shows the selected filters. **Configured** means mpv read back the expected asset. **Timed pass** means a matching render pass reported positive timing in the fresh frame data. Some backends omit pass labels.
 
@@ -253,9 +255,17 @@ drift. A network error is not reported as a current release.
 `neon repair` uses the exact recorded release tag and archive checksum rather
 than silently upgrading. `neon history` lists local records by stable ID;
 `neon history resume ID` and the home-screen Resume command seek only after verifying the current local file, duration and saved history entry. Changed durations, alternate editions or unavailable positions do not receive stale seeks. Existing history matches the path and duration, not a full file fingerprint. Normal Open file does not request Neon resume.
-`neon history clear` clears only Neon's own history log after confirmation.
+`neon history clear` clears only Neon's own history log after confirmation. Close all Neon player windows before clearing or repairing history or moments.
 If the history log is corrupt, Neon reports the error and preserves the file
-rather than erasing it on the next save.
+rather than erasing it on the next save. Run `neon history repair` to review and
+retain valid local records while discarding invalid, duplicate or over-limit
+records. New history writes cap record count, title size and total file size.
+`neon moments` reports saved moment counts; `neon moments repair` repairs
+individual malformed records in a recognized JSON document. `neon moments clear`
+removes the entire store (including moments from unavailable media) after
+confirmation. An unparseable or unknown-format document is never rewritten
+by repair. For privacy, these repairs do not create hidden backups. Close
+playback before editing local data.
 `neon cache` reports the release download and shader cache; `neon cache clear`
 removes only a verified inactive release archive after review. Shader and
 temporary stream data are kept because they may still be in use.

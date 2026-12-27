@@ -93,20 +93,7 @@ pub(crate) fn classify_content(signals: &MediaSignals) -> ContentKind {
         anime_score += 20;
     }
 
-    let fname = signals.filename.to_ascii_lowercase();
-    let anime_hints = [
-        "subsplease",
-        "erai-raws",
-        "horriblesubs",
-        "hats",
-        "judas",
-        "ember",
-        "asw",
-        "dkb",
-        "varyg",
-        "toonshub",
-    ];
-    if anime_hints.iter().any(|h| fname.contains(h)) {
+    if has_anime_release_group(&signals.filename) {
         anime_score += 10;
     }
 
@@ -119,6 +106,66 @@ pub(crate) fn classify_content(signals: &MediaSignals) -> ContentKind {
     } else {
         ContentKind::Unknown
     }
+}
+
+fn has_anime_release_group(filename: &str) -> bool {
+    let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let group = |value: &str| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "subsplease"
+                | "erai-raws"
+                | "horriblesubs"
+                | "hats"
+                | "judas"
+                | "ember"
+                | "asw"
+                | "dkb"
+                | "varyg"
+                | "toonshub"
+        )
+    };
+    if stem
+        .split('[')
+        .skip(1)
+        .filter_map(|part| part.split_once(']').map(|(value, _)| value))
+        .any(group)
+    {
+        return true;
+    }
+    let lower = stem.to_ascii_lowercase();
+    let release = lower.strip_suffix("-erai-raws").or_else(|| {
+        lower
+            .rsplit_once('-')
+            .filter(|(_, value)| group(value))
+            .map(|(release, _)| release)
+    });
+    release.is_some_and(|release| {
+        release
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| {
+                matches!(
+                    part,
+                    "480p"
+                        | "540p"
+                        | "576p"
+                        | "720p"
+                        | "1080p"
+                        | "2160p"
+                        | "webrip"
+                        | "webdl"
+                        | "bluray"
+                        | "bdrip"
+                        | "x264"
+                        | "x265"
+                        | "h264"
+                        | "h265"
+                        | "hevc"
+                        | "av1"
+                )
+            })
+    })
 }
 
 pub(crate) fn codec_efficiency_factor(codec: &str) -> f64 {
@@ -326,6 +373,46 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(classify_content(&signals), ContentKind::Cinema);
+    }
+
+    #[test]
+    fn anime_hints_require_a_release_group_not_a_title_substring() {
+        for filename in [
+            "December.Sky.2024.mkv",
+            "Remember.Me.mkv",
+            "Thats.My.Boy.mkv",
+            "The.Ember.mkv",
+            "The-Ember.mkv",
+            "Judas.mkv",
+            "/[EMBER]/Remember.Me.mkv",
+        ] {
+            let signals = MediaSignals {
+                filename: filename.into(),
+                audio_langs: vec!["jpn".into()],
+                duration_secs: 5400.,
+                ..Default::default()
+            };
+            assert_eq!(
+                classify_content(&signals),
+                ContentKind::Cinema,
+                "{filename}"
+            );
+        }
+        for filename in [
+            "[SubsPlease] Show - 01.mkv",
+            "Show.1080p-EMBER.mkv",
+            "[Erai-raws] Show.mkv",
+            "Show.720p-Erai-raws.mkv",
+            "Show [Judas].mkv",
+        ] {
+            let signals = MediaSignals {
+                filename: filename.into(),
+                audio_langs: vec!["jpn".into()],
+                duration_secs: 5400.,
+                ..Default::default()
+            };
+            assert_eq!(classify_content(&signals), ContentKind::Anime, "{filename}");
+        }
     }
 
     #[test]

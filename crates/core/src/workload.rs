@@ -91,6 +91,20 @@ impl Workload {
         true
     }
 
+    pub fn benchmarked_shader(tier: HardwareTier, shader: &str) -> bool {
+        let name = shader.rsplit('/').next().unwrap_or(shader);
+        matches!(
+            (tier, name),
+            (
+                HardwareTier::Balanced,
+                "CfL_Prediction_Lite.glsl" | "ArtCNN_C4F16.glsl"
+            ) | (
+                HardwareTier::High,
+                "CfL_Prediction.glsl" | "ArtCNN_C4F32.glsl"
+            )
+        )
+    }
+
     pub fn limit(
         &self,
         input: [u32; 2],
@@ -105,21 +119,17 @@ impl Workload {
         {
             return None;
         }
-        let pixels = |[w, h]: [u32; 2]| f64::from(w) * f64::from(h);
-        if self.source == [854, 480]
-            && (pixels(input) > (self.source[0] * self.source[1]) as f64
-                || pixels(output) > pixels([self.width, self.height]))
+        if u64::from(input[0]) > self.source[0]
+            || u64::from(input[1]) > self.source[1]
+            || output[0] > self.width
+            || output[1] > self.height
         {
             return None;
         }
-        let load = hz
-            * (pixels(input) / (self.source[0] * self.source[1]) as f64)
-                .max(pixels(output) / pixels([self.width, self.height]))
-                .max(1.);
         let cinema_limit = if self.cinema_tight { 24.05 } else { 25.0 };
-        if load <= cinema_limit {
+        if hz <= cinema_limit {
             Some(self.cinema)
-        } else if load <= 60.05
+        } else if hz <= 60.05
             && self
                 .fast_qualified
                 .unwrap_or(self.fast > HardwareTier::Lite)
@@ -155,6 +165,14 @@ mod tests {
         assert_eq!(measure([1920, 1080], 24. * 1.35), Some(Balanced));
         assert_eq!(measure([1920, 1080], 59.94), Some(Balanced));
         assert_eq!(measure([3840, 2160], 24.), None);
+        assert_eq!(w.limit([1080, 1920], [1080, 1920], 12., "vulkan"), None);
+        assert_eq!(w.limit([1920, 1080], [1920, 1080], 24., "vulkan"), None);
+        assert_eq!(w.limit([3840, 2160], [1920, 1080], 24., "vulkan"), None);
+        assert_eq!(w.limit([1280, 720], [1920, 1080], 61., "vulkan"), None);
+        assert_eq!(
+            w.limit([854, 480], [1280, 720], 60., "vulkan"),
+            Some(Balanced)
+        );
         assert_eq!(measure([0, 1080], 60.), None);
         assert_eq!(w.limit([1280, 720], [1920, 1080], 24., "opengl"), None);
     }

@@ -43,7 +43,8 @@ local hub_selected = 1
 local hub_focus_key
 local hub_hits = {}
 local skip_rect = nil
-local skip_hide_timer = nil
+local skip_hide_timer, skip_visible_since = nil, nil
+local skip_remaining = 0
 
 local marquee_offset = 0
 local marquee_timer = nil
@@ -246,18 +247,21 @@ local function layout_panel(page_id, anchor_x, anchor_y)
     local function selectable(item)
         return item and item.kind ~= "separator" and not item.disabled
     end
-    for i, item in ipairs(page.items) do
-        if selectable(item) then
-            if first_sel == 0 then first_sel = i end
-            if not active_sel and item.toggle == nil and (item.checked or item.pill_active) then
-                active_sel = i
+    if page.focus==0 then
+        first_sel = 0
+    elseif page.focus and selectable(page.items[page.focus]) then
+        first_sel = page.focus
+    else
+        for i,item in ipairs(page.items) do
+            if selectable(item) then
+                if first_sel==0 then first_sel=i end
+                if item.toggle==nil and (item.checked or item.pill_active) then
+                    active_sel=i
+                    break
+                end
             end
         end
-    end
-    if page.focus and selectable(page.items[page.focus]) then
-        first_sel = page.focus
-    elseif active_sel then
-        first_sel = active_sel
+        first_sel=active_sel or first_sel
     end
     local scroll = math.max(1, math.min(first_sel - math.floor(max_rows/2), #page.items-max_rows+1))
     return {
@@ -277,6 +281,26 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         selected = first_sel,
         hovered = nil,
     }
+end
+
+local function reset_skip_budget()
+    if skip_hide_timer then skip_hide_timer:kill() end
+    skip_hide_timer, skip_visible_since = nil, nil
+    skip_remaining = 0
+end
+
+local function skip_visibility(visible)
+    if visible and not skip_visible_since and skip_remaining>0 then
+        skip_visible_since=mp.get_time()
+        skip_hide_timer=mp.add_timeout(skip_remaining,function()
+            reset_skip_budget()
+            render_widgets()
+        end)
+    elseif not visible and skip_visible_since then
+        skip_remaining=math.max(0,skip_remaining-(mp.get_time()-skip_visible_since))
+        if skip_hide_timer then skip_hide_timer:kill() end
+        skip_hide_timer,skip_visible_since=nil,nil
+    end
 end
 
 render_widgets = function()
@@ -327,7 +351,7 @@ render_widgets = function()
                 hub_focus_key=hub_hits[hub_selected] and hub_hits[hub_selected].key
 
             end
-        elseif skip_state and skip_state.active and not locked then
+        elseif skip_state and skip_state.active and skip_remaining>0 and not locked then
             local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
             if txt ~= "" then
                 parts[#parts + 1] = txt
@@ -337,6 +361,7 @@ render_widgets = function()
     end
 
     sync_hub_keys(hub_visible)
+    skip_visibility(skip_rect~=nil)
 
     widget_ov.res_x = osd_w
     widget_ov.res_y = osd_h
@@ -669,77 +694,94 @@ local function valid_hover(pending)
         and panel.selected==pending.row and same_row(pending.item,panel.items[pending.row])
 end
 
-local function rebuild_panels()
+local queue_pages = {playlist=true,queue_item=true,clear_upcoming=true}
+local queue_changes = {playlist=true,["playlist-pos"]=true,["loop-playlist"]=true,
+    ["user-data/neon/catalog"]=true,generation=true,["queue-action"]=true}
+
+local function rebuild_panels(reason)
+    local refresh_queue = reason==nil or queue_changes[reason]
     for i = 1, #panels do
         local old = panels[i]
         local parent_row
         if i > 1 and old.parent_key then
             local parent = panels[i-1]
-            for j,item in ipairs(parent.items) do
-                if not item.disabled and (item.key or item.submenu or item.queue_id) == old.parent_key then
-                    parent_row = j
-                    break
+            local function matches(item)
+                return item and not item.disabled and (item.key or item.submenu or item.queue_id)==old.parent_key
+            end
+            if matches(parent.items[parent.selected]) then
+                parent_row=parent.selected
+            elseif hover_pending and hover_pending.panel==i-1 and valid_hover(hover_pending) then
+                for j,item in ipairs(parent.items) do
+                    if matches(item) then parent_row=j; break end
                 end
             end
-            if not parent_row or (parent.selected~=parent_row
-                and not (hover_pending and hover_pending.panel==i-1 and valid_hover(hover_pending))) then
+            if not parent_row then
                 while #panels >= i do table.remove(panels) end
                 slider_drag = nil
                 break
             end
         end
-        local fresh = layout_panel(old.id, old.x, old.y)
-        fresh.parent_key = old.parent_key
-        if parent_row then position_child(i-1, parent_row, fresh) end
-        local old_item = old.items[old.selected]
-        local sel = nil
-        if old_item and old_item.key then
-            for j,it in ipairs(fresh.items) do
-                if same_row(old_item,it) then sel=j; break end
+        if queue_pages[old.id] and not refresh_queue then
+            if parent_row then
+                local fresh={}
+                for k,v in pairs(old) do fresh[k]=v end
+                position_child(i-1,parent_row,fresh)
+                panels[i]=fresh
             end
-        elseif old_item and old_item.label then
-            local occurrence = 0
-            for j = 1, math.min(old.selected, #old.items) do
-                local it = old.items[j]
-                if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
-                    and it.kind == old_item.kind then
-                    occurrence = occurrence + 1
+        else
+            local fresh = layout_panel(old.id, old.x, old.y)
+            fresh.parent_key = old.parent_key
+            if parent_row then position_child(i-1, parent_row, fresh) end
+            local old_item = old.items[old.selected]
+            local sel = nil
+            if old_item and old_item.key then
+                for j,it in ipairs(fresh.items) do
+                    if same_row(old_item,it) then sel=j; break end
                 end
-            end
-            local seen = 0
-            for j = 1, #fresh.items do
-                local it = fresh.items[j]
-                if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
-                    and it.kind == old_item.kind and not it.disabled then
-                    seen = seen + 1
-                    if seen == occurrence then
-                        sel = j
-                        break
+            elseif old_item and old_item.label then
+                local occurrence = 0
+                for j = 1, math.min(old.selected, #old.items) do
+                    local it = old.items[j]
+                    if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
+                        and it.kind == old_item.kind then
+                        occurrence = occurrence + 1
+                    end
+                end
+                local seen = 0
+                for j = 1, #fresh.items do
+                    local it = fresh.items[j]
+                    if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
+                        and it.kind == old_item.kind and not it.disabled then
+                        seen = seen + 1
+                        if seen == occurrence then
+                            sel = j
+                            break
+                        end
                     end
                 end
             end
-        end
-        fresh.selected = sel or 0
-        fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
-        ensure_scroll(fresh)
-        local hov = old.hovered
-        if hov and same_layout(old,fresh) and same_row(old.items[hov],fresh.items[hov]) then
-            fresh.hovered = hov
-        end
-        if old_item and not sel then
-            typeahead_buffer, typeahead_until = "", 0
-            marquee_offset = 0
-            note_keyboard_input()
-            local mx,my = mp.get_mouse_pos()
-            if R.point_in_rect(mx,my,old) or R.point_in_rect(mx,my,fresh) then
-                menu_entry_guard = {x=mx,y=my,until_time=mp.get_time()+doubleclick_window()}
+            fresh.selected = sel or 0
+            fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
+            ensure_scroll(fresh)
+            local hov = old.hovered
+            if hov and same_layout(old,fresh) and same_row(old.items[hov],fresh.items[hov]) then
+                fresh.hovered = hov
             end
+            if old_item and not sel then
+                typeahead_buffer, typeahead_until = "", 0
+                marquee_offset = 0
+                note_keyboard_input()
+                local mx,my = mp.get_mouse_pos()
+                if R.point_in_rect(mx,my,old) or R.point_in_rect(mx,my,fresh) then
+                    menu_entry_guard = {x=mx,y=my,until_time=mp.get_time()+doubleclick_window()}
+                end
+            end
+            if slider_drag and slider_drag.panel==i
+                and (not same_layout(old,fresh) or not same_row(slider_drag.item,fresh.items[slider_drag.row])) then
+                slider_drag=nil
+            end
+            panels[i] = fresh
         end
-        if slider_drag and slider_drag.panel==i
-            and (not same_layout(old,fresh) or not same_row(slider_drag.item,fresh.items[slider_drag.row])) then
-            slider_drag=nil
-        end
-        panels[i] = fresh
     end
     if hover_pending and not valid_hover(hover_pending) then cancel_hover_switch() end
 end
@@ -748,7 +790,7 @@ Pages.on_sleep_update = function()
     if not menu_open then return end
     for _,panel in ipairs(panels) do
         if panel.id=="playback" or panel.id=="sleep_timer" then
-            rebuild_panels()
+            rebuild_panels("sleep")
             render_menus()
             return
         end
@@ -772,7 +814,7 @@ local function activate_selected()
         local act = item.action
         if item.keep_open then
             act()
-            rebuild_panels()
+            rebuild_panels(queue_pages[p.id] and "queue-action" or "action")
             render_menus()
         else
             close_menu()
@@ -805,7 +847,7 @@ local function apply_slider(panel, item, mx)
     if item.on_slider then
         item.on_slider(frac)
     end
-    rebuild_panels()
+    rebuild_panels("slider")
     render_menus()
 end
 
@@ -981,7 +1023,7 @@ local function open_menu(page_id, at_mouse)
         note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
             item.on_slider(math.max(0, (item.slider_value or 0) - (item.slider_step or 0.05)))
-            rebuild_panels()
+            rebuild_panels("slider")
             render_menus()
         elseif #panels > 1 then
             pop_panel(false)
@@ -1003,7 +1045,7 @@ local function open_menu(page_id, at_mouse)
             local cur = item.slider_value or 0
             local step = item.slider_step or 0.05
             item.on_slider(cur <= 1 and math.min(1, cur + step) or math.min(2, cur + step))
-            rebuild_panels()
+            rebuild_panels("slider")
             render_menus()
         elseif item and (item.submenu or item.queue_id) then
             open_child_submenu(#panels, p.selected)
@@ -1558,10 +1600,11 @@ mp.observe_property("user-data/neon/state", "native", function(_, val)
     if is_stale_telemetry(telemetry, next_t) then
         return
     end
+    local generation_changed=(telemetry and telemetry.generation)~=(next_t and next_t.generation)
     telemetry = next_t
     restore_pending_sub_timing()
     if menu_open then
-        rebuild_panels()
+        rebuild_panels(generation_changed and "generation" or "telemetry")
         render_menus()
     end
     render_widgets()
@@ -1572,7 +1615,7 @@ mp.observe_property("user-data/neon/finder", "native", function(_, raw)
     if type(data) ~= "table" or not telemetry or data.generation ~= telemetry.generation
         or type(data.request) ~= "number" then return end
     if Pages.finder_update(data) then
-        if menu_open then rebuild_panels(); render_menus() end
+        if menu_open then rebuild_panels("finder"); render_menus() end
         return
     end
     if locked or menu_open or search_open or type(data.items) ~= "table" or #data.items == 0 then return end
@@ -1580,19 +1623,14 @@ mp.observe_property("user-data/neon/finder", "native", function(_, raw)
 end)
 
 mp.observe_property("user-data/neon/skip", "native", function(_, val)
-    skip_state = parse_json_prop(val)
-    if skip_hide_timer then
-        skip_hide_timer:kill()
-        skip_hide_timer = nil
+    local next_skip=parse_json_prop(val)
+    local same_segment=skip_state and skip_state.active and next_skip and next_skip.active
+        and skip_state.label==next_skip.label and skip_state.end_time==next_skip.end_time
+    if not same_segment then
+        reset_skip_budget()
+        if next_skip and next_skip.active then skip_remaining=6 end
     end
-    if skip_state and skip_state.active then
-        skip_hide_timer = mp.add_timeout(6.0, function()
-            if skip_state then
-                skip_state.active = false
-            end
-            render_widgets()
-        end)
-    end
+    skip_state=next_skip
     render_widgets()
 end)
 
@@ -1650,7 +1688,7 @@ for _, prop in ipairs({
             render_widgets()
         end
         if menu_open then
-            rebuild_panels()
+            rebuild_panels(prop)
             render_menus()
         end
     end)
@@ -1676,8 +1714,7 @@ local function reset_file_ui()
     Pages.reset_queue()
     Pages.reset_output()
     end_compare()
-    if skip_hide_timer then skip_hide_timer:kill() end
-    skip_hide_timer = nil
+    reset_skip_budget()
     pause_suppress_until, rclick_suppress_until, pointer_suppress_until = 0, 0, 0
     Pages.reset_timing()
     skip_state, skip_rect, search_state = nil, nil, nil
@@ -1714,7 +1751,7 @@ end
 
 mp.observe_property("idle-active", "bool", function(_, idle)
     if idle then release_lock() end
-    if menu_open then rebuild_panels(); render_menus() end
+    if menu_open then rebuild_panels("idle"); render_menus() end
     render_widgets()
 end)
 
@@ -1842,7 +1879,7 @@ local function set_recovery(value)
         if not value and top and top.id=="tools" and selected and selected.recovery_action then
             close_menu()
         else
-            rebuild_panels()
+            rebuild_panels("recovery")
             render_menus()
         end
     end
@@ -2265,7 +2302,7 @@ end
 mp.register_script_message("neon-stop-after", function()
     if locked then return end
     stop_after(not Pages.stop_after)
-    if menu_open then rebuild_panels(); render_menus() end
+    if menu_open then rebuild_panels("stop-after"); render_menus() end
 end)
 
 mp.observe_property("eof-reached", "bool", function(_, eof)

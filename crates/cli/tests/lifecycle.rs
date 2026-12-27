@@ -711,6 +711,125 @@ mv "$HOME/record.tmp" "$HOME/record"
 }
 
 #[test]
+fn schema_less_preferences_preview_transfer_edit_and_migrate_without_panics() {
+    let home = std::env::temp_dir().join(format!("neon-schema-less-{}", std::process::id()));
+    let root = home.join("config/mpv");
+    let file = root.join("neon.toml");
+    let export = home.join("transfer.toml");
+    seed_complete_install(&root);
+    let raw = "\u{feff}[hardware]\r\ncalibrated_tier='lite'\r\n[audio]\r\ndefault_volume=55\r\n";
+    fs::write(&file, raw).unwrap();
+    fs::write(root.join("neon-calibration.json"), "\"high\"").unwrap();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let run = |args: &[&str]| {
+        let output = run_neon(exe, &home, args);
+        assert!(output.status.success(), "{args:?} {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&["config", "show"]).contains("calibrated_tier = \"lite\""));
+    let preview = run(&["config", "preview", "--json"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&preview).unwrap();
+    let tier = rows
+        .iter()
+        .find(|r| r["key"] == "hardware.calibrated_tier")
+        .unwrap();
+    assert_eq!(tier["effective"], "\"lite\"");
+    assert_eq!(tier["release_default"], "\"balanced\"");
+    assert_eq!(tier["source"], "user_pin");
+    run(&["config", "export", export.to_str().unwrap()]);
+    let portable = fs::read_to_string(&export).unwrap();
+    assert!(portable.contains("schema_version = 2") && portable.contains("default_volume = 55"));
+    assert!(!portable.contains("calibrated_tier"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+    run(&["config", "set", "audio.default_volume", "57"]);
+    let edited = fs::read_to_string(&file).unwrap();
+    assert!(edited.starts_with('\u{feff}') && edited.contains("default_volume=57"));
+    assert!(!edited.contains("schema_version"));
+    run(&["config", "migrate"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    run(&["config", "migrate", "--apply"]);
+    assert_eq!(
+        fs::read_to_string(root.join("neon.pre-migration.toml")).unwrap(),
+        edited
+    );
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("default_volume = 57")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("neon-calibration.json")).unwrap(),
+        "\"lite\""
+    );
+    run(&["config", "import", export.to_str().unwrap(), "--apply"]);
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("default_volume = 55")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("neon-calibration.json")).unwrap(),
+        "\"lite\""
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn edited_legacy_template_requires_a_choice_before_migration_or_transfer() {
+    let home = std::env::temp_dir().join(format!("neon-legacy-intent-{}", std::process::id()));
+    let root = home.join("config/mpv");
+    let file = root.join("neon.toml");
+    let source = home.join("legacy-transfer.toml");
+    let output = home.join("portable.toml");
+    seed_complete_install(&root);
+    let original = include_str!("../src/legacy_v1_defaults.toml")
+        .replace("default_volume = 70", "default_volume = 55");
+    fs::write(&file, &original).unwrap();
+    fs::write(&source, &original).unwrap();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let run = |args: &[&str]| run_neon(exe, &home, args);
+    let preview = run(&["config", "migrate"]);
+    assert!(preview.status.success());
+    let preview = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        preview.contains("default_volume = 55") && preview.contains("skip.aniskip: true → false")
+    );
+    assert!(preview.contains("hardware.battery_guard: true → false"));
+    assert!(!preview.contains("aniskip = true"));
+    for args in [
+        vec!["config", "migrate", "--apply"],
+        vec!["config", "export", output.to_str().unwrap()],
+        vec!["config", "import", source.to_str().unwrap(), "--apply"],
+    ] {
+        let unsuccessful = run(&args);
+        assert!(!unsuccessful.status.success(), "{args:?} {unsuccessful:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert!(!output.exists());
+    }
+    let inherited = run(&["config", "migrate", "--inherit-legacy-defaults", "--apply"]);
+    assert!(inherited.status.success(), "{inherited:?}");
+    let actual = fs::read_to_string(&file).unwrap();
+    assert!(actual.contains("schema_version = 2") && actual.contains("default_volume = 55"));
+    assert!(!actual.contains("aniskip") && !actual.contains("battery_guard"));
+    assert_eq!(
+        fs::read_to_string(root.join("neon.pre-migration.toml")).unwrap(),
+        original
+    );
+    let explicit = run(&[
+        "config",
+        "import",
+        source.to_str().unwrap(),
+        "--preserve-legacy-values",
+        "--apply",
+    ]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("online requests"));
+    let actual = fs::read_to_string(&file).unwrap();
+    assert!(actual.contains("aniskip = true") && actual.contains("battery_guard = true"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn fresh_and_migrated_outputs_match_with_identical_pins() {
     let base = std::env::temp_dir().join(format!("neon-parity-{}", std::process::id()));
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));

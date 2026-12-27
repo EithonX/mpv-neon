@@ -831,20 +831,17 @@ impl PluginRuntime {
     }
 
     fn apply_quality_plan(&mut self, mpv: &MpvHandle) {
-        let measure = |w: &neon_core::workload::Workload| {
-            let dimension =
-                |key| neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default());
-            let fps = mpv
-                .get_property_f64("container-fps")
-                .filter(|n| *n > 0.)
-                .or_else(|| mpv.get_property_f64("estimated-vf-fps"))?;
-            w.limit(
-                [dimension("video-params/w"), dimension("video-params/h")],
-                quality_ctrl::image_size(mpv),
-                fps * mpv.get_property_f64("speed").unwrap_or(1.),
-                &mpv.get_property_string("gpu-api")?,
-            )
-        };
+        let dimension =
+            |key| neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default());
+        let input = [dimension("video-params/w"), dimension("video-params/h")];
+        let output = quality_ctrl::image_size(mpv);
+        let hz = mpv
+            .get_property_f64("container-fps")
+            .filter(|n| n.is_finite() && *n > 0.)
+            .or_else(|| mpv.get_property_f64("estimated-vf-fps"))
+            .zip(mpv.get_property_f64("speed"))
+            .map(|(fps, speed)| fps * speed)
+            .filter(|n| (1.0..=240.0).contains(n));
         let auto = self.shader_mode == ShaderMode::Auto;
         let dc = self.governor.power_source() == neon_core::governor::PowerSource::Battery
             && self.cfg.hardware.battery_guard;
@@ -853,13 +850,53 @@ impl PluginRuntime {
         } else {
             self.workload.as_ref()
         }
-        .filter(|_| auto);
-        let mut evidence = WorkloadEvidence::from_measurement(
-            profile.and_then(measure),
-            profile.is_some(),
-            dc,
-            !auto || self.cfg.hardware.tier != TierSetting::Auto,
-        );
+        .filter(|_| auto && self.cfg.hardware.tier == TierSetting::Auto);
+        let measure = |w: &neon_core::workload::Workload| {
+            if mpv.get_property_string("current-vo").as_deref() != Some("gpu-next")
+                || !quality_ctrl::calibration_renderer_matches(mpv, w)
+            {
+                return None;
+            }
+            w.limit(input, output, hz?, &mpv.get_property_string("gpu-api")?)
+        };
+        let build = |tier| {
+            quality_ctrl::build_plan(
+                mpv,
+                self.config_dir.as_deref(),
+                tier,
+                self.shader_mode,
+                self.cfg.video.deband_mode,
+                self.manual_deband,
+            )
+        };
+        let requested_tier = self.cfg.effective_tier();
+        let requested = build(requested_tier);
+        let no_optional_work = profile.is_some()
+            && !dc
+            && !input.contains(&0)
+            && !output.contains(&0)
+            && hz.is_some()
+            && requested.shaders.is_empty();
+        let mut evidence = if no_optional_work {
+            WorkloadEvidence {
+                limit: None,
+                source: state::WorkloadSource::NoShaderWork,
+            }
+        } else {
+            let measured = profile.and_then(measure).filter(|&tier| {
+                tier <= neon_core::config::HardwareTier::Lite
+                    || build(tier)
+                        .shaders
+                        .iter()
+                        .any(|asset| neon_core::workload::Workload::benchmarked_shader(tier, asset))
+            });
+            WorkloadEvidence::from_measurement(
+                measured,
+                profile.is_some(),
+                dc,
+                !auto || self.cfg.hardware.tier != TierSetting::Auto,
+            )
+        };
         self.governor
             .set_battery_limit(if dc { evidence.limit } else { None });
         if let Some(cap) = self.pending_ac {
@@ -867,6 +904,24 @@ impl PluginRuntime {
         }
         self.governor
             .set_workload(if dc { None } else { evidence.limit });
+        let actual_tier = self.governor.current_tier();
+        let mut plan = if actual_tier == requested_tier {
+            requested
+        } else {
+            build(actual_tier)
+        };
+        if profile.is_some() {
+            let before = plan.shaders.len();
+            plan.shaders.retain(|asset| {
+                neon_core::workload::Workload::benchmarked_shader(actual_tier, asset)
+            });
+            if before != plan.shaders.len() {
+                plan.linear_downscaling = true;
+                if evidence.source == state::WorkloadSource::Calibrated {
+                    evidence.source = state::WorkloadSource::MeasuredSubset;
+                }
+            }
+        }
         self.workload_evidence = self.file_loaded_at.is_some().then_some(evidence);
         let _ = mpv.set_property_string(
             "user-data/neon/workload",
@@ -875,15 +930,10 @@ impl PluginRuntime {
                 .map_or("", |tier| tier.as_str()),
         );
         self.plan_since = Instant::now();
-        self.active_plan = Some(quality_ctrl::build_and_apply(
-            mpv,
-            self.config_dir.as_deref(),
-            self.governor.current_tier(),
-            self.shader_mode,
-            self.cfg.video.deband_mode,
-            self.manual_deband,
-            self.comparison.is_some(),
-        ));
+        if self.comparison.is_none() {
+            quality_ctrl::apply_plan_to_mpv(mpv, &plan);
+        }
+        self.active_plan = Some(plan);
     }
 
     fn apply_smart_cache(&mut self, mpv: &MpvHandle, is_network: bool) {
@@ -2009,11 +2059,18 @@ impl PluginRuntime {
                 self.publish_telemetry(mpv);
             }
             "neon-select-audio" if self.subs_ready_for_file => {
-                if let [_, id, generation] = args
+                if let [_, id, generation, rest @ ..] = args
+                    && rest.len() <= 1
                     && generation.parse::<u64>() == Ok(self.gen_id)
                     && let Ok(id) = id.parse::<i64>()
                     && id >= 0
                 {
+                    if let Some(expected) = rest.first()
+                        && !subs_ctrl::selection_identity_matches(mpv, "audio", id, expected)
+                    {
+                        mpv.show_text("Audio track changed", 1600);
+                        return;
+                    }
                     self.select_audio(mpv, id);
                 }
             }
@@ -2049,7 +2106,15 @@ impl PluginRuntime {
                 else {
                     return;
                 };
-                if args.get(3).and_then(|s| s.parse::<u64>().ok()) != Some(self.gen_id) {
+                if args.len() > 5
+                    || args.get(3).and_then(|s| s.parse::<u64>().ok()) != Some(self.gen_id)
+                {
+                    return;
+                }
+                if let Some(expected) = args.get(4)
+                    && !subs_ctrl::selection_identity_matches(mpv, "sub", id, expected)
+                {
+                    mpv.show_text("Subtitle track changed", 1600);
                     return;
                 }
                 self.select_sub(mpv, slot, id);
@@ -2529,7 +2594,7 @@ impl PluginRuntime {
                 }
                 WorkerResult::HttpTitle { gen_id, title } if gen_id == self.gen_id => {
                     let _ = mpv.set_property_string("force-media-title", &title);
-                    self.history.retitle(title);
+                    self.history.retitle(&title);
                 }
                 WorkerResult::AniSkip { gen_id, result }
                     if self.skip_request.as_ref().is_some_and(|request| {
@@ -3248,7 +3313,35 @@ fn load_config_dir(dir: &Path) -> Result<NeonConfig, String> {
     NeonConfig::from_install(&text, dir).map_err(|e| e.to_string())
 }
 
-fn startup_config(mpv: &MpvHandle) -> Result<(PathBuf, NeonConfig), String> {
+enum StartupError {
+    Config(String),
+    #[cfg(unix)]
+    Session(String),
+}
+
+impl StartupError {
+    fn detail(&self) -> &str {
+        match self {
+            Self::Config(detail) => detail,
+            #[cfg(unix)]
+            Self::Session(detail) => detail,
+        }
+    }
+
+    fn notice(&self) -> &'static str {
+        match self {
+            Self::Config(_) => "Neon disabled. Check neon.toml.",
+            #[cfg(unix)]
+            Self::Session(_) => {
+                "Neon could not secure this configuration. Close the manager and reopen mpv."
+            }
+        }
+    }
+}
+
+fn startup_config(
+    mpv: &MpvHandle,
+) -> Result<(PathBuf, NeonConfig, Option<std::fs::File>), StartupError> {
     let dir = mpv
         .expand_path("~~/")
         .filter(|s| !s.is_empty())
@@ -3258,9 +3351,22 @@ fn startup_config(mpv: &MpvHandle) -> Result<(PathBuf, NeonConfig), String> {
         })
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .ok_or("Cannot locate the mpv configuration directory")?;
-    let cfg = load_config_dir(&dir)?;
-    Ok((dir, cfg))
+        .ok_or_else(|| {
+            StartupError::Config("Cannot locate the mpv configuration directory".to_owned())
+        })?;
+    #[cfg(unix)]
+    let session = {
+        let file = std::fs::File::open(&dir).map_err(|e| {
+            StartupError::Session(format!("Cannot open configuration directory: {e}"))
+        })?;
+        file.try_lock_shared()
+            .map_err(|e| StartupError::Session(format!("Cannot take player session lock: {e}")))?;
+        Some(file)
+    };
+    #[cfg(not(unix))]
+    let session = None;
+    let cfg = load_config_dir(&dir).map_err(StartupError::Config)?;
+    Ok((dir, cfg, session))
 }
 
 fn current_mpv_dir() -> Option<PathBuf> {
@@ -3305,19 +3411,20 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         return -1;
     }
 
-    let (config_dir, cfg) = match startup_config(&mpv) {
+    let (config_dir, cfg, _player_session_guard) = match startup_config(&mpv) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("neon: {error}; plugin disabled");
+            eprintln!("neon: {}; plugin disabled", error.detail());
+            let notice = error.notice();
             publish(
                 &mpv,
                 "user-data/neon/state",
                 &serde_json::json!({
                     "schema": 1,
-                    "config_error": "Neon disabled. Run neon config edit."
+                    "config_error": notice
                 }),
             );
-            mpv.show_text("Neon disabled. Check neon.toml.", 4000);
+            mpv.show_text(notice, 4000);
             return -1;
         }
     };
@@ -3884,6 +3991,69 @@ mod tests {
     }
 
     #[test]
+    fn stale_track_choice_is_rejected_at_native_dispatch() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "1"),
+            ("secondary-sid", "no"),
+            ("aid", "1"),
+            ("sub-visibility", "yes"),
+            ("secondary-sub-visibility", "no"),
+            (
+                "track-list",
+                r#"[{"type":"sub","id":1,"lang":"eng"},{"type":"sub","id":2,"lang":"rus","title":"Replacement","external":true,"external-filename":"/tmp/new.srt"},{"type":"audio","id":1,"lang":"eng"},{"type":"audio","id":2,"lang":"rus"}]"#,
+            ),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.subs_ready_for_file = true;
+        let generation = rt.gen_id.to_string();
+        let stale = r#"{"type":"sub","id":2,"lang":"eng","title":"Original","external":true,"external-filename":"/tmp/old.srt"}"#;
+        let current = r#"{"type":"sub","id":2,"lang":"rus","title":"Replacement","external":true,"external-filename":"/tmp/new.srt"}"#;
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-select-sub".into(),
+                "sid".into(),
+                "2".into(),
+                generation.clone(),
+                stale.into(),
+            ],
+        );
+        assert_eq!(mock.prop("sid").as_deref(), Some("1"));
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-select-audio".into(),
+                "2".into(),
+                generation.clone(),
+                r#"{"type":"audio","id":2,"lang":"eng"}"#.into(),
+            ],
+        );
+        assert_eq!(mock.prop("file-local-options/aid"), None);
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-select-sub".into(),
+                "sid".into(),
+                "2".into(),
+                generation.clone(),
+                current.into(),
+            ],
+        );
+        assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-select-audio".into(),
+                "2".into(),
+                generation,
+                r#"{"type":"audio","id":2,"lang":"rus"}"#.into(),
+            ],
+        );
+        assert_eq!(mock.prop("file-local-options/aid").as_deref(), Some("2"));
+    }
+
+    #[test]
     fn audio_switch_resolves_only_unlocked_subtitle_slots() {
         let mut mock = mpv_abi::test_support::MockMpv::new(&[
             ("sid", "1"),
@@ -4067,6 +4237,129 @@ mod tests {
         );
         assert_eq!(mock.prop("cache-secs").as_deref(), Some("20"));
         assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn calibration_bounds_real_shader_work_and_never_claims_unmeasured_plan() {
+        use neon_core::config::HardwareTier;
+        use neon_core::governor::PowerSource;
+        use state::WorkloadSource;
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("glsl-shaders", ""),
+            ("video-params/gamma", "srgb"),
+            ("video-params/primaries", "bt.709"),
+            ("video-params/w", "1280"),
+            ("video-params/h", "720"),
+            ("video-params/pixelformat", "yuv420p"),
+            (
+                "osd-dimensions",
+                r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+            ),
+            ("container-fps", "24"),
+            ("speed", "1"),
+            ("current-vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("vulkan-device", ""),
+            ("duration", "5400"),
+            ("filename", "Film.mkv"),
+        ]);
+        let dir = std::env::temp_dir().join(format!(
+            "neon-quality-plan-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let shaders = dir.join("shaders");
+        std::fs::create_dir_all(&shaders).unwrap();
+        for shader in [
+            "CfL_Prediction.glsl",
+            "CfL_Prediction_Lite.glsl",
+            "ArtCNN_C4F32.glsl",
+            "ArtCNN_C4F16.glsl",
+            "FSRCNNX_x2_8-0-4-1.glsl",
+            "SSimDownscaler.glsl",
+        ] {
+            std::fs::write(shaders.join(shader), b"fixture asset").unwrap();
+        }
+        let profile = neon_core::workload::Workload {
+            source: [1280, 720],
+            cinema: HardwareTier::High,
+            fast: HardwareTier::Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: String::new(),
+            gpu: Some("Fixture GPU".into()),
+            driver: None,
+        };
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.config_dir = Some(dir.clone());
+        rt.cfg.hardware.tier = TierSetting::Auto;
+        rt.cfg.hardware.calibrated_tier = HardwareTier::High;
+        rt.governor = Governor::new(HardwareTier::High, true, true);
+        rt.governor.on_power_update(PowerSource::Ac, false);
+        rt.workload = Some(profile.clone());
+        rt.battery_workload = Some(profile);
+        rt.file_loaded_at = Some(Instant::now());
+
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            ["~~/shaders/CfL_Prediction.glsl"]
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::High);
+
+        mock.set_prop("video-params/w", "1920");
+        mock.set_prop("video-params/h", "1080");
+        mock.set_prop("container-fps", "60");
+        for _ in 0..3 {
+            rt.apply_quality_plan(mock.handle());
+            assert_eq!(
+                rt.workload_evidence.unwrap().source,
+                WorkloadSource::Unmatched
+            );
+            assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+            assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        }
+        mock.set_prop("video-params/pixelformat", "yuv444p");
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::NoShaderWork
+        );
+        assert_eq!(rt.workload_evidence.unwrap().limit, None);
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        mock.set_prop("video-params/pixelformat", "yuv420p");
+        mock.set_prop("video-params/w", "3840");
+        mock.set_prop("video-params/h", "2160");
+        mock.set_prop("container-fps", "24");
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        assert!(rt.active_plan.as_ref().unwrap().linear_downscaling);
+
+        mock.set_prop("video-params/w", "1280");
+        mock.set_prop("video-params/h", "720");
+        mock.set_prop("vulkan-device", "Different GPU");
+        for power in [PowerSource::Ac, PowerSource::Battery] {
+            rt.governor.on_power_update(power, false);
+            rt.apply_quality_plan(mock.handle());
+            assert_eq!(
+                rt.workload_evidence.unwrap().source,
+                WorkloadSource::Unmatched
+            );
+            assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

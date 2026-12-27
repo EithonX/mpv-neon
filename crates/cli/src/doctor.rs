@@ -353,6 +353,16 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             });
         }
     }
+    for name in crate::launch::REQUIRED_SCRIPT_OPTS {
+        let file = format!("script-opts/{name}");
+        if crate::launch::drifted(&paths.config_dir.join(&file)) {
+            checks.push(CheckItem {
+                component: file,
+                status: CheckStatus::Warn,
+                detail: "Edited or older generated options. Next rebuild saves a copy.".into(),
+            });
+        }
+    }
     checks.push(check_tool(&paths.root_dir, "ffmpeg", &["-version"]));
     checks.push(check_tool(&paths.root_dir, "yt-dlp", &["--version"]));
     checks.push(check_tool(&paths.root_dir, "deno", &["--version"]));

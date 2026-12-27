@@ -1,15 +1,15 @@
 use crate::{MpvHandle, history, publish, state_io};
-use serde::{Deserialize, Serialize};
+use neon_core::moments::{
+    MAX_DURATION_MS, MAX_FILE_MOMENTS, MAX_STORE_BYTES, MAX_TOTAL_MOMENTS, MediaMoments, Moment,
+    MomentStore, valid_label,
+};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-const MAX_FILE_MOMENTS: usize = 64;
-const MAX_TOTAL_MOMENTS: usize = 1024;
-const MAX_STORE_BYTES: u64 = 1024 * 1024;
-const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const SAMPLE_BYTES: u64 = 64 * 1024;
 const STORE: &str = "neon-moments.json";
 
@@ -106,49 +106,11 @@ fn observed_identity(mpv: &MpvHandle) -> Result<Identity> {
     local_identity(&path, (seconds * 1000.0).round() as u64, editions, edition)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Moment {
-    id: String,
-    time_ms: u64,
-    label: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct MediaMoments {
-    key: String,
-    items: Vec<Moment>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Store {
-    version: u8,
-    media: Vec<MediaMoments>,
-}
-
-fn valid_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn valid_label(value: &str) -> bool {
-    value.chars().count() <= 80
-        && value.trim() == value
-        && !value.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-}
+struct Store(MomentStore);
 
 impl Store {
     fn empty() -> Self {
-        Self {
-            version: 1,
-            media: Vec::new(),
-        }
+        Self(MomentStore::empty())
     }
 
     fn read(dir: &Path) -> Result<Self> {
@@ -157,53 +119,20 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::empty()),
             Err(_) => return Err("Cannot read saved moments"),
         };
-        let value: Self = serde_json::from_str(&text).map_err(|_| "Invalid saved moments")?;
+        let value: MomentStore =
+            serde_json::from_str(&text).map_err(|_| "Invalid saved moments")?;
         value.validate()?;
-        Ok(value)
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self.version != 1 || self.media.len() > MAX_TOTAL_MOMENTS {
-            return Err("Invalid saved moments");
-        }
-        let mut keys = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        let mut total = 0;
-        for media in &self.media {
-            if !valid_hex(&media.key, 64)
-                || !keys.insert(&media.key)
-                || media.items.is_empty()
-                || media.items.len() > MAX_FILE_MOMENTS
-            {
-                return Err("Invalid saved moments");
-            }
-            total += media.items.len();
-            for moment in &media.items {
-                if !valid_hex(&moment.id, 32)
-                    || !ids.insert(&moment.id)
-                    || moment.time_ms >= MAX_DURATION_MS
-                    || !valid_label(&moment.label)
-                {
-                    return Err("Invalid saved moments");
-                }
-            }
-        }
-        if total > MAX_TOTAL_MOMENTS {
-            return Err("Invalid saved moments");
-        }
-        Ok(())
+        Ok(Self(value))
     }
 
     fn items(&self, identity: &Identity) -> Result<Vec<Moment>> {
         let items = self
+            .0
             .media
             .iter()
             .find(|m| m.key == identity.key)
             .map(|m| m.items.clone())
             .unwrap_or_default();
-        if items.iter().any(|m| m.time_ms >= identity.duration_ms) {
-            return Err("Invalid saved moments");
-        }
         Ok(items)
     }
 
@@ -211,26 +140,29 @@ impl Store {
         if items.len() > MAX_FILE_MOMENTS {
             return Err("Saved moments limit reached");
         }
-        if items
-            .iter()
-            .any(|item| item.time_ms >= identity.duration_ms)
-        {
+        let previous = self.items(identity)?;
+        if items.iter().any(|item| {
+            item.time_ms >= identity.duration_ms
+                && !previous
+                    .iter()
+                    .any(|old| old.id == item.id && old.time_ms == item.time_ms)
+        }) {
             return Err("Invalid saved moments");
         }
-        self.media.retain(|m| m.key != identity.key);
+        self.0.media.retain(|m| m.key != identity.key);
         if !items.is_empty() {
             items.sort_by_key(|m| (m.time_ms, m.id.clone()));
-            self.media.push(MediaMoments {
+            self.0.media.push(MediaMoments {
                 key: identity.key.clone(),
                 items,
             });
         }
-        let total: usize = self.media.iter().map(|m| m.items.len()).sum();
+        let total: usize = self.0.media.iter().map(|m| m.items.len()).sum();
         if total > MAX_TOTAL_MOMENTS {
             return Err("Saved moments limit reached");
         }
-        self.validate()?;
-        let bytes = serde_json::to_vec_pretty(self).map_err(|_| "Cannot save moments")?;
+        self.0.validate()?;
+        let bytes = serde_json::to_vec_pretty(&self.0).map_err(|_| "Cannot save moments")?;
         if bytes.len() as u64 > MAX_STORE_BYTES {
             return Err("Saved moments limit reached");
         }
@@ -443,6 +375,9 @@ impl Moments {
             .iter()
             .find(|m| &m.id == id)
             .ok_or("Saved moment unavailable")?;
+        if item.time_ms >= identity.duration_ms {
+            return Err("Saved moment unavailable");
+        }
         if mpv.command(&[
             "seek",
             &format!("{:.3}", item.time_ms as f64 / 1000.0),
@@ -594,6 +529,37 @@ mod tests {
             .map(|n| moment(n as u64 * 1000, ""))
             .collect();
         assert!(store.save(&dir, &identity, over).is_err());
+        assert_eq!(
+            Store::read(&dir).unwrap().items(&identity).unwrap(),
+            vec![valid]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn out_of_range_existing_moment_can_be_deleted_without_losing_valid_moments() {
+        let dir = temp_dir();
+        let path = dir.join("film.mkv");
+        std::fs::write(&path, b"media").unwrap();
+        let identity = local_identity(path.to_str().unwrap(), 120_000, 0, 0).unwrap();
+        let valid = moment(5_000, "Kept");
+        let invalid = moment(150_000, "Out of range");
+        let store = MomentStore {
+            version: 1,
+            media: vec![MediaMoments {
+                key: identity.key.clone(),
+                items: vec![valid.clone(), invalid],
+            }],
+        };
+        std::fs::write(dir.join(STORE), serde_json::to_vec(&store).unwrap()).unwrap();
+        let mut store = Store::read(&dir).unwrap();
+        assert_eq!(store.items(&identity).unwrap().len(), 2);
+        assert!(
+            store
+                .save(&dir, &identity, vec![moment(160_000, "New invalid")])
+                .is_err()
+        );
+        store.save(&dir, &identity, vec![valid.clone()]).unwrap();
         assert_eq!(
             Store::read(&dir).unwrap().items(&identity).unwrap(),
             vec![valid]

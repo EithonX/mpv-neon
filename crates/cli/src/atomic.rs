@@ -1034,12 +1034,14 @@ fn recover_journal(
     Ok(true)
 }
 
-pub fn verify_unlocked_for_uninstall(root: &Path, config: &Path) -> Result<(), String> {
+pub fn verify_unlocked_for_uninstall(
+    root: &Path,
+    config: &Path,
+) -> Result<Option<fs::File>, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         let mut targets: Vec<PathBuf> = TOOLS.iter().map(|t| root.join(t)).collect();
-        targets.push(config.join("scripts").join("neon.dll"));
         for name in ["neon-state.json", "neon-history.jsonl", "neon.toml"] {
             targets.push(config.join(name));
         }
@@ -1059,10 +1061,36 @@ pub fn verify_unlocked_for_uninstall(root: &Path, config: &Path) -> Result<(), S
         }
     }
     #[cfg(not(windows))]
+    let _ = root;
+    lock_closed_player(config, "uninstalling")
+}
+
+pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<fs::File>, String> {
+    #[cfg(unix)]
     {
-        let _ = (root, config);
+        let directory = fs::File::open(config)
+            .map_err(|e| format!("Cannot open configuration directory: {e}"))?;
+        directory
+            .try_lock()
+            .map_err(|e| format!("Close all Neon player windows before {action}: {e}"))?;
+        Ok(Some(directory))
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let plugin = config.join("scripts/neon.dll");
+        if regular_file_metadata(&plugin)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(&plugin)
+                .map_err(|e| format!("Close all Neon player windows before {action}: {e}"))?;
+        }
+        Ok(None)
+    }
 }
 
 fn stamp() -> u128 {

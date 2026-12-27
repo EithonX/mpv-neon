@@ -151,6 +151,68 @@ mp.add_periodic_timer(.05,function()
     end
 end)
 """
+TRACK_IDENTITY = r"""
+package.path="scripts/neon_ui/?.lua;"..package.path
+local Pages=require "pages"
+local original_path=os.getenv("NEON_TRACK_ORIGINAL")
+local replacement_path=os.getenv("NEON_TRACK_REPLACEMENT")
+local saved_id
+local selected_command
+local old_row
+local function track(path)
+    for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type=="sub" and t["external-filename"]==path then return t end
+    end
+end
+local function row_for(title)
+    for _,row in ipairs(Pages.build_page("sub_primary",state()).items) do
+        if row.label and row.label:find(title,1,true) then return row end
+    end
+end
+local function capture(row)
+    local original=mp.commandv
+    local captured
+    mp.commandv=function(...)
+        local args={...}
+        if args[1]=="script-message" and args[2]=="neon-select-sub" then captured=args; return true end
+        return original(...)
+    end
+    row.action()
+    mp.commandv=original
+    return captured
+end
+mp.add_periodic_timer(.05,function()
+    local age=mp.get_time()-start
+    if age>5 then fail("track identity timeout"); return end
+    local s=state()
+    if not s or s.generation==0 or not mp.get_property_number("time-pos") then return end
+    if step==1 then
+        next_step(); msg("neon-select-sub","sid","1",tostring(s.generation))
+        mp.commandv("sub-add",original_path,"auto","External Original","eng")
+    elseif step==2 and age>.3 and track(original_path) then
+        saved_id=track(original_path).id
+        old_row=row_for("External Original")
+        if not old_row then fail("original row unavailable"); return end
+        selected_command=capture(old_row)
+        if not selected_command or not selected_command[6] then fail("expected identity missing"); return end
+        next_step()
+        mp.commandv("sub-remove",tostring(saved_id))
+        mp.commandv("sub-add",replacement_path,"auto","External Replacement","rus")
+    elseif step==3 and age>.3 and track(replacement_path) then
+        if track(replacement_path).id~=saved_id then fail("fixture did not reproduce id reuse"); return end
+        if capture(old_row) then fail("stale row dispatched replacement"); return end
+        if mp.get_property_number("sid")~=1 then fail("fixture must preserve original selection"); return end
+        next_step(); mp.commandv(selected_command[1],selected_command[2],selected_command[3],selected_command[4],selected_command[5],selected_command[6])
+    elseif step==4 and age>.3 then
+        if mp.get_property_number("sid")~=1 then fail("native accepted stale identity"); return end
+        local row=row_for("External Replacement")
+        if not row then fail("replacement row unavailable"); return end
+        next_step(); row.action()
+    elseif step==5 and mp.get_property_number("sid")==saved_id then
+        ok()
+    end
+end)
+"""
 PREFS = r"""
 mp.add_periodic_timer(.025,function()
     if mp.get_time()-start>5 then fail("preferences not restored"); return end
@@ -296,6 +358,9 @@ def main():
             "-c:s", "srt", "-metadata:s:a:0", "language=jpn", "-metadata:s:s:0", "language=eng",
             "-metadata:s:s:0", "title=English Full Dialogue", fixture,
         ], check=True, timeout=30)
+        original, replacement = root / "original.srt", root / "replacement.srt"
+        original.write_text("1\n00:00:00,000 --> 00:00:05,000\nOriginal\n")
+        replacement.write_text("1\n00:00:00,000 --> 00:00:05,000\nReplacement\n")
         text = "schema_version=2\n[hardware]\ntier='lite'\n"
         (cfg / "target-settings.toml").write_text(text)
         (cfg / "neon.toml").write_text(text)
@@ -311,7 +376,8 @@ def main():
                 "--input-doubleclick-time=300", "--term-status-msg=", "--ytdl=no", *extra_args, *map(str, paths)
             ], cwd=cfg, capture_output=True, text=True, timeout=20,
                 env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE=str(int(private)),
-                         NEON_OPEN_FIXTURE=str(fixture), NEON_LANGUAGE="en"))
+                         NEON_OPEN_FIXTURE=str(fixture), NEON_LANGUAGE="en",
+                         NEON_TRACK_ORIGINAL=str(original), NEON_TRACK_REPLACEMENT=str(replacement)))
             out = result.stdout + result.stderr
             if result.returncode or "JOURNEY_OK" not in out or "Lua error" in out or f"[{name}] FAIL" in out:
                 raise RuntimeError(f"{name}:\n{out[-6000:]}")
@@ -327,6 +393,7 @@ def main():
         second = root / "Second episode.mkv"
         shutil.copy2(fixture, second)
         run("modal_transport_and_contested_click", FOCUS, fixture, second, private=True)
+        run("stale_external_subtitle_identity", TRACK_IDENTITY, fixture, private=True)
         run("playlist_lock_transition_and_idle", LOCK_TRANSITION, fixture, second, private=True, extra_args=("--keep-open=no",))
         run("audio_profiles_and_external_filter_change", AUDIO, fixture, private=True)
         text += "[input]\npreset='potplayer'\n"

@@ -140,6 +140,7 @@ pub struct SparseUpdatesConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SparseConfig {
+    #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
     pub hardware: SparseHardwareConfig,
     pub video: SparseVideoConfig,
@@ -150,6 +151,10 @@ pub struct SparseConfig {
     pub ui: SparseUiConfig,
     pub input: SparseInputConfig,
     pub updates: SparseUpdatesConfig,
+}
+
+const fn legacy_schema_version() -> u32 {
+    1
 }
 
 impl Default for SparseConfig {
@@ -177,6 +182,14 @@ impl SparseConfig {
             return Err(ConfigError::UnsupportedSchema(parsed.schema_version));
         }
         Ok(parsed)
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        resolve_sparse(self, &NeonConfig::default())?;
+        let mut value = toml::Value::try_from(self)?;
+        let table = value.as_table_mut().ok_or(ConfigError::InvalidEdit)?;
+        table.retain(|_, v| v.as_table().is_none_or(|section| !section.is_empty()));
+        Ok(toml::to_string_pretty(&value)?)
     }
 }
 
@@ -525,10 +538,7 @@ pub fn preview_v1_to_v2(
     let backup_bytes = raw_toml.as_bytes().to_vec();
     let stripped = raw_toml.strip_prefix('\u{FEFF}').unwrap_or(raw_toml);
     let raw_value: toml::Value = toml::from_str(stripped)?;
-    let mut parsed_sparse = SparseConfig::from_toml_str(raw_toml)?;
-    if raw_value.get("schema_version").is_none() {
-        parsed_sparse.schema_version = 1;
-    }
+    let parsed_sparse = SparseConfig::from_toml_str(raw_toml)?;
     let present_leaves = flatten_toml_leaves(&raw_value);
 
     let previous_calibration = parsed_sparse.hardware.calibrated_tier;
@@ -1453,7 +1463,13 @@ pub fn portable(raw: &str) -> Result<String, ConfigError> {
     {
         hw.remove("calibrated_tier");
     }
-    value["schema_version"] = toml::Value::Integer(2);
+    value
+        .as_table_mut()
+        .ok_or(ConfigError::InvalidEdit)?
+        .insert(
+            "schema_version".into(),
+            toml::Value::Integer(i64::from(SPARSE_SCHEMA_VERSION)),
+        );
     let out = toml::to_string_pretty(&value)?;
     NeonConfig::from_toml_str(&out)?;
     Ok(out)

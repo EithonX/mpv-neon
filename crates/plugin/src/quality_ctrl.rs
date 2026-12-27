@@ -187,14 +187,31 @@ fn pick_pixel_format(hw_pixel_format: Option<String>, pixel_format: Option<Strin
         .unwrap_or_default()
 }
 
-pub fn build_and_apply(
+pub fn calibration_renderer_matches(
+    mpv: &MpvHandle,
+    profile: &neon_core::workload::Workload,
+) -> bool {
+    if mpv.get_property_string("gpu-api").as_deref() != Some(profile.api.as_str()) {
+        return false;
+    }
+    let selector = match profile.api.as_str() {
+        "vulkan" => "vulkan-device",
+        "d3d11" => "d3d11-adapter",
+        _ => return false,
+    };
+    // Calibration runs without user configuration and cannot attest a different explicit adapter selection.
+    mpv.get_property_string(selector)
+        .is_none_or(|value| value.trim().is_empty() || value == "auto")
+        && mpv.get_property_flag("gpu-sw") != Some(true)
+}
+
+pub fn build_plan(
     mpv: &MpvHandle,
     config_dir: Option<&Path>,
     tier: HardwareTier,
     shader_mode: ShaderMode,
     deband_mode: DebandMode,
     manual_deband: Option<bool>,
-    ab_bypass: bool,
 ) -> QualityPlan {
     let (signals, metrics) = collect_media_info(mpv);
     let gamma = mpv
@@ -229,9 +246,6 @@ pub fn build_and_apply(
     if !safe_input {
         plan.scale = "spline36";
         plan.cscale = "spline36";
-    }
-    if !ab_bypass {
-        apply_plan_to_mpv(mpv, &plan);
     }
     plan
 }
@@ -534,15 +548,16 @@ mod tests {
             ("linear-downscaling", "no"),
         ]);
         let plan = |mock: &MockMpv| {
-            build_and_apply(
+            let plan = build_plan(
                 mock.handle(),
                 None,
                 HardwareTier::High,
                 ShaderMode::Auto,
                 DebandMode::Auto,
                 None,
-                false,
-            )
+            );
+            apply_plan_to_mpv(mock.handle(), &plan);
+            plan
         };
         let result = plan(&mock);
         assert!(result.shaders.is_empty());

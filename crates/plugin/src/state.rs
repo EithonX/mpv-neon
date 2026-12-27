@@ -62,6 +62,8 @@ pub struct FilterEvidence {
 #[serde(rename_all = "snake_case")]
 pub enum WorkloadSource {
     Calibrated,
+    MeasuredSubset,
+    NoShaderWork,
     Unmatched,
     Estimated,
     Manual,

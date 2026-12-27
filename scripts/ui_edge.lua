@@ -37,7 +37,7 @@ package.loaded["mp"] = {
     remove_key_binding = function(n) keys[n] = nil end,
     get_osd_size = function() return osd_w, osd_h end,
     get_property_bool = function(k) if k == "idle-active" then return idle end return props[k] or false end,
-    get_property_number = function(k, d) return props[k] or d or 0 end,
+    get_property_number = function(k, d) return props[k] or (k=="playlist-count" and #props.playlist) or d or 0 end,
     get_property_native = function(k) return props[k] end,
     get_property = function(k, d) return props[k] or d or "" end,
     set_property = function(k, v) props[k] = v return true end,
@@ -62,7 +62,24 @@ package.loaded["mp"] = {
     commandv = function(...) commands[#commands + 1] = { ... } return true end,
     command_native = function(c) commands[#commands + 1] = { "native", c } end,
 }
-package.loaded["mp.utils"] = { parse_json = function() return mock_json end }
+package.loaded["mp.utils"] = {
+    parse_json=function() return mock_json end,
+    format_json=function(value)
+        local parts={}
+        local function quote(text)
+            return '"'..text:gsub('[%c\\"]',function(c)
+                if c=='"' or c=='\\' then return '\\'..c end
+                return string.format('\\u%04x',c:byte())
+            end)..'"'
+        end
+        for k,v in pairs(value) do
+            local ty=type(v)
+            assert(ty=="string" or ty=="number" or ty=="boolean")
+            parts[#parts+1]=quote(k)..":"..(ty=="string" and quote(v) or tostring(v))
+        end
+        return "{"..table.concat(parts,",").."}"
+    end,
+}
 local function advance(dt)
     now = now + dt
     local due, live = {}, {}
@@ -580,7 +597,7 @@ act(function() keys["neon-menu-right"]() end) check("Right opens child", top().i
 act(function() keys["neon-menu-down"]() keys["neon-menu-right"]() end) check("Right opens grand", top().id=="grand")
 act(function() keys["neon-menu-esc"]() end) check("Esc pops one level", keys["neon-menu-esc"]~=nil and top().id=="child", top() and top().id)
 act(function() keys["neon-menu-left"]() end) check("Left pops", top().id=="root" or top().title=="Stub")
-act(function() keys["neon-menu-left"]() end) check("Left at root keeps menu or closes cleanly", true)
+act(function() keys["neon-menu-left"]() end) check("Left at root keeps menu open", keys["neon-menu-esc"]~=nil and #panels()==1)
 close_all()
 p = open_stub()
 act(function() keys["neon-menu-down"]() end)
@@ -741,7 +758,7 @@ local function hub(entries,sel,w,h,st) return Widgets.render_idle_hub(entries,se
 for _, n in ipairs({0,1,6,7,40}) do
     local e={} for i=1,n do e[i]={path="/tmp/"..i,title="T"..i,progress=.5,time_pos=60,duration=3600} end
     local ass,hits=hub(e) check("hub history "..n, #hits==math.min(n,6)+2, #hits)
-    check("hub backdrop "..n, ass:find("0B0D",1,true)~=nil or ass~="")
+    check("hub backdrop "..n, ass:find("\\1c&H0D0B0B&\\1a&H00&",1,true)~=nil)
 end
 local corrupt={ {progress=2},{title="x",progress=-1,time_pos=9999,duration=10},
     {path="/tmp/a",title=nil,progress=0/0,time_pos="bad",duration=0},
@@ -2078,6 +2095,17 @@ do
     local segment_state={generation=91,aniskip_status="AniSkip unavailable",skipdb_status="SkipDB markers updated"}
     local chapters=Pages.build_page("chapters",segment_state).items
     check("chapter navigation exposes typed segments",chapters[1].submenu=="segments" and chapters[1].value=="2")
+    local prior_chapters=props["chapter-list"]
+    props["chapter-list"]={}
+    for i=1,13 do props["chapter-list"][i]={title="Chapter "..i,time=i*5} end
+    local chapter_rows=Pages.build_page("chapters",segment_state).items
+    check("segments coexist with deferred chapter filter",chapter_rows[1].submenu=="segments" and chapter_rows[2].label=="Find chapter")
+    chapter_rows[2].action()
+    check("deferred chapter filter preserves all chapter rows",#picker.items==13
+        and picker.items[1]=="1   Chapter 1" and picker.items[13]=="13   Chapter 13")
+    picker.submit(13)
+    check("deferred last chapter still selects actual index",props.chapter==12)
+    props["chapter-list"],props.chapter=prior_chapters,-1
     local page=Pages.build_page("segments",segment_state).items
     local detail=Pages.build_page(page[2].submenu,segment_state).items
     check("SkipDB source and confidence visible",detail[1].value=="SkipDB" and detail[4].value=="Exact" and detail[5].value=="90%")
@@ -2107,11 +2135,187 @@ do
     check("workload provenance distinguishes conservative Lite from measurement",signal[2].value=="Lite" and signal[3].value=="Signal not measured")
     signal=Pages.build_page("video_signal",{picture={workload={limit="balanced",source="calibrated"}}}).items
     check("stored measurement labelled",signal[2].value=="Balanced" and signal[3].value=="Stored measurement")
+    signal=Pages.build_page("video_signal",{picture={workload={limit="high",source="measured_subset"}}}).items
+    check("measurement subset labelled",signal[3].value=="Measured filters only")
+    signal=Pages.build_page("video_signal",{picture={workload={source="no_shader_work"}}}).items
+    check("no shader work is not labelled as a measurement",signal[3].value=="No optional shader work")
     local session=Pages.build_page("session",{preferences_error="Preferences not saved; retrying"}).items
     check("persistence error visible in Session",session[#session].label=="Preferences not saved; retrying")
     local loading=Widgets.render_search_overlay("test",{status="loading",results={}},1,960,540,state)
     check("search displays understandable loading state",loading:find("Searching dialogue",1,true)~=nil)
 end
+do
+    close_all()
+    idle=false
+    props.speed=1.35
+    handlers["neon-menu-open-standalone"]("speed")
+    check("custom speed does not arm a different speed",top().selected==0)
+    check("custom speed is displayed",top().title:find("1.35x",1,true)~=nil)
+    keys["neon-menu-enter"]()
+    check("unfocused Enter keeps custom speed",props.speed==1.35)
+    close_all()
+    for _,id in ipairs({"tools","sleep_timer"}) do
+        handlers["neon-menu-open-standalone"](id)
+        check(id.." starts unarmed",top().selected==0)
+        local count=#commands
+        keys["neon-menu-enter"]()
+        check(id.." initial Enter is inert",#commands==count)
+        close_all()
+    end
+    props.speed=1
+end
+
+do
+    close_all()
+    idle=false
+    local function visible() return overlays[2].data:find("Skip Intro",1,true)~=nil end
+    mock_json={active=true,label="Skip Intro",end_time=100}
+    observers["user-data/neon/skip"]("skip","{}")
+    check("skip visible at activation",visible())
+    advance(2)
+    handlers["neon-menu-open-standalone"]("root")
+    check("menu covers skip pill",not visible())
+    advance(8)
+    keys["neon-menu-esc"]()
+    check("skip returns after long menu cover",visible())
+    advance(1)
+    handlers["neon-sub-search-toggle"]()
+    advance(8)
+    keys["neon-search-esc"]()
+    check("skip returns after search cover",visible())
+    advance(3.1)
+    check("skip expires after six visible seconds",not visible())
+    handlers["neon-menu-open-standalone"]("root")
+    keys["neon-menu-esc"]()
+    check("spent skip budget does not reappear",not visible())
+    mock_json={active=false,label="",end_time=0}
+    observers["user-data/neon/skip"]("skip","{}")
+    handlers["neon-menu-open-standalone"]("root")
+    mock_json={active=true,label="Skip Intro",end_time=200}
+    observers["user-data/neon/skip"]("skip","{}")
+    advance(8)
+    keys["neon-menu-esc"]()
+    check("segment starting under menu gets its display budget",visible())
+    mock_json={active=false,label="",end_time=0}
+    observers["user-data/neon/skip"]("skip","{}")
+    check("segment end hides pill immediately",not visible())
+    mock_json=nil
+end
+
+do
+    close_all()
+    local old_list,old_pos,old_count=props.playlist,props["playlist-pos"],props["playlist-count"]
+    local old_speed=props.speed
+    props.playlist={}
+    props["playlist-pos"],props["playlist-count"]=4999,10000
+    for i=1,10000 do
+        props.playlist[i]={id=i,filename="/media/"..string.rep("Episode ",12)..i..".mkv"}
+    end
+    local builds,reads=0,0
+    local old_build,old_get=Pages.build_page,package.loaded.mp.get_property_native
+    Pages.build_page=function(id,s)
+        if id=="playlist" then builds=builds+1 end
+        return old_build(id,s)
+    end
+    package.loaded.mp.get_property_native=function(k)
+        if k=="playlist" then reads=reads+1 end
+        return old_get(k)
+    end
+    mock_json={generation=9200,revision=1}
+    observers["user-data/neon/state"]("state","{}")
+    local started=os.clock()
+    handlers["neon-menu-open-standalone"]("playlist")
+    local initial=os.clock()-started
+    check("large playlist opens at current media",top().items[top().selected].key=="playlist:5000")
+    started=os.clock()
+    for i=1,5 do
+        props.volume=i+50
+        observers.volume("volume",props.volume)
+        mock_json={generation=9200,hud_visible=false,revision=i+1}
+        observers["user-data/neon/state"]("state","{}")
+    end
+    local unrelated=os.clock()-started
+    print(string.format("playlist 10k: open %.1fms, ten unrelated updates %.1fms, playlist builds %d reads %d",
+        initial*1000,unrelated*1000,builds,reads))
+    check("irrelevant updates do not rebuild or read 10k playlist",builds==1 and reads==1,builds.."/"..reads)
+    check("playlist focus survives unrelated updates",top().items[top().selected].key=="playlist:5000")
+    table.insert(props.playlist,1,{id=10001,filename="/media/New.mkv"})
+    props["playlist-count"],props["playlist-pos"]=10001,5000
+    observers.playlist("playlist",props.playlist)
+    check("actual playlist mutation rebuilds",builds==2,builds)
+    check("playlist mutation preserves stable selected identity",top().items[top().selected].key=="playlist:5000")
+    props["loop-playlist"]="inf"
+    observers["loop-playlist"]("loop-playlist","inf")
+    local loop
+    for _,row in ipairs(top().items) do if row.label=="Loop Playlist" then loop=row end end
+    check("actual loop change refreshes controls",loop and loop.toggle)
+    close_all()
+    Pages.build_page,package.loaded.mp.get_property_native=old_build,old_get
+    props.playlist,props["playlist-pos"],props["playlist-count"]=old_list,old_pos,old_count
+    props["loop-playlist"],props.speed,props.volume=nil,old_speed,85
+    mock_json=nil
+end
+
+do
+    local old_tracks,old_sid,old_aid=props["track-list"],props.sid,props.aid
+    local selection_state={generation=9300,track_continuity={scope="series"}}
+    props["track-list"]={}
+    props.sid=1
+    for i=1,13 do
+        props["track-list"][i]={id=i,type="sub",lang="jpn",title="Track "..i,codec="subrip",
+            external=true,["external-filename"]="/tmp/sub"..i..".srt",["ff-index"]=0}
+    end
+    local page=Pages.build_page("sub_primary",selection_state)
+    check("large subtitle inventory has filter",page.items[1].label=="Filter tracks")
+    page.items[1].action()
+    check("filter picker displays captured subtitle",picker.items[3]:find("Track 2",1,true)~=nil)
+    props["track-list"][2]={id=2,type="sub",lang="rus",title="Replacement",codec="subrip",
+        external=true,["external-filename"]="/tmp/other.srt",["ff-index"]=0}
+    picker.submit(3)
+    check("stale filter rejects reused numeric id",commands[#commands][1]=="osd" and commands[#commands][2]=="Subtitle track changed")
+    page=Pages.build_page("sub_primary",selection_state)
+    page.items[1].action()
+    picker.submit(3)
+    check("current filter still selects exact track",commands[#commands][2]=="neon-select-sub" and commands[#commands][4]=="2"
+        and commands[#commands][6]:find("/tmp/other.srt",1,true)~=nil)
+    props["track-list"]={{id=7,type="audio",lang="eng",title="Original",codec="aac"}}
+    props.aid=7
+    page=Pages.build_page("audio",selection_state)
+    local original=page.items[1]
+    props["track-list"][1]={id=7,type="audio",lang="rus",title="Replacement",codec="aac"}
+    original.action()
+    check("stale audio action rejects reused id",commands[#commands][1]=="osd")
+    props["track-list"],props.sid,props.aid=old_tracks,old_sid,old_aid
+end
+
+do
+    local old_command,old_set=package.loaded.mp.commandv,package.loaded.mp.set_property
+    local old_clipboard,old_loop,old_path=props["clipboard/text"],props["loop-playlist"],props.path
+    props["clipboard/text"],props["loop-playlist"],props.path="/tmp/film.mkv","no","/tmp/source.mkv"
+    package.loaded.mp.commandv=function(cmd,...)
+        if cmd=="loadfile" then return false end
+        return old_command(cmd,...)
+    end
+    Pages.open_clipboard()
+    check("rejected clipboard load surfaces failure",commands[#commands][1]=="osd" and commands[#commands][2]=="Could not open file")
+    package.loaded.mp.commandv=old_command
+    package.loaded.mp.set_property=function(key,value)
+        if key=="clipboard/text" or key=="loop-playlist" then return false end
+        return old_set(key,value)
+    end
+    local function row(id,label)
+        for _,item in ipairs(Pages.build_page(id,state).items) do if item.label==label then return item end end
+    end
+    row("tools","Copy Path / URL").action()
+    check("rejected clipboard write does not claim success",props["clipboard/text"]=="/tmp/film.mkv"
+        and commands[#commands][1]=="osd" and commands[#commands][2]=="Could not copy")
+    row("playlist","Loop Playlist").action()
+    check("rejected loop update preserves off state and explains failure",props["loop-playlist"]=="no"
+        and commands[#commands][1]=="osd" and commands[#commands][2]=="Loop setting not applied")
+    package.loaded.mp.set_property=old_set
+    props["clipboard/text"],props["loop-playlist"],props.path=old_clipboard,old_loop,old_path
+end
+
 print(("ui_edge: %d cases, %d failures"):format(cases,#failures))
 for _, f in ipairs(failures) do print("FAIL: "..f) end
 os.exit(#failures==0 and 0 or 1)

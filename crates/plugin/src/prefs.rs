@@ -42,6 +42,7 @@ const READ_ERROR: &str = "Cannot read saved preferences";
 const RECOVERED: &str = "Malformed preferences preserved; defaults used";
 const INVALID_VALUES: &str = "Invalid saved preferences ignored";
 const SAVE_ERROR: &str = "Preferences not saved; retrying";
+const FOLDER_UNAVAILABLE: &str = "Preferences folder unavailable";
 
 enum ReadError {
     Io(std::io::Error),
@@ -72,8 +73,65 @@ fn read_under_lock(path: &Path) -> std::io::Result<(PersistedPrefs, Option<&'sta
     }
 }
 
+struct PreferencesRoot {
+    canonical: PathBuf,
+    has_settings: bool,
+    #[cfg(unix)]
+    directory: std::fs::File,
+    #[cfg(windows)]
+    created: u64,
+}
+
+impl PreferencesRoot {
+    fn capture(dir: &Path) -> std::io::Result<Self> {
+        let canonical = dir.canonicalize()?;
+        let metadata = std::fs::metadata(&canonical)?;
+        if !metadata.is_dir() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            has_settings: dir.join("neon.toml").is_file(),
+            #[cfg(unix)]
+            directory: std::fs::File::open(&canonical)?,
+            #[cfg(windows)]
+            created: {
+                use std::os::windows::fs::MetadataExt;
+                metadata.creation_time()
+            },
+            canonical,
+        })
+    }
+
+    fn matches(&self, dir: &Path) -> bool {
+        if dir.canonicalize().as_ref().ok() != Some(&self.canonical)
+            || (self.has_settings && !dir.join("neon.toml").is_file())
+        {
+            return false;
+        }
+        let Ok(metadata) = std::fs::metadata(dir) else {
+            return false;
+        };
+        if !metadata.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.directory.metadata().is_ok_and(|original| {
+                (original.dev(), original.ino()) == (metadata.dev(), metadata.ino())
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            metadata.creation_time() == self.created
+        }
+    }
+}
+
 pub struct PrefsStore {
     path: Option<PathBuf>,
+    root: Option<PreferencesRoot>,
     error: Option<&'static str>,
     state: PersistedPrefs,
     dirty: [bool; 2],
@@ -84,10 +142,16 @@ impl PrefsStore {
     pub fn load(config_dir: &Path) -> Self {
         if !crate::history::valid_state_dir(config_dir) {
             return Self {
-                error: Some("Preferences folder unavailable"),
+                error: Some(FOLDER_UNAVAILABLE),
                 ..Self::in_memory()
             };
         }
+        let Ok(root) = PreferencesRoot::capture(config_dir) else {
+            return Self {
+                error: Some(FOLDER_UNAVAILABLE),
+                ..Self::in_memory()
+            };
+        };
         let path = config_dir.join("neon-state.json");
         let loaded = match read_preferences(&path) {
             Ok(state) => Ok((state, None)),
@@ -110,6 +174,7 @@ impl PrefsStore {
         }
         Self {
             path: Some(path),
+            root: Some(root),
             error,
             state,
             dirty: [false; 2],
@@ -120,6 +185,7 @@ impl PrefsStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
+            root: None,
             error: None,
             state: PersistedPrefs::default(),
             dirty: [false; 2],
@@ -190,6 +256,14 @@ impl PrefsStore {
         }
     }
 
+    fn disable_persistence(&mut self) {
+        self.path = None;
+        self.root = None;
+        self.error = Some(FOLDER_UNAVAILABLE);
+        self.dirty = [false; 2];
+        self.last_change = None;
+    }
+
     pub fn flush_now(&mut self) {
         if !self.dirty.contains(&true) {
             return;
@@ -199,15 +273,22 @@ impl PrefsStore {
             self.last_change = None;
             return;
         };
+        let Some(parent) = path.parent() else { return };
+        let Some(root) = &self.root else { return };
+        if !root.matches(parent) {
+            self.disable_persistence();
+            return;
+        }
         let mut merged = None;
         let mut warning = None;
         let result = (|| -> std::io::Result<()> {
-            let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-            std::fs::create_dir_all(parent)?;
             let _lock = crate::state_io::lock(
                 &parent.join("neon-state.json.lock"),
                 std::time::Duration::from_millis(150),
             )?;
+            if !root.matches(parent) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
             // Each player only owns the fields it changed. Do not overwrite a
             // speed preference from another window merely to save this one's volume.
             let (mut latest, recovered) = read_under_lock(path)?;
@@ -227,11 +308,18 @@ impl PrefsStore {
                 .unwrap_or_default()
                 .as_nanos();
             let tmp = path.with_extension(format!("json.{}.{stamp}.tmp", std::process::id()));
+            if !root.matches(parent) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
             crate::state_io::replace_private(path, &tmp, json.as_bytes())?;
             merged = Some(latest);
             Ok(())
         })();
         if let Err(e) = result {
+            if !root.matches(parent) {
+                self.disable_persistence();
+                return;
+            }
             self.last_change = Some(Instant::now());
             if self.error != Some(SAVE_ERROR) {
                 eprintln!("Neon preferences pending: {e}");
@@ -267,6 +355,7 @@ mod tests {
     fn speed_toggle_and_atomic_persistence_work() {
         let dir = std::env::temp_dir().join(format!("neon-prefs-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut store = PrefsStore::load(&dir);
         store.set_volume(82.0);
         assert!((store.toggle_speed(1.5) - 1.0).abs() < 0.001);
@@ -383,6 +472,7 @@ mod tests {
     fn toggle_speed_preserves_custom_rate_across_reload() {
         let dir = std::env::temp_dir().join(format!("neon-prefs-x54-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut store = PrefsStore::load(&dir);
         assert!((store.toggle_speed(1.35) - 1.0).abs() < 0.001);
         assert!((store.toggle_speed(1.0) - 1.35).abs() < 0.001);
@@ -399,6 +489,7 @@ mod tests {
     fn two_instances_merge_independently_changed_preferences() {
         let dir = std::env::temp_dir().join(format!("neon-prefs-merge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut a = PrefsStore::load(&dir);
         let mut b = PrefsStore::load(&dir);
         a.toggle_speed(1.65);
@@ -408,6 +499,61 @@ mod tests {
         let mut reopened = PrefsStore::load(&dir);
         assert_eq!(reopened.volume(), Some(42.));
         assert_eq!(reopened.toggle_speed(1.), 1.65);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removed_preferences_directory_is_not_resurrected() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-removed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = PrefsStore::load(&dir);
+        store.set_volume(77.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        store.flush_now();
+        assert!(
+            !dir.exists(),
+            "a removed installation must not be recreated by an old player"
+        );
+    }
+
+    #[test]
+    fn replaced_preferences_directory_is_not_modified() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-replaced-{}", std::process::id()));
+        let old = dir.with_extension("old");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = PrefsStore::load(&dir);
+        store.set_volume(77.0);
+        std::fs::rename(&dir, &old).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        store.flush_now();
+        assert!(
+            !dir.join("neon-state.json").exists(),
+            "old player must not write to another installation"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+    }
+
+    #[test]
+    fn missing_install_settings_disables_persistence_for_this_session() {
+        let dir = std::env::temp_dir().join(format!("neon-prefs-purged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("neon.toml");
+        std::fs::write(&settings, "schema_version = 2").unwrap();
+        let mut store = PrefsStore::load(&dir);
+        store.set_volume(77.0);
+        std::fs::remove_file(&settings).unwrap();
+        store.flush_now();
+        assert_eq!(store.error(), Some(FOLDER_UNAVAILABLE));
+        assert!(!dir.join("neon-state.json").exists());
+        std::fs::write(settings, "schema_version = 2").unwrap();
+        store.set_volume(66.0);
+        store.flush_now();
+        assert!(!dir.join("neon-state.json").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

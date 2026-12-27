@@ -187,21 +187,14 @@ impl Default for NeonConfig {
 
 impl NeonConfig {
     pub fn from_toml_str(src: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(src.trim_start_matches('\u{feff}'))?;
-        if cfg.schema_version == 2 {
-            return Ok(sparse::resolve_sparse(
-                &sparse::SparseConfig::from_toml_str(src)?,
-                &Self::default(),
-            )?
-            .effective);
-        }
-        cfg.validate()?;
-        Ok(cfg)
+        let sparse = sparse::SparseConfig::from_toml_str(src)?;
+        Ok(sparse::resolve_sparse(&sparse, &Self::default())?.effective)
     }
 
     pub fn from_install(src: &str, dir: &std::path::Path) -> Result<Self, ConfigError> {
-        let mut cfg = Self::from_toml_str(src)?;
-        if sparse::SparseConfig::from_toml_str(src)?.schema_version == 2 {
+        let sparse = sparse::SparseConfig::from_toml_str(src)?;
+        let mut cfg = sparse::resolve_sparse(&sparse, &Self::default())?.effective;
+        if sparse.schema_version == sparse::SPARSE_SCHEMA_VERSION {
             if let Some(profile) = crate::workload::Workload::load(dir) {
                 cfg.hardware.calibrated_tier = profile.cinema;
                 return Ok(cfg);
@@ -494,6 +487,64 @@ mod tests {
         assert_eq!(legacy_explicit.effective_tier(), HardwareTier::Lite);
         let sparse = NeonConfig::from_install("schema_version = 2", &dir).unwrap();
         assert_eq!(sparse.effective_tier(), HardwareTier::High);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_schema_is_legacy_for_all_readers_and_bom_is_not_a_version() {
+        let dir =
+            std::env::temp_dir().join(format!("neon-config-schema-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("neon-calibration.json"), r#""high""#).unwrap();
+        for raw in [
+            "[hardware]\ncalibrated_tier='lite'\n[audio]\ndefault_volume=55",
+            "\u{feff}[hardware]\r\ncalibrated_tier='lite'\r\n[audio]\r\ndefault_volume=55",
+            "schema_version=1\n[hardware]\ncalibrated_tier='lite'\n[audio]\ndefault_volume=55",
+        ] {
+            let sparse = sparse::SparseConfig::from_toml_str(raw).unwrap();
+            assert_eq!(sparse.schema_version, 1);
+            let cfg = NeonConfig::from_toml_str(raw).unwrap();
+            assert_eq!(cfg.hardware.calibrated_tier, HardwareTier::Lite);
+            assert_eq!(cfg.audio.default_volume, 55);
+            assert_eq!(NeonConfig::from_install(raw, &dir).unwrap(), cfg);
+            let portable = sparse::portable(raw).unwrap();
+            let exported = sparse::SparseConfig::from_toml_str(&portable).unwrap();
+            assert_eq!(exported.schema_version, 2);
+            assert_eq!(exported.hardware.calibrated_tier, None);
+            assert_eq!(exported.audio.default_volume, Some(55));
+            assert_eq!(
+                NeonConfig::from_install(&portable, &dir)
+                    .unwrap()
+                    .hardware
+                    .calibrated_tier,
+                HardwareTier::High
+            );
+        }
+        for raw in ["", "\u{feff}# empty"] {
+            assert_eq!(
+                sparse::SparseConfig::from_toml_str(raw)
+                    .unwrap()
+                    .schema_version,
+                1
+            );
+            assert_eq!(
+                NeonConfig::from_install(raw, &dir)
+                    .unwrap()
+                    .hardware
+                    .calibrated_tier,
+                HardwareTier::Balanced
+            );
+            assert_eq!(sparse::portable(raw).unwrap(), "schema_version = 2\n");
+        }
+        for raw in [
+            "schema_version=0",
+            "schema_version=99",
+            "schema_version='2'",
+            "[hardware]\nunknown=true",
+        ] {
+            assert!(NeonConfig::from_toml_str(raw).is_err());
+            assert!(sparse::portable(raw).is_err());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

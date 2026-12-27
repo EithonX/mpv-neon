@@ -1,6 +1,7 @@
 use super::*;
 use neon_core::config::sparse::{
-    SparseConfig, render_settings_reference, reset_toml_leaf, resolve_sparse, set_toml_leaf,
+    BaselineSnapshot, MigrationClassification, MigrationPreview, SparseConfig, preview_v1_to_v2,
+    render_settings_reference, reset_toml_leaf, resolve_sparse, set_toml_leaf,
 };
 use std::fs;
 
@@ -9,6 +10,12 @@ pub enum Action {
     Migrate {
         #[arg(long)]
         apply: bool,
+        /// Let values matching the old generated template follow current and future defaults.
+        #[arg(long, conflicts_with = "preserve_legacy_values")]
+        inherit_legacy_defaults: bool,
+        /// Keep all existing explicit values, including any old enabled online settings.
+        #[arg(long, conflicts_with = "inherit_legacy_defaults")]
+        preserve_legacy_values: bool,
     },
     /// Print the resolved path of a configuration file.
     Path {
@@ -49,11 +56,19 @@ pub enum Action {
     },
     Export {
         file: PathBuf,
+        #[arg(long, conflicts_with = "preserve_legacy_values")]
+        inherit_legacy_defaults: bool,
+        #[arg(long, conflicts_with = "inherit_legacy_defaults")]
+        preserve_legacy_values: bool,
     },
     Import {
         file: PathBuf,
         #[arg(long)]
         apply: bool,
+        #[arg(long, conflicts_with = "preserve_legacy_values")]
+        inherit_legacy_defaults: bool,
+        #[arg(long, conflicts_with = "inherit_legacy_defaults")]
+        preserve_legacy_values: bool,
     },
 }
 
@@ -66,7 +81,7 @@ impl Action {
                 | Self::Preview { .. }
                 | Self::Explain { .. }
                 | Self::Export { .. }
-                | Self::Migrate { apply: false }
+                | Self::Migrate { apply: false, .. }
                 | Self::Undo { apply: false }
                 | Self::Import { apply: false, .. }
         )
@@ -312,6 +327,166 @@ fn commit_reviewed(
     )
 }
 
+fn report_migration(previous: &NeonConfig, preview: &MigrationPreview) -> Result<(), String> {
+    println!(
+        "Preferences: {} pinned · {} follow release defaults",
+        preview.preserved_pins.len(),
+        preview.inherited_keys.len()
+            - usize::from(preview.inherited_keys.contains("hardware.calibrated_tier"))
+    );
+    let before = serde_json::to_value(previous).map_err(|e| e.to_string())?;
+    let after = serde_json::to_value(&preview.resolved.effective).map_err(|e| e.to_string())?;
+    for key in &preview.inherited_keys {
+        if key == "hardware.calibrated_tier" {
+            continue;
+        }
+        let Some((section, field)) = key.split_once('.') else {
+            continue;
+        };
+        if before[section][field] != after[section][field] {
+            println!(
+                "{key}: {} → {}",
+                before[section][field], after[section][field]
+            );
+        }
+    }
+    if preview.resolved.effective.skip.aniskip {
+        println!(
+            "AniSkip stays enabled (online requests). Disable with neon config set skip.aniskip false."
+        );
+    }
+    Ok(())
+}
+
+struct LegacyPlan {
+    previous: NeonConfig,
+    preview: MigrationPreview,
+    unresolved: bool,
+    follow_defaults: bool,
+}
+
+fn legacy_plan(raw: &str, inherit: bool, preserve: bool) -> Result<LegacyPlan, String> {
+    let previous = NeonConfig::from_toml_str(raw).map_err(|e| e.to_string())?;
+    let generated = set_toml_leaf(
+        include_str!("legacy_v1_defaults.toml"),
+        "hardware",
+        "calibrated_tier",
+        &serde_json::to_string(&previous.hardware.calibrated_tier).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let exact = raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .replace("\r\n", "\n")
+        == generated;
+    let defaults = NeonConfig::default();
+    let baseline = BaselineSnapshot {
+        id: "bundled legacy template",
+        generated_toml: generated,
+    };
+    let inferred = preview_v1_to_v2(raw, &[baseline], &defaults).map_err(|e| e.to_string())?;
+    let generated_style =
+        inferred.classification == MigrationClassification::KnownGeneratedBaseline;
+    if inherit && !generated_style {
+        return Err(
+            "Settings do not match the full legacy template; explicit values must be preserved."
+                .into(),
+        );
+    }
+    let unresolved = generated_style && !exact && !inherit && !preserve;
+    let follow_defaults = !preserve && (exact || inherit || unresolved);
+    let preview = if follow_defaults {
+        inferred
+    } else {
+        preview_v1_to_v2(raw, &[], &defaults).map_err(|e| e.to_string())?
+    };
+    Ok(LegacyPlan {
+        previous,
+        preview,
+        unresolved,
+        follow_defaults,
+    })
+}
+
+fn report_legacy(plan: &LegacyPlan) -> Result<(), String> {
+    if plan.unresolved {
+        println!(
+            "Edited legacy-template settings. Equal values may be generated defaults or intentional pins."
+        );
+        println!("Recommended preview: inherit matching defaults, keep differing values.");
+        println!("Choose --inherit-legacy-defaults or --preserve-legacy-values before applying.");
+    } else if plan.follow_defaults {
+        println!("Matching legacy defaults will follow release defaults.");
+    } else {
+        println!("Keeping all explicit values except machine calibration.");
+    }
+    report_migration(&plan.previous, &plan.preview)
+}
+
+const LEGACY_CHOICE: &str = "No settings changed. Review and choose --inherit-legacy-defaults or --preserve-legacy-values explicitly.";
+
+fn transfer_preferences(
+    raw: &str,
+    inherit: bool,
+    preserve: bool,
+    preview_only: bool,
+    report: bool,
+) -> Result<String, String> {
+    if SparseConfig::from_toml_str(raw)
+        .map_err(|e| e.to_string())?
+        .schema_version
+        == 2
+    {
+        return neon_core::config::sparse::portable(raw).map_err(|e| e.to_string());
+    }
+    let plan = legacy_plan(raw, inherit, preserve)?;
+    if report {
+        report_legacy(&plan)?;
+    }
+    if plan.unresolved && !preview_only {
+        return Err(format!(
+            "{LEGACY_CHOICE} Use the neon config import/export command to make this choice."
+        ));
+    }
+    plan.preview
+        .migrated_sparse
+        .to_toml_string()
+        .map_err(|e| e.to_string())
+}
+
+fn migrate(
+    paths: &InstallPaths,
+    raw: &str,
+    apply: bool,
+    inherit: bool,
+    preserve: bool,
+) -> Result<(), String> {
+    if SparseConfig::from_toml_str(raw)
+        .map_err(|e| e.to_string())?
+        .schema_version
+        == 2
+    {
+        println!("Already using sparse settings.");
+        return Ok(());
+    }
+    let plan = legacy_plan(raw, inherit, preserve)?;
+    report_legacy(&plan)?;
+    let updated = plan
+        .preview
+        .migrated_sparse
+        .to_toml_string()
+        .map_err(|e| e.to_string())?;
+    if apply {
+        if plan.unresolved {
+            return Err(format!("{LEGACY_CHOICE} Then use --apply."));
+        }
+        commit(paths, raw, &updated)?;
+    } else {
+        println!("Preview only. Applying backs up the original.\n{updated}");
+    }
+    Ok(())
+}
+
 pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
     check_missing_config(paths)?;
     let file = paths.neon_toml_path();
@@ -327,41 +502,18 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
                 println!("Previous settings (use --apply to restore)\n{previous}");
             }
         }
-        Action::Migrate { apply } => {
-            if SparseConfig::from_toml_str(&raw)
-                .map_err(|e| e.to_string())?
-                .schema_version
-                == 2
-            {
-                println!("Already using sparse settings.");
-                return Ok(());
-            }
-            let tier = load_existing_config(paths)?.hardware.calibrated_tier;
-            let generated = set_toml_leaf(
-                include_str!("legacy_v1_defaults.toml"),
-                "hardware",
-                "calibrated_tier",
-                &serde_json::to_string(&tier).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            let updated = if raw == generated {
-                println!(
-                    "Matches the legacy schema 1 defaults. Equal values will follow future defaults."
-                );
-                "schema_version = 2\n".to_owned()
-            } else {
-                println!(
-                    "Unrecognized or edited settings. Keeping all explicit choices except machine calibration."
-                );
-                neon_core::config::sparse::portable(&raw).map_err(|e| e.to_string())?
-            };
-            if apply {
-                commit(paths, &raw, &updated)?;
-            } else {
-                println!(
-                    "Preview only. Use --apply to migrate and back up the original.\n{updated}"
-                );
-            }
+        Action::Migrate {
+            apply,
+            inherit_legacy_defaults,
+            preserve_legacy_values,
+        } => {
+            migrate(
+                paths,
+                &raw,
+                apply,
+                inherit_legacy_defaults,
+                preserve_legacy_values,
+            )?;
         }
         Action::Path { .. } | Action::Edit { .. } => {
             unreachable!("file actions are handled before locking")
@@ -416,8 +568,10 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
         Action::Explain { key } => {
             let sparse = SparseConfig::from_toml_str(&raw).map_err(|e| e.to_string())?;
             let mut defaults = NeonConfig::default();
-            defaults.hardware.calibrated_tier =
-                load_existing_config(paths)?.hardware.calibrated_tier;
+            if sparse.schema_version == 2 {
+                defaults.hardware.calibrated_tier =
+                    load_existing_config(paths)?.hardware.calibrated_tier;
+            }
             if key == "hardware.calibrated_tier" && sparse.schema_version == 2 {
                 println!(
                     "{} · machine tier",
@@ -447,12 +601,32 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
             let updated = reset_toml_leaf(&raw, section, key).map_err(|e| e.to_string())?;
             commit(paths, &raw, &updated)?;
         }
-        Action::Export { file } => {
-            export_portable(&raw, &file)?;
+        Action::Export {
+            file,
+            inherit_legacy_defaults,
+            preserve_legacy_values,
+        } => {
+            export_portable(
+                &raw,
+                &file,
+                inherit_legacy_defaults,
+                preserve_legacy_values,
+                true,
+            )?;
         }
-        Action::Import { file, apply } => {
-            let updated =
-                neon_core::config::sparse::portable(&read(&file)?).map_err(|e| e.to_string())?;
+        Action::Import {
+            file,
+            apply,
+            inherit_legacy_defaults,
+            preserve_legacy_values,
+        } => {
+            let updated = transfer_preferences(
+                &read(&file)?,
+                inherit_legacy_defaults,
+                preserve_legacy_values,
+                !apply,
+                true,
+            )?;
             if apply {
                 commit(paths, &raw, &updated)?;
             } else {
@@ -463,9 +637,15 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
     Ok(())
 }
 
-fn export_portable(raw: &str, file: &Path) -> Result<(), String> {
+fn export_portable(
+    raw: &str,
+    file: &Path,
+    inherit: bool,
+    preserve: bool,
+    report: bool,
+) -> Result<(), String> {
     use std::io::Write;
-    let portable = neon_core::config::sparse::portable(raw).map_err(|e| e.to_string())?;
+    let portable = transfer_preferences(raw, inherit, preserve, false, report)?;
     let mut output = fs::File::create_new(file).map_err(|e| {
         format!(
             "Create {}: {e}. Existing files are not overwritten.",
@@ -659,8 +839,7 @@ impl Draft {
 
     /// Load portable preferences into the draft, never directly into the installation.
     pub fn import(&mut self, file: &Path) -> Result<(), String> {
-        let candidate =
-            neon_core::config::sparse::portable(&read(file)?).map_err(|e| e.to_string())?;
+        let candidate = transfer_preferences(&read(file)?, false, false, false, false)?;
         self.resolve(&candidate)?;
         self.raw = candidate;
         Ok(())
@@ -668,7 +847,7 @@ impl Draft {
 
     /// Export the draft (including intentional pins), excluding device calibration.
     pub fn export(&self, file: &Path) -> Result<(), String> {
-        export_portable(&self.raw, file)
+        export_portable(&self.raw, file, false, false, false)
     }
 
     pub fn view_file(&self, file: ConfigFile) -> Result<String, String> {
@@ -746,6 +925,35 @@ mod draft_tests {
         fs::write(&imported, "not a config").unwrap();
         assert!(draft.import(&imported).is_err());
         assert_eq!(draft.raw, before);
+    }
+
+    #[test]
+    fn ambiguous_legacy_transfer_cannot_bypass_review_in_settings_draft() {
+        let (paths, _cleanup) = fixture("legacy-transfer-review");
+        let raw = include_str!("legacy_v1_defaults.toml")
+            .replace("default_volume = 70", "default_volume = 55");
+        let source = paths.root_dir.join("legacy.toml");
+        let target = paths.root_dir.join("portable.toml");
+        fs::write(&source, &raw).unwrap();
+        let mut draft = Draft::open(&paths).unwrap();
+        let before = draft.raw.clone();
+        assert!(
+            draft
+                .import(&source)
+                .unwrap_err()
+                .contains("--inherit-legacy-defaults")
+        );
+        assert_eq!(draft.raw, before);
+        fs::write(paths.neon_toml_path(), &raw).unwrap();
+        let draft = Draft::open(&paths).unwrap();
+        assert!(
+            draft
+                .export(&target)
+                .unwrap_err()
+                .contains("--preserve-legacy-values")
+        );
+        assert!(!target.exists());
+        assert_eq!(read(&paths.neon_toml_path()).unwrap(), raw);
     }
 
     #[test]

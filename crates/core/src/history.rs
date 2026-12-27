@@ -2,6 +2,19 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+pub const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_HISTORY_RECORDS: usize = 200;
+pub const MAX_HISTORY_PATH_BYTES: usize = 32768;
+pub const MAX_HISTORY_TITLE_BYTES: usize = 1024;
+
+pub fn bounded_history_title(title: &str) -> &str {
+    let mut end = title.len().min(MAX_HISTORY_TITLE_BYTES);
+    while !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    &title[..end]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub path: String,
@@ -24,7 +37,7 @@ struct RawHistoryLine {
 pub fn serialize_history_line(path: &str, title: &str, time_pos: f64, duration: f64) -> String {
     serde_json::json!({
         "path": path,
-        "title": title,
+        "title": bounded_history_title(title),
         "time_pos": if time_pos.is_finite() { time_pos.max(0.0) } else { 0.0 },
         "duration": if duration.is_finite() { duration.max(0.0) } else { 0.0 },
     })
@@ -35,7 +48,7 @@ fn history_line_path(line: &str) -> Option<String> {
     serde_json::from_str::<RawHistoryLine>(line)
         .ok()
         .and_then(|raw| raw.path)
-        .filter(|p| !p.trim().is_empty())
+        .filter(|p| !p.trim().is_empty() && p.len() <= MAX_HISTORY_PATH_BYTES)
 }
 
 pub fn validate_neon_history(jsonl: &str) -> Result<(), usize> {
@@ -78,12 +91,82 @@ pub fn append_capped_history(existing: &str, new_line: &str, max_lines: usize) -
         None => false,
     });
     lines.reverse();
-    let start = lines.len().saturating_sub(max_lines);
+    let mut bytes = 0;
+    let mut start = lines.len();
+    for line in lines.iter().rev().take(max_lines.min(MAX_HISTORY_RECORDS)) {
+        bytes += line.len() + 1;
+        if bytes > MAX_HISTORY_BYTES {
+            break;
+        }
+        start -= 1;
+    }
     let mut out = lines[start..].join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
     out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryRepair {
+    pub content: String,
+    pub retained: usize,
+    pub discarded: usize,
+    pub shortened_titles: usize,
+}
+
+pub fn repair_history(bytes: &[u8]) -> HistoryRepair {
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    let mut size = 0;
+    let mut discarded = 0;
+    let mut shortened_titles = 0;
+    for line in bytes.rsplit(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let entry = std::str::from_utf8(line)
+            .ok()
+            .filter(|line| validate_neon_history(line).is_ok())
+            .and_then(|line| parse_watch_history(line, 1).pop());
+        let Some(entry) = entry else {
+            discarded += 1;
+            continue;
+        };
+        if entry.path.len() > MAX_HISTORY_PATH_BYTES
+            || !std::path::Path::new(&entry.path).is_absolute()
+            || entry.path.contains("://")
+            || entry.path.starts_with("//")
+            || entry.path.starts_with(r"\\")
+            || seen.contains(&entry.path)
+            || lines.len() == MAX_HISTORY_RECORDS
+        {
+            discarded += 1;
+            continue;
+        }
+        let record =
+            serialize_history_line(&entry.path, &entry.title, entry.time_pos, entry.duration);
+        if size + record.len() + 1 > MAX_HISTORY_BYTES {
+            discarded += 1;
+            continue;
+        }
+        size += record.len() + 1;
+        seen.insert(entry.path);
+        shortened_titles += usize::from(entry.title.len() > MAX_HISTORY_TITLE_BYTES);
+        lines.push(record);
+    }
+    let retained = lines.len();
+    lines.reverse();
+    let mut content = lines.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    HistoryRepair {
+        content,
+        retained,
+        discarded,
+        shortened_titles,
+    }
 }
 
 /// Parses mpv's watch-history JSONL file and returns up to `limit` most recent unique entries.
@@ -138,6 +221,61 @@ pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_bounds_title_and_total_serialized_bytes() {
+        let title = "🎞".repeat(2_000_000);
+        let line = serialize_history_line("/media.mkv", &title, 30., 100.);
+        assert!(line.len() < 2048);
+        assert_eq!(
+            parse_watch_history(&line, 1)[0].title.len(),
+            MAX_HISTORY_TITLE_BYTES
+        );
+        let mut log = String::new();
+        for i in 0..MAX_HISTORY_RECORDS {
+            let path = format!("/{}-{i}", "x".repeat(MAX_HISTORY_PATH_BYTES - 6));
+            log = append_capped_history(
+                &log,
+                &serialize_history_line(&path, "Film", 30., 100.),
+                MAX_HISTORY_RECORDS,
+            );
+        }
+        assert!(log.len() <= MAX_HISTORY_BYTES);
+        assert_eq!(validate_neon_history(&log), Ok(()));
+        assert!(
+            parse_watch_history(&log, MAX_HISTORY_RECORDS)[0]
+                .path
+                .ends_with("-199")
+        );
+    }
+
+    #[test]
+    fn repair_keeps_valid_latest_rows_despite_truncated_and_non_utf8_rows() {
+        let path = if cfg!(windows) {
+            "C:/movie.mkv"
+        } else {
+            "/movie.mkv"
+        };
+        let other = if cfg!(windows) {
+            "C:/other.mkv"
+        } else {
+            "/other.mkv"
+        };
+        let mut bytes = format!(
+            "{}\n{{broken\n{}\n{}\n",
+            serialize_history_line(path, "old", 10., 100.),
+            serialize_history_line(other, "other", 20., 100.),
+            serialize_history_line(path, "new", 30., 100.)
+        )
+        .into_bytes();
+        bytes.extend_from_slice(b"\xff\n{\"path\":");
+        let repaired = repair_history(&bytes);
+        assert_eq!((repaired.retained, repaired.discarded), (2, 4));
+        let entries = parse_watch_history(&repaired.content, 200);
+        assert_eq!(entries[0].time_pos, 30.);
+        assert_eq!(entries[1].path, other);
+        assert_eq!(validate_neon_history(&repaired.content), Ok(()));
+    }
 
     #[test]
     fn neon_history_validation_identifies_corruption_without_discarding_entries() {

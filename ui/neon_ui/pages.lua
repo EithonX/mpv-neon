@@ -75,7 +75,7 @@ local function build_root(state)
         }
         return {width=320,items=items}
     end
-    local playlist = mp.get_property_native("playlist") or {}
+    local playlist_count = mp.get_property_number("playlist-count",0)
     local chapters = mp.get_property_native("chapter-list") or {}
     local chapter = mp.get_property_number("chapter", -1)
     local chapter_value = nil
@@ -87,7 +87,7 @@ local function build_root(state)
         title = nil,
         width = 370,
         items = {
-            { label = T("Playlist"), value = tostring(#playlist), submenu = "playlist" },
+            { label = T("Playlist"), value = tostring(playlist_count), submenu = "playlist" },
             { label = T("Chapters"), value = chapter_value, submenu = "chapters" },
             { label = T("Saved moments"), value = saved and saved.status=="ready" and tostring(#saved.items) or nil,
                 submenu = "moments" },
@@ -276,7 +276,10 @@ local function moments_page(state)
     if not data or data.status~="ready" then
         page.items[1]={label=moments_reason(data),disabled=true}
         if data and data.can_refresh then
-            page.items[2]={label=T("Refresh"),action=function() moment_command(data,"refresh") end}
+            page.items[#page.items+1]={label=T("Refresh"),action=function() moment_command(data,"refresh") end}
+        end
+        if data and (data.error=="Invalid saved moments" or data.error=="Cannot read saved moments") then
+            page.items[#page.items+1]={label="neon moments repair",disabled=true}
         end
         return page
     end
@@ -311,7 +314,7 @@ local function moment_page(state, id, confirm)
                     }}
                 end
                 return {title=title,width=320,items={
-                    {label=T("Jump to moment"),action=function() moment_command(data,"jump",id) end},
+                    {label=T("Jump to moment"),disabled=item.time_ms>=data.duration_ms,action=function() moment_command(data,"jump",id) end},
                     {label=T("Rename moment"),disabled=not has_input,action=function()
                         M.open_input("get",{
                             prompt=T("Rename moment"),default_text=moment_name(item),
@@ -358,22 +361,29 @@ local function playlist_label(entry, i)
 end
 
 local function add_find(items, current, prompt)
-    if not has_input or #items < 12 then return 0 end
-    local labels, actions = {}, {}
-    local default_item = 1
-    for i, row in ipairs(items) do
-        if row.action and not row.disabled then
-            labels[#labels+1], actions[#actions+1] = i .. "   " .. row.label, row.action
-            if i <= current+1 then default_item = #labels end
-        end
+    local count=#items
+    if not has_input or count < 12 then return 0 end
+    local available,rows=false,{}
+    for i,row in ipairs(items) do
+        rows[i]=row
+        if not available and not row.disabled and row.action then available=true end
     end
-    if #labels == 0 then return 0 end
-    table.insert(items, 1, {
-        label = prompt,
-        action = function()
-            M.open_input("select", {
-                prompt = prompt, items = labels, default_item = default_item,
-                submit = function(i) if actions[i] then actions[i]() end end,
+    if not available then return 0 end
+    table.insert(items,1,{
+        label=prompt,
+        action=function()
+            local labels,actions={},{}
+            local default_item=1
+            for i=1,count do
+                local row=rows[i]
+                if row.action and not row.disabled then
+                    labels[#labels+1], actions[#actions+1]=i.."   "..row.label,row.action
+                    if i<=current+1 then default_item=#labels end
+                end
+            end
+            M.open_input("select",{
+                prompt=prompt,items=labels,default_item=default_item,
+                submit=function(i) if actions[i] then actions[i]() end end,
             })
         end,
     })
@@ -568,21 +578,32 @@ local function clear_page()
     }}
 end
 
+local playlist_row = {__index=function(row,key)
+    local value
+    if key=="label" then
+        value=playlist_label(row,row.index)
+    elseif key=="action" then
+        local id,idx,filename=row.id,row.index-1,row.filename
+        value=function() play_entry(id,idx,filename) end
+    end
+    if value~=nil then rawset(row,key,value) end
+    return value
+end}
+
 local function build_playlist(state)
     local items = {}
     local pl = mp.get_property_native("playlist") or {}
     local pos = mp.get_property_number("playlist-pos", -1)
     for i, entry in ipairs(pl) do
         local idx, id, filename = i-1, entry.id, entry.filename
-        items[#items + 1] = {
-            label = playlist_label(entry, i),
-            key = entry.id and ("playlist:"..entry.id) or ("playlist-index:"..i..":"..(filename or "")),
+        items[#items + 1] = setmetatable({
+            id=id,index=i,filename=filename,title=entry.title,
+            key = id and ("playlist:"..id) or ("playlist-index:"..i..":"..(filename or "")),
             queue_id = #pl>1 and id or nil,
             value = #pl>1 and id and "…" or nil,
             pill = (idx == pos) and "NOW" or nil,
             pill_active = (idx == pos),
-            action = function() play_entry(id, idx, filename) end,
-        }
+        },playlist_row)
     end
     local offset = add_find(items, pos, T("Find in playlist"))
     if #items > 0 then
@@ -1078,6 +1099,46 @@ local function timing_track(slot)
     end
 end
 
+local selection_fields={"type","id","lang","title","codec","external","external-filename",
+    "ff-index","src-id","forced","hearing-impaired","visual-impaired","commentary","default","original",
+    "demux-channel-count","demux-samplerate"}
+
+local function track_choice(track)
+    local identity,parts={},{}
+    for _,field in ipairs(selection_fields) do
+        local value=track[field]
+        identity[field]=value
+        local text=tostring(value)
+        parts[#parts+1]=type(value)..":"..#text..":"..text
+    end
+    return identity,table.concat(parts,";")
+end
+
+local function current_choice(identity)
+    for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type==identity.type and track.id==identity.id then
+            for _,field in ipairs(selection_fields) do
+                if track[field]~=identity[field] then return false end
+            end
+            return true
+        end
+    end
+    return false
+end
+
+local function choose_track(identity,context,select)
+    if timing_context()~=context or not current_choice(identity) then
+        R.notice(identity.type=="sub" and T("Subtitle track changed") or T("Playback changed"),1.6)
+        return
+    end
+    local raw=require("mp.utils").format_json(identity)
+    if type(raw)~="string" or raw=="" then
+        R.notice(T("Playback changed"),1.6)
+        return
+    end
+    select(identity.id,raw)
+end
+
 local audio_timing
 
 local function reconcile_audio_timing()
@@ -1113,9 +1174,14 @@ local function build_audio(state)
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
     local aid = tonumber(mp.get_property_number("aid", 0)) or 0
-    local function select_audio(id)
+    local context=timing_context()
+    local function select_audio(id,identity)
         if continuity_data(state) then
-            mp.commandv("script-message","neon-select-audio",tostring(id),string.format("%.0f",state.generation))
+            if identity then
+                mp.commandv("script-message","neon-select-audio",tostring(id),string.format("%.0f",state.generation),identity)
+            else
+                mp.commandv("script-message","neon-select-audio",tostring(id),string.format("%.0f",state.generation))
+            end
         else
             mp.set_property("aid",id==0 and "no" or tostring(id))
         end
@@ -1130,12 +1196,13 @@ local function build_audio(state)
             local meta = {}
             if t.codec and t.codec ~= "" then meta[#meta + 1] = t.codec end
             if t["demux-channel-count"] then meta[#meta + 1] = tostring(t["demux-channel-count"]) .. "ch" end
+            local identity,key=track_choice(t)
             items[#items + 1] = {
                 label = label,
-                key = "audio:"..t.id,
+                key = "audio:"..key,
                 value = (#meta > 0) and table.concat(meta, " · ") or nil,
                 checked = active,
-                action = function() select_audio(t.id) end,
+                action = function() choose_track(identity,context,select_audio) end,
             }
         end
     end
@@ -1458,9 +1525,14 @@ local function build_sub_tracks(is_secondary, state)
     local tracks = mp.get_property_native("track-list") or {}
     local prop = is_secondary and "secondary-sid" or "sid"
     local cur = mp.get_property_number(prop, 0)
-    local function select_track(id)
+    local context=timing_context()
+    local function select_track(id,identity)
         if state and type(state.generation) == "number" then
-            mp.commandv("script-message", "neon-select-sub", prop, tostring(id), string.format("%.0f", state.generation))
+            if identity then
+                mp.commandv("script-message", "neon-select-sub", prop, tostring(id), string.format("%.0f", state.generation),identity)
+            else
+                mp.commandv("script-message", "neon-select-sub", prop, tostring(id), string.format("%.0f", state.generation))
+            end
         else
             mp.set_property(prop, id == 0 and "no" or tostring(id))
             mp.set_property_bool(is_secondary and "secondary-sub-visibility" or "sub-visibility", id ~= 0)
@@ -1519,14 +1591,15 @@ local function build_sub_tracks(is_secondary, state)
             local active = (t.id == cur)
             if active then focus = #items + 1 end
             local occupied = t.id == other
+            local identity,key=track_choice(t)
             items[#items + 1] = {
                 label = label,
-                key = "subtitle:"..t.id,
+                key = "subtitle:"..key,
                 disabled = occupied and not (state and state.generation),
                 value = occupied and (cur > 0 and T("Swap") or T("Move")) or detail,
                 pill = active and "ON" or nil,
                 pill_active = active,
-                action = function() select_track(t.id) end,
+                action = function() choose_track(identity,context,select_track) end,
             }
             if not first then duplicates[label] = { item = items[#items], id = t.id } end
         end
@@ -2021,9 +2094,10 @@ end
 local function build_speed()
     local cur = mp.get_property_number("speed", 1.0)
     local presets = { 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0 }
-    local items = {}
+    local items,matched = {},false
     for _, sp in ipairs(presets) do
-        local active = math.abs(cur - sp) < 0.02
+        local active = math.abs(cur - sp) < 0.001
+        matched=matched or active
         items[#items + 1] = {
             label = string.format("%.2fx", sp),
             pill = active and "ON" or nil,
@@ -2031,7 +2105,8 @@ local function build_speed()
             action = function() mp.set_property_number("speed", sp) end,
         }
     end
-    return { title = T("Speed"), width = 240, items = items }
+    return {title=matched and T("Speed") or (T("Speed").." · "..string.format("%.2fx",cur)),
+        focus=not matched and 0 or nil,width=240,items=items}
 end
 
 local function recent_actions()
@@ -2317,7 +2392,7 @@ local function build_sleep()
             if sleep_timer==timer then clear_sleep(); R.notice(T("Sleep timer cancelled"),1.4) end
         end}
     end
-    return {title=T("Sleep timer"),width=320,items=items}
+    return {title=T("Sleep timer"),focus=0,width=320,items=items}
 end
 
 local function build_playback(state)
@@ -2488,6 +2563,8 @@ end
 
 local workload_sources = {
     calibrated=T("Stored measurement"),
+    measured_subset=T("Measured filters only"),
+    no_shader_work=T("No optional shader work"),
     unmatched=T("Signal not measured"),
     estimated=T("Hardware estimate"),
     manual=T("Manual profile"),
@@ -2669,6 +2746,9 @@ local function session_page(state)
     }
     if type(state.history_error) == "string" then
         items[#items+1] = detail(T("History"), state.history_error)
+        if state.history_error=="History contains invalid data" or state.history_error=="Cannot read history" then
+            items[#items+1]={label="neon history repair",disabled=true}
+        end
     end
     if type(state.preferences_error) == "string" then
         items[#items+1] = {label=preference_errors[state.preferences_error] or T("Preferences unavailable"), disabled=true}
@@ -2750,6 +2830,7 @@ local function build_tools(state)
     local hud = (state and state.hud_visible) or false
     local page = {
         title = T("Tools"),
+        focus = 0,
         width = 390,
         items = {
             {

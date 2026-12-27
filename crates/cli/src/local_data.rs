@@ -1,6 +1,11 @@
 use crate::{InstallPaths, approval, atomic, provision, settings, ui};
 use clap::Subcommand;
-use neon_core::history::{HistoryEntry, parse_watch_history, validate_neon_history};
+use neon_core::history::{
+    HistoryEntry, MAX_HISTORY_BYTES, MAX_HISTORY_RECORDS, parse_watch_history, repair_history,
+    validate_neon_history,
+};
+use neon_core::moments::{MAX_STORE_BYTES, MomentStore, repair_moments};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -8,6 +13,11 @@ use std::process::ExitCode;
 pub enum HistoryAction {
     /// Open an item by its stable identifier. Neon restores its saved position.
     Resume { id: String },
+    /// Repair damaged history, retaining valid local records.
+    Repair {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Clear the Neon history log; media and mpv's independent history stay intact.
     Clear {
         #[arg(long)]
@@ -18,15 +28,15 @@ pub enum HistoryAction {
 fn history_raw(paths: &InstallPaths) -> Result<Option<String>, String> {
     let path = paths.config_dir.join("neon-history.jsonl");
     atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
-    match atomic::read_regular_text(&path, 4 * 1024 * 1024) {
+    match atomic::read_regular_text(&path, MAX_HISTORY_BYTES as u64) {
         Ok(raw) => Ok(Some(raw)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Read local history: {e}")),
     }
 }
 
-fn history_snapshot(paths: &InstallPaths) -> Result<Option<(u64, String)>, String> {
-    let path = paths.config_dir.join("neon-history.jsonl");
+fn store_snapshot(paths: &InstallPaths, name: &str) -> Result<Option<(u64, String)>, String> {
+    let path = paths.config_dir.join(name);
     atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
     let Some(meta) = atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -34,12 +44,245 @@ fn history_snapshot(paths: &InstallPaths) -> Result<Option<(u64, String)>, Strin
     Ok(Some((meta.len(), provision::digest(&path)?)))
 }
 
+fn history_snapshot(paths: &InstallPaths) -> Result<Option<(u64, String)>, String> {
+    store_snapshot(paths, "neon-history.jsonl")
+}
+
+const MAX_REPAIR_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_repair_input(
+    paths: &InstallPaths,
+    name: &str,
+    before: &(u64, String),
+) -> Result<Vec<u8>, String> {
+    if before.0 > MAX_REPAIR_BYTES {
+        return Err(
+            "Store is too large for bounded repair. Keep a copy manually or use clear.".into(),
+        );
+    }
+    let file =
+        atomic::open_regular_read(&paths.config_dir.join(name)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_REPAIR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    use sha2::{Digest, Sha256};
+    if bytes.len() as u64 != before.0 || hex::encode(Sha256::digest(&bytes)) != before.1 {
+        return Err("Store changed during review. Retry.".into());
+    }
+    Ok(bytes)
+}
+
+fn replace_private_store(paths: &InstallPaths, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = paths.config_dir.join(name);
+    atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+    atomic::regular_file_metadata(&path).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let temp = paths
+        .config_dir
+        .join(format!("{name}.{}.{stamp}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
+    let write = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = write.and_then(|()| {
+        atomic::regular_file_metadata(&path)?;
+        std::fs::rename(&temp, &path)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|e| e.to_string())?;
+    atomic::sync_dir(&paths.config_dir);
+    Ok(())
+}
+
+fn mutate_store(
+    paths: &InstallPaths,
+    name: &str,
+    expected: &(u64, String),
+    replacement: Option<&[u8]>,
+) -> Result<(), String> {
+    let _manager = atomic::lock(&paths.root_dir)?;
+    if atomic::has_transaction_journal(&paths.root_dir) {
+        return Err("Recover the pending update before editing local data.".into());
+    }
+    let _player_guard = atomic::lock_closed_player(&paths.config_dir, "editing local data")?;
+    let lock = paths.config_dir.join(format!("{name}.lock"));
+    atomic::validate_destination_ancestors(&paths.root_dir, &lock)?;
+    let _store_lock = atomic::lock_file(&lock)?;
+    if store_snapshot(paths, name)?.as_ref() != Some(expected) {
+        return Err("Store changed during review. Retry to review the current data.".into());
+    }
+    if let Some(bytes) = replacement {
+        replace_private_store(paths, name, bytes)
+    } else {
+        std::fs::remove_file(paths.config_dir.join(name)).map_err(|e| e.to_string())?;
+        atomic::sync_dir(&paths.config_dir);
+        Ok(())
+    }
+}
+
+fn repair_local_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
+    let Some(before) = history_snapshot(paths)? else {
+        println!("No Neon history to repair.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let name = "neon-history.jsonl";
+    let bytes = read_repair_input(paths, name, &before)?;
+    let repair = repair_history(&bytes);
+    if repair.content.as_bytes() == bytes {
+        println!("Neon history is already healthy.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !approval::confirm(
+        "Repair Neon history?",
+        &[
+            format!("Target: {}", paths.config_dir.join(name).display()),
+            format!(
+                "Keep {} valid local records; discard {} invalid, duplicate or over-limit records; shorten {} oversized titles.",
+                repair.retained, repair.discarded, repair.shortened_titles
+            ),
+            "Discarded data cannot be recovered. No private backup is created.".into(),
+            "Close playback before repairing.".into(),
+        ],
+        "Repair history",
+        yes,
+        false,
+    )? {
+        ui::error_line("Cancelled. History was kept.");
+        return Ok(ExitCode::from(130));
+    }
+    mutate_store(paths, name, &before, Some(repair.content.as_bytes()))?;
+    println!("History repaired. {} records retained.", repair.retained);
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Clone, Subcommand)]
+pub enum MomentsAction {
+    /// Repair malformed records in the saved moments store.
+    Repair {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Clear all saved moments, including those for unavailable media.
+    Clear {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+pub fn moments(paths: &InstallPaths, action: Option<&MomentsAction>) -> Result<ExitCode, String> {
+    let name = "neon-moments.json";
+    if action.is_none() && std::env::var("NEON_PRIVATE").as_deref() == Ok("1") {
+        return Err("Saved moments are unavailable during private playback.".into());
+    }
+    let Some(before) = store_snapshot(paths, name)? else {
+        println!("No saved moments.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    match action {
+        Some(MomentsAction::Clear { yes }) => {
+            if !approval::confirm(
+                "Clear all saved moments?",
+                &[
+                    format!("Target: {}", paths.config_dir.join(name).display()),
+                    format!(
+                        "Remove the entire store ({}), including moments for unavailable media.",
+                        provision::format_size(before.0)
+                    ),
+                    "Media, viewing history and preferences are kept.".into(),
+                    "Close playback before clearing.".into(),
+                ],
+                "Clear moments",
+                *yes,
+                false,
+            )? {
+                ui::error_line("Cancelled. Saved moments were kept.");
+                return Ok(ExitCode::from(130));
+            }
+            mutate_store(paths, name, &before, None)?;
+            println!("Saved moments cleared.");
+        }
+        Some(MomentsAction::Repair { yes }) => {
+            let bytes = read_repair_input(paths, name, &before)?;
+            if before.0 <= MAX_STORE_BYTES
+                && serde_json::from_slice::<MomentStore>(&bytes)
+                    .is_ok_and(|store| store.validate().is_ok())
+            {
+                println!("Saved moments are already healthy.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let repair = repair_moments(&bytes).map_err(|error| {
+                format!("{error}. No changes made. Keep a copy manually or run neon moments clear.")
+            })?;
+            let replacement =
+                serde_json::to_vec_pretty(&repair.store).map_err(|e| e.to_string())?;
+            if replacement.len() as u64 > MAX_STORE_BYTES {
+                return Err(
+                    "Repaired moments still exceed the storage limit. Nothing was changed.".into(),
+                );
+            }
+            if !approval::confirm(
+                "Repair saved moments?",
+                &[
+                    format!("Target: {}", paths.config_dir.join(name).display()),
+                    format!(
+                        "Keep {} moments; discard {} invalid, duplicate or over-limit records and {} malformed media groups.",
+                        repair.store.count(),
+                        repair.discarded_records,
+                        repair.discarded_groups
+                    ),
+                    "Discarded data cannot be recovered. No private backup is created.".into(),
+                    "Close playback before repairing.".into(),
+                ],
+                "Repair moments",
+                *yes,
+                false,
+            )? {
+                ui::error_line("Cancelled. Saved moments were kept.");
+                return Ok(ExitCode::from(130));
+            }
+            mutate_store(paths, name, &before, Some(&replacement))?;
+            println!("Saved moments repaired. {} retained.", repair.store.count());
+        }
+        None => {
+            let raw = atomic::read_regular_text(&paths.config_dir.join(name), MAX_STORE_BYTES)
+                .map_err(|e| format!("Cannot read saved moments: {e}. Run neon moments repair or neon moments clear."))?;
+            let store: MomentStore = serde_json::from_str(&raw).map_err(
+                |_| "Invalid saved moments. Run neon moments repair or neon moments clear.",
+            )?;
+            store.validate().map_err(
+                |_| "Invalid saved moments. Run neon moments repair or neon moments clear.",
+            )?;
+            println!(
+                "{} saved moments across {} media groups.",
+                store.count(),
+                store.media.len()
+            );
+            println!(
+                "Use neon moments clear to remove all saved moments, including those for unavailable media."
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn clear_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
     let Some(before) = history_snapshot(paths)? else {
         println!("No Neon history to clear.");
         return Ok(ExitCode::SUCCESS);
     };
-    let summary = if before.0 > 4 * 1024 * 1024 {
+    let summary = if before.0 > MAX_HISTORY_BYTES as u64 {
         format!(
             "History exceeds the read limit ({}).",
             provision::format_size(before.0)
@@ -63,7 +306,7 @@ fn clear_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
             ),
             summary,
             "Media, preferences, and mpv's independent history are kept.".into(),
-            "Close playback first if you do not want it to add a new entry.".into(),
+            "Close all player windows before clearing, so a running session cannot restore removed entries.".into(),
         ],
         "Clear history",
         yes,
@@ -72,19 +315,7 @@ fn clear_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
         ui::error_line("Cancelled. History was kept.");
         return Ok(ExitCode::from(130));
     }
-    let _manager = atomic::lock(&paths.root_dir)?;
-    if atomic::has_transaction_journal(&paths.root_dir) {
-        return Err("Recover the pending update before clearing history.".into());
-    }
-    let lock = paths.config_dir.join("neon-history.jsonl.lock");
-    atomic::validate_destination_ancestors(&paths.root_dir, &lock)?;
-    let _history_lock = atomic::lock_file(&lock)?;
-    if history_snapshot(paths)?.as_ref() != Some(&before) {
-        return Err("History changed during review. Retry to review the new entries.".into());
-    }
-    let path = paths.config_dir.join("neon-history.jsonl");
-    atomic::regular_file_metadata(&path).map_err(|e| e.to_string())?;
-    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    mutate_store(paths, "neon-history.jsonl", &before, None)?;
     println!("Neon history cleared.");
     Ok(ExitCode::SUCCESS)
 }
@@ -94,7 +325,7 @@ fn history_id(path: &str) -> String {
 }
 
 fn local_entries(raw: &str) -> Vec<HistoryEntry> {
-    parse_watch_history(raw, 200)
+    parse_watch_history(raw, MAX_HISTORY_RECORDS)
         .into_iter()
         .filter(|entry| {
             let path = &entry.path;
@@ -112,7 +343,7 @@ pub fn history(
     query: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {
-    if matches!(action, Some(HistoryAction::Resume { .. }))
+    if matches!(action, None | Some(HistoryAction::Resume { .. }))
         && std::env::var("NEON_PRIVATE").as_deref() == Ok("1")
     {
         return Err("Saved history is unavailable during private playback.".into());
@@ -120,12 +351,16 @@ pub fn history(
     if let Some(HistoryAction::Clear { yes }) = action {
         return clear_history(paths, *yes);
     }
-    let before = history_raw(paths)?;
+    if let Some(HistoryAction::Repair { yes }) = action {
+        return repair_local_history(paths, *yes);
+    }
+    let before = history_raw(paths)
+        .map_err(|e| format!("{e}. Run neon history repair or neon history clear."))?;
     let raw = before.as_deref().unwrap_or_default();
     let invalid = validate_neon_history(raw).err();
     if let Some(line) = invalid {
         return Err(format!(
-            "History contains an invalid entry at line {line}. The file has not been changed."
+            "History contains an invalid entry at line {line}. The file has not been changed. Run neon history repair or neon history clear."
         ));
     }
     let all = local_entries(raw);
@@ -163,7 +398,9 @@ pub fn history(
             )?;
             println!("Opening {}", ui::sanitize_text(&entry.title));
         }
-        Some(HistoryAction::Clear { .. }) => unreachable!("handled before listing history"),
+        Some(HistoryAction::Clear { .. } | HistoryAction::Repair { .. }) => {
+            unreachable!("handled before listing history")
+        }
         None => {
             let query = query.map(str::to_lowercase);
             let entries: Vec<_> = all
@@ -385,6 +622,65 @@ mod tests {
         let before = history_snapshot(&paths).unwrap();
         std::fs::write(&history_file, "after!").unwrap();
         assert_ne!(history_snapshot(&paths).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_history_repair_recovers_valid_rows_from_oversized_record() {
+        let root = std::env::temp_dir().join(format!("neon-history-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("neon-history.jsonl");
+        let path = root.join("movie.mkv");
+        let raw = serde_json::json!({"path":path.to_str().unwrap(),"title":"x".repeat(5 * 1024 * 1024),"duration":100.0,"time_pos":30.0});
+        std::fs::write(&file, format!("{raw}\n{{truncated")).unwrap();
+        assert!(history_raw(&paths).is_err());
+        assert_eq!(
+            repair_local_history(&paths, true).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let text = history_raw(&paths).unwrap().unwrap();
+        let items = local_entries(&text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].time_pos, 30.0);
+        assert_eq!(
+            items[0].title.len(),
+            neon_core::history::MAX_HISTORY_TITLE_BYTES
+        );
+        let before = history_snapshot(&paths).unwrap().unwrap();
+        std::fs::write(&file, "changed").unwrap();
+        assert!(mutate_store(&paths, "neon-history.jsonl", &before, None).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_moments_repair_and_clear_do_not_discard_healthy_data_silently() {
+        let root = std::env::temp_dir().join(format!("neon-moments-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("neon-moments.json");
+        std::fs::write(&file, "{broken").unwrap();
+        assert!(moments(&paths, None).is_err());
+        assert!(moments(&paths, Some(&MomentsAction::Repair { yes: true })).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{broken");
+        let raw = serde_json::json!({"version":1,"media":[{"key":"a".repeat(64),"items":[{"id":"b".repeat(32),"time_ms":20_000,"label":"Keep"},{"id":"bad","time_ms":30_000,"label":"Invalid"}]}]});
+        std::fs::write(&file, raw.to_string()).unwrap();
+        assert_eq!(
+            moments(&paths, Some(&MomentsAction::Repair { yes: true })).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let store: MomentStore =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.validate(), Ok(()));
+        assert_eq!(
+            moments(&paths, Some(&MomentsAction::Clear { yes: true })).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!file.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

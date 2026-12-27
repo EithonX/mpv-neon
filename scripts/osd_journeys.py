@@ -212,6 +212,16 @@ end)
             p.until(lambda n: n > 200, 2, "menu did not render")
             p.command("keypress", "q")
             p.until(lambda n: n < 10, 2, "menu did not clear")
+            p.command("set","speed","1.35")
+            message("neon-menu-open-standalone","speed")
+            p.until(lambda n:n>75,2,"custom speed menu did not render")
+            p.command("keypress","ENTER")
+            p.settle(.3)
+            assert abs(float(p.prop("speed"))-1.35)<.001 and p.frame()>75, "unfocused Enter selected a preset"
+            p.command("keypress","DOWN")
+            p.command("keypress","ENTER")
+            p.until(lambda n:abs(float(p.prop("speed"))-.25)<.001,2,"explicit speed selection did not apply")
+            p.command("set","speed","1")
             # Render real compact menus; the parent must not stay visible under a drill-down.
             p.resize(320, 240)
             p.until(lambda n: p.prop("osd-width") == "320", 3, "compact viewport not configured")
@@ -283,6 +293,24 @@ end)
                     data=json.loads(data) if data else None
                 return isinstance(data,dict) and len(data["items"])==1 and data["items"][0]["source"]=="chapter"
             p.until(segment_available,4,"chapter catalog not published")
+            def skip_available(_):
+                raw=p.prop("user-data/neon/skip")
+                if not raw:
+                    return False
+                data=json.loads(raw)
+                if isinstance(data,str):
+                    data=json.loads(data) if data else None
+                return isinstance(data,dict) and data.get("active") is True
+            p.until(skip_available,4,"skip pill was not activated")
+            p.until(lambda n:n>35,2,"skip pill did not render")
+            message("neon-menu-open-standalone","root")
+            p.until(lambda n:n>200,2,"menu did not cover skip pill")
+            p.settle(7)
+            p.command("keypress","q")
+            p.until(lambda n:p.panel_pixels(p.pixels_rgb0(),(W-220,H-130,W-10,H-30))>100
+                    and p.panel_pixels(p.pixels_rgb0(),(20,30,200,200))<30,
+                    3,"skip pill did not return after covered budget")
+            print("Skip pill restored after actual menu coverage",flush=True)
             message("neon-menu-open-standalone","segments")
             p.until(lambda n:n>75,2,"segment list did not render")
             p.snapshot("segment-catalog")

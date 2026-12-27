@@ -9,6 +9,51 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn selection_identity_matches(
+    mpv: &MpvHandle,
+    kind: &str,
+    id: i64,
+    expected: &str,
+) -> bool {
+    const FIELDS: &[&str] = &[
+        "type",
+        "id",
+        "lang",
+        "title",
+        "codec",
+        "external",
+        "external-filename",
+        "ff-index",
+        "src-id",
+        "forced",
+        "hearing-impaired",
+        "visual-impaired",
+        "commentary",
+        "default",
+        "original",
+        "demux-channel-count",
+        "demux-samplerate",
+    ];
+    let Ok(expected) = serde_json::from_str::<serde_json::Value>(expected) else {
+        return false;
+    };
+    if expected["type"].as_str() != Some(kind) || expected["id"].as_i64() != Some(id) {
+        return false;
+    }
+    mpv.get_property_json("track-list")
+        .and_then(|list| {
+            list.as_array().map(|tracks| {
+                tracks.iter().any(|track| {
+                    FIELDS.iter().all(|field| {
+                        track.get(field).filter(|v| !v.is_null())
+                            == expected.get(field).filter(|v| !v.is_null())
+                    })
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
 #[derive(PartialEq, Eq)]
 struct ExternalKey {
     path: PathBuf,

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 
 use neon_core::history::{
-    HistoryEntry, append_capped_history, parse_watch_history, serialize_history_line,
+    HistoryEntry, MAX_HISTORY_BYTES, MAX_HISTORY_PATH_BYTES, MAX_HISTORY_RECORDS,
+    append_capped_history, bounded_history_title, parse_watch_history, serialize_history_line,
     validate_neon_history,
 };
 
@@ -74,7 +75,10 @@ impl HistoryState {
         }
     }
 
-    pub fn track(&mut self, media: TrackedMedia) {
+    pub fn track(&mut self, mut media: TrackedMedia) {
+        media
+            .title
+            .truncate(bounded_history_title(&media.title).len());
         if self
             .current
             .as_ref()
@@ -120,9 +124,9 @@ impl HistoryState {
         }
     }
 
-    pub fn retitle(&mut self, title: String) {
+    pub fn retitle(&mut self, title: &str) {
         if let Some(media) = &mut self.current {
-            media.title = title;
+            media.title = bounded_history_title(title).to_owned();
         }
     }
 
@@ -193,10 +197,10 @@ impl HistoryState {
             })
             .collect();
         for media in &self.pending {
-            updated = append_capped_history(&updated, &history_line(media), 200);
+            updated = append_capped_history(&updated, &history_line(media), MAX_HISTORY_RECORDS);
         }
         if let Some(line) = current {
-            updated = append_capped_history(&updated, line, 200);
+            updated = append_capped_history(&updated, line, MAX_HISTORY_RECORDS);
         }
         if updated != existing && !Self::replace(dir, &updated) {
             return Err("Cannot save history");
@@ -254,7 +258,7 @@ impl HistoryState {
             return Err("History folder unavailable");
         }
         let text = read_history(&dir.join("neon-history.jsonl"))?;
-        let item = parse_watch_history(&text, 200)
+        let item = parse_watch_history(&text, MAX_HISTORY_RECORDS)
             .into_iter()
             .find(|e| e.path == path);
         Ok(item.and_then(|item| {
@@ -278,7 +282,7 @@ impl HistoryState {
             return Ok(None);
         }
         let text = read_history(&dir.join("neon-history.jsonl"))?;
-        Ok(parse_watch_history(&text, 200)
+        Ok(parse_watch_history(&text, MAX_HISTORY_RECORDS)
             .into_iter()
             .find(|entry| entry.path == request.path)
             .filter(|entry| request.matches(entry))
@@ -293,7 +297,7 @@ impl HistoryState {
             return Err("History folder unavailable");
         }
         let text = read_history(&dir.join("neon-history.jsonl"))?;
-        Ok(parse_watch_history(&text, 50)
+        Ok(parse_watch_history(&text, MAX_HISTORY_RECORDS)
             .into_iter()
             .filter(|item| {
                 local_path(&item.path).is_some()
@@ -307,7 +311,8 @@ impl HistoryState {
 }
 
 fn eligible(media: &TrackedMedia) -> bool {
-    local_path(&media.path).is_some()
+    media.path.len() <= MAX_HISTORY_PATH_BYTES
+        && local_path(&media.path).is_some()
         && media.duration.is_finite()
         && media.duration > 30.0
         && media.time_pos.is_finite()
@@ -355,7 +360,7 @@ pub fn resume_pos(time_pos: f64, duration: f64) -> f64 {
 }
 
 fn read_history(path: &Path) -> Result<String, &'static str> {
-    let text = match crate::state_io::read_text(path, 4 * 1024 * 1024) {
+    let text = match crate::state_io::read_text(path, MAX_HISTORY_BYTES as u64) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(_) => return Err("Cannot read history"),
@@ -499,6 +504,30 @@ mod tests {
         );
         assert_eq!(state.persist(Some(&dir)), Ok(false));
         assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn continue_watching_filters_missing_files_before_limiting_results() {
+        let dir =
+            std::env::temp_dir().join(format!("neon-history-available-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let available = dir.join("available.mkv");
+        std::fs::write(&available, "media").unwrap();
+        let mut log = serialize_history_line(available.to_str().unwrap(), "Available", 20., 100.);
+        for i in 0..60 {
+            let missing = dir.join(format!("missing-{i}.mkv"));
+            log = append_capped_history(
+                &log,
+                &serialize_history_line(missing.to_str().unwrap(), "Missing", 20., 100.),
+                MAX_HISTORY_RECORDS,
+            );
+        }
+        std::fs::write(dir.join("neon-history.jsonl"), log).unwrap();
+        let entries = HistoryState::entries(Some(&dir)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, available.to_str().unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

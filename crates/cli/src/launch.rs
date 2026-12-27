@@ -24,7 +24,7 @@ pub fn generated(body: &str) -> String {
     )
 }
 
-fn intact(text: &str) -> bool {
+fn verified_body(text: &str) -> Option<&str> {
     let body = if text.starts_with("# neon-settings-v1 ") {
         text.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
@@ -32,7 +32,12 @@ fn intact(text: &str) -> bool {
     };
     body.strip_prefix(MARKER)
         .and_then(|s| s.split_once('\n'))
-        .is_some_and(|(hash, content)| hash == hex::encode(Sha256::digest(content.as_bytes())))
+        .filter(|(hash, content)| *hash == hex::encode(Sha256::digest(content.as_bytes())))
+        .map(|(_, content)| content)
+}
+
+fn intact(text: &str) -> bool {
+    verified_body(text).is_some()
 }
 
 pub fn drifted(path: &Path) -> bool {
@@ -41,14 +46,26 @@ pub fn drifted(path: &Path) -> bool {
 
 pub fn preserve_output(dst: &Path, previous: &Path, next: &Path) -> Result<(), String> {
     use std::io::Write;
-    let Some(name @ ("mpv.conf" | "input.conf")) = dst.file_name().and_then(|s| s.to_str()) else {
+    let Some(name) = dst.file_name().and_then(|s| s.to_str()) else {
         return Ok(());
     };
-    if !settings::read(next).is_ok_and(|text| intact(&text)) {
+    let script_opt = dst
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        == Some("script-opts")
+        && REQUIRED_SCRIPT_OPTS.contains(&name);
+    if !matches!(name, "mpv.conf" | "input.conf") && !script_opt {
         return Ok(());
     }
+    let Ok(next_text) = settings::read(next) else {
+        return Ok(());
+    };
+    let Some(body) = verified_body(&next_text) else {
+        return Ok(());
+    };
     let old = settings::read(previous)?;
-    if intact(&old) {
+    if intact(&old) || old == body {
         return Ok(());
     }
     let digest = hex::encode(Sha256::digest(old.as_bytes()));
@@ -132,7 +149,7 @@ pub const REQUIRED_SCRIPT_OPTS: &[&str] = &[
 pub fn script_opts_intact(dir: &Path) -> bool {
     REQUIRED_SCRIPT_OPTS.iter().all(|name| {
         let path = dir.join("script-opts").join(name);
-        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        settings::read(&path).is_ok_and(|text| intact(&text))
     })
 }
 
@@ -165,7 +182,9 @@ pub fn generated_matches(paths: &InstallPaths, cfg: &NeonConfig) -> Result<bool,
         return Ok(false);
     }
     for (name, content) in expected.script_opts {
-        if optional(&dir.join("script-opts").join(name))?.as_deref() != Some(content.as_str()) {
+        if optional(&dir.join("script-opts").join(name))?.as_deref()
+            != Some(generated(&content).as_str())
+        {
             return Ok(false);
         }
     }
@@ -180,7 +199,7 @@ pub fn script_opts_match(dir: &Path, cfg: &NeonConfig) -> bool {
                     .ok()
                     .flatten()
                     .as_deref()
-                    == Some(content.as_str())
+                    == Some(generated(&content).as_str())
             })
         })
 }
@@ -290,10 +309,13 @@ mod tests {
         assert!(generated_matches(&paths, &cfg).unwrap());
         let osc = dir.join("script-opts/modernz.conf");
         fs::write(&osc, "broken-but-nonempty").unwrap();
-        assert!(script_opts_intact(dir));
+        assert!(!script_opts_intact(dir));
         assert!(!script_opts_match(dir, &cfg));
         assert!(!generated_matches(&paths, &cfg).unwrap());
         assert!(sync(&paths).unwrap());
+        let hash = hex::encode(Sha256::digest(b"broken-but-nonempty"));
+        let saved = osc.with_file_name(format!("modernz.conf.saved-{}", &hash[..12]));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "broken-but-nonempty");
         assert!(generated_matches(&paths, &cfg).unwrap());
         assert!(!sync(&paths).unwrap());
         fs::write(
@@ -305,6 +327,48 @@ mod tests {
         assert!(!generated_matches(&paths, &new_cfg).unwrap());
         assert!(sync(&paths).unwrap());
         assert!(generated_matches(&paths, &new_cfg).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn script_options_upgrade_and_backup_all_four_without_misclassifying_unchanged_output() {
+        let root =
+            std::env::temp_dir().join(format!("neon-script-opts-preserve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
+        fs::write(paths.config_dir.join("installed-versions.json"), "{}").unwrap();
+        assert!(sync(&paths).unwrap());
+        let opts = paths.config_dir.join("script-opts");
+        for name in REQUIRED_SCRIPT_OPTS {
+            let file = opts.join(name);
+            let stamped = fs::read_to_string(&file).unwrap();
+            fs::write(&file, verified_body(&stamped).unwrap()).unwrap();
+        }
+        assert!(sync(&paths).unwrap());
+        assert_eq!(
+            fs::read_dir(&opts).unwrap().count(),
+            REQUIRED_SCRIPT_OPTS.len()
+        );
+        let mut backups = Vec::new();
+        for name in REQUIRED_SCRIPT_OPTS {
+            let file = opts.join(name);
+            let edited = fs::read_to_string(&file).unwrap() + "# deliberate edit\n";
+            fs::write(&file, &edited).unwrap();
+            let hash = hex::encode(Sha256::digest(edited.as_bytes()));
+            backups.push((opts.join(format!("{name}.saved-{}", &hash[..12])), edited));
+        }
+        assert!(sync(&paths).unwrap());
+        assert!(!sync(&paths).unwrap());
+        for (path, content) in &backups {
+            assert_eq!(fs::read_to_string(path).unwrap(), *content);
+        }
+        let tampered = opts.join("modernz.conf.saved-000000000000");
+        fs::write(&tampered, "unrelated contents").unwrap();
+        let purge = crate::purge_extra_user_files(&paths);
+        assert!(backups.iter().all(|(path, _)| purge.contains(path)));
+        assert!(!purge.contains(&tampered));
         fs::remove_dir_all(root).unwrap();
     }
 

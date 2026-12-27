@@ -36,7 +36,7 @@ use crate::provision::EMBEDDED_MANIFEST;
     name = "neon",
     version,
     about = "mpv, configured properly and kept intact.",
-    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
+    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -186,6 +186,11 @@ enum Commands {
         json: bool,
         #[command(subcommand)]
         action: Option<local_data::HistoryAction>,
+    },
+    /// Manage saved moments, including those for unavailable media.
+    Moments {
+        #[command(subcommand)]
+        action: Option<local_data::MomentsAction>,
     },
     /// Inspect managed cache storage.
     Cache {
@@ -365,6 +370,12 @@ fn main() -> ExitCode {
             );
         }
         return match local_data::history(&paths, action.as_ref(), search.as_deref(), *json) {
+            Ok(code) => code,
+            Err(error) => ui::command_error(&error),
+        };
+    }
+    if let Commands::Moments { action } = &cli.command {
+        return match local_data::moments(&paths, action.as_ref()) {
             Ok(code) => code,
             Err(error) => ui::command_error(&error),
         };
@@ -576,6 +587,7 @@ fn main() -> ExitCode {
         | Commands::Settings { .. }
         | Commands::Inspect { .. }
         | Commands::History { .. }
+        | Commands::Moments { .. }
         | Commands::Cache { .. } => {
             unreachable!("read-only check handled above")
         }
@@ -735,8 +747,11 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
     .map_err(|e| format!("write input.conf: {e}"))?;
 
     for (name, body) in compiled.script_opts {
-        atomic::write_atomic(&config_dir.join("script-opts").join(name), body.as_bytes())
-            .map_err(|e| format!("write script-opts: {e}"))?;
+        atomic::write_atomic(
+            &config_dir.join("script-opts").join(name),
+            launch::generated(&body).as_bytes(),
+        )
+        .map_err(|e| format!("write script-opts: {e}"))?;
     }
     Ok(())
 }
@@ -2738,6 +2753,21 @@ fn mutation_review(
     }
 }
 
+fn digest_named_output_backup(path: &Path, output_names: &[&str]) -> bool {
+    let Some((base, hash)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once(".saved-"))
+    else {
+        return false;
+    };
+    output_names.contains(&base)
+        && hash.len() == 12
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && atomic::regular_file_metadata(path).is_ok_and(|meta| meta.is_some())
+        && provision::digest(path).is_ok_and(|actual| actual.starts_with(hash))
+}
+
 fn purge_extra_user_files(paths: &InstallPaths) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&paths.config_dir) {
@@ -2749,15 +2779,7 @@ fn purge_extra_user_files(paths: &InstallPaths) -> Vec<PathBuf> {
             if !atomic::regular_file_metadata(&path).is_ok_and(|meta| meta.is_some()) {
                 continue;
             }
-            let saved = ["mpv.conf.saved-", "input.conf.saved-"]
-                .iter()
-                .any(|prefix| {
-                    name.strip_prefix(prefix).is_some_and(|hash| {
-                        hash.len() == 12
-                            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                            && provision::digest(&path).is_ok_and(|actual| actual.starts_with(hash))
-                    })
-                });
+            let saved = digest_named_output_backup(&path, &["mpv.conf", "input.conf"]);
             let temp = [
                 "neon-state.json.",
                 "neon-history.jsonl.",
@@ -2791,6 +2813,17 @@ fn purge_extra_user_files(paths: &InstallPaths) -> Vec<PathBuf> {
                 files.push(path);
             }
         }
+    }
+    let script_opts = paths.config_dir.join("script-opts");
+    if atomic::validate_destination_ancestors(&paths.root_dir, &script_opts.join("entry")).is_ok()
+        && let Ok(entries) = std::fs::read_dir(&script_opts)
+    {
+        files.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| digest_named_output_backup(path, launch::REQUIRED_SCRIPT_OPTS)),
+        );
     }
     let watch = paths.config_dir.join("watch_later");
     if atomic::validate_destination_ancestors(&paths.root_dir, &watch.join("entry")).is_ok()
@@ -2992,7 +3025,8 @@ fn run_uninstall(
         None
     };
     ui::header("Neon Uninstall");
-    atomic::verify_unlocked_for_uninstall(&paths.root_dir, &paths.config_dir)?;
+    let _player_session_guard =
+        atomic::verify_unlocked_for_uninstall(&paths.root_dir, &paths.config_dir)?;
 
     let known_managed = if receipt.is_none() {
         atomic::known_managed_files(&paths.config_dir)
@@ -4298,7 +4332,11 @@ echo neon-compiled-v1
         std::fs::write(paths.config_dir.join("scripts/neon_ui/main.lua"), "ui").unwrap();
         std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "good").unwrap();
         for name in launch::REQUIRED_SCRIPT_OPTS {
-            std::fs::write(paths.config_dir.join("script-opts").join(name), "k=v\n").unwrap();
+            std::fs::write(
+                paths.config_dir.join("script-opts").join(name),
+                launch::generated("k=v\n"),
+            )
+            .unwrap();
         }
         assert!(launch::script_opts_intact(&paths.config_dir));
         let plugin_key = format!("scripts/{}", paths.plugin_filename);
