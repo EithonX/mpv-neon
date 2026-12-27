@@ -79,6 +79,10 @@ pub struct SkipState {
     last_key: Option<String>,
     auto_skipped_keys: HashSet<String>,
     failed_auto_keys: HashSet<String>,
+    awaiting_restart: bool,
+    navigation_pending: bool,
+    navigation_anchor: Option<f64>,
+    automatic_target: Option<f64>,
 }
 
 impl SkipState {
@@ -90,6 +94,10 @@ impl SkipState {
         self.chapters = ChapterSource::Unavailable;
         self.remote_duration = None;
         self.last_key = None;
+        self.awaiting_restart = true;
+        self.navigation_pending = false;
+        self.navigation_anchor = None;
+        self.automatic_target = None;
         if !verified_reload {
             self.auto_skipped_keys.clear();
             self.failed_auto_keys.clear();
@@ -104,6 +112,36 @@ impl SkipState {
         self.chapters = ChapterSource::Unavailable;
         self.remote_duration = None;
         self.last_key = None;
+        self.awaiting_restart = false;
+        self.navigation_pending = false;
+        self.navigation_anchor = None;
+        self.automatic_target = None;
+    }
+
+    pub fn on_seek(&mut self) {
+        self.awaiting_restart = true;
+        self.navigation_pending = true;
+    }
+
+    pub fn on_playback_restart(&mut self, mpv: &MpvHandle) {
+        if !self.awaiting_restart {
+            return;
+        }
+        let Some(pos) = mpv
+            .get_property_f64("time-pos")
+            .filter(|p| p.is_finite() && *p >= 0.)
+        else {
+            return;
+        };
+        if self.navigation_pending {
+            let automatic = self
+                .automatic_target
+                .take()
+                .is_some_and(|target| (target - pos).abs() <= 0.25);
+            self.navigation_anchor = (!automatic).then_some(pos);
+        }
+        self.awaiting_restart = false;
+        self.navigation_pending = false;
     }
 
     #[cfg(test)]
@@ -258,14 +296,15 @@ impl SkipState {
             if !self.jump(mpv, position, target) {
                 return Err("Segment navigation unavailable");
             }
+            self.auto_skipped_keys.insert(skip_key);
             self.hide(mpv);
         } else {
             if mpv.command(&["seek", &format!("{target:.3}"), "absolute+exact"]) < 0 {
                 return Err("Segment navigation unavailable");
             }
             self.undo = None;
+            self.on_seek();
         }
-        self.auto_skipped_keys.insert(skip_key);
         Ok(())
     }
 
@@ -461,6 +500,7 @@ impl SkipState {
 
     fn jump(&mut self, mpv: &MpvHandle, pos: f64, end: f64) -> bool {
         if mpv.command(&["seek", &format!("{end:.3}"), "absolute+exact"]) >= 0 {
+            self.on_seek();
             self.undo = Some((std::time::Instant::now(), pos));
             mpv.show_text("Skipped   Ctrl+Z to undo", 1700);
             true
@@ -471,9 +511,10 @@ impl SkipState {
 
     pub fn undo(&mut self, mpv: &MpvHandle) {
         if let Some((when, pos)) = self.undo {
-            if when.elapsed().as_secs_f64() > 5.
-                || mpv.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]) >= 0
-            {
+            if when.elapsed().as_secs_f64() > 5. {
+                self.undo = None;
+            } else if mpv.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]) >= 0 {
+                self.on_seek();
                 self.undo = None;
             } else {
                 mpv.show_text("Undo seek unavailable", 1500);
@@ -496,7 +537,11 @@ impl SkipState {
         if let Some(segment) = self.active_segment(pos).cloned() {
             let interval = segment.interval;
             let key = format!("{}:{:.1}", interval.label, interval.end_secs);
+            let navigated_here = self
+                .navigation_anchor
+                .is_some_and(|anchor| anchor >= interval.start_secs && anchor < interval.end_secs);
             if auto_skip
+                && !navigated_here
                 && segment.source == SegmentSource::Chapter
                 && !self.failed_auto_keys.contains(&key)
             {
@@ -543,7 +588,7 @@ impl SkipState {
         else {
             return;
         };
-        if mpv.get_property_flag("seeking") == Some(true) {
+        if self.awaiting_restart || mpv.get_property_flag("seeking") == Some(true) {
             self.hide(mpv);
             return;
         }
@@ -561,6 +606,7 @@ impl SkipState {
         match self.poll(pos, auto_skip) {
             SkipAction::Seek { label, end_secs } => {
                 if self.jump(mpv, pos, end_secs) {
+                    self.automatic_target = Some(end_secs);
                     self.hide(mpv);
                 } else {
                     let key = format!("{label}:{end_secs:.1}");
@@ -795,6 +841,63 @@ mod tests {
         mock.set_prop("remaining-ab-loops", "0");
         s.check(mock.handle(), true, true);
         assert_eq!(s.auto_skipped_keys.len(), 1);
+    }
+
+    #[test]
+    fn explicit_seek_waits_for_restart_and_survives_late_chapter_data() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("time-pos", "50"),
+            ("seekable", "yes"),
+            ("pause", "no"),
+            ("seeking", "no"),
+            ("paused-for-cache", "no"),
+        ]);
+        let mut s = SkipState::default();
+        s.reset_for_file(false);
+        s.on_seek();
+        s.on_playback_restart(mock.handle());
+        s.set_intervals(state().segments.into_iter().map(|v| v.interval).collect());
+        s.check(mock.handle(), true, true);
+        assert!(s.auto_skipped_keys.is_empty());
+        assert!(s.last_key.is_some());
+        s.on_seek();
+        s.check(mock.handle(), true, true);
+        assert!(s.auto_skipped_keys.is_empty());
+        s.on_playback_restart(mock.handle());
+        s.check(mock.handle(), true, true);
+        assert!(s.auto_skipped_keys.is_empty());
+        assert!(s.last_key.is_some());
+        s.on_seek();
+        mock.set_prop("time-pos", "5");
+        s.on_playback_restart(mock.handle());
+        mock.set_prop("time-pos", "12");
+        s.check(mock.handle(), true, true);
+        assert_eq!(s.auto_skipped_keys.len(), 1);
+    }
+
+    #[test]
+    fn initial_load_and_automatic_seek_do_not_masquerade_as_navigation() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("time-pos", "50"),
+            ("seekable", "yes"),
+            ("pause", "no"),
+            ("seeking", "no"),
+            ("paused-for-cache", "no"),
+        ]);
+        let mut s = state();
+        s.awaiting_restart = true;
+        s.on_playback_restart(mock.handle());
+        s.check(mock.handle(), true, true);
+        assert!(s.awaiting_restart);
+        assert_eq!(s.automatic_target, Some(100.));
+        mock.set_prop("time-pos", "100");
+        s.on_seek();
+        s.on_playback_restart(mock.handle());
+        assert_eq!(s.navigation_anchor, None);
+        s.on_seek();
+        mock.set_prop("time-pos", "52");
+        s.on_playback_restart(mock.handle());
+        assert!(matches!(s.poll(52., true), SkipAction::Show { .. }));
     }
 
     #[test]

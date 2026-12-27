@@ -111,6 +111,45 @@ local function swallow_esc()
     esc_release_timer = mp.add_timeout(2, clear_esc_swallow)
 end
 
+local activation_guard, activation_timer
+
+local function clear_activation_guard()
+    if activation_timer then activation_timer:kill(); activation_timer=nil end
+    activation_guard=nil
+    mp.remove_key_binding("neon-activation-swallow")
+end
+
+local function activation_timeout(guard, held)
+    if activation_timer then activation_timer:kill() end
+    activation_timer=mp.add_timeout(held and 2 or math.max(0,guard.until_time-mp.get_time()),function()
+        if activation_guard==guard then clear_activation_guard() end
+    end)
+end
+
+local function consume_activation(key, ev)
+    if not key or not ev then return end
+    clear_activation_guard()
+    local guard={key=key,until_time=mp.get_time()+doubleclick_window()}
+    activation_guard=guard
+    mp.add_forced_key_binding(key,"neon-activation-swallow",function(event)
+        if activation_guard~=guard then return end
+        if event and (event.canceled or event.event=="up") then activation_timeout(guard,false)
+        elseif event and (event.event=="down" or event.event=="repeat") then activation_timeout(guard,true) end
+    end,{complex=true,repeatable=true})
+    activation_timeout(guard,ev.event=="down")
+end
+
+local function activate_key(key, ev)
+    if not ev then return true end
+    if ev.canceled or ev.event=="up" or ev.event=="repeat" then
+        if activation_guard and activation_guard.key==key and (ev.canceled or ev.event=="up") then
+            activation_timeout(activation_guard,false)
+        end
+        return false
+    end
+    return not activation_guard or activation_guard.key~=key
+end
+
 local function parse_json_prop(val)
     if not val or val == "" then
         return nil
@@ -179,10 +218,12 @@ local function sync_hub_keys(hub_visible)
         return
     end
     hub_keys_bound = true
-    local function activate_hub()
+    local function activate_hub(key,ev)
+        if not activate_key(key,ev) then return end
         note_keyboard_input()
         local hit = hub_hits[hub_selected]
         if hit and hit.action then
+            consume_activation(key,ev)
             remove_hub_keys()
             hit.action()
         end
@@ -226,9 +267,9 @@ local function sync_hub_keys(hub_visible)
     mp.add_forced_key_binding("Shift+ENTER", "neon-hub-options", function()
         recent_menu(hub_hits[hub_selected], false)
     end)
-    mp.add_forced_key_binding("SPACE", "neon-hub-space", activate_hub)
-    mp.add_forced_key_binding("ENTER", "neon-hub-enter", activate_hub)
-    mp.add_forced_key_binding("KP_ENTER", "neon-hub-kp-enter", activate_hub)
+    mp.add_forced_key_binding("SPACE", "neon-hub-space", function(ev) activate_hub("SPACE",ev) end,{complex=true})
+    mp.add_forced_key_binding("ENTER", "neon-hub-enter", function(ev) activate_hub("ENTER",ev) end,{complex=true})
+    mp.add_forced_key_binding("KP_ENTER", "neon-hub-kp-enter", function(ev) activate_hub("KP_ENTER",ev) end,{complex=true})
 end
 
 local function layout_panel(page_id, anchor_x, anchor_y)
@@ -543,6 +584,30 @@ local function ensure_scroll(panel)
     end
 end
 
+local function selectable_row(panel, i)
+    local item = panel.items[i]
+    return item and item.kind ~= "separator" and not item.disabled
+end
+
+local function visible_selection(panel, from_end)
+    local first = panel.scroll
+    local last = math.min(#panel.items, first + panel.max_rows - 1)
+    for i = from_end and last or first, from_end and first or last, from_end and -1 or 1 do
+        if selectable_row(panel, i) then return i end
+    end
+    return 0
+end
+
+local function scroll_panel(panel, target, from_end)
+    local max_scroll = math.max(1, #panel.items - panel.max_rows + 1)
+    panel.scroll = math.max(1, math.min(max_scroll, target))
+    if panel.selected < panel.scroll or panel.selected >= panel.scroll + panel.max_rows then
+        panel.selected = visible_selection(panel, from_end)
+    end
+    marquee_offset = 0
+    render_menus()
+end
+
 local function step_selection(delta)
     cancel_hover_switch()
     clear_hover()
@@ -551,8 +616,19 @@ local function step_selection(delta)
     if not p or #p.items == 0 then
         return
     end
+    if p.selected == 0 then
+        local selected = visible_selection(p, delta < 0)
+        if selected > 0 then
+            p.selected = selected
+            marquee_offset = 0
+            render_menus()
+        else
+            scroll_panel(p, p.scroll + delta, delta < 0)
+        end
+        return
+    end
     local n = #p.items
-    local idx = p.selected == 0 and (delta > 0 and 0 or 1) or p.selected
+    local idx = p.selected
     for _ = 1, n do
         idx = ((idx - 1 + delta) % n) + 1
         if p.items[idx].kind ~= "separator" and not p.items[idx].disabled then
@@ -594,6 +670,34 @@ local function jump_selection(target, panel, from_mouse)
         ensure_scroll(p)
         marquee_offset = 0
         render_menus()
+    else
+        scroll_panel(p, target, target >= p.scroll)
+    end
+end
+
+local function page_selection(delta)
+    local p = panels[#panels]
+    if not p then return end
+    if p.selected == 0 then
+        cancel_hover_switch()
+        clear_hover()
+        note_keyboard_input()
+        scroll_panel(p, p.scroll + delta * p.max_rows, delta < 0)
+    else
+        local target = math.max(1, math.min(#p.items, p.selected + delta * p.max_rows))
+        local start = math.max(1, math.min(p.scroll + delta * p.max_rows, #p.items - p.max_rows + 1))
+        local has_action = false
+        for i = start, math.min(#p.items, start + p.max_rows - 1) do
+            if selectable_row(p,i) then has_action = true; break end
+        end
+        if has_action then
+            jump_selection(target)
+        else
+            cancel_hover_switch()
+            clear_hover()
+            note_keyboard_input()
+            scroll_panel(p, start, delta < 0)
+        end
     end
 end
 
@@ -691,11 +795,11 @@ end
 local function valid_hover(pending)
     local panel=pending and panels[pending.panel]
     return panel and same_layout(pending.layout,panel)
-        and panel.selected==pending.row and same_row(pending.item,panel.items[pending.row])
+        and panel.hovered==pending.row and same_row(pending.item,panel.items[pending.row])
 end
 
 local queue_pages = {playlist=true,queue_item=true,clear_upcoming=true}
-local queue_changes = {playlist=true,["playlist-pos"]=true,["loop-playlist"]=true,
+local queue_changes = {playlist=true,["playlist-pos"]=true,["playlist-playing-pos"]=true,["loop-playlist"]=true,
     ["user-data/neon/catalog"]=true,generation=true,["queue-action"]=true}
 
 local function rebuild_panels(reason)
@@ -797,7 +901,7 @@ Pages.on_sleep_update = function()
     end
 end
 
-local function activate_selected()
+local function activate_selected(from_pointer,key,ev)
     note_keyboard_input()
     clear_hover()
     local p = panels[#panels]
@@ -808,7 +912,10 @@ local function activate_selected()
     if not item or item.disabled or item.kind == "separator" then
         return
     end
-    if item.submenu then
+    if item.back then
+        consume_activation(key,ev)
+        if #panels > 1 then pop_panel(from_pointer) else close_menu() end
+    elseif item.submenu then
         open_child_submenu(#panels, p.selected)
     elseif item.action then
         local act = item.action
@@ -817,6 +924,7 @@ local function activate_selected()
             rebuild_panels(queue_pages[p.id] and "queue-action" or "action")
             render_menus()
         else
+            consume_activation(key,ev)
             close_menu()
             act()
         end
@@ -878,10 +986,10 @@ local function handle_menu_mouse_move()
                 cancel_hover_switch()
                 return
             end
-            if p.hovered ~= row or p.selected ~= row then
+            if p.hovered ~= row or (pi == #panels and p.selected ~= row) then
                 clear_hover()
                 p.hovered = row
-                p.selected = row
+                if pi == #panels then p.selected = row end
                 marquee_offset = 0
                 render_menus()
             end
@@ -899,6 +1007,7 @@ local function handle_menu_mouse_move()
                         if not menu_open or not valid_hover(pending) then return end
                         local panel = panels[pending.panel]
                         local it = panel.items[pending.row]
+                        panel.selected = pending.row
                         if it.submenu then
                             open_child_submenu(pending.panel, pending.row, "hover")
                         elseif pending.panel < #panels then
@@ -972,7 +1081,10 @@ local function handle_menu_click(ev)
             while #panels > pi do
                 table.remove(panels)
             end
-            activate_selected()
+            if (item.action and not item.keep_open) or item.back then
+                pointer_suppress_until = mp.get_time() + doubleclick_window()
+            end
+            activate_selected(true)
             return
         end
         if R.point_in_rect(mx, my, p) then
@@ -987,6 +1099,7 @@ local function open_menu(page_id, at_mouse)
     if locked then return end
     cancel_pointer()
     clear_esc_swallow()
+    clear_activation_guard()
     Pages.cancel_input()
     Pages.cancel_find(true)
     close_search()
@@ -1051,9 +1164,12 @@ local function open_menu(page_id, at_mouse)
             open_child_submenu(#panels, p.selected)
         end
     end, { complex = true, repeatable = true })
-    mp.add_forced_key_binding("SPACE", "neon-menu-space", activate_selected)
-    mp.add_forced_key_binding("ENTER", "neon-menu-enter", activate_selected)
-    mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", activate_selected)
+    local function menu_key(key,ev)
+        if activate_key(key,ev) then activate_selected(false,key,ev) end
+    end
+    mp.add_forced_key_binding("SPACE", "neon-menu-space", function(ev) menu_key("SPACE",ev) end,{complex=true})
+    mp.add_forced_key_binding("ENTER", "neon-menu-enter", function(ev) menu_key("ENTER",ev) end,{complex=true})
+    mp.add_forced_key_binding("KP_ENTER", "neon-menu-kp-enter", function(ev) menu_key("KP_ENTER",ev) end,{complex=true})
     mp.add_forced_key_binding("ESC", "neon-menu-esc", function(ev)
         if ev and (ev.canceled or ev.event == "up" or ev.event == "repeat") then
             return
@@ -1091,13 +1207,7 @@ local function open_menu(page_id, at_mouse)
                     typeahead_buffer,typeahead_until="",0
                     marquee_offset=0
                 end
-                local max_scroll = math.max(1, #p.items - p.max_rows + 1)
-                p.scroll = math.max(1, math.min(max_scroll, p.scroll + delta))
-                if p.selected < p.scroll or p.selected >= p.scroll + p.max_rows then
-                    jump_selection(p.scroll, p, true)
-                else
-                    render_menus()
-                end
+                scroll_panel(p, p.scroll + delta, delta < 0)
                 return
             end
         end
@@ -1110,14 +1220,8 @@ local function open_menu(page_id, at_mouse)
         local p = panels[#panels]
         if p then jump_selection(#p.items) end
     end)
-    mp.add_forced_key_binding("PGUP", "neon-menu-pgup", function()
-        local p = panels[#panels]
-        if p then jump_selection(p.selected - p.max_rows) end
-    end)
-    mp.add_forced_key_binding("PGDWN", "neon-menu-pgdn", function()
-        local p = panels[#panels]
-        if p then jump_selection(p.selected + p.max_rows) end
-    end)
+    mp.add_forced_key_binding("PGUP", "neon-menu-pgup", function() page_selection(-1) end)
+    mp.add_forced_key_binding("PGDWN", "neon-menu-pgdn", function() page_selection(1) end)
     mp.add_forced_key_binding("ANY_UNICODE", "neon-menu-typeahead", function(ev)
         if not ev.canceled and ev.event ~= "up" and ev.key_text and ev.key_text ~= "" then
             typeahead(ev.key_text)
@@ -1219,6 +1323,7 @@ local function open_search()
     if locked then return end
     cancel_pointer()
     clear_esc_swallow()
+    clear_activation_guard()
     Pages.cancel_input()
     Pages.cancel_find()
     close_menu()
@@ -1230,7 +1335,7 @@ local function open_search()
     guard_modal("neon-search-guard-", {"LEFT","RIGHT","MBTN_RIGHT"})
     search_query = ""
     search_selected = 1
-    search_slot = mp.get_property_number("secondary-sid", 0) > 0 and "secondary-sid" or "sid"
+    search_slot = Pages.preferred_search_slot(telemetry)
     request_search()
     mp.add_forced_key_binding("TAB", "neon-search-slot", function()
         local other = search_slot == "sid" and "secondary-sid" or "sid"
@@ -1253,10 +1358,12 @@ local function open_search()
     local function result_count()
         return (search_state and search_state.results and #search_state.results) or 0
     end
-    local function accept_search()
+    local function accept_search(key,ev)
+        if not activate_key(key,ev) then return end
         note_keyboard_input()
         local hit = search_hits[search_selected]
         if hit and seek_result(hit) then
+            consume_activation(key,ev)
             close_search()
         end
     end
@@ -1370,13 +1477,16 @@ local function open_search()
             if R.point_in_rect(mx, my, hit) then return align(hit) end
         end
     end)
-    mp.add_forced_key_binding("ENTER", "neon-search-enter", accept_search)
-    mp.add_forced_key_binding("KP_ENTER", "neon-search-kp-enter", accept_search)
+    mp.add_forced_key_binding("ENTER", "neon-search-enter", function(ev) accept_search("ENTER",ev) end,{complex=true})
+    mp.add_forced_key_binding("KP_ENTER", "neon-search-kp-enter", function(ev) accept_search("KP_ENTER",ev) end,{complex=true})
     mp.add_forced_key_binding("MBTN_LEFT", "neon-search-click", function()
         local mx, my = mp.get_mouse_pos()
         for _, hit in pairs(search_hits) do
             if R.point_in_rect(mx, my, hit) then
-                if seek_result(hit) then close_search() end
+                if seek_result(hit) then
+                    pointer_suppress_until = mp.get_time() + doubleclick_window()
+                    close_search()
+                end
                 return
             end
         end
@@ -1419,6 +1529,12 @@ mp.register_script_message("neon-menu-open-here", function()
     else
         context_menu()
     end
+end)
+
+mp.register_script_message("neon-menu-open-keyboard", function()
+    if locked or Pages.input_active() then return end
+    if menu_open then close_menu()
+    else open_menu("root", false) end
 end)
 
 mp.register_script_message("neon-menu-open-standalone", function(page_id)
@@ -1485,6 +1601,7 @@ mp.register_script_message("neon-primary-click", function(mode)
     end
     local mx, my = mp.get_mouse_pos()
     if skip_rect and R.point_in_rect(mx, my, skip_rect) then
+        pointer_suppress_until = mp.get_time() + doubleclick_window()
         mp.commandv("script-message", "neon-skip-accept")
         return
     end
@@ -1492,6 +1609,7 @@ mp.register_script_message("neon-primary-click", function(mode)
         if R.point_in_rect(mx, my, hit) then
             if hit.options_x and mx >= hit.options_x and recent_menu(hit,true) then return end
             remove_hub_keys()
+            pointer_suppress_until = mp.get_time() + doubleclick_window()
             hit.action()
             return
         end
@@ -1663,7 +1781,7 @@ end)
 
 for _, prop in ipairs({
     "volume", "volume-max", "mute", "speed", "aid", "sid", "secondary-sid",
-    "pause", "secondary-sub-delay", "chapter", "playlist-pos", "loop-file", "loop-playlist",
+    "pause", "secondary-sub-delay", "chapter", "playlist-pos", "playlist-playing-pos", "loop-file", "loop-playlist",
     "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay", "sub-speed",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
@@ -1671,7 +1789,7 @@ for _, prop in ipairs({
     "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "ab-loop-count", "remaining-ab-loops", "remaining-file-loops", "keep-open", "keep-open-pause", "media-title",
     "af", "interpolation", "video-sync", "tscale",
     "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments", "user-data/neon/moments",
-    "user-data/neon/lookup", "user-data/neon/skipdb-lookup",
+    "user-data/neon/lookup", "user-data/neon/skipdb-lookup", "user-data/neon/anilist", "user-data/neon/anilist-title-hint",
 }) do
     mp.observe_property(prop, "native", function()
         if prop=="pause" and pause_timer and mp.get_property_bool("pause")~=pause_at_click then
@@ -1715,7 +1833,7 @@ local function reset_file_ui()
     Pages.reset_output()
     end_compare()
     reset_skip_budget()
-    pause_suppress_until, rclick_suppress_until, pointer_suppress_until = 0, 0, 0
+    pause_suppress_until, rclick_suppress_until = 0, 0
     Pages.reset_timing()
     skip_state, skip_rect, search_state = nil, nil, nil
     search_query, search_hits, search_selected = "", {}, 1
@@ -1727,7 +1845,7 @@ end
 
 local guarded = {"MBTN_LEFT","MBTN_LEFT_DBL","MBTN_RIGHT","MBTN_RIGHT_DBL","MBTN_MID",
     "WHEEL_UP","WHEEL_DOWN","WHEEL_LEFT","WHEEL_RIGHT","SPACE","LEFT","RIGHT","UP","DOWN",
-    "PGUP","PGDWN","ENTER","TAB","q","Q","f","m","s","a","v","j","J","[","]","BS","x","c","z","b","l","h","L","Ctrl+f","Ctrl+l","Ctrl+i",
+    "PGUP","PGDWN","ENTER","MENU","Shift+F10","TAB","q","Q","f","m","s","a","v","j","J","[","]","BS","x","c","z","b","l","h","L","Ctrl+f","Ctrl+l","Ctrl+i",
     "Ctrl+LEFT","Ctrl+RIGHT","Alt+LEFT","Alt+RIGHT","Shift+LEFT","Shift+RIGHT","Ctrl+z"}
 
 local function cancel_unlock()
@@ -1810,6 +1928,7 @@ mp.observe_property("focused", "bool", function(_, focused)
 end)
 
 local stream
+local monitor, resume_monitoring
 local delays = {2, 6, 15}
 local function entry()
     local count = mp.get_property_number("playlist-count", 0)
@@ -1898,9 +2017,23 @@ local function clear_stream()
     if s.idle and mp.get_property("idle") == "yes" then mp.set_property("idle", s.idle) end
 end
 
+local function capture_recovery_intent(s)
+    local paused=mp.get_property_bool("pause")
+    if paused~=nil and paused~=s.wait_pause then
+        s.paused,s.wait_pause=paused,paused
+    end
+    local speed=mp.get_property_number("speed")
+    if speed and speed==speed and speed>0 and speed<math.huge then s.speed=speed end
+end
+
 local function interrupted(s,manual)
     if s.timer or s.loading or not s.pos or s.pos + 12 >= s.duration then return end
     if s.watch then s.watch:kill() s.watch = nil end
+    if not s.recovering then
+        s.recovering=true
+        s.wait_pause=mp.get_property_bool("pause")
+    end
+    s.pending_attempt=false
     set_recovery({
         retry=function()
             if stream==s then mp.commandv("script-message","neon-retry") end
@@ -1923,6 +2056,7 @@ local function interrupted(s,manual)
         R.notice(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
         return
     end
+    s.pending_attempt=true
     R.notice(manual and "Reconnecting" or "Reconnecting  " .. s.attempt .. "/" .. #delays, 1.6)
     local wait_started
     local function sample_link()
@@ -1935,10 +2069,11 @@ local function interrupted(s,manual)
         if stream ~= s then return end
         local id, index = entry()
         if id ~= s.id then return clear_stream() end
-        if s.failure and not manual then return interrupted(s) end
-        if not s.ended and not mp.get_property_bool("eof-reached") then
-            return clear_stream()
+        if not s.ended and (not mp.get_property_bool("eof-reached")
+            or (not manual and mp.get_property_bool("seeking"))) then
+            return resume_monitoring(s)
         end
+        if s.failure and not manual then return interrupted(s) end
         if not manual and s.had_route then
             local link = mp.get_property_native("user-data/neon/link") or "unknown"
             if link == "down" then
@@ -1947,6 +2082,7 @@ local function interrupted(s,manual)
                     R.notice(T("Waiting for network"), 1.8)
                 elseif mp.get_time() - wait_started >= 600 then
                     s.attempt = #delays + 1
+                    s.pending_attempt=false
                     R.notice(T("Stream interrupted   ·   Ctrl+Shift+R to retry"), 4.5)
                     return
                 end
@@ -1955,8 +2091,11 @@ local function interrupted(s,manual)
                 return
             end
         end
-        set_recovery(nil)
+        capture_recovery_intent(s)
+        s.pending_attempt=false
+        s.recovering,s.wait_pause=false,nil
         s.loading = true
+        set_recovery(nil)
         if mp.enable_messages then
             s.listening = {}
             mp.enable_messages("warn")
@@ -2306,9 +2445,15 @@ mp.register_script_message("neon-stop-after", function()
 end)
 
 mp.observe_property("eof-reached", "bool", function(_, eof)
-    if not eof and Pages.held and Pages.held.id == entry() then
+    if eof==false and Pages.held and Pages.held.id == entry() then
         Pages.stop_after, Pages.held = Pages.held, nil
-        stop_after(false)
+        for option, value in pairs(Pages.stop_after.applied) do
+            if mp.get_property(option)~=value then
+                if stop_after(false) then R.notice(T("Stop after cancelled · Playback options changed"),1.8) end
+                break
+            end
+        end
+        if menu_open then rebuild_panels("stop-after");render_menus() end
     end
     local request = Pages.stop_after
     if not request or not eof or request.id ~= entry() then return end
@@ -2372,7 +2517,7 @@ local function finish_reload(id, duration, size)
 end
 
 local function checkpoint(s)
-    if s.loading or s.timer or s.ended or s.unloading or mp.get_property_bool("seeking") then return end
+    if s.loading or s.recovering or s.ended or s.unloading or mp.get_property_bool("seeking") then return end
     local pos = mp.get_property_number("time-pos")
     if not pos or pos~=pos or pos<0 or pos>s.duration then return end
     if s.resume and pos<s.resume-3 and not s.restarted then return end
@@ -2394,10 +2539,11 @@ local function protect_queue(s)
     hold_queue(s, queued and (s.pos or 0) + 12 < s.duration)
 end
 
-local function monitor(s)
+monitor=function(s)
     protect_queue(s)
     s.watch=mp.add_periodic_timer(0.5,function()
         if entry()~=s.id then return clear_stream() end
+        if mp.get_property_bool("seeking") then return end
         if mp.get_property_bool("eof-reached") then
             if Pages.held then return end
             if s.holding and mp.get_property_number("time-pos", 0) + 0.5 >= s.duration then
@@ -2416,10 +2562,32 @@ local function monitor(s)
     end)
 end
 
+resume_monitoring=function(s)
+    if stream~=s or not s.recovering or s.loading or s.ended or entry()~=s.id then return end
+    if s.timer then s.timer:kill();s.timer=nil end
+    if s.pending_attempt then s.attempt=math.max(0,s.attempt-1) end
+    s.pending_attempt=false
+    s.recovering,s.wait_pause=false,nil
+    s.resume,s.restarted=nil,false
+    set_recovery(nil)
+    checkpoint(s)
+    if s.attempt>0 then s.resume,s.restarted=s.pos,true end
+    monitor(s)
+end
+
+mp.observe_property("eof-reached","bool",function(_,eof)
+    if eof==false and stream and mp.get_property_bool("eof-reached")==false then
+        resume_monitoring(stream)
+    end
+end)
+
 mp.observe_property("pause","bool",function(_,paused)
-    if stream and not stream.loading and not stream.ended and not stream.timer
-        and not mp.get_property_bool("eof-reached") and paused~=nil then
-        stream.paused=paused
+    local s=stream
+    if not s or s.loading or paused==nil then return end
+    if s.recovering then
+        capture_recovery_intent(s)
+    elseif not s.ended and not mp.get_property_bool("eof-reached") then
+        s.paused=paused
     end
 end)
 

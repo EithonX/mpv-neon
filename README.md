@@ -32,7 +32,7 @@ Prefer to inspect the installer first? [PowerShell](scripts/install.ps1) · [She
 - Local history, saved moments, source-labelled skips and precise playback tools.
 - Native preferences, diagnostic tools and reversible updates.
 
-Right-click in the player to explore. Run `neon settings` to make it yours.
+Right-click or press `Shift+F10` in the player to explore. Run `neon settings` to make it yours.
 
 ```sh
 neon open

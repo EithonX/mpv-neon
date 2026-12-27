@@ -323,26 +323,35 @@ mp.add_periodic_timer(.025,function()
     if mp.get_time()-start>5 then return fail("timeout",state) end
     if not state or state.generation==0 or not mp.get_property_number("time-pos") then return end
     if blocked then
-        if state.aniskip_status or mp.get_property_native("user-data/neon/lookup","")~="" then
+        if state.aniskip_status or mp.get_property_native("user-data/neon/lookup","")~=""
+            or mp.get_property_native("user-data/neon/anilist","")~="" then
             return fail("private/offline request accepted",state)
         end
         if step==1 then
+            mp.commandv("script-message","neon-anilist-search",tostring(state.generation),"Fixture")
             mp.commandv("script-message","neon-lookup-episode",tostring(state.generation),"12345","2")
             step,start=2,mp.get_time()
         elseif mp.get_time()-start>.5 then
             print("ANISKIP_BLOCKED_OK")
             mp.commandv("quit","0")
         end
-    elseif step==1 and state.aniskip_status=="Title lookup retired · Enter MAL ID" then
+    elseif step==1 and state.aniskip_status=="Find title on AniList or enter MAL ID" then
         if mp.get_property_native("user-data/neon/lookup","")~=tostring(state.generation) then
             return fail("manual lookup capability missing",state)
         end
         if mp.get_property_native("user-data/neon/aniskip-episode-hint","")~=tostring(state.generation)..":3" then
             return fail("local episode hint missing",state)
         end
-        mp.commandv("script-message","neon-lookup-episode",tostring(state.generation),"12345","2")
+        if mp.get_property_native("user-data/neon/anilist","")~="" then return fail("implicit title lookup",state) end
+        mp.commandv("script-message","neon-anilist-search",tostring(state.generation),"Fixture Season 2")
         step,start=2,mp.get_time()
-    elseif step==2 and state.aniskip_status=="Invalid metadata CA bundle" then
+    elseif step==2 then
+        local data=utils.parse_json(mp.get_property_native("user-data/neon/anilist","") or "")
+        if data and data.status=="Invalid metadata CA bundle" then
+            mp.commandv("script-message","neon-lookup-episode",tostring(state.generation),"12345","2")
+            step,start=3,mp.get_time()
+        end
+    elseif step==3 and state.aniskip_status=="Invalid metadata CA bundle" then
         print("ANISKIP_DIRECT_OK")
         mp.commandv("quit","0")
     end
@@ -374,7 +383,7 @@ def aniskip_identity_journey():
             marker = "ANISKIP_DIRECT_OK" if (private, offline) == ("0", "0") else "ANISKIP_BLOCKED_OK"
             if result.returncode or marker not in result.stdout:
                 raise SystemExit(result.stdout + result.stderr)
-        print("Retired title lookup, manual MAL routing, and private/offline gates passed without HTTP")
+        print("Explicit AniList and direct MAL routing, and private/offline gates passed without HTTP")
 
 
 if __name__ == "__main__":

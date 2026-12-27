@@ -233,7 +233,14 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         checks.push(CheckItem {
             component: "transaction".into(),
             status: CheckStatus::Fail,
-            detail: "An interrupted or invalid transaction exists. Close playback and run neon update to recover; keep backups if recovery reports a conflict.".into(),
+            detail: "An interrupted or invalid transaction exists. Close playback and run neon update to recover; if recovery cannot proceed, neon recover journal can archive the invalid record without removing backups.".into(),
+        });
+    }
+    if let Err(error) = crate::atomic::require_install_ownership(&paths.config_dir) {
+        checks.push(CheckItem {
+            component: "integrity".into(),
+            status: CheckStatus::Fail,
+            detail: error,
         });
     }
     checks.push(check_neon_on_path(&paths.root_dir));
@@ -266,16 +273,19 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
                     "Calibration is stale for the current GPU or driver. Run neon calibrate."
                         .into(),
                 )
+            } else if let Some(issue) = w.matrix_issue {
+                (CheckStatus::Warn, issue)
             } else {
                 (
                     CheckStatus::Ok,
                     format!(
-                        "24 fps {} · 60 fps {} · {}x{} · {}",
+                        "24 fps {} · 60 fps {} · {}x{} · {} · {} workload records",
                         w.cinema.as_str(),
                         w.fast.as_str(),
                         w.width,
                         w.height,
-                        w.api
+                        w.api,
+                        w.additional.len() + 1
                     ),
                 )
             }
@@ -512,6 +522,11 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             neon_core::config::NeonConfig::effective_tier,
         );
         checks.push(integrity_check(paths, manifest, tier));
+        if let Ok(Some(versions)) = crate::provision::Versions::read_receipt(paths)
+            && let Some(check) = manager_release_warning(crate::BUILD_TAG, versions.release_tag())
+        {
+            checks.push(check);
+        }
     }
 
     let user_conf = paths.config_dir.join("user.conf");
@@ -551,6 +566,17 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
     }
 
     DoctorReport { hardware, checks }
+}
+
+fn manager_release_warning(running: &str, installed: Option<&str>) -> Option<CheckItem> {
+    let installed = installed?;
+    (running.starts_with('v') && running != installed).then(|| CheckItem {
+        component: "manager-release".into(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "Running manager {running} differs from installation receipt {installed}. Use the manager from the target installation; run neon repair if it is damaged."
+        ),
+    })
 }
 
 fn integrity_check(
@@ -1031,6 +1057,18 @@ mod tests {
             .expect("manifest present");
         assert_eq!(manifest.status, CheckStatus::Ok);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_identity_warning_distinguishes_running_manager_and_local_receipt() {
+        let installed = Some("v0.1.0-beta.10");
+        assert!(manager_release_warning("0.1.0-dev", installed).is_none());
+        assert!(manager_release_warning("v0.1.0-beta.10", installed).is_none());
+        assert!(manager_release_warning("v0.1.0-beta.11", None).is_none());
+        let warning = manager_release_warning("v0.1.0-beta.11", installed).unwrap();
+        assert_eq!(warning.status, CheckStatus::Warn);
+        assert!(warning.detail.contains("v0.1.0-beta.11"));
+        assert!(warning.detail.contains("v0.1.0-beta.10"));
     }
 
     #[test]

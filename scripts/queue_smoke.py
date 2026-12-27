@@ -54,13 +54,23 @@ local function check()
         assert(index==2 and mp.get_property_bool("pause") and mp.get_property_number("speed")==1.25)
         message("neon-stop-after")
         step=3
-    elseif step==3 and mp.get_property("keep-open")=="always" then
-        assert(mp.get_property("loop-file")=="no")
+    elseif step==3 and mp.get_property("keep-open")=="always"
+        and mp.get_property("loop-file")=="no" then
         mp.commandv("seek","19.5","absolute+exact")
         mp.set_property_bool("pause",false)
         step=4
     elseif step==4 and mp.get_property_bool("eof-reached") and mp.get_property_bool("pause") then
         assert(index==2 and loads==2)
+        mp.commandv("seek","17","absolute+exact")
+        step=40
+    elseif step==40 and math.abs(pos-17)<0.2 then
+        assert(mp.get_property("keep-open")=="always" and mp.get_property("loop-file")=="no",
+            "Seeking back cancelled the one-shot stop")
+        mp.commandv("seek","19.5","absolute+exact")
+        mp.set_property_bool("pause",false)
+        step=41
+    elseif step==41 and mp.get_property_bool("eof-reached") and mp.get_property_bool("pause") then
+        assert(index==2 and loads==2, "Seeking back lost the one-shot stop")
         mp.commandv("playlist-next","force")
         step=5
     elseif step==5 and loads==3 then
@@ -80,6 +90,33 @@ local function check()
             error("Missing action "..label)
         end
         local function item(i) return mp.get_property_number("playlist/"..(i-1).."/id") end
+        pages.queue_item=ids[6]
+        local stale
+        for _,row in ipairs(pages.build_page("queue_item",{}).items) do
+            if row.label=="Remove from playlist" then stale=row.action end
+        end
+        assert(stale,"missing original remove action")
+        pages.queue_item=ids[4]
+        local old_clear
+        for _,row in ipairs(pages.build_page("queue_item",{}).items) do
+            if row.label=="Clear upcoming" then old_clear=row.snapshot end
+        end
+        assert(old_clear,"missing original clear snapshot")
+        -- Writing playlist-current-pos does not change the playing file.
+        assert(mp.set_property_number("playlist-current-pos",1))
+        assert(mp.get_property_number("playlist-pos")==1 and mp.get_property_number("playlist-playing-pos")==3)
+        local page=pages.build_page("playlist",{})
+        assert(page.items[4].pill=="NOW" and page.items[2].pill~="NOW","queue cursor is not the playing file")
+        pages.queue_item=ids[4]
+        for _,row in ipairs(pages.build_page("queue_item",{}).items) do
+            assert(row.label~="Remove from playlist" and row.label~="Clear upcoming","playing entry must be protected")
+        end
+        stale()
+        pages.confirm_clear(old_clear)
+        pages.build_page("clear_upcoming",{}).items[2].action()
+        queue()
+        assert(mp.get_property_number("playlist-playing-pos")==3,"stale edit changed playback")
+        assert(mp.set_property_number("playlist-current-pos",3))
         click("Play next",ids[8])
         assert(item(5)==ids[8] and item(4)==ids[4])
         pages.undo_queue()

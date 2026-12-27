@@ -364,6 +364,116 @@ pub fn load_ownership(config_dir: &Path) -> Result<Option<OwnershipReceipt>, Str
     Ok(Some(receipt))
 }
 
+pub fn require_install_ownership(config: &Path) -> Result<Option<OwnershipReceipt>, String> {
+    let receipt = load_ownership(config)?;
+    if receipt.is_none()
+        && regular_file_metadata(&config.join("installed-versions.json"))
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err("Ownership receipt is missing. Run neon recover ownership to review a conservative reconstruction; no files were changed.".into());
+    }
+    Ok(receipt)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OwnershipRecovery {
+    receipt: OwnershipReceipt,
+    versions_digest: String,
+    pub unverified: Vec<String>,
+}
+
+impl OwnershipRecovery {
+    pub fn count(&self) -> usize {
+        self.receipt.config_files.len() + self.receipt.runtime_files.len()
+    }
+}
+
+pub fn inspect_ownership_recovery(
+    paths: &crate::platform::InstallPaths,
+) -> Result<OwnershipRecovery, String> {
+    let config = &paths.config_dir;
+    if load_ownership(config)?.is_some() {
+        return Err("Ownership receipt already exists; nothing to reconstruct.".into());
+    }
+    let versions_path = config.join("installed-versions.json");
+    let versions_digest = crate::provision::digest(&versions_path)?;
+    let versions = crate::provision::Versions::read_receipt(paths)?
+        .ok_or("Installed versions receipt is missing; no ownership can be reconstructed.")?;
+    let mut receipt = OwnershipReceipt {
+        schema_version: 1,
+        config_files: vec!["installed-versions.json".into()],
+        runtime_files: Vec::new(),
+    };
+    let mut unverified = Vec::new();
+    for rel in known_managed_files(config) {
+        if rel == "installed-versions.json" {
+            continue;
+        }
+        let path = config.join(&rel);
+        validate_destination_ancestors(&paths.root_dir, &path)?;
+        let verified = versions.recorded_digest(&rel).is_some_and(|expected| {
+            crate::provision::digest(&path)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        }) || ((matches!(rel.as_str(), "mpv.conf" | "input.conf")
+            || KNOWN_SCRIPT_OPTS
+                .iter()
+                .any(|name| rel == format!("script-opts/{name}")))
+            && crate::launch::verified_generated_file(&path));
+        if verified {
+            receipt.config_files.push(rel);
+        } else {
+            unverified.push(rel);
+        }
+    }
+    for name in TOOLS {
+        let path = paths.root_dir.join(name);
+        if regular_file_metadata(&path)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            continue;
+        }
+        if versions.recorded_digest(name).is_some_and(|expected| {
+            crate::provision::digest(&path)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        }) {
+            receipt.runtime_files.push((*name).into());
+        } else {
+            unverified.push((*name).into());
+        }
+    }
+    receipt.config_files.sort();
+    receipt.runtime_files.sort();
+    unverified.sort();
+    if crate::provision::digest(&versions_path)? != versions_digest {
+        return Err("Installed versions changed while reviewing ownership; retry.".into());
+    }
+    Ok(OwnershipRecovery {
+        receipt,
+        versions_digest,
+        unverified,
+    })
+}
+
+pub fn restore_reviewed_ownership(
+    paths: &crate::platform::InstallPaths,
+    expected: &OwnershipRecovery,
+) -> Result<(), String> {
+    if inspect_ownership_recovery(paths)? != *expected {
+        return Err("Ownership evidence changed during review; retry.".into());
+    }
+    let dest = ownership_path(&paths.config_dir);
+    let stage = staging(&paths.root_dir)?;
+    let _cleanup = crate::Cleanup(stage.clone());
+    let source = stage.join(OWNERSHIP_FILE);
+    let bytes = serde_json::to_vec_pretty(&expected.receipt).map_err(|e| e.to_string())?;
+    write_atomic(&source, &bytes)?;
+    rename_vacant(&source, &dest).map_err(|e| format!("Restore ownership receipt: {e}"))?;
+    sync_dir(&paths.config_dir);
+    Ok(())
+}
+
 pub fn known_managed_files(config_dir: &Path) -> Vec<String> {
     let mut known: BTreeSet<String> = TOP_LEVEL_FILES
         .iter()
@@ -738,6 +848,8 @@ fn valid_config_destination(config: &Path, path: &Path) -> bool {
                 "neon.toml",
                 "neon.previous.toml",
                 "neon.pre-migration.toml",
+                neon_core::workload::CALIBRATION_MATRIX,
+                neon_core::workload::BATTERY_MATRIX,
             ]
             .contains(&first)
     } else {
@@ -910,6 +1022,68 @@ fn validate_journal(
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+pub struct JournalQuarantine {
+    digest: String,
+    pub destination: PathBuf,
+}
+
+pub fn inspect_journal_quarantine(
+    paths: &crate::platform::InstallPaths,
+) -> Result<JournalQuarantine, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let journal = paths.root_dir.join(JOURNAL_FILE);
+    let file =
+        open_regular_read(&journal).map_err(|e| format!("Cannot read transaction journal: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(4_194_305)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 4_194_304 {
+        return Err("Transaction journal exceeds the review limit. Move it to a backup location manually; do not delete it.".into());
+    }
+    if serde_json::from_slice::<TransactionJournal>(&bytes)
+        .is_ok_and(|data| validate_journal(&paths.root_dir, &paths.config_dir, &data).is_ok())
+    {
+        return Err(
+            "The journal is structurally recoverable. Run neon update to recover it normally."
+                .into(),
+        );
+    }
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let destination = paths
+        .root_dir
+        .join(format!(".neon-tx.quarantined-{digest}.json"));
+    if regular_file_metadata(&destination)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "Quarantine destination already exists at {}. Existing journal was not changed.",
+            destination.display()
+        ));
+    }
+    Ok(JournalQuarantine {
+        digest,
+        destination,
+    })
+}
+
+pub fn quarantine_reviewed_journal(
+    paths: &crate::platform::InstallPaths,
+    expected: &JournalQuarantine,
+) -> Result<(), String> {
+    if inspect_journal_quarantine(paths)? != *expected {
+        return Err("Transaction journal changed during review; retry.".into());
+    }
+    rename_vacant(&paths.root_dir.join(JOURNAL_FILE), &expected.destination)
+        .map_err(|e| format!("Cannot quarantine transaction journal: {e}"))?;
+    sync_dir(&paths.root_dir);
+    Ok(())
+}
+
 pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> {
     let config = crate::platform::InstallPaths::resolve(Some(root_dir)).config_dir;
     let journal_path = root_dir.join(JOURNAL_FILE);
@@ -920,14 +1094,20 @@ pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> 
     };
     if meta.is_symlink() || !meta.is_file() || meta.len() > 4_194_304 {
         return Err(format!(
-            "Invalid transaction journal {}; no files were changed",
+            "Invalid transaction journal {}; no files were changed. Run neon recover journal to review quarantine.",
             journal_path.display()
         ));
     }
     let raw = read_regular_text(&journal_path, 4_194_304)
         .map_err(|e| format!("read journal {}: {e}", journal_path.display()))?;
-    let journal: TransactionJournal = serde_json::from_str(&raw)
-        .map_err(|e| format!("parse journal {}: {e}", journal_path.display()))?;
+    let journal: TransactionJournal = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "parse journal {}: {e}. Run neon recover journal to review quarantine.",
+            journal_path.display()
+        )
+    })?;
+    validate_destination_ancestors(root_dir, &ownership_path(&config))?;
+    let _player_guard = lock_closed_player(&config, "recovering an interrupted update")?;
     let has_shared = path_manager().is_some_and(|(_, manager)| {
         journal.entries.iter().any(|entry| {
             entry.dst == manager || entry.dst == manager.with_file_name(PATH_MANAGER_MARKER)
@@ -938,7 +1118,11 @@ pub fn recover_interrupted_transaction(root_dir: &Path) -> Result<bool, String> 
     } else {
         None
     };
-    recover_journal(root_dir, &config, journal)
+    recover_journal(root_dir, &config, journal).map_err(|e| {
+        format!(
+            "{e}. If normal recovery cannot proceed, run neon recover journal to review quarantine."
+        )
+    })
 }
 
 fn recover_journal(
@@ -1029,7 +1213,9 @@ fn recover_journal(
             let _ = fs::write(dir.join(".removable"), b"");
         }
     }
-    let _ = fs::remove_file(&journal_path);
+    fs::remove_file(&journal_path).map_err(|e| {
+        format!("Recovery completed, but the transaction journal could not be cleared: {e}")
+    })?;
     sync_dir(root_dir);
     Ok(true)
 }
@@ -1068,7 +1254,11 @@ pub fn verify_unlocked_for_uninstall(
 pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<ManagerLock>, String> {
     #[cfg(unix)]
     {
-        let directory = fs::File::open(config)
+        use std::os::unix::fs::OpenOptionsExt;
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(config)
             .map_err(|e| format!("Cannot open configuration directory: {e}"))?;
         directory
             .try_lock()
@@ -1078,6 +1268,29 @@ pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<ManagerL
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        let Some(metadata) = fs::symlink_metadata(config)
+            .map(Some)
+            .or_else(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|e| format!("Cannot inspect configuration directory: {e}"))?
+        else {
+            return Ok(None);
+        };
+        use std::os::windows::fs::MetadataExt;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+            return Err("Refusing redirected or blocked configuration directory".into());
+        }
+        let session = crate::windows_session::open(config)
+            .map_err(|e| format!("Cannot secure player session: {e}"))?;
+        session
+            .try_lock()
+            .map_err(|e| format!("Close all Neon player windows before {action}: {e}"))?;
+        let guard = ManagerLock(session);
         let plugin = config.join("scripts/neon.dll");
         if regular_file_metadata(&plugin)
             .map_err(|e| e.to_string())?
@@ -1089,7 +1302,7 @@ pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<ManagerL
                 .open(&plugin)
                 .map_err(|e| format!("Close all Neon player windows before {action}: {e}"))?;
         }
-        Ok(None)
+        Ok(Some(guard))
     }
 }
 
@@ -1366,6 +1579,7 @@ fn essential_bundle_files(plugin: &str) -> Vec<String> {
 }
 
 pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, String> {
+    let ownership = require_install_ownership(config_dir)?;
     let snaps_dir = root_dir.join("snapshots");
     if let Ok(meta) = fs::symlink_metadata(&snaps_dir)
         && (meta.is_symlink() || !meta.is_dir())
@@ -1381,9 +1595,12 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     create_private_dir(&snap_dir).map_err(|e| format!("create snapshot dir: {e}"))?;
     for tool in TOOLS {
         let src = root_dir.join(tool);
-        if src
-            .try_exists()
-            .map_err(|e| format!("stat {}: {e}", src.display()))?
+        if ownership
+            .as_ref()
+            .is_some_and(|receipt| receipt.runtime_files.iter().any(|name| name == tool))
+            && regular_file_metadata(&src)
+                .map_err(|e| e.to_string())?
+                .is_some()
         {
             copy_file_synced(&src, &snap_dir.join("runtime").join(tool))?;
         }
@@ -1423,7 +1640,7 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     };
     copy_file_synced(manager_src, &snap_dir.join("manager"))?;
 
-    if let Some(receipt) = load_ownership(config_dir)? {
+    if let Some(receipt) = ownership {
         for rel in &receipt.config_files {
             if !is_safe_relative_path(rel) {
                 continue;
@@ -1466,9 +1683,13 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
             if regular_file_metadata(&dst)
                 .map_err(|e| e.to_string())?
                 .is_none()
-                && regular_file_metadata(&src)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
+                && versions
+                    .as_ref()
+                    .and_then(|receipt| receipt.recorded_digest(&rel))
+                    .is_some_and(|expected| {
+                        crate::provision::digest(&src)
+                            .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+                    })
             {
                 copy_file_synced(&src, &dst)?;
             }
@@ -1519,7 +1740,7 @@ fn commit(
 ) -> Result<(), String> {
     validate_destination_ancestors(root, &ownership_path(config))?;
     fs::create_dir_all(config).map_err(|e| format!("mkdir {}: {e}", config.display()))?;
-    let prev_receipt = load_ownership(config)?;
+    let prev_receipt = require_install_ownership(config)?;
     let mut new_config_files: BTreeSet<String> = BTreeSet::new();
     let mut plan: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
 
@@ -1528,7 +1749,11 @@ fn commit(
         if src.is_file() {
             new_config_files.insert((*name).to_string());
             plan.push((Some(src), config.join(name)));
-        } else if restore {
+        } else if restore
+            && prev_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.config_files.iter().any(|rel| rel == name))
+        {
             plan.push((None, config.join(name)));
         }
     }
@@ -1539,8 +1764,35 @@ fn commit(
         staged_files.sort();
         for rel in staged_files {
             let src = stage.join(&rel);
-            new_config_files.insert(rel.clone());
-            plan.push((Some(src), config.join(&rel)));
+            let target = config.join(&rel);
+            if sub != &"script-opts"
+                && regular_file_metadata(&target)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                && !prev_receipt
+                    .as_ref()
+                    .is_some_and(|old| old.config_files.contains(&rel))
+            {
+                let actual = crate::provision::digest(&target)?;
+                let verified = if prev_receipt.is_none() {
+                    actual == crate::provision::digest(&src)?
+                } else {
+                    crate::provision::Versions::read_receipt_at(
+                        &config.join("installed-versions.json"),
+                    )?
+                    .as_ref()
+                    .and_then(|versions| versions.recorded_digest(&rel))
+                    .is_some_and(|hash| actual.eq_ignore_ascii_case(hash))
+                };
+                if !verified {
+                    return Err(format!(
+                        "Unverified file would be adopted or replaced: {}. Move or back it up before retrying.",
+                        target.display()
+                    ));
+                }
+            }
+            new_config_files.insert(rel);
+            plan.push((Some(src), target));
         }
     }
 
@@ -1561,30 +1813,56 @@ fn commit(
         }
     }
 
-    if stage.join("script-opts").is_dir() {
-        for name in KNOWN_SCRIPT_OPTS {
-            let rel = format!("script-opts/{name}");
-            if !new_config_files.contains(&rel) && config.join(&rel).is_file() {
-                plan.push((None, config.join(&rel)));
-            }
-        }
-    }
-
-    if prev_receipt.is_none() && config.join("installed-versions.json").is_file() {
-        for rel in known_managed_files(config) {
-            new_config_files.insert(rel);
-        }
-    }
-
     let mut new_runtime_files: BTreeSet<String> = BTreeSet::new();
+    let staged_versions = if TOOLS.is_empty() {
+        None
+    } else {
+        crate::provision::Versions::read_receipt_at(&stage.join("installed-versions.json"))?
+    };
     for name in TOOLS {
         let src = stage.join("runtime").join(name);
+        let target = root.join(name);
+        let was_owned = prev_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.runtime_files.iter().any(|old| old == name));
+        let existing = regular_file_metadata(&target)
+            .map_err(|e| e.to_string())?
+            .is_some();
         if src.is_file() {
+            if existing && !was_owned {
+                let actual = crate::provision::digest(&target)?;
+                let verified = if prev_receipt.is_none() {
+                    actual == crate::provision::digest(&src)?
+                } else {
+                    crate::provision::Versions::read_receipt_at(
+                        &config.join("installed-versions.json"),
+                    )?
+                    .as_ref()
+                    .and_then(|versions| versions.recorded_digest(name))
+                    .is_some_and(|hash| actual.eq_ignore_ascii_case(hash))
+                };
+                if !verified {
+                    return Err(format!(
+                        "Unverified runtime would be adopted or replaced: {}. Move or back it up before retrying.",
+                        target.display()
+                    ));
+                }
+            }
             new_runtime_files.insert((*name).to_string());
-            plan.push((Some(src), root.join(name)));
-        } else if restore {
-            plan.push((None, root.join(name)));
-        } else if root.join(name).is_file() {
+            plan.push((Some(src), target));
+        } else if restore && was_owned {
+            plan.push((None, target));
+        } else if existing
+            && (was_owned
+                || (prev_receipt.is_none()
+                    && staged_versions
+                        .as_ref()
+                        .and_then(|receipt| receipt.recorded_digest(name))
+                        .is_some_and(|expected| {
+                            crate::provision::digest(&target)
+                                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+                        })))
+        {
             new_runtime_files.insert((*name).to_string());
         }
     }
@@ -1594,6 +1872,19 @@ fn commit(
             if stage.join(name).is_file() {
                 plan.push((Some(stage.join(name)), config.join(name)));
             }
+        }
+    }
+
+    for name in [
+        neon_core::workload::CALIBRATION_MATRIX,
+        neon_core::workload::BATTERY_MATRIX,
+    ] {
+        let src = stage.join(name);
+        if regular_file_metadata(&src)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            plan.push((Some(src), config.join(name)));
         }
     }
 
@@ -1924,7 +2215,7 @@ fn swap_with_journal(
             let _ = fs::write(path.join(".removable"), b"");
         }
     }
-    let _ = fs::remove_file(&journal_path);
+    fs::remove_file(&journal_path).map_err(|e| format!("Changes applied, but the transaction journal could not be cleared. Recover before retrying: {e}"))?;
     sync_dir(root_dir);
     Ok(())
 }
@@ -2132,6 +2423,8 @@ pub fn rollback(
     target_name: Option<&str>,
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    let _player_guard = lock_closed_player(config_dir, "rolling back")?;
+    require_install_ownership(config_dir)?;
     let chosen = select_rollback_snapshot(root_dir, target_name)?;
     let stage = staging(root_dir)?;
     let _cleanup = crate::Cleanup(stage.clone());
@@ -2148,6 +2441,8 @@ pub fn rollback(
         "neon.toml",
         "neon-calibration.json",
         "neon-battery.json",
+        neon_core::workload::CALIBRATION_MATRIX,
+        neon_core::workload::BATTERY_MATRIX,
         "input.conf",
         "mpv.conf",
         "script-opts/modernz.conf",
@@ -2287,6 +2582,40 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn player_session_lock_is_shared_by_players_and_exclusive_for_mutations() {
+        let base = staging(&std::env::temp_dir()).unwrap();
+        let other = base.join("other");
+        fs::create_dir(&other).unwrap();
+        let a = crate::windows_session::open(&base).unwrap();
+        let b = crate::windows_session::open(&base).unwrap();
+        a.try_lock_shared().unwrap();
+        b.try_lock_shared().unwrap();
+        assert!(lock_closed_player(&base, "updating").is_err());
+        assert!(verify_unlocked_for_uninstall(&base, &base).is_err());
+        drop(lock_closed_player(&other, "updating").unwrap());
+        a.unlock().unwrap();
+        drop(a);
+        assert!(lock_closed_player(&base, "updating").is_err());
+        b.unlock().unwrap();
+        drop(b);
+        let manager = lock_closed_player(&base, "updating").unwrap().unwrap();
+        assert!(
+            crate::windows_session::open(&base)
+                .unwrap()
+                .try_lock_shared()
+                .is_err()
+        );
+        assert!(fs::remove_file(base.join(crate::windows_session::NAME)).is_err());
+        drop(manager);
+        let reopened = crate::windows_session::open(&base).unwrap();
+        reopened.try_lock_shared().unwrap();
+        reopened.unlock().unwrap();
+        drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn manager_releases_lock_while_a_duplicate_handle_survives() {
         let dir = staging(&std::env::temp_dir()).unwrap();
@@ -2334,6 +2663,38 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn supplemental_calibration_is_transactional_but_not_manager_owned() {
+        let base =
+            std::env::temp_dir().join(format!("neon-calibration-companion-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("portable_config");
+        let stage = base.join("staging");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let name = neon_core::workload::CALIBRATION_MATRIX;
+        fs::write(cfg.join("neon-calibration.json"), "legacy").unwrap();
+        fs::write(stage.join(name), "supplemental").unwrap();
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert_eq!(fs::read(cfg.join(name)).unwrap(), b"supplemental");
+        assert_eq!(
+            fs::read(cfg.join("neon-calibration.json")).unwrap(),
+            b"legacy"
+        );
+        assert!(
+            !load_ownership(&cfg)
+                .unwrap()
+                .unwrap()
+                .config_files
+                .iter()
+                .any(|f| f == name)
+        );
+        fs::remove_file(stage.join(name)).unwrap();
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert_eq!(fs::read(cfg.join(name)).unwrap(), b"supplemental");
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -2508,22 +2869,63 @@ mod tests {
     }
 
     #[test]
-    fn legacy_snapshot_captures_only_known_managed_files() {
+    fn missing_ownership_blocks_snapshot_until_explicit_verified_reconstruction() {
         let base = std::env::temp_dir().join(format!("neon-legacy-snap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let cfg = base.join("config");
         fs::create_dir_all(cfg.join("scripts/neon_ui")).unwrap();
         fs::create_dir_all(cfg.join("shaders")).unwrap();
         fs::write(cfg.join("mpv.conf"), "old").unwrap();
-        fs::write(cfg.join("installed-versions.json"), "{}").unwrap();
-        fs::write(cfg.join("scripts/neon_ui/main.lua"), "-- ui").unwrap();
+        let ui = cfg.join("scripts/neon_ui/main.lua");
+        fs::write(&ui, "-- ui").unwrap();
+        fs::write(cfg.join("installed-versions.json"), serde_json::json!({"files":{"scripts/neon_ui/main.lua":["fixture",crate::provision::digest(&ui).unwrap()]}}).to_string()).unwrap();
+        fs::write(cfg.join("scripts/modernz.lua"), "-- keep unverified").unwrap();
         fs::write(cfg.join("scripts/user_custom.lua"), "-- keep").unwrap();
         fs::write(cfg.join("shaders/user_custom.glsl"), "// keep").unwrap();
+        assert!(create_snapshot(&base, &cfg).is_err());
+        assert!(!base.join("snapshots").exists());
+        let paths = crate::platform::InstallPaths {
+            config_dir: cfg.clone(),
+            ..crate::platform::InstallPaths::resolve(Some(&base))
+        };
+        let plan = inspect_ownership_recovery(&paths).unwrap();
+        restore_reviewed_ownership(&paths, &plan).unwrap();
         let snap = create_snapshot(&base, &cfg).unwrap();
         assert!(snap.join("scripts/neon_ui/main.lua").is_file());
+        assert!(!snap.join("scripts/modernz.lua").exists());
         assert!(!snap.join("scripts/user_custom.lua").exists());
         assert!(!snap.join("shaders/user_custom.glsl").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unverified_component_collision_never_adopts_even_matching_new_bytes() {
+        let base = staging(&std::env::temp_dir()).unwrap();
+        let cfg = base.join("config");
+        let next = base.join("next");
+        for dir in [&cfg, &next] {
+            fs::create_dir_all(dir.join("scripts")).unwrap();
+            fs::write(dir.join("scripts/modernz.lua"), "-- same existing bytes").unwrap();
+        }
+        fs::write(cfg.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(
+            ownership_path(&cfg),
+            r#"{"schema_version":1,"config_files":["installed-versions.json"],"runtime_files":[]}"#,
+        )
+        .unwrap();
+        for candidate in ["-- same existing bytes", "-- different release bytes"] {
+            fs::write(next.join("scripts/modernz.lua"), candidate).unwrap();
+            let error = apply_staged_config(&next, &base, &cfg).unwrap_err();
+            assert!(error.contains("Unverified file"), "{error}");
+            assert_eq!(
+                fs::read_to_string(cfg.join("scripts/modernz.lua")).unwrap(),
+                "-- same existing bytes"
+            );
+            assert!(!has_transaction_journal(&base));
+        }
+        let receipt = load_ownership(&cfg).unwrap().unwrap();
+        assert_eq!(receipt.config_files, vec!["installed-versions.json"]);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -2672,6 +3074,14 @@ mod tests {
         for rel in essential_bundle_files(plugin).into_iter().skip(1) {
             fs::write(cfg.join(rel), "-- ui").unwrap();
         }
+        let mut config_files = essential_bundle_files(plugin);
+        config_files.extend(["mpv.conf".into(), "installed-versions.json".into()]);
+        fs::write(
+            ownership_path(&cfg),
+            serde_json::json!({"schema_version":1,"config_files":config_files,"runtime_files":[]})
+                .to_string(),
+        )
+        .unwrap();
         let snap = create_snapshot(&base, &cfg).unwrap();
         let complete = fs::read_to_string(snap.join("complete")).unwrap();
         assert!(

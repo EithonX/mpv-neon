@@ -1,0 +1,3 @@
+Synthetic response with deliberately identical English titles, different seasons and a nullable MAL mapping. The fixture is not a recording of a live service.
+
+Contract: [Media queries](https://docs.anilist.co/guide/graphql/queries/media), [Media fields](https://docs.anilist.co/reference/object/media), [GraphQL transport](https://docs.anilist.co/guide/graphql/), [rate limiting](https://docs.anilist.co/guide/rate-limiting), [terms](https://docs.anilist.co/guide/terms-of-use). Tests exercise the actual POST body and bounded response parser against a loopback HTTP server. A live provider is not required for CI.

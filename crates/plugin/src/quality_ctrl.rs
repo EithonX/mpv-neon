@@ -24,10 +24,7 @@ impl PlaybackPressure {
                 .is_none_or(|s| s < speed * 1.5 || !s.is_finite());
         let status = self.classify(renderer, decoder, low, delayed);
         if status == "Rendering" {
-            let fps = pick_fps(
-                mpv.get_property_f64("container-fps"),
-                mpv.get_property_f64("estimated-vf-fps"),
-            );
+            let fps = frame_rate(mpv);
             if let Some(cost) = render_ms(mpv)
                 && fps > 0.
                 && cost * fps * speed < 650.
@@ -68,10 +65,7 @@ impl PlaybackPressure {
 }
 
 pub fn has_headroom(mpv: &MpvHandle) -> bool {
-    let fps = pick_fps(
-        mpv.get_property_f64("container-fps"),
-        mpv.get_property_f64("estimated-vf-fps"),
-    );
+    let fps = frame_rate(mpv);
     let speed = mpv.get_property_f64("speed").unwrap_or_default();
     fps > 0. && speed > 0. && render_ms(mpv).is_some_and(|cost| cost * fps * speed < 500.)
 }
@@ -135,10 +129,10 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
         .collect();
     let filename = mpv.get_property_string("filename").unwrap_or_default();
     let duration_secs = mpv.get_property_f64("duration").unwrap_or(0.0);
-    let fps = pick_fps(
-        mpv.get_property_f64("container-fps"),
-        mpv.get_property_f64("estimated-vf-fps"),
-    );
+    let fps = mpv
+        .get_property_f64("container-fps")
+        .filter(|fps| fps.is_finite() && *fps > 0.)
+        .unwrap_or_else(|| frame_rate(mpv));
 
     let signals = MediaSignals {
         audio_langs,
@@ -150,9 +144,10 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
     };
 
     let [display_w, display_h] = image_size(mpv);
+    let [video_w, video_h] = source_size(mpv);
     let metrics = VideoMetrics {
-        video_w: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/w").unwrap_or(0)),
-        video_h: neon_core::nonneg_i64_to_u32(mpv.get_property_i64("video-params/h").unwrap_or(0)),
+        video_w,
+        video_h,
         display_w,
         display_h,
         fps,
@@ -171,12 +166,121 @@ pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
     (signals, metrics)
 }
 
+pub fn frame_rate(mpv: &MpvHandle) -> f64 {
+    pick_fps(
+        mpv.get_property_f64("container-fps"),
+        mpv.get_property_f64("estimated-vf-fps"),
+    )
+}
+
 fn pick_fps(container_fps: Option<f64>, estimated_fps: Option<f64>) -> f64 {
     [container_fps, estimated_fps]
         .into_iter()
         .flatten()
-        .find(|fps| fps.is_finite() && *fps > 0.0)
-        .unwrap_or(0.0)
+        .filter(|fps| fps.is_finite() && *fps > 0.0)
+        .fold(0., f64::max)
+}
+
+pub fn effective_rotation(mpv: &MpvHandle) -> i64 {
+    mpv.get_property_i64("video-params/rotate")
+        .or_else(|| mpv.get_property_i64("video-rotate"))
+        .unwrap_or_default()
+}
+
+pub fn source_size(mpv: &MpvHandle) -> [u32; 2] {
+    let dimension =
+        |key| neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default());
+    let mut size = [dimension("video-params/w"), dimension("video-params/h")];
+    if effective_rotation(mpv).rem_euclid(180) == 90 {
+        size.swap(0, 1);
+    }
+    size
+}
+
+pub fn observed_renderer_source_size(mpv: &MpvHandle) -> Option<[u32; 2]> {
+    let dimension =
+        |name| neon_core::nonneg_i64_to_u32(mpv.get_property_i64(name).unwrap_or_default());
+    let mut size = [
+        dimension("video-out-params/w"),
+        dimension("video-out-params/h"),
+    ];
+    if size.contains(&0) {
+        return None;
+    }
+    if mpv
+        .get_property_i64("video-out-params/rotate")
+        .unwrap_or_else(|| effective_rotation(mpv))
+        .rem_euclid(180)
+        == 90
+    {
+        size.swap(0, 1);
+    }
+    Some(size)
+}
+
+pub fn renderer_source_size(mpv: &MpvHandle) -> [u32; 2] {
+    observed_renderer_source_size(mpv).unwrap_or_else(|| source_size(mpv))
+}
+
+pub fn observed_renderer_pixel_format(mpv: &MpvHandle) -> String {
+    pick_pixel_format(
+        mpv.get_property_string("video-out-params/hw-pixelformat"),
+        mpv.get_property_string("video-out-params/pixelformat"),
+    )
+}
+
+fn renderer_pixel_format(mpv: &MpvHandle) -> String {
+    let format = observed_renderer_pixel_format(mpv);
+    if format.is_empty() {
+        pick_pixel_format(
+            mpv.get_property_string("video-params/hw-pixelformat"),
+            mpv.get_property_string("video-params/pixelformat"),
+        )
+    } else {
+        format
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct QualityInputs {
+    image: [u32; 2],
+    source: [u32; 2],
+    rotation: i64,
+    format: String,
+    gamma: Option<String>,
+    primaries: Option<String>,
+    output_gamma: Option<String>,
+    output_primaries: Option<String>,
+    decoder: Option<String>,
+    display_hz: Option<String>,
+    renderer: Option<String>,
+    api: Option<String>,
+    cadence: u8,
+}
+
+impl QualityInputs {
+    pub fn read(mpv: &MpvHandle, workload_hz: Option<f64>) -> Self {
+        Self {
+            image: image_size(mpv),
+            source: renderer_source_size(mpv),
+            rotation: effective_rotation(mpv),
+            format: renderer_pixel_format(mpv),
+            gamma: mpv.get_property_string("video-params/gamma"),
+            primaries: mpv.get_property_string("video-params/primaries"),
+            output_gamma: mpv.get_property_string("video-out-params/gamma"),
+            output_primaries: mpv.get_property_string("video-out-params/primaries"),
+            decoder: mpv.get_property_string("hwdec-current"),
+            display_hz: mpv.get_property_string("display-fps"),
+            renderer: mpv.get_property_string("current-vo"),
+            api: mpv.get_property_string("gpu-api"),
+            cadence: match workload_hz {
+                Some(hz) if (1.0..=24.05).contains(&hz) => 1,
+                Some(hz) if (24.05..=25.).contains(&hz) => 2,
+                Some(hz) if (25.0..=60.05).contains(&hz) => 3,
+                _ => 0,
+            },
+        }
+    }
 }
 
 fn pick_pixel_format(hw_pixel_format: Option<String>, pixel_format: Option<String>) -> String {
@@ -213,19 +317,28 @@ pub fn build_plan(
     deband_mode: DebandMode,
     manual_deband: Option<bool>,
 ) -> QualityPlan {
-    let (signals, metrics) = collect_media_info(mpv);
+    let (signals, mut metrics) = collect_media_info(mpv);
+    let effective_bpp = quality::compute_effective_bpp(&metrics);
+    [metrics.video_w, metrics.video_h] = renderer_source_size(mpv);
+    metrics.pixel_format = renderer_pixel_format(mpv);
     let gamma = mpv
         .get_property_string("video-params/gamma")
         .unwrap_or_default();
     let primaries = mpv
         .get_property_string("video-params/primaries")
         .unwrap_or_default();
-    let rotation = mpv
-        .get_property_i64("video-params/rotate")
-        .unwrap_or(0)
-        .saturating_add(mpv.get_property_i64("video-rotate").unwrap_or(0));
+    let rotation = effective_rotation(mpv);
     let still = mpv.get_property_flag("current-tracks/video/image") == Some(true);
+    let out_gamma = mpv.get_property_string("video-out-params/gamma");
+    let out_primaries = mpv.get_property_string("video-out-params/primaries");
     let safe_input = safe_shader_input(&gamma, &primaries, rotation, still)
+        && safe_shader_input(
+            out_gamma.as_deref().unwrap_or(&gamma),
+            out_primaries.as_deref().unwrap_or(&primaries),
+            mpv.get_property_i64("video-out-params/rotate")
+                .unwrap_or(rotation),
+            still,
+        )
         && !metrics.pixel_format.is_empty()
         && metrics.video_w > 0
         && metrics.video_h > 0
@@ -243,6 +356,7 @@ pub fn build_plan(
             qualified && config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file())
         },
     );
+    plan.effective_bpp = effective_bpp;
     if !safe_input {
         plan.scale = "spline36";
         plan.cscale = "spline36";
@@ -263,10 +377,15 @@ pub fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
     mpv.set_automatic("cscale", plan.cscale);
     mpv.set_automatic("dscale", plan.dscale);
     if manage_shader_chain {
-        mpv.set_automatic(
-            "linear-downscaling",
-            if plan.linear_downscaling { "yes" } else { "no" },
-        );
+        let observed = mpv.get_property_string("glsl-shaders");
+        if observed.as_deref() == Some(joined.as_str()) {
+            mpv.set_automatic(
+                "linear-downscaling",
+                if plan.linear_downscaling { "yes" } else { "no" },
+            );
+        } else if observed.as_deref() == Some("") {
+            mpv.set_automatic("linear-downscaling", "yes");
+        }
     }
     mpv.set_automatic("deband", if plan.deband { "yes" } else { "no" });
 }
@@ -482,6 +601,92 @@ mod tests {
             assert_eq!(p.classify(Some(r), Some(d), low, delayed), want);
         }
         assert_eq!(p.classify(Some(10), None, false, false), "Unknown");
+    }
+
+    #[test]
+    fn effective_rotation_drives_actual_plan_and_swaps_coded_axes_once() {
+        let dir = std::env::temp_dir().join(format!("neon-rotation-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(dir.join("shaders/CfL_Prediction.glsl"), b"fixture").unwrap();
+        std::fs::write(dir.join("shaders/SSimDownscaler.glsl"), b"fixture").unwrap();
+        let mut mock = MockMpv::new(&[
+            ("glsl-shaders", ""),
+            ("video-params/gamma", "srgb"),
+            ("video-params/primaries", "bt.709"),
+            ("video-params/w", "1280"),
+            ("video-params/h", "720"),
+            ("video-params/pixelformat", "yuv420p"),
+            (
+                "osd-dimensions",
+                r#"{"w":1080,"h":1920,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+            ),
+        ]);
+        for angle in ["90", "270"] {
+            mock.set_prop("video-rotate", angle);
+            mock.set_prop("video-params/rotate", angle);
+            let plan = build_plan(
+                mock.handle(),
+                Some(&dir),
+                HardwareTier::High,
+                ShaderMode::Auto,
+                DebandMode::Off,
+                None,
+            );
+            assert!(
+                plan.shaders.is_empty(),
+                "unsafe rotated shader: {:?}",
+                plan.shaders
+            );
+            assert_eq!(plan.scale, "spline36");
+            assert!(plan.linear_downscaling);
+            assert!(plan.upscaling);
+            assert!(!plan.downscaling);
+        }
+        mock.set_prop("video-params/rotate", "0");
+        let plan = build_plan(
+            mock.handle(),
+            Some(&dir),
+            HardwareTier::High,
+            ShaderMode::Auto,
+            DebandMode::Off,
+            None,
+        );
+        assert!(
+            !plan.shaders.is_empty(),
+            "effective zero overrides configured user rotation"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn post_filter_cadence_distinguishes_renderer_overload_from_timing() {
+        let mut mock = MockMpv::new(&[
+            ("container-fps", "29.97"),
+            ("estimated-vf-fps", "59.94"),
+            ("speed", "1"),
+            ("frame-drop-count", "0"),
+            ("decoder-frame-drop-count", "0"),
+            ("vo-passes", r#"{"fresh":[{"avg":20000000}]}"#),
+        ]);
+        let mut pressure = PlaybackPressure::default();
+        assert_eq!(pressure.sample(mock.handle(), false, false), "Unknown");
+        mock.set_prop("frame-drop-count", "10");
+        assert_eq!(pressure.sample(mock.handle(), false, false), "Rendering");
+        assert!(!has_headroom(mock.handle()));
+        mock.set_prop("vo-passes", r#"{"fresh":[{"avg":10000000}]}"#);
+        assert!(!has_headroom(mock.handle()));
+        mock.set_prop("frame-drop-count", "12");
+        assert_eq!(pressure.sample(mock.handle(), false, false), "Timing");
+        mock.set_prop("container-fps", "NaN");
+        assert!((frame_rate(mock.handle()) - 59.94).abs() < 0.001);
+        let (_, metrics) = collect_media_info(mock.handle());
+        assert!((metrics.fps - 59.94).abs() < 0.001);
+        mock.set_prop("container-fps", "29.97");
+        let (_, metrics) = collect_media_info(mock.handle());
+        assert!(
+            (metrics.fps - 29.97).abs() < 0.001,
+            "encoded BPP must not use doubled filter cadence"
+        );
     }
 
     #[test]

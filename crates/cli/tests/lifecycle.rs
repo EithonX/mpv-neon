@@ -12,9 +12,8 @@ fn seed_complete_install(root: &std::path::Path) {
     fs::write(root.join("installed-versions.json"), "{\"files\":{}}").unwrap();
     fs::write(
         root.join(".neon-ownership.json"),
-        "{\"schema_version\":1,\"config_files\":[\"mpv.conf\",\"input.conf\",\"installed-versions.json\"],\"runtime_files\":[]}",
-    )
-    .unwrap();
+        r#"{"schema_version":1,"config_files":["mpv.conf","input.conf","installed-versions.json","scripts/libneon.so","scripts/neon_ui/main.lua","scripts/neon_ui/pages.lua","scripts/neon_ui/renderer.lua","scripts/neon_ui/widgets.lua","scripts/neon_ui/neon_i18n.lua"],"runtime_files":[]}"#,
+    ).unwrap();
     let mut plugin = vec![0u8; 8192];
     plugin[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
     plugin[4] = 2;
@@ -1115,4 +1114,164 @@ fn unconfirmed_destructive_commands_never_create_a_lock_or_modify_files() {
     assert_eq!(report["available"], serde_json::Value::Null);
     assert!(!root.join(".neon-manager").exists());
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn invalid_journal_requires_reviewed_quarantine_and_preserves_recovery_bytes() {
+    let base = std::env::temp_dir().join(format!("neon-invalid-journal-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("install");
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    seed_complete_install(&root);
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let run = |args: &[&str]| {
+        let mut all = vec!["--dir", root.to_str().unwrap()];
+        all.extend(args);
+        run_neon(exe, &home, &all)
+    };
+    let journal = root.join(".neon-tx.json");
+    let backup = root.join(".neon-swap-fixture-0/old");
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    fs::write(&backup, "previous bytes").unwrap();
+    let current = fs::read(root.join("mpv.conf")).unwrap();
+
+    for invalid in [
+        b"".as_slice(),
+        b"{broken",
+        br#"{"id":"fixture","phase":"wrong","entries":[],"scratch_dirs":[]}"#,
+    ] {
+        fs::write(&journal, invalid).unwrap();
+        assert!(!run(&["update", "--offline"]).status.success());
+        assert!(!run(&["recover", "journal"]).status.success());
+        assert_eq!(fs::read(&journal).unwrap(), invalid);
+        let result = run(&["recover", "journal", "--yes"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        use sha2::Digest;
+        let digest = hex::encode(sha2::Sha256::digest(invalid));
+        let preserved = root.join(format!(".neon-tx.quarantined-{digest}.json"));
+        assert_eq!(fs::read(preserved).unwrap(), invalid);
+        assert!(!journal.exists());
+        assert_eq!(fs::read(&backup).unwrap(), b"previous bytes");
+        assert_eq!(fs::read(root.join("mpv.conf")).unwrap(), current);
+    }
+
+    fs::write(&journal, b"{broken").unwrap();
+    assert!(!run(&["recover", "journal", "--yes"]).status.success());
+    assert_eq!(fs::read(&journal).unwrap(), b"{broken");
+    fs::remove_file(&journal).unwrap();
+
+    // A syntactically valid committed record with a missing destination cannot
+    // safely prove completion. Quarantine must retain its last-known backup.
+    let missing = root.join("mpv.conf");
+    fs::remove_file(&missing).unwrap();
+    let damaged = serde_json::json!({
+        "id":"fixture","phase":"committed",
+        "entries":[{"dst":missing,"backup":backup,"had_existing":true,"installed_new":true,
+            "installed_digest": "a".repeat(64)}],
+        "scratch_dirs":[backup.parent().unwrap()]
+    })
+    .to_string();
+    fs::write(&journal, &damaged).unwrap();
+    assert!(!run(&["update", "--offline"]).status.success());
+    assert!(run(&["recover", "journal", "--yes"]).status.success());
+    assert_eq!(fs::read(&backup).unwrap(), b"previous bytes");
+    assert!(!missing.exists());
+    fs::write(&missing, &current).unwrap();
+
+    fs::write(
+        &journal,
+        br#"{"id":"fixture","phase":"committed","entries":[],"scratch_dirs":[]}"#,
+    )
+    .unwrap();
+    assert!(!run(&["recover", "journal", "--yes"]).status.success());
+    assert!(journal.exists());
+    let update = run(&["update", "--offline"]);
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&backup).unwrap(), b"previous bytes");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn missing_ownership_receipt_never_adopts_unverified_named_assets() {
+    let base = std::env::temp_dir().join(format!("neon-missing-ownership-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("install");
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    seed_complete_install(&root);
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let run = |args: &[&str]| {
+        let mut all = vec!["--dir", root.to_str().unwrap()];
+        all.extend(args);
+        run_neon(exe, &home, &all)
+    };
+    let ownership = root.join(".neon-ownership.json");
+    let modernz = root.join("scripts/modernz.lua");
+    let font = root.join("fonts/modernz-icons.ttf");
+    let confirmed = root.join("scripts/pause_indicator_lite.lua");
+    fs::create_dir_all(font.parent().unwrap()).unwrap();
+    fs::write(&modernz, "-- user's ModernZ").unwrap();
+    fs::write(&font, "user font").unwrap();
+    fs::write(&confirmed, "-- verified previously installed asset").unwrap();
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(fs::read(&confirmed).unwrap()));
+    fs::write(
+        root.join("installed-versions.json"),
+        serde_json::json!({"files":{"scripts/pause_indicator_lite.lua":["fixture",digest]}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(&ownership).unwrap();
+    for args in [
+        &["apply"][..],
+        &["uninstall", "--yes"][..],
+        &["recover", "ownership"][..],
+    ] {
+        let result = run(args);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(!ownership.exists());
+    }
+    let recover = run(&["recover", "ownership", "--yes"]);
+    assert!(
+        recover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recover.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&ownership).unwrap()).unwrap();
+    assert_eq!(
+        record["config_files"],
+        serde_json::json!([
+            "installed-versions.json",
+            "scripts/pause_indicator_lite.lua"
+        ])
+    );
+    let apply = run(&["apply"]);
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let record = fs::read_to_string(&ownership).unwrap();
+    assert!(!record.contains("scripts/modernz.lua"));
+    assert!(!record.contains("fonts/modernz-icons.ttf"));
+    let uninstall = run(&["uninstall", "--yes"]);
+    assert!(
+        uninstall.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(!confirmed.exists());
+    assert_eq!(fs::read(&modernz).unwrap(), b"-- user's ModernZ");
+    assert_eq!(fs::read(&font).unwrap(), b"user font");
+    fs::remove_dir_all(base).unwrap();
 }

@@ -141,14 +141,20 @@ pub struct LiveTelemetry {
     pub tier: String,
     pub shader_mode: String,
     pub content_kind: String,
-    pub shaders: Vec<String>,
-    pub deband: bool,
+    pub shaders: Option<Vec<String>>,
+    pub deband: Option<bool>,
     pub effective_bpp: Option<f64>,
     pub drops: Option<u64>,
     pub power: String,
     pub acoustics: String,
     #[serde(default)]
     pub acoustics_applied: Option<String>,
+    #[serde(default)]
+    pub acoustics_configured: Option<String>,
+    #[serde(default)]
+    pub acoustics_status: String,
+    #[serde(default)]
+    pub audio_path: String,
     pub smooth_pans: bool,
     #[serde(default)]
     pub smooth_pans_configured: Option<bool>,
@@ -156,6 +162,8 @@ pub struct LiveTelemetry {
     pub smooth_pans_error: Option<String>,
     #[serde(default)]
     pub smooth_pans_suspended: bool,
+    #[serde(default)]
+    pub smooth_pans_passthrough: bool,
     pub sub_mode: String,
     pub dual_available: bool,
     pub idle_hub: bool,
@@ -185,6 +193,10 @@ pub struct LiveTelemetry {
     pub last_property_failure: Option<String>,
     pub worker_drops: u64,
     pub overridden_properties: Vec<String>,
+    #[serde(default)]
+    pub user_config_overrides: Vec<String>,
+    #[serde(default)]
+    pub user_config_uncertain: bool,
 }
 
 /// Prevents hot-loop property writes when serialized telemetry has not changed
@@ -253,7 +265,7 @@ pub fn power_label(source: PowerSource) -> &'static str {
 pub fn shader_names(shaders: &[String]) -> Vec<String> {
     shaders
         .iter()
-        .filter_map(|s| s.rsplit('/').next().map(str::to_string))
+        .filter_map(|s| s.rsplit(['/', '\\']).next().map(str::to_string))
         .collect()
 }
 
@@ -330,17 +342,21 @@ mod tests {
             tier: "high".into(),
             shader_mode: "auto".into(),
             content_kind: "anime".into(),
-            shaders: vec!["Anime4K_Upscale.glsl".into()],
-            deband: true,
+            shaders: Some(vec!["Anime4K_Upscale.glsl".into()]),
+            deband: Some(true),
             effective_bpp: Some(0.12),
             drops: Some(3),
             power: "AC".into(),
             acoustics: "reference".into(),
             acoustics_applied: Some("reference".into()),
+            acoustics_configured: Some("reference".into()),
+            acoustics_status: "reference".into(),
+            audio_path: "pcm".into(),
             smooth_pans: false,
             smooth_pans_configured: Some(false),
             smooth_pans_error: None,
             smooth_pans_suspended: false,
+            smooth_pans_passthrough: false,
             sub_mode: "dual".into(),
             dual_available: true,
             idle_hub: true,
@@ -369,6 +385,8 @@ mod tests {
             last_property_failure: None,
             worker_drops: 0,
             overridden_properties: Vec::new(),
+            user_config_overrides: Vec::new(),
+            user_config_uncertain: false,
         }
     }
 

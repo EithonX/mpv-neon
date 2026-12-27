@@ -680,15 +680,18 @@ impl App {
             if let Some(record) = self.draft.workload() {
                 ui.label(
                     RichText::new(format!(
-                        "Stored calibration: {} / {} · {} × {} display",
+                        "Stored calibration: {} / {} · {} workload records · peak {}",
                         record.cinema.as_str(),
                         record.fast.as_str(),
-                        record.width,
-                        record.height
+                        record.additional.len() + 1,
+                        record.maximum_tier().as_str()
                     ))
                     .small()
                     .weak(),
                 );
+                if let Some(issue) = record.matrix_issue.as_deref() {
+                    ui.label(RichText::new(issue).small());
+                }
             } else {
                 ui.label(
                     RichText::new("No validated workload measurement. Run neon calibrate.")
@@ -1838,6 +1841,10 @@ mod tests {
             .unwrap();
         }
         let record = Workload {
+            matrix_version: 0,
+            mode: neon_core::workload::WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,

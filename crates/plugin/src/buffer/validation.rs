@@ -1,4 +1,8 @@
+use crate::http_retry;
+use std::time::SystemTime;
 use ureq::http::HeaderMap;
+
+pub const MAX_RETRY_SECS: u64 = 600;
 
 pub struct Identity {
     pub tag: String,
@@ -33,14 +37,22 @@ impl Failure {
 }
 
 pub fn failure(status: u16, retry: Option<&ureq::http::HeaderValue>) -> Failure {
+    failure_at(status, retry, SystemTime::now())
+}
+
+fn failure_at(status: u16, retry: Option<&ureq::http::HeaderValue>, now: SystemTime) -> Failure {
     match status {
         401 | 403 => Failure::Denied,
         404 | 410 => Failure::Gone,
         429 | 408 | 500 | 502 | 503 | 504 => match retry {
             None if status == 429 => Failure::Limited,
             None => Failure::Transport,
-            Some(v) => match v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
-                Some(n @ 0..=5) => Failure::Busy(n),
+            Some(v) => match v
+                .to_str()
+                .ok()
+                .and_then(|value| http_retry::seconds(value, now))
+            {
+                Some(n @ 0..=MAX_RETRY_SECS) => Failure::Busy(n),
                 _ => Failure::Limited,
             },
         },
@@ -113,6 +125,7 @@ pub fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use ureq::http::HeaderValue;
 
     #[test]
@@ -142,6 +155,28 @@ mod tests {
     }
 
     #[test]
+    fn http_dates_and_long_delays_use_bounded_monotonic_seconds() {
+        let date = httpdate::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        let now = date - Duration::from_secs(120) + Duration::from_millis(100);
+        for header in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            let header = HeaderValue::from_str(header).unwrap();
+            assert_eq!(failure_at(429, Some(&header), now), Failure::Busy(120));
+            assert_eq!(
+                failure_at(503, Some(&header), date + Duration::from_secs(1)),
+                Failure::Busy(0)
+            );
+            assert_eq!(
+                failure_at(503, Some(&header), date - Duration::from_secs(601)),
+                Failure::Limited
+            );
+        }
+    }
+
+    #[test]
     fn x17_x18_x25_bound_retries_and_reject_full_body_on_seek() {
         let delay = HeaderValue::from_static("3");
         assert_eq!(failure(503, Some(&delay)), Failure::Busy(3));
@@ -153,7 +188,11 @@ mod tests {
                 Failure::Denied | Failure::Gone | Failure::Limited | Failure::Invalid
             ));
         }
-        for text in ["6", "-1", "not-a-date"] {
+        assert_eq!(
+            failure(429, Some(&HeaderValue::from_static("120"))),
+            Failure::Busy(120)
+        );
+        for text in ["601", "-1", "+1", "not-a-date"] {
             for status in [429, 503] {
                 assert_eq!(
                     failure(status, Some(&HeaderValue::from_str(text).unwrap())),

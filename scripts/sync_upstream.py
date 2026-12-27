@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import datetime
 import json
 import os
@@ -18,6 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "manifest.json"
 USER_AGENT = "neon-upstream-sync/1.0"
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_RUNTIME_BYTES = 512 * 1024 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
 
 
 class SyncError(Exception):
@@ -39,7 +42,7 @@ class GitHubRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def http_get(url: str) -> bytes:
+def http_open(url: str):
     headers = {"User-Agent": USER_AGENT}
     token = os.environ.get("GITHUB_TOKEN")
     if urlsplit(url).scheme != "https" or urlsplit(url).netloc not in DOWNLOAD_HOSTS:
@@ -48,15 +51,36 @@ def http_get(url: str) -> bytes:
     if token and urlsplit(url).netloc == "api.github.com":
         req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.build_opener(GitHubRedirect()).open(req, timeout=30) as resp:
-            payload = resp.read(MAX_PAYLOAD_BYTES + 1)
+        return urllib.request.build_opener(GitHubRedirect()).open(req, timeout=30)
     except urllib.error.URLError as exc:
         raise SyncError(f"failed to fetch {url}: {exc}") from exc
-    if not payload:
-        raise SyncError(f"empty response from {url}")
-    if len(payload) > MAX_PAYLOAD_BYTES:
-        raise SyncError(f"response from {url} exceeds the {MAX_PAYLOAD_BYTES // (1024 * 1024)} MiB size cap")
-    return payload
+
+
+def bounded_chunks(url: str, limit: int):
+    with http_open(url) as resp:
+        declared = resp.headers.get("Content-Length")
+        if declared is not None and (not declared.isdecimal() or int(declared) > limit):
+            raise SyncError(f"invalid or oversized response from {url} ({limit // (1024 * 1024)} MiB cap)")
+        total = 0
+        while True:
+            try:
+                chunk = resp.read(min(HASH_CHUNK_BYTES, limit - total + 1))
+            except (OSError, http.client.HTTPException) as exc:
+                raise SyncError(f"failed to read {url}: {exc}") from exc
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise SyncError(f"response from {url} exceeds the {limit // (1024 * 1024)} MiB size cap")
+            yield chunk
+        if not total:
+            raise SyncError(f"empty response from {url}")
+        if declared is not None and int(declared) != total:
+            raise SyncError(f"incomplete response from {url}")
+
+
+def http_get(url: str) -> bytes:
+    return b"".join(bounded_chunks(url, MAX_PAYLOAD_BYTES))
 
 
 def latest_release(repo: str) -> dict | None:
@@ -70,11 +94,6 @@ def latest_release(repo: str) -> dict | None:
     if not isinstance(data, dict):
         raise SyncError(f"unexpected release payload from {url}")
     return data
-
-
-def latest_release_tag(repo: str) -> str | None:
-    release = latest_release(repo)
-    return release.get("tag_name") if release else None
 
 
 def select_release_asset(release: dict, pattern: str, baseline: bool = False) -> dict | None:
@@ -283,30 +302,54 @@ def substitute_version(url: str, old_ver: str, new_ver: str) -> str:
     return urlunsplit(parsed._replace(path="/".join(parts)))
 
 
-def sha256_url(url: str, cache: dict[str, str]) -> str:
-    if url in cache:
-        return cache[url]
-    payload = http_get(url)
-    digest = hashlib.sha256(payload).hexdigest()
-    cache[url] = digest
-    return digest
+def sha256_url(url: str, cache: dict[tuple[str, int], str], limit: int = MAX_PAYLOAD_BYTES) -> str:
+    key = (url, limit)
+    if key not in cache:
+        digest = hashlib.sha256()
+        for chunk in bounded_chunks(url, limit):
+            digest.update(chunk)
+        cache[key] = digest.hexdigest()
+    return cache[key]
+
+
+def verified_release_asset_digest(release: dict, url: str, cache: dict[tuple[str, int], str]) -> str:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise SyncError("Invalid upstream release assets")
+    name = urlsplit(url).path.rsplit("/", 1)[-1]
+    matches = [
+        asset for asset in assets
+        if isinstance(asset, dict) and asset.get("name") == name
+    ]
+    if len(matches) != 1:
+        raise SyncError(f"Missing or ambiguous upstream release asset: {name}")
+    asset = matches[0]
+    digest = asset.get("digest")
+    if (
+        asset.get("browser_download_url") != url or asset.get("state") != "uploaded"
+        or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+    ):
+        raise SyncError(f"Missing or invalid upstream release API digest: {name}; review manually")
+    if sha256_url(url, cache) != digest[7:]:
+        raise SyncError(f"Upstream release download differs from its API digest: {name}")
+    return digest[7:]
 
 
 def verify_manifest(manifest: dict) -> list[str]:
     errors: list[str] = []
-    cache: dict[str, str] = {}
-    entries: list[tuple[str, str, str]] = []
+    cache: dict[tuple[str, int], str] = {}
+    entries: list[tuple[str, str, str, int]] = []
     for asset in manifest.get("assets", []):
         if asset_url_matches(asset):
-            entries.append((asset.get("id", "?"), asset.get("url", ""), asset.get("sha256", "")))
+            entries.append((asset.get("id", "?"), asset.get("url", ""), asset.get("sha256", ""), MAX_PAYLOAD_BYTES))
         else:
             errors.append(f"{asset.get('id', '?')}: URL does not match pinned upstream repository and version")
     for name, pin, repo in runtime_pins(manifest):
         if pin_is_valid(pin, repo):
-            entries.append((name, pin["url"], pin["sha256"]))
+            entries.append((name, pin["url"], pin["sha256"], MAX_RUNTIME_BYTES))
         else:
             errors.append(f"{name}: invalid runtime pin")
-    for name, url, expected in entries:
+    for name, url, expected, limit in entries:
         if not url.startswith("https://") or "/releases/latest/" in url:
             errors.append(f"{name}: url is not a pinned https url: {url}")
             continue
@@ -314,7 +357,7 @@ def verify_manifest(manifest: dict) -> list[str]:
             errors.append(f"{name}: sha256 is not 64 lowercase hex")
             continue
         try:
-            actual = sha256_url(url, cache)
+            actual = sha256_url(url, cache, limit)
         except Exception as exc:
             errors.append(f"{name}: failed to fetch {url}: {exc}")
             continue
@@ -345,8 +388,8 @@ def main() -> int:
         return 0
     changed = False
     breaking = False
-    tag_cache: dict[str, str | None] = {}
-    hash_cache: dict[str, str] = {}
+    release_cache: dict[str, dict | None] = {}
+    hash_cache: dict[tuple[str, int], str] = {}
 
     for asset in manifest.get("assets", []):
         repo = asset.get("repo", "")
@@ -357,14 +400,23 @@ def main() -> int:
         if not asset_url_matches(asset):
             raise SyncError(f"Asset URL does not match declared repository and version: {asset.get('id')}")
         if not is_pinned:
-            if repo not in tag_cache:
-                tag_cache[repo] = latest_release_tag(repo)
-            new_ver = tag_cache[repo]
+            if repo not in release_cache:
+                release_cache[repo] = latest_release(repo)
+            release = release_cache[repo]
+            new_ver = release.get("tag_name") if release else None
+            if new_ver is not None and not isinstance(new_ver, str):
+                raise SyncError(f"Invalid upstream release tag for {repo}")
 
             if new_ver and new_ver != old_ver and old_ver and old_ver in old_url:
                 breaking |= transition_requires_review(old_ver, new_ver)
                 new_url = substitute_version(old_url, old_ver, new_ver)
-                new_hash = sha256_url(new_url, hash_cache)
+                if not asset_url_matches(dict(asset, version=new_ver, url=new_url)):
+                    raise SyncError("Updated URL does not match declared repository and version")
+                if urlsplit(new_url).netloc == "github.com":
+                    new_hash = verified_release_asset_digest(release, new_url, hash_cache)
+                else:
+                    # Raw source files have no release-asset digest; the review boundary remains the PR.
+                    new_hash = sha256_url(new_url, hash_cache)
                 asset["version"] = new_ver
                 asset["url"] = new_url
                 asset["sha256"] = new_hash

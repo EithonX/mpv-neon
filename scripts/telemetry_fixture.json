@@ -55,10 +55,14 @@
   "power": "AC",
   "acoustics": "reference",
   "acoustics_applied": "reference",
+  "acoustics_configured": "reference",
+  "acoustics_status": "reference",
+  "audio_path": "pcm",
   "smooth_pans": false,
   "smooth_pans_configured": false,
   "smooth_pans_error": null,
   "smooth_pans_suspended": false,
+  "smooth_pans_passthrough": false,
   "sub_mode": "dual",
   "dual_available": true,
   "idle_hub": true,
@@ -86,5 +90,7 @@
   "property_failures": 0,
   "last_property_failure": null,
   "worker_drops": 0,
+  "user_config_overrides": [],
+  "user_config_uncertain": false,
   "overridden_properties": []
 }

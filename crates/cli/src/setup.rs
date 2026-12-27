@@ -618,7 +618,7 @@ fn customize(profile: &mut Profile, locked: Locked) -> Result<bool, String> {
             6 => match choose(
                 "Chapter lookup",
                 &[
-                    "Online lookup sends the provided MyAnimeList ID and episode to AniSkip."
+                    "Online lookup sends a confirmed title to AniList and the chosen MyAnimeList ID and episode to AniSkip."
                         .into(),
                 ],
                 &["Local chapters only".into(), "Online lookup".into()],

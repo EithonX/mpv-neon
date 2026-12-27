@@ -40,6 +40,10 @@ fn intact(text: &str) -> bool {
     verified_body(text).is_some()
 }
 
+pub(crate) fn verified_generated_file(path: &Path) -> bool {
+    settings::read(path).is_ok_and(|text| intact(&text))
+}
+
 pub fn drifted(path: &Path) -> bool {
     settings::read(path).is_ok_and(|text| !text.is_empty() && !intact(&text))
 }
@@ -99,6 +103,8 @@ pub struct UpdateInputs {
     bindings: Option<String>,
     calibration: Option<String>,
     battery: Option<String>,
+    calibration_matrix: Option<String>,
+    battery_matrix: Option<String>,
 }
 impl UpdateInputs {
     pub fn capture(dir: &Path) -> Result<Self, String> {
@@ -106,6 +112,8 @@ impl UpdateInputs {
             bindings: optional(&dir.join("user-input.conf"))?,
             battery: optional(&dir.join("neon-battery.json"))?,
             calibration: optional(&dir.join("neon-calibration.json"))?,
+            calibration_matrix: optional(&dir.join(neon_core::workload::CALIBRATION_MATRIX))?,
+            battery_matrix: optional(&dir.join(neon_core::workload::BATTERY_MATRIX))?,
         })
     }
 }
@@ -267,7 +275,12 @@ mod tests {
         let dir = &paths.config_dir;
         fs::create_dir_all(dir).unwrap();
         fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
-        fs::write(dir.join("installed-versions.json"), "{}").unwrap();
+        fs::write(dir.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(
+            atomic::ownership_path(&paths.config_dir),
+            r#"{"schema_version":1,"config_files":["installed-versions.json"],"runtime_files":[]}"#,
+        )
+        .unwrap();
         assert!(sync(&paths).unwrap());
         let input = dir.join("input.conf");
         let mpv = dir.join("mpv.conf");
@@ -303,7 +316,12 @@ mod tests {
         let dir = &paths.config_dir;
         fs::create_dir_all(dir).unwrap();
         fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
-        fs::write(dir.join("installed-versions.json"), "{}").unwrap();
+        fs::write(dir.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(
+            atomic::ownership_path(&paths.config_dir),
+            r#"{"schema_version":1,"config_files":["installed-versions.json"],"runtime_files":[]}"#,
+        )
+        .unwrap();
         assert!(sync(&paths).unwrap());
         let cfg = crate::load_existing_config(&paths).unwrap();
         assert!(generated_matches(&paths, &cfg).unwrap());
@@ -338,7 +356,16 @@ mod tests {
         let paths = InstallPaths::resolve(Some(&root));
         fs::create_dir_all(&paths.config_dir).unwrap();
         fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
-        fs::write(paths.config_dir.join("installed-versions.json"), "{}").unwrap();
+        fs::write(
+            paths.config_dir.join("installed-versions.json"),
+            r#"{"files":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            atomic::ownership_path(&paths.config_dir),
+            r#"{"schema_version":1,"config_files":["installed-versions.json"],"runtime_files":[]}"#,
+        )
+        .unwrap();
         assert!(sync(&paths).unwrap());
         let opts = paths.config_dir.join("script-opts");
         for name in REQUIRED_SCRIPT_OPTS {
@@ -379,7 +406,12 @@ mod tests {
         let dir = &paths.config_dir;
         fs::create_dir_all(dir).unwrap();
         fs::write(paths.neon_toml_path(), "schema_version = 2\n").unwrap();
-        fs::write(dir.join("installed-versions.json"), "{}").unwrap();
+        fs::write(dir.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(
+            atomic::ownership_path(&paths.config_dir),
+            r#"{"schema_version":1,"config_files":["installed-versions.json"],"runtime_files":[]}"#,
+        )
+        .unwrap();
         fs::write(dir.join("user.conf"), "keep-open=yes\n").unwrap();
         assert!(sync(&paths).unwrap());
         assert!(!sync(&paths).unwrap());

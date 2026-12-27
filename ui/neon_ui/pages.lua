@@ -221,8 +221,10 @@ function M.finder_result(data)
 end
 
 function M.open_clipboard()
-    local path=R.clean_clipboard_path(mp.get_property("clipboard/text"))
-    if path=="" then
+    local path,reason=R.clean_clipboard_path(mp.get_property("clipboard/text"))
+    if reason=="remote" then
+        R.notice(T("Enter a network path explicitly"),1.8)
+    elseif path=="" then
         R.notice(T("Clipboard is empty"),1.5)
     elseif not mp.commandv("loadfile",path,"replace") then
         R.notice(T("Could not open file"),1.6)
@@ -233,8 +235,10 @@ function M.open_file()
     if not M.open_input("get", {
         prompt=T("Open file"),
         submit=function(value)
-            local path=R.clean_clipboard_path(value)
-            if path ~= "" and not mp.commandv("loadfile",path,"replace") then
+            local path,reason=R.clean_clipboard_path(value,nil,true)
+            if reason=="remote" then
+                R.notice(T("Enter a network path explicitly"),1.8)
+            elseif path ~= "" and not mp.commandv("loadfile",path,"replace") then
                 R.notice(T("Could not open file"),1.6)
             end
         end,
@@ -308,7 +312,7 @@ local function moment_page(state, id, confirm)
                 local title=moment_name(item).." · "..moment_time(item.time_ms)
                 if confirm then
                     return {title=title,width=320,items={
-                        {label=T("Cancel"),action=function() end},
+                        {label=T("Cancel"),back=true},
                         {label=T("Delete moment"),action=function()
                             moment_command(data,"delete-confirmed",id)
                         end}
@@ -430,13 +434,24 @@ end
 
 local undo, pending_clear
 
+local function playing_position()
+    return mp.get_property_number("playlist-playing-pos",-1)
+end
+
+local function queue_anchor()
+    local playing,cursor=playing_position(),mp.get_property_number("playlist-pos",-1)
+    if playing>=0 and playing==cursor then return playing end
+    if playing<0 and mp.get_property_bool("idle-active") then return cursor end
+    return -1
+end
+
 local function signature(list)
     local ids={}
     for i,e in ipairs(list) do
         if not e.id then return end
         ids[i]=tostring(e.id)
     end
-    local current=list[mp.get_property_number("playlist-pos",-1)+1]
+    local current=list[queue_anchor()+1]
     if current then return current.id..":"..table.concat(ids,",") end
 end
 
@@ -503,11 +518,12 @@ end
 
 local function edit(id,action,expected)
     local list=mp.get_property_native("playlist") or {}
-    local pos=mp.get_property_number("playlist-pos",-1)+1
+    local pos=queue_anchor()+1
     if not expected or expected~=signature(list) then return changed() end
     local at
     for i,e in ipairs(list) do if e.id==id then at=i break end end
-    if not at or at==pos then return changed() end
+    if not at or at==pos or pos<=0 or queue_anchor()+1~=pos
+        or mp.get_property_native("playlist/"..(at-1).."/id")~=id then return changed() end
     if action=="remove" then
         if not list[at].filename or not mp.commandv("playlist-remove",at-1) then return changed() end
         remember({index=at,paths={list[at].filename}})
@@ -522,10 +538,11 @@ end
 local function clear_upcoming(expected)
     local list=mp.get_property_native("playlist") or {}
     if not expected or signature(list)~=expected then return changed() end
-    local pos=mp.get_property_number("playlist-pos",-1)+1
+    local pos=queue_anchor()+1
     local paths={}
     for i=#list,pos+1,-1 do
-        if not list[i].filename or mp.get_property_native("playlist/"..(i-1).."/id")~=list[i].id
+        if pos<=0 or queue_anchor()+1~=pos or not list[i].filename
+            or mp.get_property_native("playlist/"..(i-1).."/id")~=list[i].id
             or not mp.commandv("playlist-remove",i-1) then
             if #paths>0 then R.notice(T("Only some upcoming items removed"),1.6)
             else changed() end
@@ -540,14 +557,19 @@ local function item_page()
     local id=M.queue_item
     local list=mp.get_property_native("playlist") or {}
     local expected=signature(list)
-    local pos=mp.get_property_number("playlist-pos",-1)+1
+    local pos=queue_anchor()+1
+    local playing=playing_position()+1
     local items={}
     local title=T("Playlist")
     for i,e in ipairs(list) do
-        if e.id==id and expected then
+        if e.id==id then
             title=playlist_label(e,i)
-            if i~=pos then
+            if i~=playing then
                 items[#items+1]={label=T("Play now"),action=function() play_entry(id) end}
+            end
+            if not expected then
+                items[#items+1]={label=T("Playlist changed"),disabled=true}
+            elseif i~=pos then
                 if i~=pos+1 then
                     items[#items+1]={label=T("Play next"),action=function() edit(id,"next",expected) end}
                 end
@@ -555,14 +577,13 @@ local function item_page()
                     items[#items+1]={label=T("Move to end"),action=function() edit(id,"last",expected) end}
                 end
                 items[#items+1]={label=T("Remove from playlist"),action=function() edit(id,"remove",expected) end}
-            end
-            if i==pos and pos<#list and #list-pos<=200 then
+            elseif pos<#list and #list-pos<=200 then
                 items[#items+1]={label=T("Clear upcoming"),submenu="clear_upcoming",snapshot=expected}
             end
             break
         end
     end
-    if undo and expected==undo.after then items[#items+1]={label=T("Undo playlist edit"),action=M.undo_queue} end
+    if undo and expected and expected==undo.after then items[#items+1]={label=T("Undo playlist edit"),action=M.undo_queue} end
     if #items==0 then items[1]={label=T("Playlist changed"),disabled=true} end
     return {title=title,items=items,width=330}
 end
@@ -574,7 +595,7 @@ end
 local function clear_page()
     local expected=pending_clear
     return {title=T("Clear upcoming"),width=300,items={
-        {label=T("Cancel"),action=function() end},
+        {label=T("Cancel"),back=true},
         {label=T("Remove upcoming items"),action=function() clear_upcoming(expected) end}
     }}
 end
@@ -594,7 +615,7 @@ end}
 local function build_playlist(state)
     local items = {}
     local pl = mp.get_property_native("playlist") or {}
-    local pos = mp.get_property_number("playlist-pos", -1)
+    local pos = playing_position()
     for i, entry in ipairs(pl) do
         local idx, id, filename = i-1, entry.id, entry.filename
         items[#items + 1] = setmetatable({
@@ -616,7 +637,7 @@ local function build_playlist(state)
         else undo=nil end
     end
     local data = catalog(state)
-    if #pl > 0 and pos == #pl-1 and has_input and data and data.episodes then
+    if #pl > 0 and pos == #pl-1 and queue_anchor()==pos and has_input and data and data.episodes then
         items[#items + 1] = {
             label = T("More episodes"), value = T("In folder"),
             action = function() discover(data.generation, "episodes") end,
@@ -666,7 +687,7 @@ local aniskip_labels = {
     ["Media changed; AniSkip lookup discarded"] = T("Media changed; AniSkip lookup discarded"),
     ["AniSkip lookup busy"] = T("AniSkip lookup busy"),
     ["AniSkip lookup timed out"] = T("AniSkip lookup timed out"),
-    ["Title lookup retired · Enter MAL ID"] = T("Title lookup retired · Enter MAL ID"),
+    ["Find title on AniList or enter MAL ID"] = T("Find title on AniList or enter MAL ID"),
     ["AniSkip unavailable"] = T("AniSkip unavailable"),
     ["AniSkip rate limited; try again"] = T("AniSkip rate limited; try again"),
     ["AniSkip returned invalid data"] = T("AniSkip returned invalid data"),
@@ -741,6 +762,136 @@ local function segment_id(data, index)
     return string.format("segment:%.0f:%.0f:%d",data.generation,data.revision,index)
 end
 
+local anilist_status = {
+    ["Searching AniList"]=T("Searching AniList"),
+    ["Choose the matching season or entry"]=T("Choose the matching season or entry"),
+    ["No AniList titles found"]=T("No AniList titles found"),
+    ["AniList rate limited; try again later"]=T("AniList rate limited; try again later"),
+    ["AniList retry time unavailable"]=T("AniList retry time unavailable"),
+    ["AniList access denied"]=T("AniList access denied"),
+    ["AniList request failed"]=T("AniList request failed"),
+    ["AniList unavailable"]=T("AniList unavailable"),
+    ["AniList returned invalid data"]=T("AniList returned invalid data"),
+    ["AniList search busy"]=T("AniList search busy"),
+    ["AniList search timed out"]=T("AniList search timed out"),
+    ["Invalid metadata CA bundle"]=T("Invalid metadata CA bundle"),
+    ["Worker task failed · Try again"]=T("Worker task failed · Try again"),
+}
+
+local function anilist_catalog(generation)
+    local raw=mp.get_property_native("user-data/neon/anilist")
+    local ok,data=pcall(require("mp.utils").parse_json,type(raw)=="string" and raw or "")
+    if not ok then return nil end
+    if type(data)~="table" or data.generation~=tonumber(generation)
+        or type(data.request)~="number" or type(data.candidates)~="table" then return nil end
+    return data
+end
+
+local function build_anilist()
+    local page={title="AniList",width=480,items={}}
+    local generation=mp.get_property_native("user-data/neon/lookup")
+    if not has_input or type(generation)~="string" or not generation:match("^%d+$") then
+        page.items[1]={label=T("AniSkip unavailable"),disabled=true}
+        return page
+    end
+    local data=anilist_catalog(generation)
+    page.items[1]={label=T("Search anime title"),value="AniList",disabled=data and data.status=="Searching AniList",action=function()
+        local hint=mp.get_property_native("user-data/neon/anilist-title-hint")
+        M.open_input("get",{
+            prompt=T("Title sent to AniList · edit then confirm"),
+            default_text=type(hint)=="string" and hint or "",
+            submit=function(title)
+                if generation~=mp.get_property_native("user-data/neon/lookup") then
+                    R.notice(T("Skip segments changed"),1.4)
+                elseif not title:match("%S") or #title>960 then
+                    R.notice(T("Enter an anime title"),1.4)
+                else
+                    mp.commandv("script-message","neon-anilist-search",generation,title)
+                end
+            end,
+        })
+    end}
+    if not data then
+        page.items[#page.items+1]={label=T("Select a season, then confirm its episode for AniSkip"),disabled=true}
+        return page
+    end
+    if data.status then
+        page.items[#page.items+1]={label=anilist_status[data.status] or T("AniList request failed"),disabled=true}
+    end
+    if #data.candidates>0 then page.items[#page.items+1]={kind="separator"} end
+    for _,item in ipairs(data.candidates) do
+        if type(item.title)=="string" and type(item.id)=="number" then
+            local detail={}
+            if type(item.year)=="number" then detail[#detail+1]=tostring(item.year) end
+            if type(item.format)=="string" then detail[#detail+1]=item.format end
+            if type(item.mal_id)~="number" then detail[#detail+1]=T("No verified MAL ID") end
+            local key=string.format("anilist-entry:%.0f:%.0f:%.0f",data.generation,data.request,item.id)
+            page.items[#page.items+1]={
+                label=item.title, value=table.concat(detail," · "), submenu=key,key=key,
+            }
+        end
+    end
+    if data.more then page.items[#page.items+1]={label=T("More matches exist · refine the title"),disabled=true} end
+    return page
+end
+
+local function build_anilist_entry(id,state)
+    local generation,request,entry_id=id:match("^anilist%-entry:(%d+):(%d+):(%d+)$")
+    local data=anilist_catalog(generation)
+    local entry
+    if data and tonumber(request)==data.request
+        and generation==mp.get_property_native("user-data/neon/lookup") then
+        for _,candidate in ipairs(data.candidates) do
+            if candidate.id==tonumber(entry_id) then entry=candidate break end
+        end
+    end
+    if not entry then
+        return {title="AniList",width=390,items={{label=T("AniList results changed"),disabled=true}}}
+    end
+    local items={{label=entry.title,disabled=true}}
+    if type(entry.romaji)=="string" then items[#items+1]={label=entry.romaji,disabled=true} end
+    if type(entry.native)=="string" then items[#items+1]={label=entry.native,disabled=true} end
+    local detail={}
+    if type(entry.year)=="number" then detail[#detail+1]=tostring(entry.year) end
+    if type(entry.format)=="string" then detail[#detail+1]=entry.format end
+    if #detail>0 then items[#items+1]={label=table.concat(detail," · "),disabled=true} end
+    items[#items+1]={label=type(entry.episodes)=="number" and string.format(T("%d episodes"),entry.episodes)
+        or T("Episode count unknown"),disabled=true}
+    items[#items+1]={label=type(entry.mal_id)=="number" and "MAL "..tostring(entry.mal_id)
+        or T("No verified MAL ID"),disabled=true}
+    local status=aniskip_row(state)
+    if status then items[#items+1]=status end
+    items[#items+1]={kind="separator"}
+    items[#items+1]={label=T("Use this entry on AniSkip"),disabled=type(entry.mal_id)~="number",action=function()
+        local current=anilist_catalog(generation)
+        if not current or current.request~=data.request then
+            R.notice(T("AniList results changed"),1.4)
+            return
+        end
+        local raw_hint=mp.get_property_native("user-data/neon/aniskip-episode-hint")
+        local hint_generation,episode=tostring(raw_hint or ""):match("^(%d+):(%d+)$")
+        local hint=hint_generation==generation and tonumber(episode) or nil
+        if hint and (hint<1 or hint>4999 or (entry.episodes and hint>entry.episodes)) then hint=nil end
+        M.open_input("get",{
+            prompt=string.format(T("AniSkip · episode of %s"),entry.title),
+            default_text=hint and tostring(hint) or "",
+            submit=function(line)
+                local selected=line:match("^%s*(%d+)%s*$")
+                local n=selected and tonumber(selected)
+                local latest=anilist_catalog(generation)
+                if generation~=mp.get_property_native("user-data/neon/lookup") or not latest or latest.request~=data.request then
+                    R.notice(T("AniList results changed"),1.4)
+                elseif not n or n<1 or n>4999 or (entry.episodes and n>entry.episodes) then
+                    R.notice(T("Episode not in selected AniList entry"),1.8)
+                else
+                    mp.commandv("script-message","neon-anilist-choose",generation,tostring(data.request),tostring(entry.id),selected)
+                end
+            end,
+        })
+    end}
+    return {title="AniList",width=480,items=items}
+end
+
 local function add_segment_lookups(items,state)
     local status = aniskip_row(state)
     if status then items[#items+1]=status end
@@ -748,6 +899,7 @@ local function add_segment_lookups(items,state)
     if status then items[#items+1]=status end
     local ani = mp.get_property_native("user-data/neon/lookup")
     if has_input and type(ani)=="string" and ani:match("^%d+$") then
+        items[#items+1]={label=T("Find title on AniList"),submenu="anilist",value=T("Title search")}
         items[#items+1] = {
             label=T("Find on AniSkip"),action=function()
                 local raw_hint=mp.get_property_native("user-data/neon/aniskip-episode-hint")
@@ -867,7 +1019,7 @@ local function build_chapters(state)
     local items = {}
     local chaps = mp.get_property_native("chapter-list") or {}
     local cur = mp.get_property_number("chapter", -1)
-    local entry = mp.get_property_number("playlist-pos", -1)
+    local entry = playing_position()
     local entry_id = mp.get_property_number("playlist/" .. entry .. "/id", -1)
     for i, ch in ipairs(chaps) do
         local idx = i - 1
@@ -878,7 +1030,7 @@ local function build_chapters(state)
             pill = (idx == cur) and "NOW" or nil,
             pill_active = (idx == cur),
             action = function()
-                local pos = mp.get_property_number("playlist-pos", -1)
+                local pos = playing_position()
                 local now = (mp.get_property_native("chapter-list") or {})[idx+1]
                 if mp.get_property_number("playlist/" .. pos .. "/id", -1) == entry_id
                     and now and now.time == ch.time and now.title == ch.title then
@@ -1023,27 +1175,54 @@ local function build_audio_devices()
     return { title = T("Output device"), width = 390, items = items }
 end
 
+local function acoustic_label(mode)
+    return ({reference=T("Reference"),night=T("Night Cinema"),headphones=T("Headphone Crossfeed")})[mode]
+end
+
+local function acoustic_detail(state,mode)
+    if not state then return nil end
+    local status=state.acoustics_status
+    if state.acoustics==mode then
+        if status=="custom" then return T("Custom settings") end
+        if status=="suspended" then
+            return state.audio_path=="passthrough_requested" and T("Passthrough requested") or T("Passthrough")
+        end
+        if status=="restore_incomplete" then return T("Restore incomplete") end
+        if status=="failed" then return T("Not applied") end
+        if status=="waiting" then return T("Waiting") end
+        if status=="unavailable" then return T("Unavailable") end
+    end
+    if state.acoustics_applied==mode and status~=nil then
+        return mode=="reference" and T("No Neon filter") or T("Filter initialized")
+    end
+    if state.acoustics_configured==mode or (status==nil and state.acoustics_applied==mode) then
+        return mode=="reference" and T("No Neon filter") or T("Configured")
+    end
+    if state.acoustics==mode then return T("Not applied") end
+end
+
+local function acoustic_summary(state)
+    if not state then return T("Unavailable") end
+    local name=acoustic_label(state.acoustics) or T("Unavailable")
+    local detail=acoustic_detail(state,state.acoustics)
+    if detail and detail~=T("No Neon filter") and detail~=T("Filter initialized") then
+        return name.." · "..detail
+    end
+    return name
+end
+
 local function build_acoustics(state)
-    local cur = state and state.acoustics_applied
-    local modes = {
-        { id = "reference", label = T("Reference") },
-        { id = "night", label = T("Night Cinema") },
-        { id = "headphones", label = T("Headphone Crossfeed") },
-    }
-    local items = {}
-    for _, m in ipairs(modes) do
-        local active = (cur == m.id)
-        items[#items + 1] = {
-            label = m.label,
-            pill = active and "ON" or nil,
-            pill_active = active,
-            value = not active and state and state.acoustics==m.id and T("Not applied") or nil,
-            disabled = not state,
-            keep_open = true,
-            action = function() mp.commandv("script-message", "neon-set-acoustics", m.id) end,
+    local items={}
+    for _,mode in ipairs({"reference","night","headphones"}) do
+        local selected=state and state.acoustics==mode
+        items[#items+1]={
+            label=acoustic_label(mode),key="acoustics:"..mode,
+            pill=selected and "SET" or nil,pill_active=selected,
+            value=acoustic_detail(state,mode),disabled=not state,keep_open=true,
+            action=function() mp.commandv("script-message","neon-set-acoustics",mode) end,
         }
     end
-    return { title = T("Acoustics"), width = 310, items = items }
+    return {title=T("Acoustics"),width=390,items=items}
 end
 
 local function continuity_data(state)
@@ -1223,7 +1402,7 @@ local function build_audio(state)
     items[#items + 1] = { label = T("Output Device"), submenu = "audio_devices" }
     items[#items + 1] = {
         label = T("Acoustics"),
-        value = (state and state.acoustics_applied) or T("Unavailable"),
+        value = acoustic_summary(state),
         submenu = "acoustics",
     }
     local muted = mp.get_property_bool("mute", false)
@@ -1767,6 +1946,28 @@ local function selected_subtitle(slot)
     end
 end
 
+local dialogue_roles={Dialogue=true,["Dialogue + signs"]=true,["Dub captions"]=true,
+    ["Dub captions · CC/SDH"]=true,["CC / SDH"]=true,SDH=true}
+local restricted_roles={["Signs / songs"]=true,Forced=true,Songs=true,Commentary=true}
+local bitmap_codecs={hdmv_pgs_subtitle=true,dvd_subtitle=true,dvb_subtitle=true,xsub=true}
+
+function M.preferred_search_slot(state)
+    local data=catalog(state)
+    local function rank(slot)
+        local id=mp.get_property_number(slot,0)
+        if id<=0 then return -1 end
+        local track=selected_subtitle(slot)
+        if not track then return 0 end
+        if bitmap_codecs[track.codec] then return 0 end
+        local info=data and data.tracks[tostring(id)]
+        local role=type(info)=="table" and info.role
+        if dialogue_roles[role] then return 3 end
+        if restricted_roles[role] then return 1 end
+        return 2
+    end
+    return rank("secondary-sid")>rank("sid") and "secondary-sid" or "sid"
+end
+
 local function same_subtitle(expected, current)
     return expected and current and expected.id==current.id and expected.codec==current.codec
         and expected.filename==current.filename and expected.index==current.index
@@ -1877,6 +2078,7 @@ local function build_subtitles(state)
     if dual_note and sub.applied == "primary" then dual_note = T("One track available") end
     if disabled then dual_note = T("Automatic subtitles disabled") end
     if delegated then dual_note = T("mpv language selection") end
+    if sub.status == "custom_visibility" then dual_note = T("Custom visibility") end
     return {
         title = T("Subtitles"),
         width = 370,
@@ -1986,7 +2188,7 @@ local function build_shader_modes(state)
 end
 
 local function active_entry()
-    local i=mp.get_property_number("playlist-pos",-1)
+    local i=playing_position()
     if i>=0 then return mp.get_property_native("playlist/"..i.."/id") end
 end
 
@@ -2027,7 +2229,7 @@ local function live_target()
 end
 
 local function build_video(state)
-    local deband = mp.get_property_bool("deband", false)
+    local deband = mp.get_property_bool("deband")
     local bpp_str = (state and type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
     local smooth_applied = mp.get_property_bool("interpolation")==true
@@ -2037,6 +2239,8 @@ local function build_video(state)
     if smooth_error=="Smooth pans restoration incomplete" then smooth_note=T("Restore incomplete")
     elseif smooth_error=="Smooth pans controlled by custom settings" then smooth_note=T("Custom settings")
     elseif smooth_error then smooth_note=T("Not applied")
+    elseif smooth and state.smooth_pans_passthrough then
+        smooth_note=state.audio_path=="passthrough_requested" and T("Passthrough requested") or T("Passthrough")
     elseif smooth and smooth_applied~=true then
         smooth_note=state.smooth_pans_suspended and T("Suspended") or T("Not applied")
     elseif not smooth and smooth_applied==true then smooth_note=T("Custom settings")
@@ -2052,9 +2256,9 @@ local function build_video(state)
                 submenu = "shader_modes",
             },
             {
-                label = T("Deband"), toggle = (deband),
-                disabled = not state,
-                value = bpp_str,
+                label = T("Deband"), toggle = (deband==true),
+                disabled = not state or deband==nil,
+                value = deband==nil and T("Unavailable") or bpp_str,
                 pill = deband and "ON" or nil,
                 pill_active = deband,
                 keep_open = true,
@@ -2560,12 +2764,12 @@ local function audio_signal()
     return {title=T("Audio signal"), width=420, items={
         detail(T("Input"), format_path("audio-params")),
         detail(T("Output"), format_path("audio-out-params")),
-        detail(T("Format"), encoded and "Passthrough" or out),
+        detail(T("Format"), encoded and T("Passthrough") or out),
         detail(T("Driver"), mp.get_property("current-ao")),
         detail(T("Mode"), mp.get_property_bool("audio-exclusive") and T("Exclusive requested") or T("Default")),
         detail(T("Volume"), mp.get_property_bool("mute") and T("Muted") or string.format("%g%%",mp.get_property_number("volume",100))),
         detail(T("Sync"), mp.get_property("video-sync")),
-        detail(T("Filters"), type(filters)=="table" and tostring(#filters)),
+        detail(T("Configured filters"), type(filters)=="table" and tostring(#filters)),
         detail(T("Speed"), string.format("%g×", mp.get_property_number("speed",1))),
         detail(T("Audio delay"), signed_ms("audio-delay")),
         detail(T("A/V sync"), signed_ms("avsync")),
@@ -2684,7 +2888,7 @@ local function buffer_page(state)
         table.insert(page.items,4,row(T("Disk buffer"),mode=="bypass" and T("Bypassed") or T("RAM only")))
     end
     if disk then
-        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.prefetch_failure and T("Read-ahead paused") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or disk.slow and T("Reduced") or T("Active")
+        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.prefetch_failure and T("Read-ahead paused") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or (disk.slow or disk.prefetch_reduced) and T("Reduced") or T("Active")
         local reasons={denied=T("Access denied"),gone=T("File unavailable"),limited=T("Rate limited"),identity=T("File unavailable"),transport=T("Interrupted")}
         local detail=reasons[disk.failed and disk.reason or disk.prefetch_failure]
         if detail and detail~=status then status=status.." · "..detail end
@@ -2700,7 +2904,8 @@ local session_labels = {
     applied=T("Applied"), matched=T("Matched"), manual=T("Manual"), no_eligible_track=T("No match"),
     automation_disabled=T("Automatic subtitles disabled"), mpv_language_selection=T("mpv language selection"),
     single_track=T("One track available"), partial_failure=T("Partially applied"), mismatch=T("Different selection"),
-    observed=T("Timed pass"), passes_observed=T("Timed pass"), configured=T("Configured"),
+    custom_visibility=T("Custom visibility"),
+    observed=T("Timed pass"), passes_observed=T("Timed pass"), configured=T("Configured"), no_shaders_configured=T("No Neon filters"),
     inactive=T("Inactive"), missing=T("Unavailable"), bypassed=T("Base picture"),
     unverified=T("Unconfirmed"), bypass_unconfirmed=T("Unconfirmed"), unknown=T("Unavailable"),
     AC="AC", BAT=T("Battery"), UNK=T("Power unknown"), Waiting=T("Waiting"), Stable=T("Stable"), ["Buffer low"]=T("Buffer low"),
@@ -2755,6 +2960,17 @@ local function session_page(state)
         detail(T("Write failures"), count(state.property_failures)),
         detail(T("Worker drops"), count(state.worker_drops)),
     }
+    local custom = object(state.user_config_overrides)
+    if state.user_config_uncertain == true or #custom > 0 then
+        items[#items+1] = {kind="separator"}
+        items[#items+1] = detail(T("Custom settings"), state.user_config_uncertain == true
+            and T("Ownership uncertain") or tostring(#custom))
+        for _,key in ipairs(custom) do
+            if type(key) == "string" and #key <= 32 and key:match("^[a-z][a-z%-]*$") then
+                items[#items+1] = {label=key, disabled=true}
+            end
+        end
+    end
     if type(state.history_error) == "string" then
         items[#items+1] = detail(T("History"), state.history_error)
         if state.history_error=="History contains invalid data" or state.history_error=="Cannot read history" then
@@ -2774,7 +2990,7 @@ end
 local function binding_message(cmd)
     if type(cmd) ~= "string" then return end
     local name = cmd:match("^script%-message%s+([%w%-_]+)") or cmd:match("^script%-binding%s+([%w%-_]+)")
-    if name == "neon-potplayer-rclick" then return "neon-menu-open-here" end
+    if name == "neon-potplayer-rclick" or name == "neon-menu-open-keyboard" then return "neon-menu-open-here" end
     if name == "neon-potplayer-rclick-dbl" then return "neon-primary-double" end
     return name
 end
@@ -2929,7 +3145,7 @@ function M.build_page(id, state)
     if id:match("^moment%-delete:[0-9a-f]+$") then return moment_page(state,id:sub(15),true) end
     if id=="clear_history" then
         return {title=T("Clear Neon history"),width=320,items={
-            {label=T("Cancel"),action=function() end},
+            {label=T("Cancel"),back=true},
             {label=T("Clear all positions"),action=function()
                 mp.commandv("script-message","neon-history-forget","clear-confirmed")
             end}
@@ -2944,6 +3160,8 @@ function M.build_page(id, state)
     if id == "playlist" then return build_playlist(state) end
     if id == "chapters" then return build_chapters(state) end
     if id == "segments" then return build_segments(state) end
+    if id == "anilist" then return build_anilist() end
+    if id:match("^anilist%-entry:") then return build_anilist_entry(id,state) end
     if id:match("^segment:") then return build_segment_detail(id,state) end
     if id == "audio" then return build_audio(state) end
     if id == "track_continuity" then return build_track_continuity(state) end

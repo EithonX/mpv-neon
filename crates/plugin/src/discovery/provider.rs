@@ -25,7 +25,7 @@ pub(super) fn agent() -> Result<ureq::Agent> {
                     .map_err(|_| "Invalid subtitle CA bundle")?,
             );
     }
-    Ok(builder.build().new_agent())
+    Ok(crate::http_transport::agent(builder.build()))
 }
 fn key() -> Result<String> {
     std::env::var("NEON_OPENSUBTITLES_KEY")

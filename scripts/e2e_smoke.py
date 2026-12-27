@@ -425,10 +425,17 @@ end)
     history.write_text("temporary fixture\n", encoding="utf-8")
     moments = install / "neon-moments.json"
     moments.write_text('{"version":1,"media":[]}', encoding="utf-8")
-    protected = [install / "neon.toml", install / "scripts" / plugin_bin.name,
-                 install / ".neon-ownership.json", history, moments]
-    before = [p.read_bytes() for p in protected]
     cmd = [str(cli_bin), "--dir", str(install)]
+    update = [*cmd, "update", "--offline"]
+    rollback = [*cmd, "rollback", "--yes"]
+    initial = run(update)
+    assert initial.returncode == 0, initial.stdout + initial.stderr
+    snapshots_before = sorted((install / "snapshots").iterdir())
+    assert snapshots_before
+    protected = [install / "neon.toml", install / "scripts" / plugin_bin.name,
+                 install / ".neon-ownership.json", install / "mpv.conf",
+                 install / "input.conf", install / "installed-versions.json", history, moments]
+    before = [p.read_bytes() for p in protected]
     command = [*cmd, "uninstall", "--purge-user", "--yes"]
     clear_commands = [[*cmd, data, "clear", "--yes"] for data in ("history", "moments")]
     with subprocess.Popen([
@@ -442,8 +449,10 @@ end)
             while not ready.exists() and player.poll() is None and time.monotonic() < deadline:
                 time.sleep(.05)
             assert ready.exists(), "active player did not initialize"
-            rejected = run(command)
-            assert rejected.returncode != 0 and "Close all Neon player windows" in rejected.stdout + rejected.stderr, rejected
+            for mutation in (update, rollback, command):
+                rejected = run(mutation)
+                assert rejected.returncode != 0 and "Close all Neon player windows" in rejected.stdout + rejected.stderr, rejected
+            assert sorted((install / "snapshots").iterdir()) == snapshots_before
             for clear in clear_commands:
                 result = run(clear)
                 assert result.returncode != 0 and "Close all Neon player windows" in result.stdout + result.stderr, result
@@ -456,14 +465,14 @@ end)
             if player.poll() is None:
                 player.kill()
                 player.communicate(timeout=5)
-    for clear in clear_commands:
-        result = run(clear)
+    for mutation in (update, rollback, *clear_commands):
+        result = run(mutation)
         assert result.returncode == 0, result.stdout + result.stderr
     assert not history.exists() and not moments.exists()
     result = run(command)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not any(p.exists() for p in protected)
-    print("Active private mpv session blocks uninstall and data clearing; closed player releases it")
+    print("Active private mpv session blocks update, rollback, uninstall and data clearing; closed player releases it")
 
 
 def main() -> int:

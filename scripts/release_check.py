@@ -32,10 +32,102 @@ def executable_region(regions, address, size=1):
     return any(lo <= address and address + size <= hi for lo, hi in regions)
 
 
-def check_elf(data, library):
+def check_identity(data, identity, regions):
+    if identity is None:
+        return
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)? \([0-9a-f]{40}\)", identity):
+        raise ValueError("Invalid expected build identity")
+    encoded = identity.encode("ascii")
+    offset = data.find(encoded)
+    if offset < 0 or data.find(encoded, offset + 1) >= 0 or not executable_region(regions, offset, len(encoded)):
+        raise ValueError("Manager build identity must occur exactly once in mapped nonwritable binary contents")
+
+
+LINUX_PLUGIN_EXPORTS = {
+    "mpv_open_cplugin",
+    "pfn_mpv_hook_add",
+    "pfn_mpv_hook_continue",
+    "pfn_mpv_stream_cb_add_ro",
+}
+
+
+def check_elf_exports(data, loads, dynamic, shoff, shentsize, shnum):
+    def mapped(vaddr, size, flags=None, file_backed=True):
+        matches = [
+            offset + vaddr - va for va, offset, filesz, memsz, perms in loads
+            if va <= vaddr and vaddr + size <= va + (filesz if file_backed else memsz)
+            and (flags is None or perms & 7 == flags)
+        ]
+        if len(matches) != 1:
+            raise ValueError("Unmapped or ambiguous ELF address")
+        return matches[0]
+
+    if len(dynamic) != 1:
+        raise ValueError("Missing or duplicate ELF dynamic table")
+    va, offset, size = dynamic[0]
+    if size % 16 or mapped(va, size) != offset:
+        raise ValueError("Invalid ELF dynamic table")
+    tags = {}
+    for index in range(offset, offset + size, 16):
+        tag, value = struct.unpack_from("<qQ", data, index)
+        if tag == 0:
+            break
+        if tag in (5, 6, 10, 11):
+            if tag in tags:
+                raise ValueError("Duplicate ELF symbol table metadata")
+            tags[tag] = value
+    else:
+        raise ValueError("Unterminated ELF dynamic table")
+    if tags.keys() != {5, 6, 10, 11} or tags[11] != 24 or not tags[10]:
+        raise ValueError("Missing ELF dynamic symbol/string table")
+    if shentsize != 64 or not 1 <= shnum <= 4096 or shoff < 64 or shoff + shnum * 64 > len(data):
+        raise ValueError("Invalid ELF section header table")
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * 64) for i in range(shnum)]
+    symbols = [section for section in sections if section[1] == 11]
+    if len(symbols) != 1:
+        raise ValueError("Missing or duplicate ELF dynamic symbol section")
+    _, _, flags, address, symoff, symsize, link, _, _, entsize = symbols[0]
+    if (
+        not flags & 2 or address != tags[6] or entsize != 24 or symsize % 24
+        or not 1 <= symsize // 24 <= 1_000_000 or mapped(address, symsize) != symoff
+        or not 0 < link < shnum
+    ):
+        raise ValueError("Invalid ELF dynamic symbol section")
+    _, kind, flags, address, stroff, strsize, *_ = sections[link]
+    if (
+        kind != 3 or not flags & 2 or address != tags[5] or strsize != tags[10]
+        or mapped(address, strsize) != stroff
+    ):
+        raise ValueError("Invalid ELF dynamic string section")
+    exports = set()
+    for offset in range(symoff, symoff + symsize, 24):
+        name_offset, info, visibility, section, value, size = struct.unpack_from("<IBBHQQ", data, offset)
+        if name_offset >= strsize:
+            raise ValueError("Invalid ELF symbol name")
+        start = stroff + name_offset
+        end = data.index(b"\0", start, stroff + strsize)
+        name = data[start:end].decode("ascii", errors="replace")
+        if name not in LINUX_PLUGIN_EXPORTS:
+            continue
+        if name in exports or info >> 4 != 1 or visibility & 3 != 0 or not 0 < section < shnum or not value:
+            raise ValueError(f"Invalid or duplicate ELF plugin export {name}")
+        if name == "mpv_open_cplugin":
+            if info & 15 != 2 or not size:
+                raise ValueError(f"Invalid ELF function export {name}")
+            mapped(value, size, 5)
+        else:
+            if info & 15 != 1 or size != 8 or value % 8:
+                raise ValueError(f"Invalid ELF pointer export {name}")
+            mapped(value, size, 6, file_backed=False)
+        exports.add(name)
+    if exports != LINUX_PLUGIN_EXPORTS:
+        raise ValueError(f"Missing ELF plugin exports: {sorted(LINUX_PLUGIN_EXPORTS - exports)}")
+
+
+def check_elf(data, library, identity=None):
     if len(data) < 64:
         raise ValueError("Truncated ELF header")
-    kind, _, version, entry, phoff, _, _, ehsize, phentsize, phnum, *_ = struct.unpack_from(
+    kind, _, version, entry, phoff, shoff, _, ehsize, phentsize, phnum, shentsize, shnum, _ = struct.unpack_from(
         "<HHIQQQIHHHHHH", data, 16
     )
     if kind not in ((3,) if library else (2, 3)) or version != 1 or data[6] != 1:
@@ -43,7 +135,9 @@ def check_elf(data, library):
     if ehsize != 64 or phentsize != 56 or not 1 <= phnum <= 1024 or phoff < ehsize or phoff + phnum * phentsize > len(data):
         raise ValueError("Invalid ELF program header table")
     executable = []
-    dynamic = False
+    dynamic = []
+    loads = []
+    readonly = []
     for i in range(phnum):
         kind, flags, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from(
             "<IIQQQQQQ", data, phoff + i * phentsize
@@ -53,15 +147,21 @@ def check_elf(data, library):
         if kind == 1:
             if filesz > memsz or flags & 3 == 3:
                 raise ValueError("Invalid or writable executable ELF load segment")
+            loads.append((vaddr, offset, filesz, memsz, flags))
             if flags & 1 and filesz:
                 executable.append((vaddr, vaddr + filesz))
+            if flags & 4 and not flags & 2:
+                readonly.append((offset, offset + filesz))
         elif kind == 2 and filesz >= 16:
-            dynamic = True
+            dynamic.append((vaddr, offset, filesz))
     if not executable or (library and not dynamic) or (not library and not executable_region(executable, entry)):
         raise ValueError("ELF binary lacks executable code or required entry/dynamic segment")
+    if library:
+        check_elf_exports(data, loads, dynamic, shoff, shentsize, shnum)
+    check_identity(data, identity, readonly)
 
 
-def check_pe(data, library):
+def check_pe(data, library, identity=None):
     pe = int.from_bytes(data[60:64], "little")
     if not 64 <= pe <= len(data) - 26 or data[pe:pe + 4] != b"PE\0\0":
         raise ValueError("Missing PE header")
@@ -76,12 +176,15 @@ def check_pe(data, library):
         raise ValueError("Invalid PE section table")
     entry = struct.unpack_from("<I", data, opt + 16)[0]
     executable = []
+    readonly = []
     for i in range(sections):
         section = table + i * 40
         _, rva, raw_size, raw_offset = struct.unpack_from("<IIII", data, section + 8)
         characteristics = struct.unpack_from("<I", data, section + 36)[0]
         if raw_size and raw_offset + raw_size > len(data):
             raise ValueError("PE section exceeds binary")
+        if characteristics & 0x40000000 and not characteristics & 0x80000000:
+            readonly.append((raw_offset, raw_offset + raw_size))
         if characteristics & 0x20000000:
             if characteristics & 0x80000000:
                 raise ValueError("Writable executable PE section")
@@ -89,6 +192,7 @@ def check_pe(data, library):
                 executable.append((rva, rva + raw_size))
     if not executable or (not library or entry) and not executable_region(executable, entry):
         raise ValueError("PE binary lacks executable code or entry")
+    check_identity(data, identity, readonly)
     return coff
 
 
@@ -101,7 +205,7 @@ MACOS_PLUGIN_EXPORTS = {
 }
 
 
-def check_macho(data, library):
+def check_macho(data, library, identity=None):
 
     if len(data) < 32:
         raise ValueError("Truncated Mach-O header")
@@ -111,6 +215,7 @@ def check_macho(data, library):
     pos = 32
     end = 32 + sizeofcmds
     executable = []
+    readonly = []
     entry = None
     dylib = False
     minimum = None
@@ -139,6 +244,8 @@ def check_macho(data, library):
             _, vm_size, file_off, file_size, _, initial, nsects, _ = struct.unpack_from("<QQQQIIII", data, pos + 24)
             if size != 72 + nsects * 80 or file_off + file_size > len(data) or file_size > vm_size or initial & 6 == 6:
                 raise ValueError("Invalid or writable executable Mach-O segment")
+            if initial & 1 and not initial & 2:
+                readonly.append((file_off, file_off + file_size))
             if initial & 4 and file_size:
                 executable.append((file_off, file_off + file_size))
         elif cmd == 0x80000028:
@@ -180,20 +287,21 @@ def check_macho(data, library):
         raise ValueError("Mach-O binary lacks executable code or required entry/dylib command")
     if minimum is None or not imports:
         raise ValueError("Mach-O lacks macOS deployment version or system dylib imports")
+    check_identity(data, identity, readonly)
     return minimum, imports
 
 
-def check_binary(data, magic, machine, library):
+def check_binary(data, magic, machine, library, identity=None):
     if not data.startswith(magic) or len(data) < 4096:
         raise ValueError("Missing native header")
     if magic == b"MZ":
-        off = check_pe(data, library)
+        off = check_pe(data, library, identity)
     elif magic.startswith(b"\x7f"):
         off = 18
-        check_elf(data, library)
+        check_elf(data, library, identity)
     else:
         off = 4
-        minimum, _ = check_macho(data, library)
+        minimum, _ = check_macho(data, library, identity)
         if minimum != MACOS_DEPLOYMENT:
             raise ValueError(f"Mach-O deployment target is {minimum >> 16}.{(minimum >> 8) & 255}.{minimum & 255}; expected 11.0.0")
     if data[off:off + len(machine)] != machine:
@@ -220,10 +328,7 @@ def verify(path, expected_build=None):
             data = stream.read(size + 1)
             if len(data) != size:
                 raise ValueError(f"Truncated binary: {name}")
-            check_binary(data, magic, machine, name == plugin)
-            if name == manager and expected_build is not None:
-                if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)? \([0-9a-f]{40}\)", expected_build) or expected_build.encode("ascii") not in data:
-                    raise ValueError("Manager build identity does not match release tag and commit")
+            check_binary(data, magic, machine, name == plugin, expected_build if name == manager else None)
 
     dirs = set()
     if path.suffix == ".zip":
@@ -271,6 +376,7 @@ def glibc_requirement(version_info):
 
 def verify_linux_abi(binaries):
     for name in ("neon", "libneon.so"):
+        check_binary((binaries / name).read_bytes(), b"\x7fELF\x02\x01", b">\x00", name != "neon")
         info = subprocess.check_output(["readelf", "--version-info", str(binaries / name)], text=True)
         version = glibc_requirement(info)
         print(f"{name}: glibc {'.'.join(map(str, version))}")
@@ -450,12 +556,37 @@ def self_test():
                     offset = 18
                     binary[6] = 1
                     struct.pack_into("<HHIQQQIHHHHHH", binary, 16, 3 if library else 2,
-                                     0, 1, 0x400200, 64, 0, 0, 64, 56, 2 if library else 1, 0, 0, 0)
+                                     0, 1, 0x400200, 64, 2048 if library else 0, 0, 64, 56,
+                                     3 if library else 1, 64 if library else 0, 5 if library else 0, 0)
                     struct.pack_into("<IIQQQQQQ", binary, 64, 1, 5, 0, 0x400000,
-                                     0x400000, 4096, 4096, 4096)
+                                     0x400000, 1024 if library else 4096,
+                                     1024 if library else 4096, 4096)
                     if library:
-                        struct.pack_into("<IIQQQQQQ", binary, 120, 2, 4, 1024, 0x400400,
-                                         0x400400, 16, 16, 8)
+                        struct.pack_into("<IIQQQQQQ", binary, 120, 1, 6, 1024, 0x401000,
+                                         0x401000, 512, 1024, 1024)
+                        struct.pack_into("<IIQQQQQQ", binary, 176, 2, 6, 1024, 0x401000,
+                                         0x401000, 80, 80, 8)
+                        strings = bytearray(b"\0")
+                        for index, export in enumerate(sorted(LINUX_PLUGIN_EXPORTS), 1):
+                            name_offset = len(strings)
+                            strings.extend(export.encode("ascii") + b"\0")
+                            function = export == "mpv_open_cplugin"
+                            struct.pack_into("<IBBHQQ", binary, 600 + index * 24,
+                                             name_offset, 0x12 if function else 0x11, 0,
+                                             3 if function else 4,
+                                             0x400200 if function else 0x401200 + 8 * index,
+                                             1 if function else 8)
+                        binary[768:768 + len(strings)] = strings
+                        for index, (tag, value) in enumerate(((6, 0x400258), (5, 0x400300), (10, len(strings)), (11, 24), (0, 0))):
+                            struct.pack_into("<qQ", binary, 1024 + index * 16, tag, value)
+                        for index, section in enumerate((
+                            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                            (0, 11, 2, 0x400258, 600, 120, 2, 1, 8, 24),
+                            (0, 3, 2, 0x400300, 768, len(strings), 0, 0, 1, 0),
+                            (0, 1, 6, 0x400200, 512, 1, 0, 0, 1, 0),
+                            (0, 8, 3, 0x401200, 1536, 64, 0, 0, 8, 0),
+                        )):
+                            struct.pack_into("<IIQQQQIIQQ", binary, 2048 + 64 * index, *section)
                     binary[512] = 0xC3
                 else:
                     offset = 4
@@ -490,6 +621,29 @@ def self_test():
 
             executable, offset = fixture_binary(False)
             library, _ = fixture_binary(True)
+            if magic.startswith(b"\x7f"):
+                for wrong in ("missing", "undefined", "duplicate", "wrong-kind", "wrong-segment", "unlinked-table"):
+                    bad = bytearray(library)
+                    first = 600 + 24
+                    if wrong == "missing":
+                        start = bad.index(b"mpv_open_cplugin\0")
+                        bad[start] ^= 1
+                    elif wrong == "undefined":
+                        struct.pack_into("<H", bad, first + 6, 0)
+                    elif wrong == "duplicate":
+                        bad[first + 24:first + 48] = bad[first:first + 24]
+                    elif wrong == "wrong-kind":
+                        bad[first + 4] = 0x11
+                    elif wrong == "wrong-segment":
+                        struct.pack_into("<Q", bad, first + 8, 0x401200)
+                    else:
+                        struct.pack_into("<Q", bad, 1024 + 8, 0x400260)
+                    try:
+                        check_binary(bad, magic, machine, True)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(f"Accepted invalid ELF export {wrong}")
             if magic == b"\xcf\xfa\xed\xfe":
                 for wrong in ("deployment", "non-system import"):
                     bad = bytearray(library)
@@ -580,9 +734,28 @@ def self_test():
             else:
                 raise AssertionError("Accepted package without expected build identity")
             identity = "v0.1.0-beta.11 (" + "a" * 40 + ")"
-            (binaries / manager).write_bytes(executable + identity.encode("ascii"))
+            encoded = identity.encode("ascii")
+            for bad in (executable + encoded, executable + encoded * 2):
+                (binaries / manager).write_bytes(bad)
+                package(path, binaries)
+                try:
+                    verify(path, identity)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Accepted appended or duplicate manager identity")
+            identified = bytearray(executable)
+            identified[1200:1200 + len(encoded)] = encoded
+            (binaries / manager).write_bytes(identified)
             package(path, binaries)
             verify(path, identity)
+            duplicate = identified + encoded
+            try:
+                check_binary(duplicate, magic, machine, False, identity)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Accepted duplicate mapped manager identity")
             first = file_digest(path)
             os.utime(binaries / manager, (1730000000, 1730000000))
             package(path, binaries)

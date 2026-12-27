@@ -473,3 +473,56 @@ fn tight_balanced_is_saved_without_claiming_a_failed_fast_baseline() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("tight margin"));
     assert!(String::from_utf8_lossy(&result.stderr).contains("safety cap"));
 }
+
+#[test]
+fn targeted_measurement_preserves_primary_receipt_and_cancellation_preserves_matrix() {
+    use neon_core::{
+        config::HardwareTier,
+        workload::{CALIBRATION_MATRIX, Workload, WorkloadMode},
+    };
+    let f = Fixture::new("targeted-matrix");
+    f.shaders();
+    let dir = f.0.join("install");
+    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
+    let normal = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7 0 1\\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
+    f.mpv_result(&format!(
+        "printf '{normal}\\nfast\\n{normal}\\n' > \"$out\""
+    ));
+    assert!(f.run("calibrate").status.success());
+    let primary = dir.join("neon-calibration.json");
+    let original = fs::read(&primary).unwrap();
+    let target = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1920 1080 9 0 7 0 1\\nhigh 8 0 40 1920 1080 gpu-next vulkan 1 1920 1080 12 0 10 0 1\\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1920 1080 3 0 4 0 1";
+    f.mpv_result(&format!(
+        "printf '{target}\\nfast\\n{target}\\n' > \"$out\""
+    ));
+    let run = || {
+        f.command("calibrate")
+            .args(["--workload", "native-1080p"])
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(result.status.success(), "{result:?}");
+    let matrix_file = dir.join(CALIBRATION_MATRIX);
+    let matrix_bytes = fs::read(&matrix_file).unwrap();
+    assert_eq!(fs::read(&primary).unwrap(), original);
+    let p = Workload::load(&dir).unwrap();
+    assert_eq!(p.cinema, HardwareTier::Balanced);
+    assert_eq!(p.maximum_tier(), HardwareTier::High);
+    assert_eq!(p.additional.len(), 1);
+    assert_eq!(p.additional[0].mode, WorkloadMode::Native1080p);
+    assert_eq!(
+        p.additional[0].limit([1920, 1080], [1920, 1080], 24., "vulkan"),
+        Some(HardwareTier::High)
+    );
+    f.mpv_result("printf 'aborted\\n' > \"$out\"");
+    assert_eq!(run().status.code(), Some(130));
+    assert_eq!(fs::read(&primary).unwrap(), original);
+    assert_eq!(fs::read(&matrix_file).unwrap(), matrix_bytes);
+    f.mpv_result("printf 'window 1280 720 1\\n' > \"$out\"");
+    assert!(!run().status.success());
+    assert_eq!(fs::read(&primary).unwrap(), original);
+    assert_eq!(fs::read(&matrix_file).unwrap(), matrix_bytes);
+    assert!(f.run("apply").status.success());
+    assert_eq!(fs::read(&matrix_file).unwrap(), matrix_bytes);
+}

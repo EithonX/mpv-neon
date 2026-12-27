@@ -196,8 +196,12 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         quality_profile: cfg.effective_tier().as_str().to_owned(),
         quality_profile_source: if cfg.hardware.tier != neon_core::config::TierSetting::Auto {
             "manual"
-        } else if neon_core::workload::Workload::load(&paths.config_dir).is_some() {
-            "stored measurement"
+        } else if let Some(profile) = neon_core::workload::Workload::load(&paths.config_dir) {
+            if profile.matrix_issue.is_some() {
+                "stored base measurement; supplemental unavailable"
+            } else {
+                "stored measurement"
+            }
         } else {
             "unmeasured estimate"
         },

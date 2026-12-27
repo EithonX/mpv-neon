@@ -1,0 +1,13 @@
+{
+  "data": {
+    "Page": {
+      "pageInfo": { "hasNextPage": true },
+      "media": [
+        {"id": 101, "idMal": 501, "title": {"romaji": "Fixture Story", "english": "Fixture Story", "native": "試験物語"}, "format": "TV", "seasonYear": 2023, "startDate": {"year": 2023}, "episodes": 12},
+        {"id": 102, "idMal": 502, "title": {"romaji": "Fixture Story 2nd Season", "english": "Fixture Story", "native": "試験物語 第二期"}, "format": "TV", "seasonYear": 2025, "startDate": {"year": 2025}, "episodes": 24},
+        {"id": 103, "idMal": null, "title": {"romaji": "Fixture Story OVA", "english": null, "native": null}, "format": "OVA", "seasonYear": null, "startDate": {"year": 2024}, "episodes": null},
+        {"id": 104, "idMal": 503, "title": {"romaji": "Fixture Story Movie", "english": null, "native": null}, "format": "MOVIE", "seasonYear": 2025, "startDate": null, "episodes": 1}
+      ]
+    }
+  }
+}

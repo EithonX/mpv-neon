@@ -15,11 +15,15 @@ local mp=require "mp"
 local utils=require "mp.utils"
 local start=mp.get_time()
 local step=1
+local finished=false
 local function state()
+    if finished then return nil end
     return utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
 end
 local function msg(...) mp.commandv("script-message", ...) end
 local function fail(what)
+    if finished then return end
+    finished=true
     print("FAIL",what,step,mp.get_property("sid"),mp.get_property("secondary-sid"),
         mp.get_property("aid"),mp.get_property("pause"),mp.get_property("user-data/neon/state",""))
     mp.commandv("quit","1")
@@ -29,6 +33,8 @@ local function next_step()
     start=mp.get_time()
 end
 local function ok()
+    if finished then return end
+    finished=true
     print("JOURNEY_OK")
     mp.commandv("quit","0")
 end
@@ -415,7 +421,14 @@ mp.add_periodic_timer(.04,function()
             assert(mp.set_property("file-local-options/ab-loop-b","no"))
             next_step()
         end
-    elseif step==4 and pos>=20 and pos<21 and not mp.get_property_bool("seeking") then
+    elseif step==4 then
+        if pos>=20 then fail("ending an explicit loop unexpectedly skipped the chosen opening");return end
+        if pos>2.1 and pos<5 and not mp.get_property_bool("seeking") then
+            local k=utils.parse_json(mp.get_property_native("user-data/neon/skip","") or "")
+            if not k or not k.active then fail("manual skip unavailable after ending loop");return end
+            next_step();msg("neon-skip-accept")
+        end
+    elseif step==5 and pos>=20 and pos<21 and not mp.get_property_bool("seeking") then
         ok()
     end
 end)
@@ -677,32 +690,43 @@ mp.add_periodic_timer(.05,function()
 end)
 """
 NATIVE_CONTINUITY = r"""
+local requested_revision
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("delegated native subtitle continuity"); return end
     local s=state()
     if not s or not s.track_continuity or s.generation==0 then return end
     local t=s.track_continuity
     local position=mp.get_property_number("playlist-playing-pos")
+    local observed=s.subtitles and s.subtitles.observed_ids
+    local function confirmed(id,status)
+        return t.primary==status and observed and observed[1]==id
+            and (status~="manual" or (requested_revision and s.revision>requested_revision))
+            and mp.get_property_number("sid")==id
+            and (id~=nil or (mp.get_property("sid")=="no" and s.subtitles.applied=="off"))
+    end
     if step==1 and position==0 and mp.get_property_number("sid") then
+        requested_revision=s.revision
         next_step()
         if mp.get_property_number("sid")==2 then
             mp.commandv("cycle","sid")
         else
             mp.set_property_number("sid",2)
         end
-    elseif step==2 and position==0 and t.primary=="manual" then
+    elseif step==2 and position==0 and confirmed(mp.get_property_number("sid"),"manual") then
         if mp.get_property_number("sid")~=2 then
+            requested_revision=s.revision
             next_step(); mp.set_property_number("sid",2)
         else
             next_step()
         end
-    elseif step==3 and position==0 and t.primary=="manual" and mp.get_property_number("sid")==2 then
+    elseif step==3 and position==0 and confirmed(2,"manual") then
         next_step(); mp.commandv("playlist-next","force")
-    elseif step==4 and position==1 and mp.get_property_number("sid")==3 and t.primary=="carried" then
+    elseif step==4 and position==1 and confirmed(3,"carried") then
+        requested_revision=s.revision
         next_step(); mp.set_property("sid","no")
-    elseif step==5 and position==1 and mp.get_property("sid")=="no" and t.primary=="manual" then
+    elseif step==5 and position==1 and confirmed(nil,"manual") then
         next_step(); mp.commandv("playlist-prev","force")
-    elseif step==6 and position==0 and mp.get_property("sid")=="no" and t.primary=="carried" then ok() end
+    elseif step==6 and position==0 and confirmed(nil,"carried") then ok() end
 end)
 """
 EDITED_SEARCH = r"""
@@ -818,7 +842,7 @@ def main():
                 env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="1" if private else "0",
                          NEON_LATE=str(dialogue), NEON_EXPECT_MODERNZ="1" if modernz else "0"),
             )
-            if result.returncode or "JOURNEY_OK" not in result.stdout or "Lua error" in result.stdout:
+            if result.returncode or "JOURNEY_OK" not in result.stdout or "Lua error" in result.stdout or f"[{name}] FAIL" in result.stdout:
                 raise SystemExit(f"{name}:\n{result.stdout}\n{result.stderr[-2000:]}")
             print(f"{name}: passed")
 

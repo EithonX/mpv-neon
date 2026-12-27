@@ -51,10 +51,14 @@ jobs:
         run: python3 scripts/osd_journeys.py
       - name: Native key, menu and preference journeys
         run: python3 scripts/interaction_journeys.py
+      - name: Custom option ownership
+        run: python3 scripts/ownership_smoke.py
       - name: Playlist and subtitle state
         run: python3 scripts/runtime_smoke.py
       - name: Reload and one-shot stop
         run: python3 scripts/queue_smoke.py
+      - name: Automatic skip and explicit navigation
+        run: python3 scripts/skip_navigation_smoke.py
       - name: Loop range, repetitions and session timer
         run: python3 scripts/loop_timer_smoke.py
       - name: History visibility and deletion
@@ -67,6 +71,8 @@ jobs:
         run: python3 scripts/moments_smoke.py
       - name: Recovery smoke
         run: python3 scripts/recovery_smoke.py
+      - name: Reconnect playback intent
+        run: python3 scripts/reconnect_intent_smoke.py
       - name: Remote frame capture and reuse
         run: python3 scripts/preview_capture.py
       - name: Disk smoke

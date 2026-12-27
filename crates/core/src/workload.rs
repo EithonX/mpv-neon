@@ -9,6 +9,84 @@ pub const SHADER_FINGERPRINT_FILES: &[&str] = &[
     "CfL_Prediction.glsl",
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkloadMode {
+    #[default]
+    Standard,
+    Native1080p,
+    AnimeUpscale1080p,
+    CinemaUpscale1080p,
+    Downscale4k,
+}
+
+impl WorkloadMode {
+    pub fn source(self) -> [u64; 2] {
+        match self {
+            Self::Standard => [1280, 720],
+            Self::Native1080p | Self::AnimeUpscale1080p | Self::CinemaUpscale1080p => [1920, 1080],
+            Self::Downscale4k => [3840, 2160],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "720p anime upscale",
+            Self::Native1080p => "1080p native",
+            Self::AnimeUpscale1080p => "1080p anime upscale",
+            Self::CinemaUpscale1080p => "1080p cinema upscale",
+            Self::Downscale4k => "4K downscale",
+        }
+    }
+
+    pub fn geometry_matches(self, source: [u64; 2], output: [u64; 2]) -> bool {
+        if source.contains(&0)
+            || output.contains(&0)
+            || source.iter().chain(&output).any(|&n| n > 32768)
+        {
+            return false;
+        }
+        let upscale = (0..2).all(|i| output[i] * 10 > source[i] * 13);
+        match self {
+            Self::Standard => matches!(source, [1280, 720] | [854, 480]) && upscale,
+            Self::Native1080p => {
+                source == self.source()
+                    && (0..2).all(|i| {
+                        output[i] * 100 >= source[i] * 96 && output[i] * 100 <= source[i] * 105
+                    })
+            }
+            Self::AnimeUpscale1080p | Self::CinemaUpscale1080p => {
+                source == self.source() && upscale
+            }
+            Self::Downscale4k => {
+                source == self.source()
+                    && (0..2)
+                        .all(|i| output[i] * 2 >= source[i] && output[i] * 105 < source[i] * 100)
+            }
+        }
+    }
+
+    pub fn shader_chain(self, tier: HardwareTier) -> &'static [&'static str] {
+        match (self, tier) {
+            (Self::Standard | Self::AnimeUpscale1080p, HardwareTier::Balanced) => {
+                &["CfL_Prediction_Lite.glsl", "ArtCNN_C4F16.glsl"]
+            }
+            (Self::Standard | Self::AnimeUpscale1080p, HardwareTier::High) => {
+                &["CfL_Prediction.glsl", "ArtCNN_C4F32.glsl"]
+            }
+            (_, HardwareTier::Balanced) => &["CfL_Prediction_Lite.glsl"],
+            (Self::Native1080p, HardwareTier::High) => &["CfL_Prediction.glsl"],
+            (Self::CinemaUpscale1080p, HardwareTier::High) => {
+                &["CfL_Prediction.glsl", "FSRCNNX_x2_8-0-4-1.glsl"]
+            }
+            (Self::Downscale4k, HardwareTier::High) => {
+                &["CfL_Prediction.glsl", "SSimDownscaler.glsl"]
+            }
+            (_, HardwareTier::Lite | HardwareTier::Purist) => &[],
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Calibration {
     pub workload: Option<Workload>,
@@ -18,7 +96,7 @@ pub struct Calibration {
 impl Calibration {
     pub fn load(dir: &Path) -> Self {
         if let Some(workload) = Workload::load(dir) {
-            let tier = Some(workload.cinema);
+            let tier = Some(workload.maximum_tier());
             Self {
                 workload: Some(workload),
                 tier,
@@ -44,6 +122,14 @@ impl Calibration {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub matrix_version: u8,
+    #[serde(default, skip_serializing_if = "standard_mode")]
+    pub mode: WorkloadMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional: Vec<Workload>,
+    #[serde(skip)]
+    pub matrix_issue: Option<String>,
     #[serde(default = "standard_source")]
     pub source: [u64; 2],
     pub cinema: HardwareTier,
@@ -62,15 +148,47 @@ pub struct Workload {
     pub driver: Option<String>,
 }
 
+pub const CALIBRATION_MATRIX: &str = "neon-calibration-matrix.json";
+pub const BATTERY_MATRIX: &str = "neon-battery-matrix.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatrixRecord {
+    version: u8,
+    base_sha256: String,
+    records: Vec<Workload>,
+}
+
+fn is_zero(version: &u8) -> bool {
+    *version == 0
+}
+fn standard_mode(mode: &WorkloadMode) -> bool {
+    *mode == WorkloadMode::Standard
+}
+
 fn standard_source() -> [u64; 2] {
     [1280, 720]
 }
 
 impl Workload {
     pub fn fingerprint(dir: &Path) -> Option<String> {
+        Self::fingerprint_for(dir, WorkloadMode::Standard)
+    }
+
+    pub fn fingerprint_for(dir: &Path, mode: WorkloadMode) -> Option<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for name in SHADER_FINGERPRINT_FILES {
+        let targeted: Vec<_> = mode
+            .shader_chain(HardwareTier::Balanced)
+            .iter()
+            .chain(mode.shader_chain(HardwareTier::High))
+            .copied()
+            .collect();
+        for name in if mode == WorkloadMode::Standard {
+            SHADER_FINGERPRINT_FILES
+        } else {
+            targeted.as_slice()
+        } {
             let path = dir.join("shaders").join(name);
             hash.update(name.as_bytes());
             match std::fs::symlink_metadata(&path) {
@@ -97,18 +215,130 @@ impl Workload {
         if !meta.is_file() || meta.len() > 1024 {
             return None;
         }
-        let data: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        (matches!(data.source, [1280, 720] | [854, 480])
-            && u64::from(data.width) > data.source[0] * 13 / 10
-            && u64::from(data.height) > data.source[1] * 13 / 10
-            && data.width <= 32768
-            && data.height <= 32768
-            && data.fast <= data.cinema
-            && (!data.cinema_tight || data.cinema == HardwareTier::Balanced)
-            && (data.fast_qualified != Some(false) || data.fast == HardwareTier::Lite)
-            && data.shaders == Self::fingerprint(dir)?
-            && matches!(data.api.as_str(), "vulkan" | "d3d11" | "opengl"))
-        .then_some(data)
+        let base = std::fs::read(path).ok()?;
+        let mut data: Self = serde_json::from_slice(&base).ok()?;
+        if data.mode != WorkloadMode::Standard
+            || data.matrix_version != 0
+            || !data.valid(dir)
+            || !data.additional.is_empty()
+        {
+            return None;
+        }
+        let matrix = dir.join(if name == "neon-battery.json" {
+            BATTERY_MATRIX
+        } else {
+            CALIBRATION_MATRIX
+        });
+        let meta = match std::fs::symlink_metadata(&matrix) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(data),
+            Err(_) => {
+                data.matrix_issue = Some("Cannot read supplemental calibration.".into());
+                return Some(data);
+            }
+        };
+        let record = meta
+            .is_file()
+            .then_some(meta.len())
+            .filter(|&size| size <= 8192)
+            .and_then(|_| std::fs::read(&matrix).ok())
+            .and_then(|bytes| serde_json::from_slice::<MatrixRecord>(&bytes).ok());
+        let Some(record) = record else {
+            data.matrix_issue =
+                Some("Supplemental calibration is invalid; base measurement retained.".into());
+            return Some(data);
+        };
+        use sha2::{Digest, Sha256};
+        if record.version != 1
+            || record.base_sha256 != hex::encode(Sha256::digest(&base))
+            || record.records.len() > 4
+        {
+            data.matrix_issue = Some("Supplemental calibration does not match the base receipt; base measurement retained.".into());
+            return Some(data);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for candidate in record.records {
+            if candidate.mode != WorkloadMode::Standard
+                && candidate.matrix_version == 1
+                && candidate.additional.is_empty()
+                && candidate.valid(dir)
+                && candidate.api == data.api
+                && candidate.gpu == data.gpu
+                && candidate.driver == data.driver
+                && seen.insert(candidate.mode)
+            {
+                data.additional.push(candidate);
+            } else {
+                data.matrix_issue = Some("Some supplemental measurements are invalid or stale; unmatched workloads remain capped.".into());
+            }
+        }
+        Some(data)
+    }
+
+    pub fn base_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut base = self.clone();
+        base.matrix_version = 0;
+        base.mode = WorkloadMode::Standard;
+        base.additional.clear();
+        serde_json::to_vec(&base)
+    }
+
+    pub fn matrix_bytes(&self, exact_base: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        serde_json::to_vec(&MatrixRecord {
+            version: 1,
+            base_sha256: hex::encode(Sha256::digest(exact_base)),
+            records: self.additional.clone(),
+        })
+    }
+
+    fn valid(&self, dir: &Path) -> bool {
+        self.matrix_version <= 1
+            && self
+                .mode
+                .geometry_matches(self.source, [self.width.into(), self.height.into()])
+            && self.cinema != HardwareTier::Purist
+            && self.fast != HardwareTier::Purist
+            && self.fast <= self.cinema
+            && (!self.cinema_tight || self.cinema == HardwareTier::Balanced)
+            && (self.fast_qualified != Some(false) || self.fast == HardwareTier::Lite)
+            && Self::fingerprint_for(dir, self.mode).as_ref() == Some(&self.shaders)
+            && matches!(self.api.as_str(), "vulkan" | "d3d11" | "opengl")
+    }
+
+    pub fn maximum_tier(&self) -> HardwareTier {
+        self.measurements()
+            .map(|record| record.cinema)
+            .max()
+            .unwrap_or(self.cinema)
+    }
+
+    pub fn measurements(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.additional.iter())
+    }
+
+    pub fn merge_measurement(&mut self, record: Self) -> Result<(), &'static str> {
+        if record.mode == WorkloadMode::Standard
+            || record.matrix_version != 1
+            || !record
+                .mode
+                .geometry_matches(record.source, [record.width.into(), record.height.into()])
+            || record.cinema == HardwareTier::Purist
+            || record.fast > record.cinema
+            || !record.additional.is_empty()
+            || self.api != record.api
+            || self.gpu != record.gpu
+            || self.driver != record.driver
+        {
+            return Err(
+                "Renderer or device differs from stored calibration; run standard calibration first",
+            );
+        }
+        self.additional.retain(|old| old.mode != record.mode);
+        self.additional.push(record);
+        self.additional.sort_by_key(|record| record.mode);
+        self.matrix_issue = None;
+        Ok(())
     }
 
     pub fn matches_device(&self, gpu: Option<&str>, driver: Option<&str>) -> bool {
@@ -126,17 +356,15 @@ impl Workload {
     }
 
     pub fn benchmarked_shader(tier: HardwareTier, shader: &str) -> bool {
-        let name = shader.rsplit('/').next().unwrap_or(shader);
-        matches!(
-            (tier, name),
-            (
-                HardwareTier::Balanced,
-                "CfL_Prediction_Lite.glsl" | "ArtCNN_C4F16.glsl"
-            ) | (
-                HardwareTier::High,
-                "CfL_Prediction.glsl" | "ArtCNN_C4F32.glsl"
-            )
-        )
+        WorkloadMode::Standard
+            .shader_chain(tier)
+            .contains(&shader.rsplit('/').next().unwrap_or(shader))
+    }
+
+    pub fn qualified_shader(&self, tier: HardwareTier, shader: &str) -> bool {
+        self.mode
+            .shader_chain(tier)
+            .contains(&shader.rsplit('/').next().unwrap_or(shader))
     }
 
     pub fn limit(
@@ -153,11 +381,15 @@ impl Workload {
         {
             return None;
         }
-        if u64::from(input[0]) > self.source[0]
-            || u64::from(input[1]) > self.source[1]
-            || output[0] > self.width
-            || output[1] > self.height
-        {
+        if self.mode == WorkloadMode::Standard {
+            if u64::from(input[0]) > self.source[0]
+                || u64::from(input[1]) > self.source[1]
+                || output[0] > self.width
+                || output[1] > self.height
+            {
+                return None;
+            }
+        } else if input.map(u64::from) != self.source || output != [self.width, self.height] {
             return None;
         }
         let cinema_limit = if self.cinema_tight { 24.05 } else { 25.0 };
@@ -180,8 +412,103 @@ mod tests {
     use super::*;
     use HardwareTier::*;
     #[test]
+    fn matrix_preserves_legacy_base_and_qualifies_only_matching_geometry_and_chain() {
+        let dir = std::env::temp_dir().join(format!("neon-workload-matrix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("neon-calibration.json");
+        let legacy = serde_json::json!({
+            "source":[1280,720], "cinema":"lite", "fast":"lite", "width":1920, "height":1080,
+            "api":"vulkan", "shaders":Workload::fingerprint(&dir).unwrap(),
+            "fast_qualified":true, "gpu":"fixture"
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let mut base = Workload::load(&dir).unwrap();
+        assert_eq!(base.matrix_version, 0);
+        assert_eq!(base.maximum_tier(), Lite);
+        let record = |mode: WorkloadMode, width, height| Workload {
+            matrix_version: 1,
+            mode,
+            additional: Vec::new(),
+            matrix_issue: None,
+            source: mode.source(),
+            cinema: High,
+            fast: Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
+            width,
+            height,
+            api: "vulkan".into(),
+            shaders: Workload::fingerprint_for(&dir, mode).unwrap(),
+            gpu: Some("fixture".into()),
+            driver: None,
+        };
+        let cinema = record(WorkloadMode::CinemaUpscale1080p, 3840, 2160);
+        let downscale = record(WorkloadMode::Downscale4k, 1920, 1080);
+        assert_eq!(
+            cinema.limit([1920, 1080], [3840, 2160], 24., "vulkan"),
+            Some(High)
+        );
+        assert_eq!(
+            cinema.limit([1920, 1080], [3840, 2160], 60., "vulkan"),
+            Some(Balanced)
+        );
+        assert_eq!(
+            cinema.limit([1920, 1080], [2560, 1440], 24., "vulkan"),
+            None
+        );
+        assert_eq!(cinema.limit([1280, 720], [3840, 2160], 24., "vulkan"), None);
+        assert_eq!(cinema.limit([1920, 1080], [3840, 2160], 24., "d3d11"), None);
+        assert!(cinema.qualified_shader(High, "FSRCNNX_x2_8-0-4-1.glsl"));
+        assert!(!cinema.qualified_shader(High, "ArtCNN_C4F32.glsl"));
+        assert!(downscale.qualified_shader(High, "SSimDownscaler.glsl"));
+        assert!(!downscale.qualified_shader(High, "FSRCNNX_x2_8-0-4-1.glsl"));
+        base.merge_measurement(cinema).unwrap();
+        base.merge_measurement(downscale).unwrap();
+        let exact_base = std::fs::read(&path).unwrap();
+        let serialized = base.base_bytes().unwrap();
+        let base_json: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
+        for name in ["matrix_version", "mode", "additional", "matrix_issue"] {
+            assert!(
+                base_json.get(name).is_none(),
+                "old manager would reject {name}"
+            );
+        }
+        std::fs::write(
+            dir.join(CALIBRATION_MATRIX),
+            base.matrix_bytes(&exact_base).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), exact_base);
+        let mut loaded = Workload::load(&dir).unwrap();
+        assert_eq!(loaded.cinema, Lite);
+        assert_eq!(loaded.maximum_tier(), High);
+        assert_eq!(loaded.additional.len(), 2);
+        let mut changed = record(WorkloadMode::Native1080p, 1920, 1080);
+        changed.gpu = Some("other".into());
+        assert!(loaded.merge_measurement(changed).is_err());
+        assert_eq!(loaded.additional.len(), 2);
+        loaded
+            .merge_measurement(record(WorkloadMode::CinemaUpscale1080p, 2560, 1440))
+            .unwrap();
+        assert_eq!(loaded.additional.len(), 2);
+        let mut reformatted = exact_base;
+        reformatted.push(b' ');
+        std::fs::write(&path, reformatted).unwrap();
+        let mismatch = Workload::load(&dir).unwrap();
+        assert_eq!(mismatch.cinema, Lite);
+        assert!(mismatch.additional.is_empty());
+        assert!(mismatch.matrix_issue.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn uses_active_picture_and_rate_and_rejects_wrong_backend() {
         let w = Workload {
+            matrix_version: 0,
+            mode: WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: High,
             fast: Balanced,
@@ -214,6 +541,10 @@ mod tests {
     #[test]
     fn tight_cinema_is_not_extrapolated_and_unqualified_fast_is_a_safety_cap() {
         let w = Workload {
+            matrix_version: 0,
+            mode: WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: Balanced,
             fast: Lite,
@@ -244,6 +575,10 @@ mod tests {
     #[test]
     fn u13_matches_device_flags_gpu_or_driver_change_and_reuses_same_device() {
         let w = Workload {
+            matrix_version: 0,
+            mode: WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: High,
             fast: Balanced,

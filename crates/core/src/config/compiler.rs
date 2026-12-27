@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 
-use crate::acoustics;
-
 use super::{ConfigError, NeonConfig, SecondarySubPosition, TargetOs, presets};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,9 +114,6 @@ pub(crate) fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     out.push_str("audio-normalize-downmix=yes\n");
     if !cfg.audio.alang.is_empty() {
         out.push_str(&format!("alang={}\n", cfg.audio.alang.join(",")));
-    }
-    if let Some(af) = acoustics::lavfi_filter(cfg.audio.acoustics) {
-        out.push_str(&format!("af-add=@neon:{af}\n"));
     }
 
     out.push('\n');
@@ -349,16 +344,40 @@ mod tests {
                 .contains("# user-input.conf overrides\nk cycle pause")
         );
         assert!(!default_bundle.input_conf.contains("neon-potplayer-rclick"));
+        for key in ["MENU", "Shift+F10"] {
+            assert!(
+                default_bundle
+                    .input_conf
+                    .lines()
+                    .any(|line| line == format!("{key} script-message neon-menu-open-keyboard"))
+            );
+        }
 
         cfg.input.preset = InputPreset::Potplayer;
         let pot_bundle = compile_all(&cfg, TargetOs::Windows, None).unwrap();
         assert!(pot_bundle.input_conf.contains("neon-potplayer-rclick"));
         assert!(pot_bundle.input_conf.contains("neon-potplayer-rclick-dbl"));
+        for key in ["MENU", "Shift+F10"] {
+            assert!(
+                pot_bundle
+                    .input_conf
+                    .lines()
+                    .any(|line| line == format!("{key} script-message neon-menu-open-keyboard"))
+            );
+        }
         assert!(
             pot_bundle
                 .input_conf
                 .contains("a script-message neon-menu-open-standalone audio")
         );
+    }
+
+    #[test]
+    fn generated_config_leaves_acoustics_to_verified_audio_runtime() {
+        let mut cfg = NeonConfig::default();
+        cfg.audio.acoustics = crate::config::AcousticsMode::Night;
+        let compiled = compile_all(&cfg, TargetOs::Linux, None).unwrap();
+        assert!(!compiled.mpv_conf.contains("af-add=@neon"));
     }
 
     #[test]

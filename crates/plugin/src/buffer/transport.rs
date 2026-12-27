@@ -12,15 +12,16 @@ pub struct Origin {
 
 impl Origin {
     pub fn new(url: String) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_per_read(Some(Duration::from_secs(3)))
-            .timeout_per_write(Some(Duration::from_secs(3)))
-            .build()
-            .new_agent();
+        let agent = crate::http_transport::agent(
+            ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .timeout_connect(Some(Duration::from_secs(3)))
+                .timeout_per_read(Some(Duration::from_secs(3)))
+                .timeout_per_write(Some(Duration::from_secs(3)))
+                .build(),
+        );
         Self {
             agent,
             url,
@@ -211,7 +212,11 @@ mod tests {
     #[test]
     fn busy_retry_is_bounded_and_access_errors_never_spin() {
         assert_eq!(failure(503, Some(&"3".parse().unwrap())), Failure::Busy(3));
-        for value in ["120", "next week"] {
+        assert_eq!(
+            failure(503, Some(&"120".parse().unwrap())),
+            Failure::Busy(120)
+        );
+        for value in ["601", "next week"] {
             assert_eq!(
                 failure(503, Some(&value.parse().unwrap())),
                 Failure::Limited

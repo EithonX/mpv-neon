@@ -199,7 +199,7 @@ pub(crate) fn is_chroma_subsampled(pixel_format: &str) -> bool {
     .any(|token| p.contains(token))
 }
 
-pub(crate) fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
+pub fn compute_effective_bpp(metrics: &VideoMetrics) -> Option<f64> {
     if metrics.video_w == 0 || metrics.video_h == 0 || metrics.fps <= 0.0 {
         return None;
     }

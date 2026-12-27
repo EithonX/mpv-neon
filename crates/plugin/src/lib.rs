@@ -1,12 +1,17 @@
+mod anilist;
+mod audio_ctrl;
 mod buffer;
 mod cache_ctrl;
 mod connectivity;
 mod continuity;
 mod discovery;
 mod history;
+mod http_retry;
 mod http_tls;
+mod http_transport;
 mod moments;
 mod mpv_abi;
+mod option_ownership;
 mod picture_compare;
 mod power;
 #[path = "../../power_source.rs"]
@@ -18,6 +23,12 @@ mod skip_state;
 mod state;
 mod state_io;
 mod subs_ctrl;
+#[cfg(windows)]
+#[path = "../../windows_directory.rs"]
+mod windows_directory;
+#[cfg(windows)]
+#[path = "../../windows_session.rs"]
+mod windows_session;
 mod worker;
 
 #[cfg(target_os = "windows")]
@@ -38,6 +49,7 @@ use neon_core::subs::scorer::{SessionSubLearner, classify_audio};
 use neon_core::subs::search::search_cues;
 use neon_core::title::clean_local_basename;
 
+use crate::audio_ctrl::{Acoustics, AudioPath};
 use crate::continuity::{
     AudioCandidate, Continuity, Resolution as TrackResolution, SUB_SLOTS, Scope as TrackScope,
     Status as TrackStatus, audio_candidates, explicit_option, observed_slot,
@@ -96,7 +108,8 @@ struct PluginRuntime {
     last_power_poll: Instant,
     file_loaded_at: Option<Instant>,
     pending_resize_at: Option<Instant>,
-    last_osd_dims: (i64, i64),
+    last_quality_inputs: Option<quality_ctrl::QualityInputs>,
+    peak_fps: f64,
     rebuffer: cache_ctrl::Rebuffer,
     cache_readjust: cache_ctrl::CacheController,
     finder: discovery::Finder,
@@ -105,6 +118,7 @@ struct PluginRuntime {
     skip_lookup_started: bool,
     allow_online_segments: bool,
     aniskip_status: Option<&'static str>,
+    anilist: anilist::Session,
     skipdb_status: Option<&'static str>,
     clip_export: Option<(u64, Instant)>,
     epochs: Epochs,
@@ -118,8 +132,9 @@ struct PluginRuntime {
     played: Option<[search_state::PlayedLines; 2]>,
 
     shader_mode: ShaderMode,
-    acoustics_mode: AcousticsMode,
+    acoustics: Acoustics,
     smooth_pans: bool,
+    smooth_audio_blocked: bool,
     smooth_pans_error: Option<&'static str>,
     sub_mode: SubtitleMode,
     sub_pins: [bool; 2],
@@ -147,29 +162,6 @@ struct PluginRuntime {
     system_ram_mib: u64,
 }
 
-fn applied_acoustics(mpv: &MpvHandle) -> Option<AcousticsMode> {
-    let filters = mpv.get_property_json("af")?;
-    let filter = filters.as_array()?.iter().find(|f| {
-        f.get("label").and_then(serde_json::Value::as_str) == Some("neon")
-            && f.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
-    });
-    let Some(filter) = filter else {
-        return Some(AcousticsMode::Reference);
-    };
-    if filter.get("name").and_then(serde_json::Value::as_str) != Some("lavfi") {
-        return None;
-    }
-    let graph = filter.get("params")?.get("graph")?.as_str()?;
-    [AcousticsMode::Night, AcousticsMode::Headphones]
-        .into_iter()
-        .find(|mode| {
-            acoustics::lavfi_filter(*mode)
-                .and_then(|s| s.strip_prefix("lavfi=["))
-                .and_then(|s| s.strip_suffix(']'))
-                == Some(graph)
-        })
-}
-
 impl PluginRuntime {
     #[cfg(test)]
     fn new(mpv: &MpvHandle) -> Self {
@@ -177,6 +169,11 @@ impl PluginRuntime {
     }
 
     fn with_config(mpv: &MpvHandle, config_dir: Option<PathBuf>, mut cfg: NeonConfig) -> Self {
+        if let Some(dir) = config_dir.as_deref()
+            && mpv.get_property_flag("options/config") != Some(false)
+        {
+            mpv.load_user_options(dir);
+        }
         let private = std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
         let allow_online_segments = !private && std::env::var("NEON_OFFLINE").as_deref() != Ok("1");
         if !allow_online_segments {
@@ -204,11 +201,6 @@ impl PluginRuntime {
             let _ = mpv.set_property_string("volume", &vol.min(max).to_string());
         }
 
-        let last_osd_dims = (
-            mpv.get_property_i64("osd-width").unwrap_or(0),
-            mpv.get_property_i64("osd-height").unwrap_or(0),
-        );
-
         let base_tier = cfg.effective_tier();
         let mut governor = Governor::new(
             base_tier,
@@ -217,9 +209,11 @@ impl PluginRuntime {
         );
         let initial_power = power::probe_power_source();
         let _ = governor.on_power_update(initial_power, cfg.video.smooth_pans);
+        let smooth_audio_blocked = AudioPath::detect(mpv).blocked();
         let smooth_pans_error = if cfg.video.smooth_pans {
-            let enabled = !(cfg.hardware.battery_guard
-                && initial_power == neon_core::governor::PowerSource::Battery);
+            let enabled = !(smooth_audio_blocked
+                || cfg.hardware.battery_guard
+                    && initial_power == neon_core::governor::PowerSource::Battery);
             quality_ctrl::configure_smooth_pans(mpv, enabled).err()
         } else {
             None
@@ -259,7 +253,8 @@ impl PluginRuntime {
             .as_deref()
             .and_then(neon_core::workload::Workload::load)
             .filter(|w| {
-                cfg.hardware.tier == neon_core::config::TierSetting::Auto && w.cinema == base_tier
+                cfg.hardware.tier == neon_core::config::TierSetting::Auto
+                    && w.maximum_tier() == base_tier
             });
         let mut rt = Self {
             workload,
@@ -277,8 +272,9 @@ impl PluginRuntime {
             moments: moments::Moments::new(private),
             history_error: None,
             shader_mode: cfg.video.shader_mode,
-            acoustics_mode: cfg.audio.acoustics,
+            acoustics: Acoustics::new(mpv, cfg.audio.acoustics),
             smooth_pans: cfg.video.smooth_pans,
+            smooth_audio_blocked,
             smooth_pans_error,
             sub_mode: cfg.subtitles.default_mode,
             sub_pins: [false; 2],
@@ -309,7 +305,8 @@ impl PluginRuntime {
             last_power_poll: now,
             file_loaded_at: None,
             pending_resize_at: None,
-            last_osd_dims,
+            last_quality_inputs: None,
+            peak_fps: 0.,
             rebuffer: cache_ctrl::Rebuffer::default(),
             cache_readjust: cache_ctrl::CacheController::default(),
             gen_id: 0,
@@ -317,6 +314,7 @@ impl PluginRuntime {
             skip_lookup_started: false,
             allow_online_segments,
             aniskip_status: None,
+            anilist: anilist::Session::default(),
             skipdb_status: None,
             clip_export: None,
             epochs: Epochs::default(),
@@ -388,6 +386,7 @@ impl PluginRuntime {
         self.skip_request = None;
         self.skip_lookup_started = false;
         self.aniskip_status = None;
+        self.anilist.clear(mpv);
         self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", "");
@@ -404,17 +403,17 @@ impl PluginRuntime {
         self.pressure = quality_ctrl::PlaybackPressure::default();
         self.pressure_label = "Settling";
         let _ = mpv.set_property_string("user-data/neon/pressure", self.pressure_label);
-        self.manual_deband = None;
+        if !transition.reload {
+            self.manual_deband = None;
+            self.peak_fps = 0.;
+        }
         self.comparison = None;
 
         self.file_loaded_at = Some(Instant::now());
         self.moments
             .loaded(mpv, self.config_dir.as_deref(), self.gen_id);
         self.pending_resize_at = None;
-        self.last_osd_dims = (
-            mpv.get_property_i64("osd-width").unwrap_or(0),
-            mpv.get_property_i64("osd-height").unwrap_or(0),
-        );
+        self.last_quality_inputs = None;
         self.skip.reset_for_file(transition.reload);
 
         let drops = mpv.frame_drops();
@@ -469,6 +468,8 @@ impl PluginRuntime {
                 Ok(Some(position)) => {
                     if mpv.command(&["seek", &position.to_string(), "absolute+exact"]) < 0 {
                         mpv.show_text("Could not resume saved position", 1800);
+                    } else {
+                        self.skip.on_seek();
                     }
                 }
                 Ok(None) => mpv.show_text(
@@ -562,6 +563,7 @@ impl PluginRuntime {
             self.skip.publish_catalog(mpv, self.gen_id);
         }
         self.update_tracked_media(mpv);
+        self.reconcile_audio_controls(mpv);
         self.publish_telemetry(mpv);
     }
 
@@ -751,6 +753,7 @@ impl PluginRuntime {
     }
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
+        self.acoustics.end_file(mpv);
         self.pending_history_resume = None;
         let retained = self
             .retry_selection
@@ -778,6 +781,7 @@ impl PluginRuntime {
         self.skip_request = None;
         self.skip_lookup_started = false;
         self.aniskip_status = None;
+        self.anilist.clear(mpv);
         self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", "");
@@ -821,6 +825,49 @@ impl PluginRuntime {
         self.publish_telemetry(mpv);
     }
 
+    fn smooth_power_suspended(&self) -> bool {
+        self.cfg.hardware.battery_guard
+            && (self.governor.power_source() == neon_core::governor::PowerSource::Battery
+                || self.pending_ac.is_some())
+    }
+
+    fn acoustic_path(&self, path: AudioPath) -> AudioPath {
+        if self.file_loaded_at.is_none() && path == AudioPath::Pcm {
+            AudioPath::Waiting
+        } else {
+            path
+        }
+    }
+
+    fn reconcile_audio_controls(&mut self, mpv: &MpvHandle) -> bool {
+        let previous = self.acoustics.evidence(mpv);
+        let old_error = self.acoustics.error();
+        let path = AudioPath::detect(mpv);
+        let blocked = path.blocked();
+        let changed = self.smooth_audio_blocked != blocked;
+        if changed {
+            self.smooth_audio_blocked = blocked;
+            if self.smooth_pans {
+                self.smooth_pans_error = quality_ctrl::configure_smooth_pans(
+                    mpv,
+                    !blocked && !self.smooth_power_suspended(),
+                )
+                .err();
+                if let Some(reason) = self.smooth_pans_error {
+                    mpv.show_text(reason, 1800);
+                }
+            }
+        }
+        self.acoustics
+            .reconcile(mpv, self.acoustic_path(path), Instant::now());
+        if self.acoustics.error() != old_error
+            && let Some(reason) = self.acoustics.error()
+        {
+            mpv.show_text(reason, 1800);
+        }
+        changed || self.acoustics.evidence(mpv) != previous
+    }
+
     fn resume_ac(&mut self, mpv: &MpvHandle) -> bool {
         if self.governor.power_source() != neon_core::governor::PowerSource::Ac
             || self.observed_power != neon_core::governor::PowerSource::Ac
@@ -829,7 +876,9 @@ impl PluginRuntime {
             return false;
         }
         if self.smooth_pans {
-            self.smooth_pans_error = quality_ctrl::configure_smooth_pans(mpv, true).err();
+            self.smooth_audio_blocked = AudioPath::detect(mpv).blocked();
+            self.smooth_pans_error =
+                quality_ctrl::configure_smooth_pans(mpv, !self.smooth_audio_blocked).err();
             if let Some(reason) = self.smooth_pans_error {
                 mpv.show_text(reason, 1800);
             }
@@ -837,18 +886,39 @@ impl PluginRuntime {
         true
     }
 
+    fn workload_hz(&mut self, mpv: &MpvHandle) -> Option<f64> {
+        if self.workload.is_none() && self.battery_workload.is_none() {
+            return None;
+        }
+        // The measured VF estimate can fluctuate. Retain the highest observed source cadence
+        // for this file so a low-FPS stretch cannot re-promote a previously demanding plan.
+        self.peak_fps = self.peak_fps.max(quality_ctrl::frame_rate(mpv));
+        mpv.get_property_f64("speed")
+            .map(|speed| self.peak_fps * speed)
+            .filter(|hz| (1.0..=240.0).contains(hz))
+    }
+
+    fn refresh_quality_inputs(&mut self, mpv: &MpvHandle) {
+        if self.file_loaded_at.is_none() {
+            return;
+        }
+        let hz = self.workload_hz(mpv);
+        let inputs = quality_ctrl::QualityInputs::read(mpv, hz);
+        if self.last_quality_inputs.as_ref() != Some(&inputs) {
+            self.pressure = quality_ctrl::PlaybackPressure::default();
+            self.governor
+                .on_seek(self.elapsed_secs(), mpv.frame_drops());
+            self.governor.record_headroom(self.elapsed_secs(), false);
+            self.apply_quality_plan(mpv);
+            self.publish_telemetry(mpv);
+        }
+    }
+
     fn apply_quality_plan(&mut self, mpv: &MpvHandle) {
-        let dimension =
-            |key| neon_core::nonneg_i64_to_u32(mpv.get_property_i64(key).unwrap_or_default());
-        let input = [dimension("video-params/w"), dimension("video-params/h")];
+        let input = quality_ctrl::renderer_source_size(mpv);
         let output = quality_ctrl::image_size(mpv);
-        let hz = mpv
-            .get_property_f64("container-fps")
-            .filter(|n| n.is_finite() && *n > 0.)
-            .or_else(|| mpv.get_property_f64("estimated-vf-fps"))
-            .zip(mpv.get_property_f64("speed"))
-            .map(|(fps, speed)| fps * speed)
-            .filter(|n| (1.0..=240.0).contains(n));
+        let hz = self.workload_hz(mpv);
+        self.last_quality_inputs = Some(quality_ctrl::QualityInputs::read(mpv, hz));
         let auto = self.shader_mode == ShaderMode::Auto;
         let dc = self.governor.power_source() == neon_core::governor::PowerSource::Battery
             && self.cfg.hardware.battery_guard;
@@ -861,6 +931,15 @@ impl PluginRuntime {
         let measure = |w: &neon_core::workload::Workload| {
             if mpv.get_property_string("current-vo").as_deref() != Some("gpu-next")
                 || !quality_ctrl::calibration_renderer_matches(mpv, w)
+            {
+                return None;
+            }
+            if w.mode != neon_core::workload::WorkloadMode::Standard
+                && (quality_ctrl::observed_renderer_source_size(mpv) != Some(input)
+                    || !matches!(
+                        quality_ctrl::observed_renderer_pixel_format(mpv).as_str(),
+                        "yuv420p" | "nv12"
+                    ))
             {
                 return None;
             }
@@ -884,21 +963,37 @@ impl PluginRuntime {
             && !output.contains(&0)
             && hz.is_some()
             && requested.shaders.is_empty();
+        let selected = if no_optional_work {
+            None
+        } else {
+            profile
+                .into_iter()
+                .flat_map(neon_core::workload::Workload::measurements)
+                .filter_map(|record| {
+                    let tier = measure(record)?;
+                    let plan = build(tier);
+                    let supported = plan
+                        .shaders
+                        .iter()
+                        .filter(|shader| record.qualified_shader(tier, shader))
+                        .count();
+                    let complete = supported == plan.shaders.len();
+                    (tier <= neon_core::config::HardwareTier::Lite
+                        || (supported > 0
+                            && (record.mode == neon_core::workload::WorkloadMode::Standard
+                                || complete)))
+                        .then_some((record, tier, complete, supported))
+                })
+                .max_by_key(|(_, tier, complete, supported)| (*tier, *complete, *supported))
+        };
         let mut evidence = if no_optional_work {
             WorkloadEvidence {
                 limit: None,
                 source: state::WorkloadSource::NoShaderWork,
             }
         } else {
-            let measured = profile.and_then(measure).filter(|&tier| {
-                tier <= neon_core::config::HardwareTier::Lite
-                    || build(tier)
-                        .shaders
-                        .iter()
-                        .any(|asset| neon_core::workload::Workload::benchmarked_shader(tier, asset))
-            });
             WorkloadEvidence::from_measurement(
-                measured,
+                selected.as_ref().map(|(_, tier, _, _)| *tier),
                 profile.is_some(),
                 dc,
                 !auto || self.cfg.hardware.tier != TierSetting::Auto,
@@ -920,7 +1015,9 @@ impl PluginRuntime {
         if profile.is_some() {
             let before = plan.shaders.len();
             plan.shaders.retain(|asset| {
-                neon_core::workload::Workload::benchmarked_shader(actual_tier, asset)
+                selected
+                    .as_ref()
+                    .is_some_and(|(record, _, _, _)| record.qualified_shader(actual_tier, asset))
             });
             if before != plan.shaders.len() {
                 plan.linear_downscaling = true;
@@ -1044,7 +1141,9 @@ impl PluginRuntime {
         if self.file_loaded_at.is_none() {
             if restore_mpv {
                 let _ = mpv.set_property_string("options/sid", "auto");
-                let _ = mpv.set_property_string("options/sub-visibility", "yes");
+                if !explicit_option(mpv, "sub-visibility") {
+                    let _ = mpv.set_property_string("options/sub-visibility", "yes");
+                }
                 let _ = mpv.set_property_string("options/secondary-sid", "no");
             }
             if announce {
@@ -1063,9 +1162,13 @@ impl PluginRuntime {
         let mut restored = true;
         if restore_mpv {
             restored &= mpv.set_property_string("secondary-sid", "no") >= 0;
-            restored &= mpv.set_property_string("secondary-sub-visibility", "no") >= 0;
+            if !explicit_option(mpv, "secondary-sub-visibility") {
+                restored &= mpv.set_property_string("secondary-sub-visibility", "no") >= 0;
+            }
             restored &= mpv.set_property_string("sid", "auto") >= 0;
-            restored &= mpv.set_property_string("sub-visibility", "yes") >= 0;
+            if !explicit_option(mpv, "sub-visibility") {
+                restored &= mpv.set_property_string("sub-visibility", "yes") >= 0;
+            }
         }
         self.apply_smart_subtitles(mpv);
         let ids = [
@@ -1076,12 +1179,15 @@ impl PluginRuntime {
             mpv.get_property_flag("sub-visibility"),
             mpv.get_property_flag("secondary-sub-visibility"),
         ];
-        let failed = !restored
-            || self
-                .sub_write
-                .is_some_and(|write| write.status(ids, visible, true, self.sub_pins) != "applied");
+        let status = self
+            .sub_write
+            .map(|w| w.observed_status(mpv, ids, visible, true, self.sub_pins));
+        let failed =
+            !restored || status.is_some_and(|s| !matches!(s, "applied" | "custom_visibility"));
         let message = if failed {
             "Subtitle selection not applied"
+        } else if status == Some("custom_visibility") {
+            "Subtitle visibility controlled by custom settings"
         } else if delegated && mode == SubtitleMode::Primary {
             "Subtitles: mpv language selection"
         } else {
@@ -1180,6 +1286,26 @@ impl PluginRuntime {
         {
             let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", &episode_hint);
         }
+        let title_hint = if available {
+            mpv.get_property_string("path")
+                .filter(|path| !cache_ctrl::is_network_path(path) && !path.contains("://"))
+                .and_then(|path| parse_anime_episode(&path))
+                .and_then(|item| {
+                    anilist::query_title(&item.season.map_or(item.title.clone(), |season| {
+                        format!("{} Season {}", item.title, season)
+                    }))
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if mpv
+            .get_property_string("user-data/neon/anilist-title-hint")
+            .as_deref()
+            != Some(title_hint.as_str())
+        {
+            let _ = mpv.set_property_string("user-data/neon/anilist-title-hint", &title_hint);
+        }
         if !available || self.skip_lookup_started {
             return;
         }
@@ -1198,9 +1324,21 @@ impl PluginRuntime {
             ) {
                 self.lookup_themes(mpv, mal_id, ep, false);
             } else {
-                self.set_aniskip_status(mpv, "Title lookup retired · Enter MAL ID", false);
+                self.set_aniskip_status(mpv, "Find title on AniList or enter MAL ID", false);
             }
         }
+    }
+
+    fn can_search_anilist(&self, mpv: &MpvHandle) -> bool {
+        self.allow_online_segments
+            && self.cfg.skip.enabled
+            && self.cfg.skip.aniskip
+            && self.file_loaded_at.is_some()
+            && self.skip.chapters_available()
+            && mpv.get_property_i64("editions").unwrap_or(0) <= 1
+            && mpv
+                .get_property_f64("duration")
+                .is_some_and(|duration| duration.is_finite() && duration > 0.)
     }
 
     fn lookup_themes(&mut self, mpv: &MpvHandle, mal_id: u64, episode: u32, manual: bool) {
@@ -1219,6 +1357,15 @@ impl PluginRuntime {
             if manual {
                 mpv.show_text("AniSkip unavailable for this file", 1500);
             }
+            return;
+        }
+        if manual
+            && self
+                .skip_request
+                .as_ref()
+                .is_some_and(|request| request.manual && request.provider == SkipProvider::AniSkip)
+        {
+            mpv.show_text("AniSkip lookup already running", 1500);
             return;
         }
         if !manual {
@@ -1742,6 +1889,7 @@ impl PluginRuntime {
                 let verified = !write.failed
                     && actual[i] == Some(desired[i])
                     && (preserve[i]
+                        || explicit_option(mpv, ["sub-visibility", "secondary-sub-visibility"][i])
                         || mpv
                             .get_property_flag(["sub-visibility", "secondary-sub-visibility"][i])
                             == Some(desired[i].is_some()));
@@ -1992,11 +2140,7 @@ impl PluginRuntime {
         }
         self.last_action_id =
             neon_core::actions::find_action_by_message(cmd).map(|a| a.id.to_owned());
-        if (cmd == "neon-speed-toggle" || cmd == "neon-toggle-smooth-pans" && !self.smooth_pans)
-            && mpv
-                .get_property_string("audio-out-params/format")
-                .is_some_and(|f| f.starts_with("spdif"))
-        {
+        if cmd == "neon-speed-toggle" && AudioPath::detect(mpv) == AudioPath::Passthrough {
             mpv.show_text("Unavailable during passthrough", 1500);
             return;
         }
@@ -2031,8 +2175,11 @@ impl PluginRuntime {
                 }
                 let cur = if self.comparison.is_some() {
                     self.active_plan.as_ref().is_some_and(|plan| plan.deband)
+                } else if let Some(cur) = mpv.get_property_flag("deband") {
+                    cur
                 } else {
-                    mpv.get_property_flag("deband").unwrap_or(false)
+                    mpv.show_text("Deband change unavailable", 1500);
+                    return;
                 };
                 let next = !cur;
                 if self.comparison.is_none()
@@ -2192,45 +2339,32 @@ impl PluginRuntime {
                     Some("headphones") => Some(AcousticsMode::Headphones),
                     _ => None,
                 } {
-                    if mode == self.acoustics_mode && applied_acoustics(mpv) == Some(mode) {
-                        return;
-                    }
-                    if let Some(filter) = acoustics::lavfi_filter(mode) {
-                        if mpv
-                            .get_property_string("audio-out-params/format")
-                            .is_some_and(|s| s.starts_with("spdif"))
-                        {
-                            let msg = if mode == AcousticsMode::Headphones {
-                                "Headphone crossfeed unavailable during bitstream passthrough"
-                            } else {
-                                "Audio profile unavailable during bitstream passthrough"
-                            };
-                            mpv.show_text(msg, 1800);
-                            return;
-                        }
-                        // Adding the same label replaces that filter atomically;
-                        // mpv rolls back the original chain if reinitialization fails.
-                        if mpv.command(&["af", "add", &format!("@neon:{filter}")]) < 0 {
-                            mpv.show_text("Audio profile unavailable", 1200);
-                            return;
-                        }
-                    } else if mpv.command(&["af", "remove", "@neon"]) < 0 {
-                        mpv.show_text("Could not remove audio profile", 1200);
-                        return;
-                    }
-                    self.acoustics_mode = mode;
-                    mpv.show_text(
-                        &format!("Acoustics: {}", acoustics::label(self.acoustics_mode)),
-                        1200,
-                    );
+                    let path = self.acoustic_path(AudioPath::detect(mpv));
+                    self.acoustics.request(mpv, mode, path, Instant::now());
+                    let evidence = self.acoustics.evidence(mpv);
+                    let message = match evidence.status {
+                        "initialized" => format!("{} · Filter initialized", acoustics::label(mode)),
+                        "reference" => "Reference · No Neon filter".into(),
+                        "suspended" => "Audio profile suspended · Passthrough".into(),
+                        "custom" => "Audio profile controlled by custom filters".into(),
+                        "failed" | "restore_incomplete" => self
+                            .acoustics
+                            .error()
+                            .unwrap_or("Audio profile unavailable")
+                            .into(),
+                        "configured" => "Audio profile configured · Awaiting verification".into(),
+                        "waiting" => "Audio profile selected · Waiting for PCM".into(),
+                        _ => "Audio profile unavailable".into(),
+                    };
+                    mpv.show_text(&message, 1600);
                     self.publish_telemetry(mpv);
                 }
             }
             "neon-toggle-smooth-pans" => {
                 let requested = !self.smooth_pans;
-                let suspended = requested
-                    && self.cfg.hardware.battery_guard
-                    && self.governor.power_source() == neon_core::governor::PowerSource::Battery;
+                self.smooth_audio_blocked = AudioPath::detect(mpv).blocked();
+                let suspended =
+                    requested && (self.smooth_audio_blocked || self.smooth_power_suspended());
                 if !requested {
                     self.smooth_pans = false;
                 }
@@ -2239,7 +2373,9 @@ impl PluginRuntime {
                         Ok(()) => {
                             self.smooth_pans = requested;
                             mpv.show_text(
-                                if suspended {
+                                if suspended && self.smooth_audio_blocked {
+                                    "Smooth pans · suspended for passthrough"
+                                } else if suspended {
                                     "Smooth pans · suspended on battery"
                                 } else if requested {
                                     "Smooth pans configured"
@@ -2256,6 +2392,47 @@ impl PluginRuntime {
                         }
                     };
                 self.publish_telemetry(mpv);
+            }
+            "neon-anilist-search" => {
+                if let [_, generation, title] = args {
+                    if generation.parse::<u64>() != Ok(self.gen_id) {
+                        mpv.show_text("AniList results changed", 1500);
+                    } else if !self.can_search_anilist(mpv) {
+                        mpv.show_text("AniList unavailable for this file", 1500);
+                    } else if let Some(title) = anilist::query_title(title) {
+                        let request = self.epochs.next_request();
+                        if self.anilist.begin(mpv, self.gen_id, request)
+                            && !self
+                                .worker
+                                .send(WorkerTask::LookupAniList { request, title })
+                        {
+                            self.anilist.finish(
+                                mpv,
+                                self.gen_id,
+                                request,
+                                Err(anilist::Failure::new("AniList search busy")),
+                            );
+                        }
+                    } else {
+                        mpv.show_text("Enter an anime title", 1500);
+                    }
+                }
+            }
+            "neon-anilist-choose" => {
+                if let [_, generation, request, id, episode] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                    && self.can_search_anilist(mpv)
+                    && let (Ok(request), Ok(id), Ok(episode)) = (
+                        request.parse::<u64>(),
+                        id.parse::<u32>(),
+                        episode.parse::<u32>(),
+                    )
+                {
+                    match self.anilist.choose(self.gen_id, request, id, episode) {
+                        Ok(mal_id) => self.lookup_themes(mpv, mal_id, episode, true),
+                        Err(reason) => mpv.show_text(reason, 1800),
+                    }
+                }
             }
             "neon-lookup-episode" => {
                 if let [_, generation, id, episode] = args
@@ -2598,6 +2775,9 @@ impl PluginRuntime {
                     let _ = mpv.set_property_string("force-media-title", &title);
                     self.history.retitle(&title);
                 }
+                WorkerResult::AniList { request, result } => {
+                    self.anilist.finish(mpv, self.gen_id, request, result);
+                }
                 WorkerResult::AniSkip { gen_id, result }
                     if self.skip_request.as_ref().is_some_and(|request| {
                         request.id == gen_id && request.provider == SkipProvider::AniSkip
@@ -2743,6 +2923,10 @@ impl PluginRuntime {
             self.settings_child = None;
         }
         self.service_comparison(mpv);
+        if self.anilist.timed_out() {
+            self.worker.cancel_anilist();
+            self.anilist.timeout(mpv);
+        }
         if self.finder.expire_visible(mpv, self.gen_id, Instant::now()) {
             self.worker.cancel_discovery();
             mpv.show_text("Discovery timed out: try again", 1800);
@@ -2805,23 +2989,15 @@ impl PluginRuntime {
             && t.elapsed() >= Duration::from_millis(250)
         {
             self.pending_resize_at = None;
-            let cur_dims = (
-                mpv.get_property_i64("osd-width").unwrap_or(0),
-                mpv.get_property_i64("osd-height").unwrap_or(0),
-            );
-            if cur_dims != self.last_osd_dims && cur_dims.0 > 0 && cur_dims.1 > 0 {
-                self.governor.record_headroom(self.elapsed_secs(), false);
-                self.last_osd_dims = cur_dims;
-                if self.file_loaded_at.is_some() {
-                    self.apply_quality_plan(mpv);
-                    self.publish_telemetry(mpv);
-                }
-            }
+            self.refresh_quality_inputs(mpv);
         }
 
         if self.last_gov_sample.elapsed().as_secs_f64() >= 2.0 {
             let delayed = self.last_gov_sample.elapsed().as_secs_f64() > 3.5;
             self.last_gov_sample = Instant::now();
+            if self.pending_resize_at.is_none() {
+                self.refresh_quality_inputs(mpv);
+            }
             self.update_tracked_media(mpv);
             let paused = ["pause", "paused-for-cache", "seeking"]
                 .iter()
@@ -2844,6 +3020,9 @@ impl PluginRuntime {
                     Ok(None) => {}
                     Err(error) => self.set_history_error(mpv, Some(error)),
                 }
+            }
+            if self.reconcile_audio_controls(mpv) {
+                self.publish_telemetry(mpv);
             }
             let resumed_ac = self.pending_ac.is_some()
                 && (idle || mpv.get_property_flag("pause") == Some(true))
@@ -3083,22 +3262,16 @@ impl PluginRuntime {
         let [dw, dh] = quality_ctrl::image_size(mpv).map(i64::from);
         let resolution = resolution_label(vw, vh, dw, dh);
         let power_str = power_label(self.observed_power);
-        let (content_kind, shaders, planned_deband, effective_bpp) = match &self.active_plan {
+        let (content_kind, planned_shaders, effective_bpp) = match &self.active_plan {
             Some(p) => (
                 p.content_kind.as_str().to_string(),
                 shader_names(&p.shaders),
-                p.deband,
                 p.effective_bpp,
             ),
-            None => (
-                ContentKind::Unknown.as_str().to_string(),
-                Vec::new(),
-                false,
-                None,
-            ),
+            None => (ContentKind::Unknown.as_str().to_string(), Vec::new(), None),
         };
 
-        let deband = mpv.get_property_flag("deband").unwrap_or(planned_deband);
+        let deband = mpv.get_property_flag("deband");
         let read_slot = |name: &str| match mpv.get_property_string(name).as_deref() {
             Some("no") => Some(None),
             Some(s) => s.parse::<i64>().ok().filter(|id| *id > 0).map(Some),
@@ -3119,7 +3292,7 @@ impl PluginRuntime {
         };
         let known = slots.iter().all(Option::is_some);
         let status = self.sub_write.map_or("unmanaged", |w| {
-            w.status(observed, visible, known, self.sub_pins)
+            w.observed_status(mpv, observed, visible, known, self.sub_pins)
         });
         let seekable = mpv.get_property_flag("seekable");
         let requested_sub = format!("{:?}", self.sub_mode).to_ascii_lowercase();
@@ -3133,12 +3306,13 @@ impl PluginRuntime {
         let observed_chain = mpv
             .get_property_json("glsl-shaders")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+        let shaders = observed_chain.as_ref().map(|chain| shader_names(chain));
         let bypass_confirmed = self
             .comparison
             .as_ref()
             .is_some_and(|state| state.held && state.observed(mpv) == Some(true));
         let passes = (self.comparison.is_none()
-            && !shaders.is_empty()
+            && !planned_shaders.is_empty()
             && self.plan_since.elapsed() >= Duration::from_millis(500)
             && mpv.get_property_flag("seeking") != Some(true))
         .then(|| mpv.get_property_json("vo-passes"))
@@ -3167,24 +3341,28 @@ impl PluginRuntime {
                 reason: Some(reason.into()),
             }
         };
-        let luma_asset = shaders
+        let luma_asset = planned_shaders
             .iter()
             .find(|s| s.starts_with("ArtCNN") || s.starts_with("FSRCNNX"))
             .cloned();
-        let chroma_asset = shaders.iter().find(|s| s.contains("CfL")).cloned();
-        let downscale_asset = shaders.iter().find(|s| s.starts_with("SSim")).cloned();
+        let chroma_asset = planned_shaders.iter().find(|s| s.contains("CfL")).cloned();
+        let downscale_asset = planned_shaders
+            .iter()
+            .find(|s| s.starts_with("SSim"))
+            .cloned();
         let luma = evidence(luma_asset);
         let chroma = evidence(chroma_asset);
         let downscale = evidence(downscale_asset);
-        let all_observed = !shaders.is_empty()
+        let all_observed = !planned_shaders.is_empty()
             && [&luma, &chroma, &downscale]
                 .iter()
                 .filter(|f| f.asset.is_some())
                 .filter(|f| f.status == "observed")
                 .count()
-                == shaders.len();
+                == planned_shaders.len();
         let tier_str = self.governor.current_tier().as_str().to_string();
         let shader_mode_str = format!("{:?}", self.shader_mode).to_ascii_lowercase();
+        let audio_evidence = self.acoustics.evidence(mpv);
         let mut telemetry = LiveTelemetry {
             schema: STATE_SCHEMA_VERSION,
             generation: self.epochs.load,
@@ -3242,6 +3420,12 @@ impl PluginRuntime {
                     && mpv.get_property_flag("deband") == Some(false)
                 {
                     "purist_configured"
+                } else if self.shader_mode != ShaderMode::Purist
+                    && self.active_plan.is_some()
+                    && planned_shaders.is_empty()
+                    && observed_chain.as_ref().is_some_and(Vec::is_empty)
+                {
+                    "no_shaders_configured"
                 } else if all_observed {
                     "passes_observed"
                 } else {
@@ -3260,7 +3444,7 @@ impl PluginRuntime {
             capabilities: CapabilityFlags {
                 seekable,
                 dual_subtitles: self.dual_available,
-                shaders: !shaders.is_empty(),
+                shaders: shaders.as_ref().is_some_and(|chain| !chain.is_empty()),
                 hwdec: !matches!(hwdec.as_str(), "sw" | "unknown"),
             },
             tier: tier_str,
@@ -3271,16 +3455,21 @@ impl PluginRuntime {
             effective_bpp,
             drops,
             power: power_str.to_string(),
-            acoustics: format!("{:?}", self.acoustics_mode).to_ascii_lowercase(),
-            acoustics_applied: applied_acoustics(mpv)
+            acoustics: format!("{:?}", self.acoustics.requested).to_ascii_lowercase(),
+            acoustics_applied: audio_evidence
+                .applied
                 .map(|mode| format!("{mode:?}").to_ascii_lowercase()),
+            acoustics_configured: audio_evidence
+                .configured
+                .map(|mode| format!("{mode:?}").to_ascii_lowercase()),
+            acoustics_status: audio_evidence.status.into(),
+            audio_path: audio_evidence.path.label().into(),
             smooth_pans: self.smooth_pans,
             smooth_pans_configured: quality_ctrl::smooth_pans_configured(mpv),
             smooth_pans_error: self.smooth_pans_error.map(str::to_owned),
             smooth_pans_suspended: self.smooth_pans
-                && self.cfg.hardware.battery_guard
-                && (self.governor.power_source() == neon_core::governor::PowerSource::Battery
-                    || self.pending_ac.is_some()),
+                && (self.smooth_audio_blocked || self.smooth_power_suspended()),
+            smooth_pans_passthrough: self.smooth_pans && self.smooth_audio_blocked,
             sub_mode: requested_sub,
             dual_available: self.dual_available,
             idle_hub: self.cfg.ui.idle_hub,
@@ -3303,6 +3492,8 @@ impl PluginRuntime {
             last_property_failure: mpv.last_property_failure(),
             worker_drops: self.worker.dropped(),
             overridden_properties: mpv.overridden_properties(),
+            user_config_overrides: mpv.user_config_overrides(),
+            user_config_uncertain: mpv.user_config_uncertain(),
         };
         self.state_publisher
             .borrow_mut()
@@ -3318,22 +3509,22 @@ fn load_config_dir(dir: &Path) -> Result<NeonConfig, String> {
     NeonConfig::from_install(&text, dir).map_err(|e| e.to_string())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PlayerSession(std::fs::File);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for PlayerSession {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 struct PlayerSession;
 
 enum StartupError {
     Config(String),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Session(String),
 }
 
@@ -3341,7 +3532,7 @@ impl StartupError {
     fn detail(&self) -> &str {
         match self {
             Self::Config(detail) => detail,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Session(detail) => detail,
         }
     }
@@ -3349,7 +3540,7 @@ impl StartupError {
     fn notice(&self) -> &'static str {
         match self {
             Self::Config(_) => "Neon disabled. Check neon.toml.",
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Session(_) => {
                 "Neon could not secure this configuration. Close the manager and reopen mpv."
             }
@@ -3381,7 +3572,17 @@ fn startup_config(
             .map_err(|e| StartupError::Session(format!("Cannot take player session lock: {e}")))?;
         Some(PlayerSession(file))
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let session = {
+        state_io::open_read(&dir.join("neon.toml"))
+            .map_err(|e| StartupError::Config(format!("Cannot read neon.toml: {e}")))?;
+        let file = windows_session::open(&dir)
+            .map_err(|e| StartupError::Session(format!("Cannot open player session: {e}")))?;
+        file.try_lock_shared()
+            .map_err(|e| StartupError::Session(format!("Cannot take player session lock: {e}")))?;
+        Some(PlayerSession(file))
+    };
+    #[cfg(not(any(unix, windows)))]
     let session = None;
     let cfg = load_config_dir(&dir).map_err(StartupError::Config)?;
     Ok((dir, cfg, session))
@@ -3455,7 +3656,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(2, "sid", MPV_FORMAT_INT64);
     mpv.observe_property(3, "aid", MPV_FORMAT_INT64);
     mpv.observe_property(4, "idle-active", MPV_FORMAT_FLAG);
-    mpv.observe_property(5, "osd-width", MPV_FORMAT_INT64);
+    mpv.observe_property(5, "osd-dimensions", mpv_abi::MPV_FORMAT_NONE);
     for (idx, name) in [
         "secondary-sid",
         "sub-visibility",
@@ -3470,7 +3671,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(12, "secondary-sub-text", mpv_abi::MPV_FORMAT_STRING);
     mpv.observe_property(13, "paused-for-cache", MPV_FORMAT_FLAG);
     mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
-    mpv.observe_property(6, "osd-height", MPV_FORMAT_INT64);
+    mpv.observe_property(6, "display-fps", mpv_abi::MPV_FORMAT_NONE);
 
     let mut rt = PluginRuntime::with_config(&mpv, Some(config_dir), cfg);
     if rt.history.save {
@@ -3478,6 +3679,26 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     }
     for (idx, name) in cache_ctrl::CACHE_PROPERTIES.iter().enumerate() {
         mpv.observe_property(19 + idx as u64, name, mpv_abi::MPV_FORMAT_NONE);
+    }
+    for (idx, name) in [
+        "hwdec-current",
+        "video-rotate",
+        "video-aspect-override",
+        "video-zoom",
+        "audio-out-params/format",
+        "audio-params/format",
+        "audio-device",
+        "options/audio-spdif",
+        "af-metadata/neon",
+    ]
+    .iter()
+    .enumerate()
+    {
+        mpv.observe_property(
+            19 + cache_ctrl::CACHE_PROPERTIES.len() as u64 + idx as u64,
+            name,
+            mpv_abi::MPV_FORMAT_NONE,
+        );
     }
     let mut reader =
         buffer::Reader::install(handle, rt.cfg.cache.enabled, rt.cfg.cache.disk_buffer);
@@ -3512,12 +3733,12 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.on_end_file(&mpv);
             }
             OwnedMpvEvent::VideoReconfig if rt.file_loaded_at.is_some() => {
-                rt.pressure = quality_ctrl::PlaybackPressure::default();
-                rt.governor.on_seek(rt.elapsed_secs(), mpv.frame_drops());
-                rt.apply_quality_plan(&mpv);
-                rt.publish_telemetry(&mpv);
+                rt.pending_resize_at = Some(Instant::now());
             }
             OwnedMpvEvent::Seek => {
+                if rt.file_loaded_at.is_some() {
+                    rt.skip.on_seek();
+                }
                 rt.epochs.next_seek();
                 let drops = mpv.frame_drops();
                 if rt.file_loaded_at.is_some()
@@ -3534,7 +3755,17 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 rt.update_tracked_media(&mpv);
             }
             OwnedMpvEvent::PlaybackRestart => {
+                if rt.file_loaded_at.is_some() {
+                    rt.skip.on_playback_restart(&mpv);
+                }
                 rt.update_tracked_media(&mpv);
+                if rt.reconcile_audio_controls(&mpv) {
+                    rt.publish_telemetry(&mpv);
+                }
+            }
+            OwnedMpvEvent::AudioReconfig => {
+                rt.reconcile_audio_controls(&mpv);
+                rt.publish_telemetry(&mpv);
             }
             OwnedMpvEvent::HistoryPosition(pos) if rt.file_loaded_at.is_some() => {
                 rt.history.position(pos);
@@ -3601,6 +3832,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 "sub-visibility" | "secondary-sub-visibility" if rt.subs_ready_for_file => {
                     let slot = usize::from(name == "secondary-sub-visibility");
                     if rt.cfg.subtitles.smart_subs
+                        && !mpv.explicit_option(&name)
                         && rt.sub_write.is_some_and(|w| {
                             !w.failed
                                 && mpv
@@ -3625,12 +3857,29 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     rt.finder.catalog(&mpv, rt.gen_id);
                     rt.on_sub_inventory_change(&mpv);
                 }
-                "aid" => rt.on_aid_change(&mpv),
-                "af" => rt.publish_telemetry(&mpv),
+                "aid" => {
+                    rt.on_aid_change(&mpv);
+                    rt.reconcile_audio_controls(&mpv);
+                    rt.publish_telemetry(&mpv);
+                }
+                "af"
+                | "audio-out-params/format"
+                | "audio-params/format"
+                | "audio-device"
+                | "options/audio-spdif"
+                | "af-metadata/neon" => {
+                    rt.reconcile_audio_controls(&mpv);
+                    rt.publish_telemetry(&mpv);
+                }
                 "idle-active" if mpv.get_property_flag("idle-active").unwrap_or(false) => {
                     rt.refresh_history(&mpv);
                 }
-                "osd-width" | "osd-height" => {
+                "osd-dimensions"
+                | "display-fps"
+                | "hwdec-current"
+                | "video-rotate"
+                | "video-aspect-override"
+                | "video-zoom" => {
                     rt.pending_resize_at = Some(Instant::now());
                 }
                 _ => {}
@@ -3675,6 +3924,136 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_reload_preserves_manual_deband_and_next_media_resets_it() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("playlist-playing-pos", "0"),
+            ("playlist/0/id", "10"),
+            ("playlist/0/filename", "Film.mkv"),
+            ("path", "Film.mkv"),
+            ("filename", "Film.mkv"),
+            ("file-size", "5000"),
+            ("duration", "1400"),
+            ("deband", "no"),
+            ("glsl-shaders", ""),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.video.deband_mode = neon_core::config::DebandMode::Off;
+        rt.on_file_loaded(mock.handle());
+        rt.handle_client_message(mock.handle(), &["neon-deband-toggle".into()]);
+        assert_eq!(rt.manual_deband, Some(true));
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+        rt.on_end_file(mock.handle());
+        mock.set_prop("user-data/neon/reload-entry", "10");
+        rt.on_file_loaded(mock.handle());
+        assert_eq!(rt.manual_deband, Some(true));
+        assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+        rt.on_end_file(mock.handle());
+        mock.set_prop("file-size", "6000");
+        mock.set_prop("user-data/neon/reload-entry", "10");
+        rt.on_file_loaded(mock.handle());
+        assert_eq!(rt.manual_deband, None);
+        assert_eq!(mock.prop("deband").as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn quality_input_changes_replan_geometry_and_keep_external_overrides() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("video-params/w", "1280"),
+            ("video-params/h", "720"),
+            ("video-params/pixelformat", "yuv420p"),
+            ("video-params/gamma", "srgb"),
+            ("video-params/primaries", "bt.709"),
+            ("glsl-shaders", ""),
+            ("deband", "no"),
+            ("scale", "ewa_lanczossharp"),
+            (
+                "osd-dimensions",
+                r#"{"w":1920,"h":1080,"ml":640,"mr":640,"mt":360,"mb":360}"#,
+            ),
+            ("hwdec-current", "no"),
+            ("display-fps", "60"),
+            ("container-fps", "24"),
+            ("speed", "1"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.apply_quality_plan(mock.handle());
+        assert!(rt.active_plan.as_ref().unwrap().downscaling);
+        let writes = mock.write_count();
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            mock.write_count(),
+            writes,
+            "stable inputs must not rewrite options"
+        );
+        mock.set_prop("scale", "bilinear");
+        mock.set_prop(
+            "osd-dimensions",
+            r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+        );
+        rt.refresh_quality_inputs(mock.handle());
+        assert!(rt.active_plan.as_ref().unwrap().upscaling);
+        assert_eq!(mock.prop("scale").as_deref(), Some("bilinear"));
+        let before = rt.plan_since;
+        mock.set_prop("hwdec-current", "nvdec");
+        rt.refresh_quality_inputs(mock.handle());
+        assert!(rt.plan_since > before);
+        let before = rt.plan_since;
+        mock.set_prop("display-fps", "120");
+        rt.refresh_quality_inputs(mock.handle());
+        assert!(rt.plan_since > before);
+    }
+
+    #[test]
+    fn picture_telemetry_distinguishes_unknown_failed_and_empty_readback() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("video-params/w", "1920"),
+            ("video-params/h", "1080"),
+            ("video-params/pixelformat", "yuv444p"),
+            ("video-params/gamma", "srgb"),
+            ("video-params/primaries", "bt.709"),
+            (
+                "osd-dimensions",
+                r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+            ),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.video.deband_mode = neon_core::config::DebandMode::On;
+        mock.fail_writes(-4);
+        rt.apply_quality_plan(mock.handle());
+        mock.fail_writes(0);
+        let read = |mock: &mpv_abi::test_support::MockMpv| {
+            serde_json::from_str::<serde_json::Value>(&mock.prop("user-data/neon/state").unwrap())
+                .unwrap()
+        };
+        rt.publish_telemetry(mock.handle());
+        let state = read(&mock);
+        assert!(state["deband"].is_null());
+        assert!(state["shaders"].is_null());
+        assert_eq!(state["picture"]["applied"], "unverified");
+        mock.set_prop("glsl-shaders", "[]");
+        mock.set_prop("deband", "no");
+        rt.publish_telemetry(mock.handle());
+        let state = read(&mock);
+        assert_eq!(state["deband"], false);
+        assert_eq!(state["shaders"], serde_json::json!([]));
+        assert_eq!(state["picture"]["applied"], "no_shaders_configured");
+        rt.active_plan.as_mut().unwrap().shaders = vec!["~~/shaders/CfL_Prediction.glsl".into()];
+        rt.publish_telemetry(mock.handle());
+        let state = read(&mock);
+        assert_eq!(state["shaders"], serde_json::json!([]));
+        assert_eq!(state["capabilities"]["shaders"], false);
+        assert_eq!(state["picture"]["chroma"]["asset"], "CfL_Prediction.glsl");
+        assert_eq!(state["picture"]["applied"], "unverified");
+        mock.set_prop("glsl-shaders", r#"["~~/shaders/CfL_Prediction.glsl"]"#);
+        rt.publish_telemetry(mock.handle());
+        let state = read(&mock);
+        assert_eq!(state["shaders"], serde_json::json!(["CfL_Prediction.glsl"]));
+        assert_eq!(state["capabilities"]["shaders"], true);
+        assert_ne!(state["picture"]["applied"], "passes_observed");
+    }
 
     #[test]
     fn failed_subtitle_writes_preserve_independent_observations() {
@@ -4302,6 +4681,10 @@ mod tests {
             std::fs::write(shaders.join(shader), b"fixture asset").unwrap();
         }
         let profile = neon_core::workload::Workload {
+            matrix_version: 0,
+            mode: neon_core::workload::WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,
@@ -4334,6 +4717,27 @@ mod tests {
             ["~~/shaders/CfL_Prediction.glsl"]
         );
         assert_eq!(rt.governor.current_tier(), HardwareTier::High);
+
+        mock.set_prop("estimated-vf-fps", "59.94");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Balanced);
+        mock.set_prop("estimated-vf-fps", "24");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.governor.current_tier(),
+            HardwareTier::Balanced,
+            "low-cadence stretch must not erase an observed peak"
+        );
+        mock.set_prop("video-out-params/w", "2560");
+        mock.set_prop("video-out-params/h", "1440");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.governor.current_tier(),
+            HardwareTier::Lite,
+            "unmeasured post-filter input cannot inherit the smaller coded workload"
+        );
+        mock.set_prop("video-out-params/w", "0");
+        mock.set_prop("video-out-params/h", "0");
 
         mock.set_prop("video-params/w", "1920");
         mock.set_prop("video-params/h", "1080");
@@ -4368,6 +4772,61 @@ mod tests {
         assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
         assert!(rt.active_plan.as_ref().unwrap().linear_downscaling);
 
+        let mut target = rt.workload.as_ref().unwrap().clone();
+        target.mode = neon_core::workload::WorkloadMode::Downscale4k;
+        target.matrix_version = 1;
+        target.source = [3840, 2160];
+        rt.workload
+            .as_mut()
+            .unwrap()
+            .merge_measurement(target)
+            .unwrap();
+        mock.set_prop("video-out-params/pixelformat", "yuv420p");
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched,
+            "a supplemental measurement needs observed post-filter geometry"
+        );
+        mock.set_prop("video-out-params/w", "3840");
+        mock.set_prop("video-out-params/h", "2160");
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Calibrated
+        );
+        assert_eq!(
+            rt.governor.current_tier(),
+            HardwareTier::Balanced,
+            "same-file cadence peak retains the fast measurement limit"
+        );
+        mock.set_prop("path", "/fixture/Next Film.mkv");
+        mock.set_prop("filename", "Next Film.mkv");
+        mock.set_prop("container-fps", "24");
+        mock.set_prop("estimated-vf-fps", "24");
+        rt.on_file_loaded(mock.handle());
+        assert_eq!(rt.peak_fps, 24.);
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.governor.current_tier(), HardwareTier::High);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction.glsl",
+                "~~/shaders/SSimDownscaler.glsl",
+            ]
+        );
+        assert!(!rt.active_plan.as_ref().unwrap().linear_downscaling);
+
+        mock.set_prop("video-out-params/pixelformat", "yuv420p10");
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        rt.workload.as_mut().unwrap().additional.clear();
+
         mock.set_prop("video-params/w", "1280");
         mock.set_prop("video-params/h", "720");
         mock.set_prop("vulkan-device", "Different GPU");
@@ -4390,6 +4849,10 @@ mod tests {
         let mut rt = PluginRuntime::new(mock.handle());
         rt.file_loaded_at = Some(Instant::now());
         rt.workload = Some(neon_core::workload::Workload {
+            matrix_version: 0,
+            mode: neon_core::workload::WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,
@@ -4516,7 +4979,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_title_lookup_publishes_manual_guidance_without_requesting_network() {
+    fn title_lookup_publishes_consent_guidance_without_requesting_network() {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("duration", "1440"),
             ("chapter-list", "[]"),
@@ -4542,10 +5005,15 @@ mod tests {
         rt.refresh_skip_intervals(mock.handle());
         assert_eq!(
             rt.aniskip_status,
-            Some("Title lookup retired · Enter MAL ID")
+            Some("Find title on AniList or enter MAL ID")
         );
         assert!(rt.skip_request.is_none());
         assert_eq!(mock.prop("user-data/neon/lookup").as_deref(), Some("7"));
+        assert_eq!(
+            mock.prop("user-data/neon/anilist-title-hint").as_deref(),
+            Some("Example Season 2")
+        );
+        assert!(mock.prop("user-data/neon/anilist").is_none());
     }
 
     #[test]
@@ -4567,7 +5035,34 @@ mod tests {
                 "2".into(),
             ],
         );
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-anilist-search".into(), "3".into(), "Fixture".into()],
+        );
+        assert!(mock.prop("user-data/neon/anilist").is_none());
         assert!(rt.skip_request.is_none());
+        assert_eq!(rt.epochs.request, 0);
+    }
+
+    #[test]
+    fn duplicate_manual_aniskip_lookup_does_not_replace_active_request() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[("duration", "1440")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.skip.enabled = true;
+        rt.cfg.skip.aniskip = true;
+        rt.allow_online_segments = true;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.skip.refresh_chapters(Some(&[]), 1440.);
+        rt.gen_id = 3;
+        rt.skip_request = Some(SkipRequest {
+            id: 15,
+            provider: SkipProvider::AniSkip,
+            manual: true,
+            duration: 1440.,
+            started: Instant::now(),
+        });
+        rt.lookup_themes(mock.handle(), 52991, 2, true);
+        assert_eq!(rt.skip_request.as_ref().map(|r| r.id), Some(15));
         assert_eq!(rt.epochs.request, 0);
     }
 
@@ -4629,6 +5124,42 @@ mod tests {
     }
 
     #[test]
+    fn smooth_pans_never_resume_during_passthrough_and_restore_for_pcm() {
+        use neon_core::governor::PowerSource;
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("af", "[]"),
+            ("audio-params/format", "spdif-ac3"),
+            ("audio-out-params/format", "spdif-ac3"),
+            ("interpolation", "no"),
+            ("video-sync", "audio"),
+            ("tscale", "linear"),
+            ("idle-active", "no"),
+        ]);
+        let mut cfg = NeonConfig::default();
+        cfg.video.smooth_pans = true;
+        cfg.hardware.battery_guard = true;
+        let mut rt = PluginRuntime::with_config(mock.handle(), None, cfg);
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        rt.governor.on_power_update(PowerSource::Battery, true);
+        rt.pending_ac = Some(neon_core::config::HardwareTier::Balanced);
+        rt.governor.on_power_update(PowerSource::Ac, true);
+        rt.observed_power = PowerSource::Ac;
+        assert!(rt.resume_ac(mock.handle()));
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        mock.set_prop("audio-params/format", "floatp");
+        mock.set_prop("audio-out-params/format", "floatp");
+        rt.reconcile_audio_controls(mock.handle());
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("yes"));
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("display-resample"));
+        mock.set_prop("audio-out-params/format", "spdif-ac3");
+        rt.reconcile_audio_controls(mock.handle());
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
+        assert_eq!(mock.prop("tscale").as_deref(), Some("linear"));
+    }
+
+    #[test]
     fn headphone_crossfeed_preserves_bitstream_passthrough() {
         let mock = mpv_abi::test_support::MockMpv::new(&[("audio-out-params/format", "spdif-ac3")]);
         let mut rt = PluginRuntime::new(mock.handle());
@@ -4636,7 +5167,8 @@ mod tests {
             mock.handle(),
             &["neon-set-acoustics".into(), "headphones".into()],
         );
-        assert_eq!(rt.acoustics_mode, AcousticsMode::Reference);
+        assert_eq!(rt.acoustics.requested, AcousticsMode::Headphones);
+        assert_eq!(rt.acoustics.evidence(mock.handle()).status, "suspended");
         assert_eq!(
             mock.prop("audio-out-params/format").as_deref(),
             Some("spdif-ac3")

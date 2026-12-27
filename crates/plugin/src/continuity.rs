@@ -17,9 +17,7 @@ pub fn observed_slot(mpv: &MpvHandle, key: &str) -> Option<Option<i64>> {
 }
 
 pub fn explicit_option(mpv: &MpvHandle, key: &str) -> bool {
-    ["set-from-commandline", "set-locally"]
-        .iter()
-        .any(|flag| mpv.get_property_flag(&format!("option-info/{key}/{flag}")) == Some(true))
+    mpv.explicit_option(key)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

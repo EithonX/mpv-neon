@@ -32,6 +32,9 @@ MBTN_RIGHT_DBL script-message neon-potplayer-rclick-dbl
 
     out.push_str(
         "\
+MENU script-message neon-menu-open-keyboard
+Shift+F10 script-message neon-menu-open-keyboard
+
 WHEEL_UP add volume 2
 WHEEL_DOWN add volume -2
 UP add volume 2

@@ -1,6 +1,6 @@
 use super::storage::{BLOCK, Storage};
 use super::transport::Origin;
-use super::validation::Failure;
+use super::validation::{Failure, MAX_RETRY_SECS};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -16,6 +16,7 @@ struct State {
     failed: bool,
     reason: Option<&'static str>,
     prefetch_failure: Option<Failure>,
+    prefetch_reduced: bool,
     retry_at: Option<Instant>,
     retrying: bool,
     slow: bool,
@@ -60,7 +61,7 @@ impl State {
         let start = self.current();
         let count = if self.disk.is_none() || self.prefetch_failure.is_some() {
             0
-        } else if self.slow {
+        } else if self.slow || self.prefetch_reduced {
             self.ahead.min(2)
         } else {
             self.ahead
@@ -123,6 +124,7 @@ impl Prepared {
             failed: false,
             reason: None,
             prefetch_failure: None,
+            prefetch_reduced: false,
             retry_at: None,
             retrying: false,
             slow: false,
@@ -227,7 +229,7 @@ impl Shared {
                 s.retry_at = None;
                 let speculative = index != s.current();
                 let remaining = (s.current() + s.ahead as u64 + 1).saturating_sub(index);
-                let blocks = if !speculative || s.slow {
+                let blocks = if !speculative || s.slow || s.prefetch_reduced {
                     1
                 } else {
                     (index..index + remaining.min(4))
@@ -238,7 +240,9 @@ impl Shared {
                 (index, blocks, speculative)
             };
             let mut result = origin.read(index, blocks, &self.stop);
+            let mut retry_recorded = false;
             if !speculative {
+                let mut wait_budget = Duration::from_secs(MAX_RETRY_SECS);
                 for delay in [300, 1200, 3000] {
                     let Err(failure @ (Failure::Transport | Failure::Busy(_))) = result else {
                         break;
@@ -247,6 +251,7 @@ impl Shared {
                         return;
                     };
                     state.note_retry_after(failure);
+                    retry_recorded = true;
                     if self.stopped() || state.current() != index {
                         break;
                     }
@@ -255,6 +260,11 @@ impl Shared {
                         .and_then(|at| at.checked_duration_since(Instant::now()))
                         .unwrap_or_default()
                         .max(Duration::from_millis(delay));
+                    if wait > wait_budget {
+                        result = Err(Failure::Limited);
+                        break;
+                    }
+                    wait_budget = wait_budget.saturating_sub(wait);
                     state.retrying = true;
                     let Ok((mut state, _)) = self.ready.wait_timeout_while(state, wait, |s| {
                         !self.stopped() && s.current() == index
@@ -268,6 +278,7 @@ impl Shared {
                     state.retry_at = None;
                     drop(state);
                     result = origin.read(index, 1, &self.stop);
+                    retry_recorded = false;
                 }
             }
             if self.stopped() {
@@ -283,9 +294,16 @@ impl Shared {
                 Ok(data) if s.next(self.size) == Some(index) => data,
                 Ok(_) => continue,
                 Err(failure) => {
-                    s.note_retry_after(failure);
+                    if !retry_recorded {
+                        s.note_retry_after(failure);
+                    }
                     if speculative || s.current() != index {
-                        s.prefetch_failure = Some(failure);
+                        if speculative
+                            || failure.blocks_origin()
+                            || matches!(failure, Failure::Busy(_))
+                        {
+                            s.prefetch_failure = Some(failure);
+                        }
                         self.ready.notify_all();
                         continue;
                     }
@@ -305,7 +323,10 @@ impl Shared {
                 }
             }
             if index == s.current() && blocks == 1 {
-                s.hot = Some((index, data))
+                s.hot = Some((index, data));
+                if !speculative && s.prefetch_failure.take().is_some() {
+                    s.prefetch_reduced = s.disk.is_some();
+                }
             }
             self.ready.notify_all();
         }
@@ -412,7 +433,8 @@ impl Shared {
             serde_json::json!({
                 "ahead":end-start, "limit":s.tags.len(), "hits":s.hits,
                 "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "reason":s.reason, "retrying":s.retrying, "rate":s.rate,
-                "prefetch_failure":s.prefetch_failure.map(Failure::reason)
+                "prefetch_failure":s.prefetch_failure.map(Failure::reason),
+                "prefetch_reduced":s.prefetch_reduced
             })
             .to_string(),
         )
@@ -423,7 +445,12 @@ impl Shared {
 mod tests {
     use super::*;
 
-    fn check_speculative_error(status: u16, retry: &'static [&'static str], recover: bool) {
+    fn check_speculative_error(
+        status: u16,
+        retry: &'static [&'static str],
+        recover: bool,
+        resume_prefetch: bool,
+    ) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::mpsc;
@@ -476,7 +503,14 @@ mod tests {
         let demand = Arc::new(AtomicBool::new(false));
         let server_demand = demand.clone();
         let (done_tx, done_rx) = mpsc::channel();
-        let demand_offset = if retry == ["1"] { 2 * BLOCK } else { BLOCK };
+        let demand_offset = if retry == ["1"] || retry == ["120"] {
+            2 * BLOCK
+        } else {
+            BLOCK
+        };
+        let (prefetched_tx, prefetched_rx) = mpsc::channel();
+        let expiry_simulated = Arc::new(AtomicBool::new(false));
+        let server_expiry = expiry_simulated.clone();
         let server_thread = std::thread::spawn(move || {
             data(request(&server, 0, 1), 0, 7);
             let mut stream = request(&server, BLOCK, 4);
@@ -503,7 +537,20 @@ mod tests {
                         "Retry-After was bypassed"
                     );
                 }
+                if retry == ["120"] {
+                    assert!(
+                        server_expiry.load(Ordering::Acquire),
+                        "long Retry-After bypassed"
+                    );
+                }
                 data(response, demand_offset, 9);
+                if resume_prefetch {
+                    for step in 1..=2 {
+                        let offset = demand_offset + step * BLOCK;
+                        data(request(&server, offset, 1), offset, 8);
+                    }
+                    prefetched_tx.send(()).unwrap();
+                }
             }
             done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(
@@ -514,16 +561,22 @@ mod tests {
 
         let mut origin = Origin::new(url);
         let first = origin.read(0, 1, &AtomicBool::new(false)).unwrap();
+        let dir = resume_prefetch.then(super::super::storage::fixture_dir);
+        let disk = dir.as_ref().map_or_else(Storage::read_only_fixture, |dir| {
+            Storage::open_at(dir, super::super::storage::fixture_space).unwrap()
+        });
+        let slots = if resume_prefetch { disk.slots } else { 8 };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                disk: Some(Storage::read_only_fixture()),
-                tags: vec![None; 8],
+                disk: Some(disk),
+                tags: vec![None; slots],
                 pos: 0,
                 ahead: 4,
                 hot: Some((0, first)),
                 failed: false,
                 reason: None,
                 prefetch_failure: None,
+                prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
                 slow: false,
@@ -593,7 +646,58 @@ mod tests {
             let mut buf = [0; 8];
             tx.send((requested.read(&mut buf), buf)).unwrap();
         });
+        if retry == ["120"] {
+            std::thread::sleep(Duration::from_millis(150));
+            let mut state = shared.state.lock().unwrap();
+            assert!(state.retrying);
+            let remaining = state
+                .retry_at
+                .unwrap()
+                .checked_duration_since(Instant::now())
+                .unwrap();
+            assert!(remaining > Duration::from_secs(118));
+            assert!(
+                rx.try_recv().is_err(),
+                "demand completed before retry deadline"
+            );
+            expiry_simulated.store(true, Ordering::Release);
+            state.retry_at = Some(Instant::now());
+            shared.ready.notify_all();
+        }
         let result = rx.recv_timeout(Duration::from_secs(8));
+        if resume_prefetch {
+            prefetched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let state = shared.state.lock().unwrap();
+                if state.cached((demand_offset / BLOCK + 2) as u64) {
+                    assert!(state.prefetch_failure.is_none());
+                    assert!(state.prefetch_reduced);
+                    assert!(state.disk.is_some());
+                    break;
+                }
+                drop(state);
+                assert!(
+                    Instant::now() < deadline,
+                    "resumed read-ahead never stored data"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let raw = loop {
+                if let Some(raw) = shared.update(4, false) {
+                    break raw;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "resumed read-ahead status unavailable"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let status: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(status["prefetch_reduced"], true);
+            assert!(status["prefetch_failure"].is_null());
+        }
         shared.cancel();
         done_tx.send(()).unwrap();
         worker.join().unwrap();
@@ -613,16 +717,30 @@ mod tests {
             };
             assert_eq!(final_status["reason"], expected);
         }
+        if let Some(dir) = dir {
+            drop(shared);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
     fn speculative_transport_failure_recovers_on_single_demand() {
-        check_speculative_error(503, &[], true);
+        check_speculative_error(503, &[], true, false);
     }
 
     #[test]
     fn speculative_rate_limit_honors_short_retry_after_for_demand() {
-        check_speculative_error(429, &["1"], true);
+        check_speculative_error(429, &["1"], true, false);
+    }
+
+    #[test]
+    fn healthy_demand_reactivates_writable_disk_read_ahead_at_single_block() {
+        check_speculative_error(503, &[], true, true);
+    }
+
+    #[test]
+    fn long_retry_after_expires_then_resumes_writable_read_ahead() {
+        check_speculative_error(429, &["120"], true, true);
     }
 
     #[test]
@@ -631,17 +749,17 @@ mod tests {
             (403, &[]),
             (410, &[]),
             (429, &[]),
-            (429, &["120"]),
+            (429, &["601"]),
             (429, &["1", "120"]),
         ];
         for &(status, retry) in cases {
-            check_speculative_error(status, retry, false);
+            check_speculative_error(status, retry, false, false);
         }
     }
 
     #[test]
     fn speculative_identity_mismatch_quarantines_cached_data() {
-        check_speculative_error(200, &[], false);
+        check_speculative_error(200, &[], false, false);
     }
 
     #[test]
@@ -655,6 +773,7 @@ mod tests {
             failed: true,
             reason: Some("identity"),
             prefetch_failure: None,
+            prefetch_reduced: false,
             retry_at: None,
             retrying: false,
             slow: false,
@@ -679,6 +798,92 @@ mod tests {
             serde_json::from_str(&shared.failure_status().unwrap()).unwrap();
         assert_eq!(status["failed"], true);
         assert_eq!(status["reason"], "identity");
+    }
+
+    #[test]
+    fn stale_demand_transport_failure_does_not_pause_new_seek() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let (old_tx, old_rx) = mpsc::sync_channel(1);
+        let (release_old_tx, release_old_rx) = mpsc::sync_channel(1);
+        let (new_tx, new_rx) = mpsc::sync_channel(1);
+        let (release_new_tx, release_new_rx) = mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            for block in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut range = false;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    range |= line.eq_ignore_ascii_case(&format!(
+                        "Range: bytes={}-{}\r\n",
+                        block * BLOCK,
+                        (block + 1) * BLOCK - 1
+                    ));
+                }
+                assert!(range);
+                drop(reader);
+                if block == 1 {
+                    old_tx.send(()).unwrap();
+                    release_old_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    stream.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                if block == 2 {
+                    new_tx.send(()).unwrap();
+                    release_new_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                write!(stream,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {BLOCK}\r\nETag: \"same\"\r\nConnection: close\r\n\r\n",
+                    block*BLOCK,(block+1)*BLOCK-1,4*BLOCK).unwrap();
+                stream.write_all(&vec![7 + block as u8; BLOCK]).unwrap();
+            }
+        });
+        let dir = super::super::storage::fixture_dir();
+        let disk = Storage::open_at(&dir, super::super::storage::fixture_space).unwrap();
+        let prepared =
+            Prepared::prepare_with_storage(Origin::new(url), &AtomicBool::new(false), disk)
+                .unwrap();
+        let shared = prepared.start().unwrap();
+        assert_eq!(shared.seek(BLOCK as i64), BLOCK as i64);
+        old_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(shared.seek((2 * BLOCK) as i64), (2 * BLOCK) as i64);
+        release_old_tx.send(()).unwrap();
+        new_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(
+                state.prefetch_failure.is_none(),
+                "obsolete transport failure poisoned new seek"
+            );
+            assert!(!state.failed);
+            assert!(!state.prefetch_reduced);
+        }
+        release_new_tx.send(()).unwrap();
+        let reader = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut bytes = [0; 8];
+            tx.send((reader.read(&mut bytes), bytes)).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (8, [9; 8])
+        );
+        shared.stop_and_join();
+        thread.join().unwrap();
+        server.join().unwrap();
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -735,6 +940,7 @@ mod tests {
                 failed: false,
                 reason: None,
                 prefetch_failure: None,
+                prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
                 slow: false,
@@ -781,6 +987,7 @@ mod tests {
             failed: false,
             reason: None,
             prefetch_failure: None,
+            prefetch_reduced: false,
             retry_at: None,
             retrying: false,
             slow: false,
@@ -815,6 +1022,7 @@ mod tests {
                 failed: false,
                 reason: None,
                 prefetch_failure: None,
+                prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
                 slow: false,
@@ -842,6 +1050,7 @@ mod tests {
                 failed: false,
                 reason: None,
                 prefetch_failure: None,
+                prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
                 slow: false,
@@ -881,6 +1090,7 @@ mod tests {
             failed: false,
             reason: None,
             prefetch_failure: None,
+            prefetch_reduced: false,
             retry_at: None,
             retrying: false,
             slow: true,

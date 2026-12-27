@@ -79,7 +79,7 @@ struct PreferencesRoot {
     #[cfg(unix)]
     directory: std::fs::File,
     #[cfg(windows)]
-    created: u64,
+    directory: crate::windows_directory::DirectoryIdentity,
 }
 
 impl PreferencesRoot {
@@ -89,15 +89,13 @@ impl PreferencesRoot {
         if !metadata.is_dir() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        #[cfg(unix)]
+        let directory = std::fs::File::open(&canonical)?;
+        #[cfg(windows)]
+        let directory = crate::windows_directory::DirectoryIdentity::capture(&canonical)?;
         Ok(Self {
             has_settings: dir.join("neon.toml").is_file(),
-            #[cfg(unix)]
-            directory: std::fs::File::open(&canonical)?,
-            #[cfg(windows)]
-            created: {
-                use std::os::windows::fs::MetadataExt;
-                metadata.creation_time()
-            },
+            directory,
             canonical,
         })
     }
@@ -123,8 +121,8 @@ impl PreferencesRoot {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            metadata.creation_time() == self.created
+            crate::windows_directory::DirectoryIdentity::capture(&self.canonical)
+                .is_ok_and(|current| current == self.directory)
         }
     }
 }
@@ -533,6 +531,14 @@ mod tests {
             !dir.join("neon-state.json").exists(),
             "old player must not write to another installation"
         );
+        assert!(!dir.join("neon-state.json.lock").exists());
+        assert_eq!(store.error(), Some(FOLDER_UNAVAILABLE));
+        let mut replacement = PrefsStore::load(&dir);
+        replacement.set_volume(39.0);
+        replacement.flush_now();
+        store.set_volume(88.0);
+        store.flush_now();
+        assert_eq!(PrefsStore::load(&dir).volume(), Some(39.0));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&old).unwrap();
     }

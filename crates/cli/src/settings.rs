@@ -680,6 +680,8 @@ impl Revision {
             "input.conf",
             "neon-calibration.json",
             "neon-battery.json",
+            neon_core::workload::CALIBRATION_MATRIX,
+            neon_core::workload::BATTERY_MATRIX,
             "installed-versions.json",
             "neon.previous.toml",
         ] {
@@ -695,13 +697,19 @@ impl Revision {
             .config_dir
             .join("shaders")
             .join(SHADER_FINGERPRINT_FILES[0]);
-        related.push(
-            if atomic::validate_destination_ancestors(&paths.root_dir, &shader_probe).is_ok() {
-                Workload::fingerprint(&paths.config_dir)
-            } else {
-                None
-            },
-        );
+        for mode in [
+            neon_core::workload::WorkloadMode::Standard,
+            neon_core::workload::WorkloadMode::CinemaUpscale1080p,
+            neon_core::workload::WorkloadMode::Downscale4k,
+        ] {
+            related.push(
+                if atomic::validate_destination_ancestors(&paths.root_dir, &shader_probe).is_ok() {
+                    Workload::fingerprint_for(&paths.config_dir, mode)
+                } else {
+                    None
+                },
+            );
+        }
         Ok(Self { raw, related })
     }
 }
@@ -760,6 +768,16 @@ impl CalibrationCache {
                     .iter()
                     .map(|name| paths.config_dir.join("shaders").join(name)),
             )
+            .chain(std::iter::once(
+                paths
+                    .config_dir
+                    .join(neon_core::workload::CALIBRATION_MATRIX),
+            ))
+            .chain(
+                ["FSRCNNX_x2_8-0-4-1.glsl", "SSimDownscaler.glsl"]
+                    .iter()
+                    .map(|name| paths.config_dir.join("shaders").join(name)),
+            )
             .map(|file| CalibrationInput::capture(paths, &file))
             .collect()
     }
@@ -771,6 +789,7 @@ impl CalibrationCache {
         } else if inputs
             .iter()
             .skip(1)
+            .take(SHADER_FINGERPRINT_FILES.len())
             .any(|input| matches!(input, CalibrationInput::Invalid))
         {
             Calibration::legacy(&paths.config_dir)
@@ -1026,6 +1045,10 @@ mod draft_tests {
         fs::write(&shader, b"measured shader").unwrap();
         let record_path = paths.config_dir.join("neon-calibration.json");
         let mut record = Workload {
+            matrix_version: 0,
+            mode: neon_core::workload::WorkloadMode::Standard,
+            additional: Vec::new(),
+            matrix_issue: None,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,

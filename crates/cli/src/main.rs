@@ -17,6 +17,12 @@ mod settings;
 mod settings_window;
 mod setup;
 mod ui;
+#[cfg(windows)]
+#[path = "../../windows_directory.rs"]
+mod windows_directory;
+#[cfg(windows)]
+#[path = "../../windows_session.rs"]
+mod windows_session;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -52,7 +58,7 @@ const BUILD_VERSION: &str = match (
     version = BUILD_TAG,
     long_version = BUILD_VERSION,
     about = "mpv, configured properly and kept intact.",
-    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
+    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  recover     Review damaged installation records\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -107,6 +113,20 @@ struct InstallOpts {
     skip_calibrate: bool,
     no_header: bool,
     setup: Option<setup::Profile>,
+}
+
+#[derive(Subcommand)]
+enum RecoveryAction {
+    /// Archive an invalid transaction journal without changing its backups.
+    Journal {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Reconstruct missing ownership using only verified evidence.
+    Ownership {
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -240,8 +260,17 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Review and preserve damaged installation records.
+    Recover {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
     /// Measure shader limits for the current power source.
-    Calibrate,
+    Calibrate {
+        /// Measure a specific playback workload without replacing other valid measurements.
+        #[arg(long, value_enum, default_value = "standard")]
+        workload: calibrate::CalibrationWorkload,
+    },
     /// Compile neon.toml into mpv.conf, input.conf, and script-opts/*.conf.
     Apply,
     /// Switch input preset (default or potplayer) and re-apply.
@@ -364,6 +393,12 @@ fn main() -> ExitCode {
         &atomic::ownership_path(&paths.config_dir),
     ) {
         return ui::command_error(&format!("error: {e}"));
+    }
+    if let Commands::Recover { action } = &cli.command {
+        return match cmd_recover(&paths, action) {
+            Ok(code) => code,
+            Err(error) => ui::command_error(&error),
+        };
     }
     let is_install = matches!(cli.command, Commands::Install { .. });
     let is_uninstall = matches!(cli.command, Commands::Uninstall { .. });
@@ -543,6 +578,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if !atomic::has_transaction_journal(&paths.root_dir)
+        && let Err(error) = atomic::require_install_ownership(&paths.config_dir)
+    {
+        return ui::command_error(&error);
+    }
     if let Some(plan @ MutationPlan::Uninstall { .. }) = &mutation
         && let Err(e) = plan.revalidate(&paths, explicit_dir)
     {
@@ -638,11 +678,14 @@ fn main() -> ExitCode {
             mutation.as_ref(),
         ),
         Commands::Config { action } => settings::run(&paths, action),
-        Commands::ProbeUpdate | Commands::Open { .. } | Commands::CompileBundle { .. } => {
+        Commands::ProbeUpdate
+        | Commands::Open { .. }
+        | Commands::CompileBundle { .. }
+        | Commands::Recover { .. } => {
             unreachable!()
         }
         Commands::Rollback { snapshot, .. } => cmd_rollback(&paths, snapshot.as_deref()),
-        Commands::Calibrate => match cmd_calibrate(&paths) {
+        Commands::Calibrate { workload } => match cmd_calibrate(&paths, workload.mode()) {
             Ok(code) => return code,
             Err(e) => Err(e),
         },
@@ -1323,6 +1366,20 @@ fn foreign_mpv_install(paths: &InstallPaths, opts: &InstallOpts) -> bool {
         return true;
     }
     if !opts.offline
+        && !paths.neon_toml_path().is_file()
+        && ["scripts", "script-opts", "shaders", "fonts"]
+            .iter()
+            .any(|group| {
+                let path = paths.config_dir.join(group);
+                match std::fs::read_dir(&path) {
+                    Ok(mut entries) => entries.next().is_some(),
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+    {
+        return true;
+    }
+    if !opts.offline
         && atomic::known_managed_files(&paths.config_dir)
             .iter()
             .any(|file| !matches!(file.as_str(), "neon-calibration.json" | "neon-battery.json"))
@@ -1348,6 +1405,10 @@ fn cmd_install_with_manifest(
             paths.root_dir.display()
         ));
     }
+    std::fs::create_dir_all(&paths.config_dir)
+        .map_err(|e| format!("Cannot create configuration directory: {e}"))?;
+    let player_guard = atomic::lock_closed_player(&paths.config_dir, "installing")?;
+    atomic::require_install_ownership(&paths.config_dir)?;
     let path = paths.neon_toml_path();
     let initial = match atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? {
         Some(_) => Some(settings::read(&path)?),
@@ -1539,6 +1600,7 @@ fn cmd_install_with_manifest(
         Some(&expected),
     )?;
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
+    drop(player_guard);
 
     if cfg.hardware.tier == TierSetting::Auto
         && !opts.offline
@@ -1546,7 +1608,7 @@ fn cmd_install_with_manifest(
         && !explicit_fixed_tier
         && std::env::var("NEON_CALIBRATE").as_deref() == Ok("1")
     {
-        match apply_calibration(paths, &hw) {
+        match apply_calibration(paths, &hw, neon_core::workload::WorkloadMode::Standard) {
             Ok(CalibrationApply::Terminated) => {
                 return Err(
                     "Calibration terminated; install stopped before desktop registration"
@@ -1640,6 +1702,8 @@ fn target_compile(paths: &InstallPaths, stage: &Path) -> Result<(), String> {
         "user-input.conf",
         "neon-calibration.json",
         "neon-battery.json",
+        neon_core::workload::CALIBRATION_MATRIX,
+        neon_core::workload::BATTERY_MATRIX,
     ] {
         let file = paths.config_dir.join(name);
         if file.try_exists().map_err(|e| e.to_string())? {
@@ -1710,6 +1774,8 @@ fn cmd_update_reviewed(
     mutation: Option<&MutationPlan>,
 ) -> Result<(), String> {
     settings::check_missing_config(paths)?;
+    let _player_guard = atomic::lock_closed_player(&paths.config_dir, "updating")?;
+    atomic::require_install_ownership(&paths.config_dir)?;
     let original = settings::read(&paths.neon_toml_path())?;
     let expected_digest = settings::content_sha256(&original);
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
@@ -1890,6 +1956,90 @@ fn cmd_update_reviewed(
     Ok(())
 }
 
+fn cmd_recover(paths: &InstallPaths, action: &RecoveryAction) -> Result<ExitCode, String> {
+    match action {
+        RecoveryAction::Journal { yes } => {
+            let plan = atomic::inspect_journal_quarantine(paths)?;
+            let lines = [
+                format!("Target: {}", paths.root_dir.display()),
+                format!("Archive: {}", plan.destination.display()),
+                "Current files and all recovery backups will be kept.".into(),
+                "This does not repair the installation. Verify and repair it afterward.".into(),
+            ];
+            if !approval::confirm(
+                "Archive the invalid transaction journal?",
+                &lines,
+                "Archive journal",
+                *yes,
+                false,
+            )? {
+                return Ok(ExitCode::from(130));
+            }
+            let _guard = atomic::lock(&paths.root_dir)?;
+            let _player = atomic::lock_closed_player(
+                &paths.config_dir,
+                "quarantining the transaction journal",
+            )?;
+            atomic::quarantine_reviewed_journal(paths, &plan)?;
+            ui::phase_done(
+                "Journal",
+                &format!("preserved at {}", plan.destination.display()),
+            );
+            ui::outro(
+                "Journal archived; installation not repaired. Run neon doctor, then neon repair or restore a verified snapshot.",
+            );
+        }
+        RecoveryAction::Ownership { yes } => {
+            if atomic::has_transaction_journal(&paths.root_dir) {
+                return Err(
+                    "A transaction journal exists. Recover it before reconstructing ownership."
+                        .into(),
+                );
+            }
+            let plan = atomic::inspect_ownership_recovery(paths)?;
+            let mut lines = vec![
+                format!("Target: {}", paths.root_dir.display()),
+                format!(
+                    "Record {} verified components. No existing files will be overwritten or removed.",
+                    plan.count()
+                ),
+            ];
+            if !plan.unverified.is_empty() {
+                lines.push(format!(
+                    "Keep {} unverified files outside Neon ownership:",
+                    plan.unverified.len()
+                ));
+                lines.extend(plan.unverified.iter().map(|name| format!("  {name}")));
+            }
+            if !approval::confirm(
+                "Reconstruct the missing ownership receipt?",
+                &lines,
+                "Record verified ownership",
+                *yes,
+                false,
+            )? {
+                return Ok(ExitCode::from(130));
+            }
+            let _guard = atomic::lock(&paths.root_dir)?;
+            let _player =
+                atomic::lock_closed_player(&paths.config_dir, "reconstructing ownership")?;
+            if atomic::has_transaction_journal(&paths.root_dir) {
+                return Err("A transaction appeared during review. Retry after recovery.".into());
+            }
+            atomic::restore_reviewed_ownership(paths, &plan)?;
+            ui::phase_done(
+                "Ownership",
+                &format!("{} verified components recorded", plan.count()),
+            );
+            for name in &plan.unverified {
+                ui::phase_info("Kept", &format!("Unverified: {name}"));
+            }
+            ui::outro("Ownership reconstructed. Run neon doctor to review installation health.");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), String> {
     let snaps = atomic::list_snapshots(&paths.root_dir);
     match snapshot {
@@ -1937,6 +2087,7 @@ fn validate_existing_config(paths: &InstallPaths) -> Result<(), String> {
 fn apply_calibration(
     paths: &InstallPaths,
     hw: &HardwareProfile,
+    mode: neon_core::workload::WorkloadMode,
 ) -> Result<CalibrationApply, String> {
     validate_existing_config(paths)?;
     let current = || {
@@ -1946,7 +2097,30 @@ fn apply_calibration(
         ))
     };
     let initial = current()?;
-    let result = match calibrate::run_calibration(paths, hw)? {
+    let schema = neon_core::config::sparse::SparseConfig::from_toml_str(&initial.0)
+        .map_err(|e| e.to_string())?
+        .schema_version;
+    let standard = mode == neon_core::workload::WorkloadMode::Standard;
+    if !standard {
+        if schema != 2 {
+            return Err(
+                "Run neon config migrate --apply before adding workload measurements.".into(),
+            );
+        }
+        let base = if crate::power_source::probe_power_source()
+            == neon_core::governor::PowerSource::Battery
+        {
+            neon_core::workload::Workload::load_battery(&paths.config_dir)
+        } else {
+            neon_core::workload::Workload::load(&paths.config_dir)
+        };
+        if base.is_none() {
+            return Err(
+                "Run neon calibrate for this power mode before adding targeted workloads.".into(),
+            );
+        }
+    }
+    let mut result = match calibrate::run_calibration(paths, hw, mode)? {
         calibrate::CalibrationOutcome::Completed(result) => result,
         calibrate::CalibrationOutcome::Cancelled => {
             ui::phase_info("Calibration", "cancelled; settings unchanged");
@@ -1985,17 +2159,73 @@ fn apply_calibration(
         );
         return Ok(CalibrationApply::Incomplete);
     }
+    let previous = if result.battery {
+        neon_core::workload::Workload::load_battery(&paths.config_dir)
+    } else {
+        neon_core::workload::Workload::load(&paths.config_dir)
+    };
+    if let Some(issue) = previous.as_ref().and_then(|p| p.matrix_issue.as_deref()) {
+        ui::phase_warn("Calibration", issue);
+    }
+    if let Some(measurement) = result.profile.take() {
+        if standard {
+            let mut base = measurement;
+            if let Some(previous) = previous {
+                for record in previous.additional {
+                    if base.merge_measurement(record).is_err() {
+                        ui::phase_info("Calibration", "Incompatible prior measurement not reused.");
+                    }
+                }
+            }
+            result.profile = Some(base);
+        } else {
+            let mut base = previous
+                .ok_or("Power mode or calibration changed; run standard calibration first.")?;
+            base.merge_measurement(measurement).map_err(str::to_owned)?;
+            result.profile = Some(base);
+        }
+    }
+    if !standard {
+        let matrix = result
+            .profile
+            .as_ref()
+            .ok_or("No targeted measurement; previous settings kept.")?;
+        let measured = matrix
+            .additional
+            .iter()
+            .find(|record| record.mode == mode)
+            .ok_or("Targeted measurement missing")?;
+        ui::phase_info(
+            "Measured",
+            &format!(
+                "{} · {} × {} · 24 fps {} · 60 fps {}{}",
+                mode.label(),
+                measured.width,
+                measured.height,
+                measured.cinema.as_str(),
+                measured.fast.as_str(),
+                if measured.fast_qualified == Some(false) {
+                    " (deadline missed)"
+                } else {
+                    ""
+                }
+            ),
+        );
+        ui::phase_info(
+            "Calibration",
+            &format!(
+                "{} workload records retained for this power mode.",
+                matrix.additional.len() + 1
+            ),
+        );
+    }
     if result.battery {
         let Some(profile) = result.profile else {
             return Ok(CalibrationApply::Incomplete);
         };
         let stage = atomic::staging(&paths.root_dir)?;
         let _cleanup = Cleanup(stage.clone());
-        std::fs::write(
-            stage.join("neon-battery.json"),
-            serde_json::to_vec(&profile).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        stage_calibration_records(paths, &stage, &profile, true, standard)?;
         atomic::apply_staged_config(&stage, &paths.root_dir, &paths.config_dir)?;
         ui::phase_done(
             "Battery",
@@ -2014,9 +2244,12 @@ fn apply_calibration(
         return Ok(CalibrationApply::Applied);
     }
     let prev_tier = cfg.hardware.calibrated_tier;
-    cfg.hardware.calibrated_tier = result.chosen_tier;
-    apply_config_transaction(paths, &cfg, true, result.profile.as_ref())?;
-    if let Some(profile) = result.profile {
+    cfg.hardware.calibrated_tier = result.profile.as_ref().map_or(
+        result.chosen_tier,
+        neon_core::workload::Workload::maximum_tier,
+    );
+    apply_config_transaction(paths, &cfg, true, result.profile.as_ref(), standard)?;
+    if standard && let Some(profile) = result.profile {
         if profile.fast_qualified == Some(false) {
             ui::phase_warn("60 fps", "Lite safety cap · benchmark missed deadline");
         } else {
@@ -2066,11 +2299,14 @@ fn apply_calibration(
     Ok(CalibrationApply::Applied)
 }
 
-fn cmd_calibrate(paths: &InstallPaths) -> Result<ExitCode, String> {
+fn cmd_calibrate(
+    paths: &InstallPaths,
+    mode: neon_core::workload::WorkloadMode,
+) -> Result<ExitCode, String> {
     load_existing_config(paths)?;
     ui::header("Neon Calibrate");
     let hw = HardwareProfile::detect();
-    match apply_calibration(paths, &hw)? {
+    match apply_calibration(paths, &hw, mode)? {
         CalibrationApply::Applied => {
             ui::outro("Calibration applied.");
             Ok(ExitCode::SUCCESS)
@@ -2094,11 +2330,50 @@ fn cmd_calibrate(paths: &InstallPaths) -> Result<ExitCode, String> {
     }
 }
 
+fn stage_calibration_records(
+    paths: &InstallPaths,
+    stage: &std::path::Path,
+    profile: &neon_core::workload::Workload,
+    battery: bool,
+    standard: bool,
+) -> Result<(), String> {
+    use neon_core::workload::{BATTERY_MATRIX, CALIBRATION_MATRIX};
+    let (primary, companion) = if battery {
+        ("neon-battery.json", BATTERY_MATRIX)
+    } else {
+        ("neon-calibration.json", CALIBRATION_MATRIX)
+    };
+    let base = if standard {
+        let bytes = profile.base_bytes().map_err(|e| e.to_string())?;
+        std::fs::write(stage.join(primary), &bytes).map_err(|e| e.to_string())?;
+        bytes
+    } else {
+        atomic::read_regular_text(&paths.config_dir.join(primary), 1024)
+            .map_err(|e| e.to_string())?
+            .into_bytes()
+    };
+    if !profile.additional.is_empty()
+        || paths
+            .config_dir
+            .join(companion)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        std::fs::write(
+            stage.join(companion),
+            profile.matrix_bytes(&base).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn apply_config_transaction(
     paths: &InstallPaths,
     cfg: &NeonConfig,
     write_toml: bool,
     profile: Option<&neon_core::workload::Workload>,
+    standard: bool,
 ) -> Result<(), String> {
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
@@ -2110,11 +2385,7 @@ fn apply_config_transaction(
             == 2
         {
             if let Some(profile) = profile {
-                std::fs::write(
-                    staging.join("neon-calibration.json"),
-                    serde_json::to_vec(profile).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
+                stage_calibration_records(paths, &staging, profile, false, standard)?;
             } else {
                 settings::save_machine(&staging, cfg)?;
             }
@@ -2129,7 +2400,7 @@ fn apply_config_transaction(
 fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
     let cfg = load_existing_config(paths)?;
     ui::header("Neon Apply");
-    apply_config_transaction(paths, &cfg, false, None)?;
+    apply_config_transaction(paths, &cfg, false, None, true)?;
     ui::phase_done(
         "Config",
         &format!("applied neon.toml to {}", paths.config_dir.display()),
@@ -2394,7 +2665,7 @@ struct UninstallIdentity {
     #[cfg(unix)]
     device_inode: (u64, u64),
     #[cfg(windows)]
-    created: u64,
+    directory: windows_directory::DirectoryIdentity,
 }
 
 impl UninstallIdentity {
@@ -2421,10 +2692,8 @@ impl UninstallIdentity {
                 (meta.dev(), meta.ino())
             },
             #[cfg(windows)]
-            created: {
-                use std::os::windows::fs::MetadataExt;
-                meta.creation_time()
-            },
+            directory: windows_directory::DirectoryIdentity::capture(path)
+                .map_err(|e| format!("Cannot identify install directory: {e}"))?,
         })
     }
 }
@@ -2444,7 +2713,7 @@ fn uninstall_review(
         UninstallIdentity::capture(&paths.root_dir)?,
         UninstallIdentity::capture(&paths.config_dir)?,
     );
-    let receipt = atomic::load_ownership(&paths.config_dir)?;
+    let receipt = atomic::require_install_ownership(&paths.config_dir)?;
     let versions_path = paths.config_dir.join("installed-versions.json");
     let versions_digest = atomic::regular_file_metadata(&versions_path)
         .map_err(|e| e.to_string())?
@@ -2947,6 +3216,8 @@ fn uninstall_plan(
             "neon.pre-migration.toml",
             "neon-calibration.json",
             "neon-battery.json",
+            neon_core::workload::CALIBRATION_MATRIX,
+            neon_core::workload::BATTERY_MATRIX,
         ]
         .iter()
         .map(|rel| paths.config_dir.join(rel))
@@ -2978,10 +3249,11 @@ fn uninstall_plan(
     {
         internal.push(cache);
     }
-    let mut deferred = vec![
-        paths.config_dir.join("mpv.conf"),
-        paths.config_dir.join("installed-versions.json"),
-    ];
+    let mut deferred = Vec::new();
+    if receipt.is_none_or(|r| r.config_files.iter().any(|rel| rel == "mpv.conf")) {
+        deferred.push(paths.config_dir.join("mpv.conf"));
+    }
+    deferred.push(paths.config_dir.join("installed-versions.json"));
     if purge_user {
         deferred.push(paths.config_dir.join("neon.toml"));
     }
@@ -3028,7 +3300,7 @@ fn run_uninstall(
     )?;
     UninstallIdentity::capture(&paths.root_dir)?;
     UninstallIdentity::capture(&paths.config_dir)?;
-    let receipt = atomic::load_ownership(&paths.config_dir)?;
+    let receipt = atomic::require_install_ownership(&paths.config_dir)?;
     let manager_digest =
         if receipt.is_some() && paths.root_dir.join(atomic::manager_filename()).is_file() {
             provision::Versions::read_receipt(paths)?
@@ -3218,6 +3490,19 @@ fn run_uninstall(
 
     for path in &plan.deferred {
         remove_path(path, &mut failures);
+    }
+    #[cfg(windows)]
+    {
+        drop(_player_session_guard);
+        if matches!(std::fs::symlink_metadata(paths.plugin_dest()), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            let sentinel = paths.config_dir.join(windows_session::NAME);
+            match atomic::regular_file_metadata(&sentinel) {
+                Ok(Some(meta)) if meta.len() == 0 => remove_path(&sentinel, &mut failures),
+                Ok(None) => (),
+                _ => ui::phase_warn("Files", "Unexpected player lock file kept"),
+            }
+        }
     }
     for dir in &plan.prune_dirs {
         remove_dir_if_empty(dir);
@@ -3434,7 +3719,8 @@ echo neon-compiled-v1
         std::fs::create_dir_all(root.join(".neon-swap-123-456-0")).unwrap();
         std::fs::write(config.join("mpv.conf"), "vo=gpu-next").unwrap();
         std::fs::write(config.join("input.conf"), "q quit").unwrap();
-        std::fs::write(config.join("installed-versions.json"), "{}").unwrap();
+        std::fs::write(config.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
+        std::fs::write(atomic::ownership_path(config), r#"{"schema_version":1,"config_files":["mpv.conf","input.conf","installed-versions.json","scripts/neon_ui/main.lua"],"runtime_files":[]}"#).unwrap();
         std::fs::write(root.join(".neon-release"), "archive").unwrap();
         std::fs::write(root.join("install.log"), "step: Install\nerror: fixture\n").unwrap();
         std::fs::write(config.join("neon.toml"), "schema_version = 1").unwrap();
@@ -3552,7 +3838,7 @@ echo neon-compiled-v1
                 .contains(&paths.config_dir.join("scripts/neon_ui"))
         );
         assert!(!plan.managed.contains(&paths.root_dir.join("mpv.exe")));
-        assert_eq!(plan.user.len(), 13);
+        assert_eq!(plan.user.len(), 15);
         for rel in [
             "neon.previous.toml",
             "neon.pre-migration.toml",
@@ -3587,6 +3873,24 @@ echo neon-compiled-v1
         remove_path(&base.join("file/missing"), &mut failures);
         assert_eq!(failures.len(), 1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_identity_rejects_renamed_then_recreated_directory() {
+        let base =
+            std::env::temp_dir().join(format!("neon-windows-uninstall-id-{}", std::process::id()));
+        let old = base.with_extension("old");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::create_dir_all(&base).unwrap();
+        let original = UninstallIdentity::capture(&base).unwrap();
+        std::fs::rename(&base, &old).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        assert_ne!(original, UninstallIdentity::capture(&base).unwrap());
+        drop(original);
+        std::fs::remove_dir(&base).unwrap();
+        std::fs::remove_dir(&old).unwrap();
     }
 
     #[cfg(unix)]
@@ -4308,6 +4612,40 @@ echo neon-compiled-v1
         );
         assert!(!atomic::ownership_path(&paths.config_dir).exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn online_install_refuses_script_only_foreign_mpv_directory() {
+        let base =
+            std::env::temp_dir().join(format!("neon-foreign-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(paths.config_dir.join("scripts")).unwrap();
+        let user = paths.config_dir.join("scripts/custom.lua");
+        std::fs::write(&user, "-- user's mpv script").unwrap();
+        let opts = InstallOpts {
+            tier: None,
+            preset: None,
+            channel: None,
+            bundle_dir: None,
+            offline: false,
+            skip_binaries: true,
+            skip_calibrate: true,
+            no_header: true,
+            setup: None,
+        };
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        assert!(
+            cmd_install_with_manifest(&paths, &opts, &manifest)
+                .unwrap_err()
+                .contains("non-Neon")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user).unwrap(),
+            "-- user's mpv script"
+        );
+        assert!(!atomic::ownership_path(&paths.config_dir).exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

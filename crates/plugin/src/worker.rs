@@ -25,6 +25,10 @@ pub enum WorkerTask {
         gen_id: u64,
         url: String,
     },
+    LookupAniList {
+        request: u64,
+        title: String,
+    },
     LookupAniSkip {
         gen_id: u64,
         mal_id: u64,
@@ -68,6 +72,10 @@ pub enum WorkerResult {
         gen_id: u64,
         title: String,
     },
+    AniList {
+        request: u64,
+        result: Result<crate::anilist::SearchResult, crate::anilist::Failure>,
+    },
     AniSkip {
         gen_id: u64,
         result: Result<Vec<SkipInterval>, &'static str>,
@@ -96,6 +104,7 @@ enum Scope {
     Skip,
     Extract,
     Discovery,
+    AniList,
 }
 
 impl WorkerTask {
@@ -103,6 +112,7 @@ impl WorkerTask {
         match self {
             Self::ResolveHttpTitle { .. } => (0, Some(Scope::Title)),
             Self::LookupAniSkip { .. } | Self::LookupSkipDb { .. } => (0, Some(Scope::Skip)),
+            Self::LookupAniList { .. } => (0, Some(Scope::AniList)),
             Self::ExtractSubtitles { .. } => (1, Some(Scope::Extract)),
             Self::ExportAbClip { .. } => (2, None),
             Self::Discover { .. } => (3, Some(Scope::Discovery)),
@@ -117,6 +127,10 @@ impl WorkerTask {
             Self::Discover { request, .. } => Some(WorkerResult::Discovered {
                 request: *request,
                 result: Err(ERROR),
+            }),
+            Self::LookupAniList { request, .. } => Some(WorkerResult::AniList {
+                request: *request,
+                result: Err(crate::anilist::Failure::new(ERROR)),
             }),
             Self::LookupAniSkip { gen_id, .. } => Some(WorkerResult::AniSkip {
                 gen_id: *gen_id,
@@ -155,8 +169,8 @@ struct Stamp {
 struct Gate {
     stop: AtomicBool,
     load: AtomicU64,
-    latest: [AtomicU64; 4],
-    active_http: Mutex<[Option<(Stamp, ureq::Agent)>; 4]>,
+    latest: [AtomicU64; 5],
+    active_http: Mutex<[Option<(Stamp, ureq::Agent)>; 5]>,
 }
 
 impl Gate {
@@ -324,6 +338,9 @@ impl BackgroundWorker {
     pub fn cancel_subtitle_search(&self) {
         self.cancel(Scope::Extract);
     }
+    pub fn cancel_anilist(&self) {
+        self.cancel(Scope::AniList);
+    }
     pub fn cancel_skip_lookup(&self) {
         self.cancel(Scope::Skip);
     }
@@ -410,7 +427,7 @@ fn metadata_agent() -> Result<ureq::Agent, &'static str> {
                 .map_err(|_| "Invalid metadata CA bundle")?,
         );
     }
-    Ok(builder.build().new_agent())
+    Ok(crate::http_transport::agent(builder.build()))
 }
 
 fn spawn_lane(
@@ -475,6 +492,18 @@ fn execute_task(
         WorkerTask::ResolveHttpTitle { gen_id, url } => WorkerResult::HttpTitle {
             gen_id,
             title: resolve_http_title(&url)?,
+        },
+        WorkerTask::LookupAniList { request, title } => WorkerResult::AniList {
+            request,
+            result: metadata_agent()
+                .and_then(register)
+                .map_err(crate::anilist::Failure::new)
+                .and_then(|agent| {
+                    if cancelled() {
+                        return Err(crate::anilist::Failure::new("Network task cancelled"));
+                    }
+                    crate::anilist::search(&agent, &title)
+                }),
         },
         WorkerTask::LookupAniSkip {
             gen_id,
@@ -1063,6 +1092,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn clip_publication_cannot_be_mutated_by_ordinary_inherited_writer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("neon-clip-grandchild-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tool = dir.join("ffmpeg");
+        let script = r#"#!/bin/sh
+for output do :; done
+exec 9>"$output"
+printf 'complete-clip' >&9
+(sleep 0.5; printf '%s' '-mutation' >&9) &
+exit 0
+"#;
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src = dir.join("source.mkv");
+        std::fs::write(&src, b"fixture").unwrap();
+        let out = dir.join("out");
+        let exported =
+            export_ab_clip(src.to_str().unwrap(), 0., 1., &out, Some(&dir), &|| false).unwrap();
+        assert_eq!(std::fs::read(&exported).unwrap(), b"complete-clip");
+        std::thread::sleep(Duration::from_millis(750));
+        assert_eq!(
+            std::fs::read(&exported).unwrap(),
+            b"complete-clip",
+            "descendant mutated published inode after success"
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn test_worker() -> BackgroundWorker {
         let (_results, rx) = mpsc::sync_channel(RESULT_QUEUE_CAP);
         BackgroundWorker {
@@ -1081,11 +1142,12 @@ mod tests {
         let worker = test_worker();
         let gate = worker.gate.clone();
         let agent = || {
-            ureq::Agent::config_builder()
-                .proxy(None)
-                .timeout_global(Some(Duration::from_secs(5)))
-                .build()
-                .new_agent()
+            crate::http_transport::agent(
+                ureq::Agent::config_builder()
+                    .proxy(None)
+                    .timeout_global(Some(Duration::from_secs(5)))
+                    .build(),
+            )
         };
         for stalled_body in [false, true] {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();

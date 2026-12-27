@@ -1,11 +1,12 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use neon_core::config::{HardwareTier, TargetOs};
+use neon_core::workload::WorkloadMode;
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
@@ -153,36 +154,84 @@ struct BenchmarkSample {
     paced: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+pub enum CalibrationWorkload {
+    #[default]
+    Standard,
+    #[value(name = "native-1080p")]
+    Native1080p,
+    #[value(name = "anime-upscale-1080p")]
+    AnimeUpscale1080p,
+    #[value(name = "cinema-upscale-1080p")]
+    CinemaUpscale1080p,
+    #[value(name = "downscale-4k")]
+    Downscale4k,
+}
+
+impl CalibrationWorkload {
+    pub fn mode(self) -> WorkloadMode {
+        match self {
+            Self::Standard => WorkloadMode::Standard,
+            Self::Native1080p => WorkloadMode::Native1080p,
+            Self::AnimeUpscale1080p => WorkloadMode::AnimeUpscale1080p,
+            Self::CinemaUpscale1080p => WorkloadMode::CinemaUpscale1080p,
+            Self::Downscale4k => WorkloadMode::Downscale4k,
+        }
+    }
+}
+
 pub fn run_calibration(
     paths: &InstallPaths,
     hw: &HardwareProfile,
+    mode: WorkloadMode,
 ) -> Result<CalibrationOutcome, String> {
     let _interrupt = InterruptGuard::install()
         .map_err(|e| format!("Could not enable calibration cancellation: {e}"))?;
     let deadline = Instant::now() + CALIBRATION_TIMEOUT;
     let heuristic = hw.heuristic_tier();
-    let balanced_shaders = tier_benchmark_shaders(&paths.config_dir, HardwareTier::Balanced);
-    let high_shaders = tier_benchmark_shaders(&paths.config_dir, HardwareTier::High);
+    let balanced_shaders =
+        tier_benchmark_shaders_for(&paths.config_dir, HardwareTier::Balanced, mode);
+    let high_shaders = tier_benchmark_shaders_for(&paths.config_dir, HardwareTier::High, mode);
+    if mode != WorkloadMode::Standard && balanced_shaders.is_none() {
+        return Ok(CalibrationOutcome::Incomplete(
+            "Targeted workload requires its Balanced shader chain; verify installed shader assets."
+                .into(),
+        ));
+    }
     if balanced_shaders.is_none() && high_shaders.is_none() {
         return Ok(CalibrationOutcome::Incomplete(
             "Benchmark shaders missing. Run neon repair.".into(),
         ));
+    }
+    if mode != WorkloadMode::Standard && high_shaders.is_none() {
+        ui::phase_info(
+            "Calibration",
+            "High shader chain unavailable; measuring Balanced only.",
+        );
     }
     let temp_dir = create_calibration_dir()?;
     let _cleanup = crate::Cleanup(temp_dir.clone());
     let shader_cache_dir = temp_dir.join("shader-cache");
     std::fs::create_dir(&shader_cache_dir)
         .map_err(|e| format!("Cannot create benchmark cache: {e}"))?;
-    let sample_path = temp_dir.join("pattern_720p.mkv");
+    let sample_path = temp_dir.join("pattern.mkv");
+    let primary_source = mode.source();
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    ui::subtitle("GPU test · up to 60 seconds. A smaller workload may be tested if needed.");
+    if mode == WorkloadMode::Standard {
+        ui::subtitle("GPU test · up to 60 seconds. A smaller workload may be tested if needed.");
+    } else {
+        ui::subtitle(&format!(
+            "{} · fullscreen GPU test, up to 60 seconds. The measured display size is required in playback.",
+            mode.label()
+        ));
+    }
     ui::subtitle(
         "Click the test window, then press Esc to cancel, or press Ctrl+C here. Closing the window also cancels and leaves settings unchanged.",
     );
     ui::status_live("Calibration", "generating sample...");
     let sample_deadline = deadline.min(Instant::now() + SAMPLE_TIMEOUT);
-    match generate_test_pattern(&ffmpeg_bin, &sample_path, sample_deadline, NORMAL) {
+    match generate_test_pattern(&ffmpeg_bin, &sample_path, sample_deadline, primary_source) {
         ChildOutcome::Cancelled => return Ok(cancelled_outcome()),
         ChildOutcome::TimedOut => return Ok(CalibrationOutcome::TimedOut),
         ChildOutcome::Success if valid_sample(&sample_path) => {}
@@ -199,7 +248,7 @@ pub fn run_calibration(
 
     ui::status_live("Calibration", "measuring playback...");
     let power = crate::power_source::probe_power_source();
-    let fingerprint = neon_core::workload::Workload::fingerprint(&paths.config_dir)
+    let fingerprint = neon_core::workload::Workload::fingerprint_for(&paths.config_dir, mode)
         .ok_or("Cannot read benchmark shaders")?;
     let run = |source| {
         benchmark_mpv(
@@ -214,11 +263,13 @@ pub fn run_calibration(
             &temp_dir.join("cal-session.txt"),
             deadline,
             source,
+            mode,
         )
     };
-    let mut source = NORMAL;
+    let mut source = primary_source;
     let mut result = run(source);
-    if let Err(BenchReject::Window(w, h, true)) = &result
+    if mode == WorkloadMode::Standard
+        && let Err(BenchReject::Window(w, h, true)) = &result
         && *w > COMPACT[0] * 13 / 10
         && *h > COMPACT[1] * 13 / 10
         && (*w < MIN_BENCH_WIDTH || *h < MIN_BENCH_HEIGHT)
@@ -241,7 +292,8 @@ pub fn run_calibration(
             }
         }
     }
-    if source == NORMAL
+    if mode == WorkloadMode::Standard
+        && source == NORMAL
         && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(20)
         && let Ok(normal) = &result
         && normal.fast.is_some()
@@ -304,6 +356,12 @@ pub fn run_calibration(
         Err(BenchReject::Incomplete(reason)) => {
             return Ok(CalibrationOutcome::Incomplete(reason));
         }
+        Err(BenchReject::Window(width, height, _)) if mode != WorkloadMode::Standard => {
+            return Ok(CalibrationOutcome::Incomplete(format!(
+                "Measured image {width}×{height} does not match {} workload. Use an appropriate display or run standard calibration.",
+                mode.label()
+            )));
+        }
         Err(BenchReject::Window(width, height, stable)) => SessionOutcome {
             window_mismatch: Some((width, height)),
             window_unstable: !stable,
@@ -322,7 +380,7 @@ pub fn run_calibration(
         return Ok(cancelled_outcome());
     }
     if crate::power_source::probe_power_source() != power
-        || neon_core::workload::Workload::fingerprint(&paths.config_dir).as_ref()
+        || neon_core::workload::Workload::fingerprint_for(&paths.config_dir, mode).as_ref()
             != Some(&fingerprint)
     {
         return Ok(CalibrationOutcome::Incomplete(
@@ -359,7 +417,12 @@ pub fn run_calibration(
     ui::clear_live();
 
     let (chosen_tier, used_live_benchmark) = select_calibrated_tier(
-        outcome.high.as_ref(),
+        outcome.high.as_ref().filter(|_| {
+            mode == WorkloadMode::Standard
+                || outcome
+                    .balanced
+                    .is_some_and(|sample| tier_accepted(HardwareTier::Balanced, &sample))
+        }),
         outcome.balanced.as_ref(),
         outcome.lite.as_ref(),
         outcome.shader_failed,
@@ -380,6 +443,10 @@ pub fn run_calibration(
         battery: power == neon_core::governor::PowerSource::Battery,
         profile: outcome.geometry.zip(outcome.fast).map(|((w, h), fast)| {
             neon_core::workload::Workload {
+                matrix_version: u8::from(mode != WorkloadMode::Standard),
+                mode,
+                additional: Vec::new(),
+                matrix_issue: None,
                 source,
                 cinema: chosen_tier,
                 shaders: fingerprint,
@@ -511,19 +578,6 @@ enum ChildOutcome {
     Cancelled,
 }
 
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        if pid > 1 {
-            // SAFETY: The child was spawned in its own process group with this id.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn bounded_child(cmd: &mut Command, deadline: Instant, cancelled: &AtomicBool) -> ChildOutcome {
     if cancelled.load(Ordering::Relaxed) {
         return ChildOutcome::Cancelled;
@@ -534,34 +588,26 @@ fn bounded_child(cmd: &mut Command, deadline: Instant, cancelled: &AtomicBool) -
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(mut child) = crate::proc::BoundedChild::spawn(cmd) else {
         return ChildOutcome::SpawnFailed;
     };
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            kill_child_tree(&mut child);
             return ChildOutcome::Cancelled;
         }
         if Instant::now() >= deadline {
-            kill_child_tree(&mut child);
             return ChildOutcome::TimedOut;
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
+        match child.exited() {
+            Ok(true) => {
+                return if child.finish().is_ok_and(|status| status.success()) {
                     ChildOutcome::Success
                 } else {
                     ChildOutcome::Failed
                 };
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(false) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => {
-                kill_child_tree(&mut child);
                 return ChildOutcome::Failed;
             }
         }
@@ -611,19 +657,21 @@ fn generate_test_pattern(
     ChildOutcome::Failed
 }
 
+#[cfg(test)]
 fn tier_benchmark_shaders(config_dir: &Path, tier: HardwareTier) -> Option<Vec<String>> {
-    let candidates: &[&str] = match tier {
-        HardwareTier::High => &["shaders/CfL_Prediction.glsl", "shaders/ArtCNN_C4F32.glsl"],
-        HardwareTier::Balanced => &[
-            "shaders/CfL_Prediction_Lite.glsl",
-            "shaders/ArtCNN_C4F16.glsl",
-        ],
-        HardwareTier::Lite | HardwareTier::Purist => return Some(Vec::new()),
-    };
+    tier_benchmark_shaders_for(config_dir, tier, WorkloadMode::Standard)
+}
+
+fn tier_benchmark_shaders_for(
+    config_dir: &Path,
+    tier: HardwareTier,
+    mode: WorkloadMode,
+) -> Option<Vec<String>> {
+    let candidates = mode.shader_chain(tier);
 
     let mut resolved = Vec::with_capacity(candidates.len());
     for rel in candidates {
-        let path = config_dir.join(rel);
+        let path = config_dir.join("shaders").join(rel);
         let metadata = std::fs::metadata(&path).ok()?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 16 * 1024 * 1024 {
             return None;
@@ -667,15 +715,41 @@ fn lua_shader_list(shaders: &Option<Vec<String>>) -> String {
     }
 }
 
+#[cfg(test)]
 fn build_bench_lua(
     result_path: &Path,
     balanced_shaders: &Option<Vec<String>>,
     high_shaders: &Option<Vec<String>>,
     heuristic_high: bool,
+    source: [u64; 2],
+) -> String {
+    build_bench_lua_for(
+        result_path,
+        balanced_shaders,
+        high_shaders,
+        heuristic_high,
+        source,
+        WorkloadMode::Standard,
+    )
+}
+
+fn build_bench_lua_for(
+    result_path: &Path,
+    balanced_shaders: &Option<Vec<String>>,
+    high_shaders: &Option<Vec<String>>,
+    heuristic_high: bool,
     [w, h]: [u64; 2],
+    mode: WorkloadMode,
 ) -> String {
     let header = format!(
-        "local source_width,source_height={w},{h}\nlocal out_path = {}\nlocal warmup = {}\nlocal last_sample = {}\nlocal probe_max = {}\nlocal heuristic_high = {}\nlocal balanced_shaders = {}\nlocal high_shaders = {}\n",
+        "local source_width,source_height={w},{h}\nlocal workload_mode = {}\nlocal out_path = {}\nlocal warmup = {}\nlocal last_sample = {}\nlocal probe_max = {}\nlocal heuristic_high = {}\nlocal balanced_shaders = {}\nlocal high_shaders = {}\n",
+        lua_long_string(match mode {
+            WorkloadMode::Standard => "standard",
+            WorkloadMode::Native1080p => "native",
+            WorkloadMode::AnimeUpscale1080p => "anime",
+            WorkloadMode::CinemaUpscale1080p => "cinema",
+            WorkloadMode::Downscale4k => "downscale",
+        }),
         lua_long_string(&result_path.to_string_lossy()),
         BENCH_WARMUP_FRAMES,
         BENCH_LAST_SAMPLE_FRAME,
@@ -802,6 +876,9 @@ start_tier = function()
     pending_error = 0
     max_passes = 0
     show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps"))
+    local linear = not (workload_mode=="downscale" and current.name=="high")
+    mp.set_property_native("linear-downscaling", linear)
+    if mp.get_property_native("linear-downscaling") ~= linear then tier_error = 1 end
     if #current.shaders == 0 then
         mp.commandv("change-list", "glsl-shaders", "clr", "")
     else
@@ -848,7 +925,20 @@ mp.add_periodic_timer(0.008, function()
             return
         end
         win_w, win_h = image_size()
-        if win_w*10 <= source_width*13 or win_h*10 <= source_height*13 then
+        local geometry_ok
+        if workload_mode=="native" then
+            geometry_ok=win_w*100>=source_width*96 and win_h*100>=source_height*96 and win_w*100<=source_width*105 and win_h*100<=source_height*105
+        elseif workload_mode=="downscale" then
+            geometry_ok=win_w*2>=source_width and win_h*2>=source_height and win_w*105<source_width*100 and win_h*105<source_height*100
+        else
+            geometry_ok=win_w*10>source_width*13 and win_h*10>source_height*13
+        end
+        local pix = mp.get_property("video-out-params/hw-pixelformat") or mp.get_property("video-out-params/pixelformat")
+        if workload_mode ~= "standard" and pix ~= "yuv420p" and pix ~= "nv12" then
+            write_lines("invalid")
+            return
+        end
+        if not geometry_ok then
             write_lines(string.format("window %d %d %d", win_w, win_h, window_stable))
             return
         end
@@ -862,7 +952,7 @@ mp.add_periodic_timer(0.008, function()
         if vp and vp.fresh and #vp.fresh > 0 then
             if max_passes == 0 or #vp.fresh < max_passes then max_passes = #vp.fresh end
             local total_ns = 0
-            local luma, chroma = false, false
+            local luma, chroma, aggregation, subpixel, ssim_final, ssim_mean = false, false, false, false, false, false
             local model = current.name == "high" and "C4F32" or "C4F16"
             for _, pass in ipairs(vp.fresh) do
                 if type(pass.last) ~= "number" or pass.last <= 0 then return end
@@ -870,8 +960,20 @@ mp.add_periodic_timer(0.008, function()
                 local desc = type(pass.desc) == "string" and pass.desc or ""
                 luma = luma or desc:find("ArtCNN " .. model .. " (Depth-To-Space)", 1, true)
                 chroma = chroma or desc:find("Chroma From Luma Prediction (Upscaling Chroma)", 1, true)
+                aggregation = aggregation or desc:find("aggregation", 1, true)
+                subpixel = subpixel or desc:find("sub-pixel convolution 1", 1, true)
+                ssim_final = ssim_final or desc:find("SSimDownscaler final pass", 1, true)
+                ssim_mean = ssim_mean or desc:find("SSimDownscaler mean & R", 1, true)
             end
-            if #current.shaders > 0 and not (luma and chroma) then tier_error = 1 end
+            local chain_seen = chroma
+            if workload_mode=="standard" or workload_mode=="anime" then
+                chain_seen = chain_seen and luma
+            elseif workload_mode=="cinema" and current.name=="high" then
+                chain_seen = chain_seen and aggregation and subpixel
+            elseif workload_mode=="downscale" and current.name=="high" then
+                chain_seen = chain_seen and ssim_final and ssim_mean
+            end
+            if #current.shaders > 0 and not chain_seen then tier_error = 1 end
             if total_ns > 0 then samples[#samples + 1] = total_ns / 1e6 end
         end
     elseif frame_count > last_sample then
@@ -983,16 +1085,25 @@ fn build_mpv_benchmark_args(
 fn parse_benchmark_result(raw: &str, expected_api: &str) -> Result<SessionOutcome, BenchReject> {
     parse_session(raw, expected_api, NORMAL)
 }
+#[cfg(test)]
 fn parse_session(
     raw: &str,
     expected_api: &str,
     source: [u64; 2],
 ) -> Result<SessionOutcome, BenchReject> {
+    parse_session_for(raw, expected_api, source, WorkloadMode::Standard)
+}
+fn parse_session_for(
+    raw: &str,
+    expected_api: &str,
+    source: [u64; 2],
+    mode: WorkloadMode,
+) -> Result<SessionOutcome, BenchReject> {
     let normalized = raw.replace("\r\n", "\n");
     let mut runs = normalized.split("\nfast\n");
-    let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api, source)?;
+    let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api, source, mode)?;
     if let Some(raw_fast) = runs.next() {
-        let fast = parse_run(raw_fast, expected_api, source)?;
+        let fast = parse_run(raw_fast, expected_api, source, mode)?;
         if fast.shader_failed && fast.balanced.is_none() && fast.high.is_none() {
             return Err(BenchReject::Incomplete(
                 "60 fps shader passes could not be confirmed".into(),
@@ -1007,7 +1118,9 @@ fn parse_session(
         let baseline = fast.lite.is_some_and(|s| sustained_at(&s, 1000. / 60., 0));
         let tier = if !baseline {
             HardwareTier::Lite
-        } else if fast.high.is_some_and(headroom) {
+        } else if fast.high.is_some_and(headroom)
+            && (mode == WorkloadMode::Standard || fast.balanced.is_some_and(balanced))
+        {
             HardwareTier::High
         } else if fast.balanced.is_some_and(balanced) {
             HardwareTier::Balanced
@@ -1024,6 +1137,7 @@ fn parse_run(
     raw: &str,
     expected_api: &str,
     source: [u64; 2],
+    mode: WorkloadMode,
 ) -> Result<SessionOutcome, BenchReject> {
     let mut outcome = SessionOutcome::default();
     let mut passes: [Option<u64>; 3] = [None, None, None];
@@ -1087,7 +1201,7 @@ fn parse_run(
         if width > 32768 || height > 32768 {
             return Err(BenchReject::Invalid);
         }
-        if width * 10 <= source[0] * 13 || height * 10 <= source[1] * 13 || !stable {
+        if !mode.geometry_matches(source, [width, height]) || !stable {
             return Err(BenchReject::Window(width, height, stable));
         }
         if geometry
@@ -1265,6 +1379,7 @@ fn benchmark_mpv(
     result_path: &Path,
     deadline: Instant,
     source: [u64; 2],
+    mode: WorkloadMode,
 ) -> Result<SessionOutcome, BenchReject> {
     match std::fs::remove_file(result_path) {
         Ok(()) => {}
@@ -1277,16 +1392,24 @@ fn benchmark_mpv(
     }
     std::fs::write(
         script_path,
-        build_bench_lua(
+        build_bench_lua_for(
             result_path,
             balanced_shaders,
             high_shaders,
             heuristic_high,
             source,
+            mode,
         ),
     )
     .map_err(|_| BenchReject::Incomplete("benchmark script could not be written".to_string()))?;
-    let args = build_mpv_benchmark_args(sample, os, shader_cache_dir, script_path);
+    let mut args = build_mpv_benchmark_args(sample, os, shader_cache_dir, script_path);
+    if mode != WorkloadMode::Standard {
+        let fullscreen = args
+            .iter_mut()
+            .find(|arg| *arg == "--fullscreen=no")
+            .ok_or(BenchReject::Invalid)?;
+        *fullscreen = "--fullscreen=yes".into();
+    }
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
     let child_outcome = bounded_child(&mut cmd, deadline, &CANCELLED);
@@ -1323,12 +1446,42 @@ fn benchmark_mpv(
             "benchmark stopped before it finished".to_string(),
         ));
     }
-    parse_session(&raw, gpu_api(os), source)
+    parse_session_for(&raw, gpu_api(os), source, mode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targeted_measurements_reject_incomparable_geometry_and_unconfirmed_chain() {
+        let downscale = "balanced 8 0 40 1920 1080 gpu-next vulkan 1 3840 2160 8 0 9 0 1\nhigh 10 0 40 1920 1080 gpu-next vulkan 1 3840 2160 12 0 14 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 3840 2160 3 0 5 0 1\n";
+        let mode = WorkloadMode::Downscale4k;
+        let parsed = parse_session_for(downscale, "vulkan", mode.source(), mode).unwrap();
+        assert!(parsed.high.is_some());
+        assert!(
+            parse_session_for(downscale, "vulkan", mode.source(), WorkloadMode::Standard).is_err()
+        );
+        let bad_chain = downscale.replace("12 0 14", "12 1 14");
+        let parsed = parse_session_for(&bad_chain, "vulkan", mode.source(), mode).unwrap();
+        assert!(parsed.shader_failed);
+        assert!(parsed.high.is_none());
+        let script = build_bench_lua_for(
+            Path::new("result"),
+            &Some(vec!["cfl".into()]),
+            &Some(vec!["ssim".into()]),
+            true,
+            mode.source(),
+            mode,
+        );
+        assert!(script.contains("local workload_mode = [=[downscale]=]"));
+        assert!(script.contains("SSimDownscaler final pass"));
+        assert!(script.contains("SSimDownscaler mean & R"));
+        assert!(script.contains("linear-downscaling"));
+        let native = WorkloadMode::Native1080p;
+        assert!(native.geometry_matches(native.source(), [1920, 1080]));
+        assert!(!native.geometry_matches(native.source(), [3840, 2160]));
+    }
 
     #[test]
     fn skips_shader_tiers_when_required_files_are_missing_or_invalid() {

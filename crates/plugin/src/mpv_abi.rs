@@ -21,6 +21,7 @@ pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_CLIENT_MESSAGE: c_int = 16;
 pub const MPV_EVENT_VIDEO_RECONFIG: c_int = 17;
+pub const MPV_EVENT_AUDIO_RECONFIG: c_int = 18;
 pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -33,6 +34,7 @@ pub enum OwnedMpvEvent {
     LoadHook(u64),
     EndFile,
     VideoReconfig,
+    AudioReconfig,
     Seek,
     PlaybackRestart,
     PropertyChange(String),
@@ -380,6 +382,7 @@ pub struct MpvHandle {
     api: MpvApi,
     health: RefCell<PropertyHealth>,
     tracked: RefCell<TrackedProperties>,
+    user_options: RefCell<crate::option_ownership::UserOptions>,
 }
 
 // SAFETY: libmpv documents mpv_wakeup as thread-safe; only the handle and that fn pointer are shared.
@@ -424,6 +427,7 @@ impl MpvHandle {
             api,
             health: RefCell::new(PropertyHealth::default()),
             tracked: RefCell::new(TrackedProperties::default()),
+            user_options: RefCell::new(crate::option_ownership::UserOptions::default()),
         })
     }
 
@@ -465,6 +469,7 @@ unsafe fn decode_event(ev: Option<&MpvEvent>) -> Result<OwnedMpvEvent, ()> {
         MPV_EVENT_FILE_LOADED => OwnedMpvEvent::FileLoaded,
         MPV_EVENT_END_FILE => OwnedMpvEvent::EndFile,
         MPV_EVENT_VIDEO_RECONFIG => OwnedMpvEvent::VideoReconfig,
+        MPV_EVENT_AUDIO_RECONFIG => OwnedMpvEvent::AudioReconfig,
         MPV_EVENT_SEEK => OwnedMpvEvent::Seek,
         MPV_EVENT_PLAYBACK_RESTART => OwnedMpvEvent::PlaybackRestart,
         // SAFETY: caller guarantees the data payload matches event_id per libmpv.
@@ -553,21 +558,46 @@ impl MpvHandle {
         Some(val)
     }
 
+    pub(crate) fn load_user_options(&self, dir: &std::path::Path) {
+        *self.user_options.borrow_mut() = crate::option_ownership::UserOptions::load(self, dir);
+    }
+
+    pub(crate) fn user_config_overrides(&self) -> Vec<String> {
+        self.user_options.borrow().keys()
+    }
+
+    pub(crate) fn user_config_uncertain(&self) -> bool {
+        self.user_options.borrow().uncertain()
+    }
+
+    pub(crate) fn explicit_option(&self, name: &str) -> bool {
+        self.user_options.borrow().contains(name)
+            || ["set-from-commandline", "set-locally"].iter().any(|flag| {
+                self.get_property_flag(&format!("option-info/{name}/{flag}")) == Some(true)
+            })
+    }
+
     pub fn automatic_allowed(&self, name: &str) -> bool {
+        if self.explicit_option(name) {
+            return false;
+        }
         let current = self.get_property_string(name);
         if let Some(last) = self.tracked.borrow().current.get(name) {
             return current.as_ref() == Some(last);
         }
-        if name == "glsl-shaders" && current.is_some_and(|s| !s.trim().is_empty()) {
-            return false;
-        }
-        !["set-from-commandline", "set-locally"]
-            .iter()
-            .any(|flag| self.get_property_flag(&format!("option-info/{name}/{flag}")) == Some(true))
+        !(name == "glsl-shaders" && current.is_some_and(|s| !s.trim().is_empty()))
     }
 
     pub fn set_automatic(&self, name: &str, value: &str) {
-        if self.automatic_allowed(name) {
+        if !self.automatic_allowed(name) {
+            return;
+        }
+        let observed = self.get_property_string(name);
+        if observed.as_deref() == Some(value) {
+            let mut tracked = self.tracked.borrow_mut();
+            tracked.note_initial(name, observed);
+            tracked.note_set(name, value);
+        } else {
             let _ = self.set_property_string(name, value);
         }
     }
@@ -937,6 +967,7 @@ pub(crate) mod test_support {
                 api: test_support::mock_api(),
                 health: RefCell::new(PropertyHealth::default()),
                 tracked: RefCell::new(TrackedProperties::default()),
+                user_options: RefCell::new(crate::option_ownership::UserOptions::default()),
             };
             Self { host, handle }
         }
@@ -1073,6 +1104,39 @@ pub(crate) mod test_support {
                     if host.fail_key.as_deref() == Some("seek") && host.fail_rc != 0 {
                         return host.fail_rc;
                     }
+                }
+                if let ["af", operation, argument] = items.as_slice() {
+                    let host = &mut *(raw.cast::<MockHost>());
+                    if host.fail_rc != 0 && host.fail_key.as_deref().is_none_or(|name| name == "af")
+                    {
+                        return host.fail_rc;
+                    }
+                    if host.ignore_key.as_deref() == Some("af") {
+                        return 0;
+                    }
+                    let mut filters = host
+                        .props
+                        .get("af")
+                        .and_then(|text| serde_json::from_str::<Vec<serde_json::Value>>(text).ok())
+                        .unwrap_or_default();
+                    if *operation == "remove" && *argument == "@neon" {
+                        filters.retain(|f| f["label"] != "neon");
+                    } else if *operation == "add"
+                        && let Some(graph) = argument
+                            .strip_prefix("@neon:lavfi=[")
+                            .and_then(|s| s.strip_suffix(']'))
+                    {
+                        filters.retain(|f| f["label"] != "neon");
+                        filters.push(serde_json::json!({
+                            "label":"neon","name":"lavfi","enabled":true,"params":{"graph":graph}
+                        }));
+                    } else {
+                        return -1;
+                    }
+                    host.props
+                        .insert("af".into(), serde_json::json!(filters).to_string());
+                    host.props.remove("af-metadata/neon");
+                    host.writes += 1;
                 }
                 if items.as_slice() == ["change-list", "glsl-shaders", "clr", ""] {
                     let host = &mut *(raw.cast::<MockHost>());
@@ -1489,6 +1553,7 @@ mod tests {
             api: mock_api(),
             health: RefCell::new(PropertyHealth::default()),
             tracked: RefCell::new(TrackedProperties::default()),
+            user_options: RefCell::new(crate::option_ownership::UserOptions::default()),
         };
         host.handle = &raw const handle;
 

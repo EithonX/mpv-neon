@@ -105,6 +105,13 @@ do
     assert(rows[1].value == "Dual → Primary" and rows[4].value == "ArtCNN C4F16 · Timed pass")
     assert(rows[5].value == "–" and rows[11].value == "1" and rows[12].value == "2" and rows[13].value == "0")
     assert(Pages.build_page("session",nil).items[1].disabled)
+    rows = Pages.build_page("session", {
+        subtitles={requested="dual", applied="primary", status="custom_visibility", reason="custom_visibility"},
+        user_config_overrides={"scale","secondary-sub-visibility","https://private.invalid"},
+        user_config_uncertain=true,
+    }).items
+    assert(rows[2].value=="Custom visibility" and rows[15].label=="Custom settings")
+    assert(rows[15].value=="Ownership uncertain" and rows[16].label=="scale" and rows[17].label=="secondary-sub-visibility" and #rows==17)
 end
 local Widgets = require "widgets"
 local state = { idle_hub = true, hub_history = true, accent_color = "#FF8232",
@@ -343,7 +350,7 @@ do
         {id=74,filename="C:\\Movies\\My Film.mkv"},
     }
     for i=5,30 do props.playlist[i]={id=i,filename=i..".mkv"} end
-    props["playlist-pos"]=20
+    props["playlist-pos"],props["playlist-playing-pos"]=20,20
     local page=Pages.build_page("playlist",state)
     check("queue opens on playing item",page.focus==22 and page.items[22].pill=="NOW")
     check("url label keeps plus",page.items[2].label=="Title+One E01.mkv",page.items[2].label)
@@ -358,7 +365,7 @@ do
     page.items[1].action()
     picker.submit(1)
     check("removed item cancels",commands[#commands][1]=="osd")
-    props.playlist={} props["playlist-pos"]=nil
+    props.playlist={} props["playlist-pos"],props["playlist-playing-pos"]=nil,nil
     props["user-data/neon/lookup"]="88"
     props["user-data/neon/segments"]="{}"
     state.generation=88
@@ -403,6 +410,45 @@ do
     props["user-data/neon/skipdb-lookup"]=nil
     picker.submit("tt0816692")
     check("SkipDB expires changed media",commands[#commands][2]=="Skip segments changed")
+    props["user-data/neon/lookup"]="88"
+    props["user-data/neon/anilist-title-hint"]="Fixture Season 2"
+    props["user-data/neon/aniskip-episode-hint"]="88:5"
+    props["user-data/neon/anilist"]=nil
+    local ani=Pages.build_page("anilist",state)
+    local before=#commands
+    ani.items[1].action()
+    check("title consent prompt no network before submit",#commands==before and picker.default_text=="Fixture Season 2")
+    picker.submit("Edited title")
+    check("title search sends confirmed text only",commands[#commands][2]=="neon-anilist-search"
+        and commands[#commands][3]=="88" and commands[#commands][4]=="Edited title" and #commands[#commands]==4)
+    props["user-data/neon/anilist"]="{}"
+    mock_json={generation=88,request=12,status="Choose the matching season or entry",more=true,candidates={
+        {id=101,mal_id=501,title="Fixture Story",year=2023,format="TV",episodes=12},
+        {id=102,mal_id=502,title="Fixture Story",romaji="Fixture Story 2nd Season",year=2025,format="TV",episodes=24},
+        {id=103,title="Fixture Story OVA"},
+    }}
+    ani=Pages.build_page("anilist",state)
+    check("ambiguous AniList rows require entry selection",ani.items[4].submenu=="anilist-entry:88:12:101"
+        and ani.items[5].submenu=="anilist-entry:88:12:102")
+    local entry=Pages.build_page(ani.items[5].submenu,state)
+    check("season entry shows alternate title",entry.items[2].label=="Fixture Story 2nd Season")
+    entry.items[#entry.items].action()
+    check("episode consent prefilled from local hint",picker.default_text=="5",tostring(picker.default_text))
+    picker.submit("17")
+    check("candidate selection sends scoped identity and episode",commands[#commands][2]=="neon-anilist-choose"
+        and commands[#commands][3]=="88" and commands[#commands][4]=="12"
+        and commands[#commands][5]=="102" and commands[#commands][6]=="17")
+    entry=Pages.build_page(ani.items[6].submenu,state)
+    check("missing MAL mapping cannot be selected",entry.items[#entry.items].disabled)
+    entry=Pages.build_page(ani.items[4].submenu,state)
+    entry.items[#entry.items].action()
+    picker.submit("17")
+    check("episode outside selected season refused",commands[#commands][1]=="osd")
+    entry.items[#entry.items].action()
+    mock_json={generation=88,request=13,candidates={}}
+    picker.submit("3")
+    check("stale AniList result refused",commands[#commands][2]=="AniList results changed")
+    props["user-data/neon/lookup"],props["user-data/neon/anilist"],props["user-data/neon/anilist-title-hint"],props["user-data/neon/aniskip-episode-hint"]=nil,nil,nil,nil
     props["user-data/neon/segments"],state.generation,mock_json=nil,nil,nil
     props["chapter-list"]={{time=0,title="Intro"},{time=40,title="Story"}}
     rows=Pages.build_page("chapters",state).items
@@ -612,6 +658,24 @@ act(function() keys["neon-menu-esc"]() end) check("Esc pops one level", keys["ne
 act(function() keys["neon-menu-left"]() end) check("Left pops", top().id=="root" or top().title=="Stub")
 act(function() keys["neon-menu-left"]() end) check("Left at root keeps menu open", keys["neon-menu-esc"]~=nil and #panels()==1)
 close_all()
+do
+    Pages.build_page=function(id)
+        if id=="clear_history" then return orig_build(id,{}) end
+        return {title="History",width=300,items={{label="Clear",submenu="clear_history"}}}
+    end
+    open_stub()
+    act(function() keys["neon-menu-right"]() end)
+    check("confirmation starts on safe Cancel",top().items[top().selected].label=="Cancel")
+    act(function() keys["neon-menu-enter"]({event="press"}) end)
+    check("Cancel returns to immediate parent without closing menu",keys["neon-menu-esc"] and #panels()==1 and top().title=="History")
+    act(function() keys["neon-menu-enter"]({event="press"}) end)
+    check("second Enter on Cancel cannot re-open confirmation",#panels()==1 and top().title=="History")
+    advance(.4)
+    act(function() keys["neon-menu-enter"]({event="press"}) end)
+    check("deliberate Enter after guard can open confirmation",top().id=="clear_history")
+    close_all()
+    stub()
+end
 p = open_stub()
 act(function() keys["neon-menu-down"]() end)
 act(function() keys["neon-menu-right"]() end) check("Right on action no-op", keys["neon-menu-esc"]~=nil and not ran.beta)
@@ -647,6 +711,19 @@ act(function() keys["neon-menu-typeahead"]({event="press",key_text="b"}) keys["n
 check("typeahead be -> Beta", top().selected==4, top().selected)
 close_all()
 p=open_stub(200,200)
+keys["neon-menu-down"]()
+local before_keyboard_beta=ran.beta or 0
+keys["neon-menu-enter"]({event="press"})
+check("terminal keyboard action executes once",not keys["neon-menu-esc"] and ran.beta==before_keyboard_beta+1)
+check("consumed Enter has temporary playback guard",keys["neon-activation-swallow"]~=nil)
+p=open_stub(200,200)
+check("explicit new menu releases prior terminal activation guard",keys["neon-activation-swallow"]==nil)
+keys["neon-menu-down"]()
+keys["neon-menu-enter"]({event="press"})
+check("new modal accepts deliberate rapid Enter",not keys["neon-menu-esc"] and ran.beta==before_keyboard_beta+2)
+advance(.4)
+check("activation guard promptly releases",keys["neon-activation-swallow"]==nil)
+p=open_stub(200,200)
 local ax,ay=row_xy(p,3) mouse_x,mouse_y=ax,ay
 act(function() keys["neon-menu-move"]({event="press"}) end)
 advance(0.11) check("hover intent not yet at 110ms", #panels()<=1)
@@ -675,6 +752,19 @@ check("click submenu opens", top().id=="child")
 act(function() keys["neon-menu-click"]({event="down"}) end)
 check("double-click submenu does not run leaf", not ran.leaf, ran.leaf)
 close_all()
+p=open_stub(200,200)
+mouse_x,mouse_y=row_xy(p,4)
+local before_beta=ran.beta or 0
+props["input-doubleclick-time"]=300
+keys["neon-menu-click"]({event="down"})
+check("pointer action dismissed menu exactly once",not keys["neon-menu-esc"] and ran.beta==before_beta+1)
+local before_pointer_commands=#commands
+handlers["neon-primary-double"]()
+handlers["neon-primary-click"]()
+advance(.4)
+check("second press on consumed menu action cannot leak into fullscreen or pause",#commands==before_pointer_commands)
+props["input-doubleclick-time"]=nil
+close_all()
 for i=1,20 do handlers["neon-menu-open-here"]() end
 check("rapid toggle x20 ends closed", keys["neon-menu-esc"]==nil)
 check("no periodic timer leak", periodic==0, periodic)
@@ -694,6 +784,52 @@ act(function() keys["neon-menu-click"]({event="down"}) end)
 local child=top() mouse_x,mouse_y=row_xy(child,5)
 act(function() keys["neon-menu-wheel-down"]() end)
 check("wheel over submenu scrolls submenu", top().id=="child" and top().scroll>1, top().scroll)
+close_all()
+do
+    Pages.build_page=function()
+        local rows={}
+        for i=1,30 do rows[i]={label="Diagnostic "..i, value=tostring(i), disabled=true} end
+        return {title="Diagnostics",width=420,items=rows}
+    end
+    p=open_stub(200,100)
+    check("read-only diagnostics open without armed action",p.selected==0)
+    mouse_x,mouse_y=row_xy(p,5)
+    keys["neon-menu-wheel-down"]()
+    check("read-only mouse wheel renders newly visible rows",
+        top().scroll==4 and overlays[1].data:find("Diagnostic 14",1,true)~=nil)
+    keys["neon-menu-end"]()
+    check("read-only End reaches last row",
+        top().scroll==20 and overlays[1].data:find("Diagnostic 30",1,true)~=nil)
+    keys["neon-menu-home"]()
+    check("read-only Home returns to first row",
+        top().scroll==1 and overlays[1].data:find("Diagnostic 1",1,true)~=nil)
+    keys["neon-menu-pgdn"]()
+    keys["neon-menu-pgdn"]()
+    check("read-only repeated PageDown reaches last page",
+        top().scroll==20 and overlays[1].data:find("Diagnostic 30",1,true)~=nil)
+    keys["neon-menu-up"]()
+    check("read-only Up scrolls one row",top().scroll==19)
+    keys["neon-menu-home"]()
+    keys["neon-menu-down"]()
+    check("read-only Down scrolls one row",top().scroll==2)
+    check("read-only scrolling never arms an action",top().selected==0)
+    close_all()
+    Pages.build_page=function()
+        local rows={{label="First",action=function() ran.first=true end}}
+        for i=2,29 do rows[i]={label="Diagnostic "..i,disabled=true} end
+        rows[30]={label="Last",action=function() ran.last=true end}
+        return {title="Mixed",width=420,items=rows}
+    end
+    p=open_stub(200,100)
+    mouse_x,mouse_y=row_xy(p,5)
+    keys["neon-menu-wheel-down"]()
+    check("wheel does not skip a viewport containing only read-only rows",
+        top().scroll==4 and top().selected==0 and overlays[1].data:find("Diagnostic 14",1,true)~=nil)
+    keys["neon-menu-enter"]()
+    check("Enter from read-only viewport cannot activate offscreen row",not ran.last and not ran.first)
+    if keys["neon-menu-down"] then keys["neon-menu-down"]() end
+    check("Down from unfocused scrolled viewport does not teleport to first action",top() and top().scroll==5 and top().selected==0)
+end
 close_all() stub()
 props.volume=50 p=open_stub(200,200)
 act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() end)
@@ -764,6 +900,13 @@ for _, s in ipairs({"字幕あいうえお","مرحبا بالعالم",string.c
     check("truncate utf8 "..s:sub(1,6), #R.utf8_chars(R.utf8_truncate(s,4))<=6)
     check("escape ass", not R.ass_escape(s):find("\n",1,true))
 end
+local joiner="\226\129\160"
+check("Windows paths with ASS control letters stay literal",
+    R.ass_escape([[C:\New\home\name.mkv]])==("C:\\"..joiner.."New\\"..joiner.."home\\"..joiner.."name.mkv"))
+check("ASS override-like text cannot become styling",
+    R.ass_escape([[Title {\fs90} next]])==("Title \\{\\"..joiner.."fs90} next"))
+check("control bytes cannot add lines or tabs to OSD events",
+    R.ass_escape("A\r\nB\tC\0D")=="A  B C D")
 check("invalid accent falls back not white", R.hex_to_bgr("garbage")~= "FFFFFF", R.hex_to_bgr("garbage"))
 check("valid accent converts", R.hex_to_bgr("#FF8232")=="3282FF")
 
@@ -948,7 +1091,7 @@ local fixture_file=io.open("scripts/telemetry_fixture.json","r")
 check("telemetry fixture readable", fixture_file~=nil)
 local fixture_text=fixture_file and fixture_file:read("*a") or ""
 if fixture_file then fixture_file:close() end
-for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","smooth_pans","smooth_pans_configured","smooth_pans_error","smooth_pans_suspended","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","history_error","property_failures","last_property_failure","worker_drops","overridden_properties"}) do
+for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","acoustics_configured","acoustics_status","audio_path","smooth_pans","smooth_pans_configured","smooth_pans_error","smooth_pans_suspended","smooth_pans_passthrough","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","history_error","property_failures","last_property_failure","worker_drops","overridden_properties","user_config_overrides","user_config_uncertain"}) do
     check("telemetry fixture has "..k, fixture_text:find('"'..k..'"%s*:')~=nil)
 end
 mock_json={tier="high",shader_mode="auto",content_kind="anime",shaders={"Anime4K_Upscale.glsl"},deband=true,effective_bpp=0.12,drops=3,power="AC",acoustics="reference",smooth_pans=false,sub_mode="dual",dual_available=true,idle_hub=true,hub_history=true,accent_color="#FF8232",hud_visible=true,ab_bypass=false,hwdec="nvdec",resolution="1920x1080",cache={active=true,forward_mib=320,back_mib=106,cache_secs=90,bitrate_mbps=25.5},property_failures=0,worker_drops=0,overridden_properties={}}
@@ -1291,6 +1434,13 @@ mouse_x,mouse_y=parent_p2.x+parent_p2.w+2,beta_y
 act(function() keys["neon-menu-move"]({event="press"}) end)
 act(function() advance(0.3) end)
 check("corridor cancels pending close", #panels()==2 and top().id=="child", #panels())
+local before_hover_beta=ran.beta or 0
+mock_json={idle_hub=true,accent_color="#FF8232"}
+act(function() observers["user-data/neon/state"]("x","{}") end)
+mock_json=nil
+check("aborted parent hover never arms sibling during benign rebuild",#panels()==2 and top().id=="child")
+act(function() keys["neon-menu-enter"]() end)
+check("Enter after aborted hover cannot trigger brushed sibling",ran.beta==before_hover_beta)
 close_all()
 Pages.build_page=function() return {title="Dup",width=300,items={
     {label="Dup",action=function() end},{label="Dup",action=function() end},
@@ -1391,6 +1541,15 @@ do
     props.sid, props["secondary-sid"], props["secondary-sub-delay"] = 1, 2, 0.5
     props.seekable=true
     props["track-list"]={{id=1,type="sub",codec="ass"},{id=2,type="sub",codec="subrip"}}
+    local search_catalog={generation=77,tracks={["1"]={role="Dialogue"},["2"]={role="Signs / songs"}}}
+    props["user-data/neon/catalog"]="{}"
+    mock_json={generation=77}
+    observers["user-data/neon/state"]("x","{}")
+    mock_json=search_catalog
+    handlers["neon-sub-search-toggle"]()
+    check("dialogue search prefers primary dialogue over secondary signs",commands[#commands][4]=="sid")
+    handlers["neon-sub-search-toggle"]()
+    search_catalog.tracks["1"].role,search_catalog.tracks["2"].role="Signs / songs","Dub captions"
     handlers["neon-sub-search-toggle"]()
     check("search opens on captions",commands[#commands][4]=="secondary-sid")
     keys["neon-search-slot"]()
@@ -1405,19 +1564,26 @@ do
     check("slot binding removed",keys["neon-search-slot"]==nil)
     local old_pause, old_pos, old_seeking = props.pause, props["time-pos"], props.seeking
     props.pause, props["time-pos"], props.seeking = true, 90, false
+    props["sub-speed"]=2
+    mock_json=search_catalog
     handlers["neon-sub-search-toggle"]()
+    mock_json={slot="secondary-sid",query="",status="played",results={{start_sec=5,snippet="current"}}}
     observers["user-data/neon/search_results"]("x","{}")
     keys["neon-search-sync"]()
     check("reject distant anchor", props["secondary-sub-delay"]==0.5)
-    props["time-pos"]=5.75
+    props["time-pos"]=10.75
     keys["neon-search-sync"]()
-    check("align secondary at pause", props["secondary-sub-delay"]==0.75 and not keys["neon-search-sync"])
+    check("align secondary uses shared subtitle timestamp factor", props["secondary-sub-delay"]==0.75 and not keys["neon-search-sync"])
+    props["sub-speed"]=1
     local undo
     for _,item in ipairs(Pages.build_page("sub_secondary",{}).items) do
         if item.label=="Undo timing" then undo=item end
     end
     if undo then undo.action() end
     check("undo restores previous delay", undo and props["secondary-sub-delay"]==0.5)
+    props["user-data/neon/catalog"]=nil
+    mock_json=nil
+    observers["user-data/neon/state"]("x",nil)
     table.insert(props["track-list"],{id=3,type="sub",codec="subrip"})
     check("first owned subtitle adjustment",Pages.adjust_delay("secondary-sid",2,.7))
     check("second owned subtitle adjustment",Pages.adjust_delay("secondary-sid",2,.9))
@@ -1731,7 +1897,7 @@ do
     })
     check("effective key replaces shadowed key",#labels==2 and labels[1]=="HUD    f   ·   Ctrl+i overridden by player")
     check("inactive bindings excluded",labels[2]=="Retry    Unassigned")
-    props["playlist-pos"],props["playlist/2/id"]=2,72
+    props["playlist-pos"],props["playlist-playing-pos"],props["playlist/2/id"]=2,2,72
     props["demuxer-via-network"],props["partially-seekable"],props.duration=true,true,0
     local ranges={{start=5,["end"]=20},{start=22,["end"]=32}}
     props["demuxer-cache-state"]={["seekable-ranges"]=ranges}
@@ -1785,6 +1951,12 @@ do
         if r.label then rows[r.label]=r.value end
     end
     check("buffer speculative failure is not reported as active or interrupted",rows["Disk buffer"]=="Read-ahead paused · Rate limited" and rows["Ahead on disk"]=="1.0 / 32 MiB")
+    mock_json.prefetch_failure,mock_json.prefetch_reduced=nil,true
+    rows={}
+    for _,r in ipairs(Pages.build_page("buffer",{}).items) do
+        if r.label then rows[r.label]=r.value end
+    end
+    check("buffer healthy demand resumes reduced read-ahead",rows["Disk buffer"]=="Reduced")
     mock_json.failed,mock_json.reason=true,"denied"
     rows={}
     for _,r in ipairs(Pages.build_page("buffer",{}).items) do
@@ -2021,7 +2193,13 @@ end
 
 do
     check("Windows file URI path",R.clean_clipboard_path("file:///C:/Movies/A%20B.mkv",true)=="C:/Movies/A B.mkv")
-    check("Windows UNC file URI",R.clean_clipboard_path("file://server/share/a.mkv",true)=="//server/share/a.mkv")
+    check("Windows remote file URI is not silently opened as UNC",R.clean_clipboard_path("file://server/share/a.mkv",true)=="")
+    check("Windows four-slash file URI cannot disguise UNC",R.clean_clipboard_path("file:////server/share/a.mkv",true)=="")
+    check("Windows encoded UNC path rejected",R.clean_clipboard_path("file://localhost/%5Cserver/share/a.mkv",true)=="")
+    check("Windows encoded local drive remains valid",R.clean_clipboard_path("file:///C%3A/Movies/A%20B.mkv",true)=="C:/Movies/A B.mkv")
+    check("explicit entered UNC remains available",R.clean_clipboard_path([[\\server\share\a.mkv]],true,true)==[[\\server\share\a.mkv]])
+    check("unreviewed clipboard UNC cannot initiate SMB",R.clean_clipboard_path([[\\server\share\a.mkv]],true,false)=="")
+    check("ordinary clipboard HTTP stream remains available",R.clean_clipboard_path("https://example.invalid/film.mkv",true,false)=="https://example.invalid/film.mkv")
     check("POSIX rejects nonlocal URI",R.clean_clipboard_path("file://server/share/a.mkv",false)=="")
     check("reject multiple clipboard paths",R.clean_clipboard_path("/tmp/a\n/tmp/b")=="")
     check("reject encoded NUL",R.clean_clipboard_path("file:///tmp/a%00b")=="")
@@ -2032,10 +2210,20 @@ do
         check("idle omits irrelevant playback controls",row.submenu~="subtitles" and row.submenu~="video")
     end
     idle=false; props["idle-active"]=false
-    local items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="headphones"}).items
-    check("audio status reflects actual filter not requested profile",items[3].pill_active and items[2].value=="Not applied")
-    items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="reference"}).items
-    check("removed filter doesn't falsely show active",items[1].pill_active and not items[2].pill_active)
+    local items=Pages.build_page("acoustics",{acoustics="night",acoustics_configured="night",acoustics_status="configured"}).items
+    check("configured audio filter is selected but not initialized",items[2].pill=="SET" and items[2].value=="Configured")
+    items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="headphones",acoustics_configured="headphones",acoustics_status="failed"}).items
+    check("failed new profile preserves previously initialized profile evidence",items[2].value=="Not applied" and items[3].value=="Filter initialized")
+    items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="reference",acoustics_configured="reference",acoustics_status="suspended",audio_path="passthrough_requested"}).items
+    check("passthrough request does not show filter as initialized",items[2].value=="Passthrough requested" and items[1].value=="No Neon filter")
+    local summary
+    for _,row in ipairs(Pages.build_page("audio",{acoustics="night",acoustics_applied="reference",
+        acoustics_status="suspended",audio_path="passthrough"}).items) do
+        if row.submenu=="acoustics" then summary=row.value end
+    end
+    check("parent audio summary identifies suspended profile",summary=="Night Cinema · Passthrough")
+    items=Pages.build_page("acoustics",{acoustics="night",acoustics_applied="headphones"}).items
+    check("legacy option readback is not initialization evidence",items[3].value=="Configured" and items[2].value=="Not applied")
     props.af=nil
 end
 do
@@ -2217,10 +2405,10 @@ end
 
 do
     close_all()
-    local old_list,old_pos,old_count=props.playlist,props["playlist-pos"],props["playlist-count"]
+    local old_list,old_pos,old_playing,old_count=props.playlist,props["playlist-pos"],props["playlist-playing-pos"],props["playlist-count"]
     local old_speed=props.speed
     props.playlist={}
-    props["playlist-pos"],props["playlist-count"]=4999,10000
+    props["playlist-pos"],props["playlist-playing-pos"],props["playlist-count"]=4999,4999,10000
     for i=1,10000 do
         props.playlist[i]={id=i,filename="/media/"..string.rep("Episode ",12)..i..".mkv"}
     end
@@ -2264,7 +2452,7 @@ do
     check("actual loop change refreshes controls",loop and loop.toggle)
     close_all()
     Pages.build_page,package.loaded.mp.get_property_native=old_build,old_get
-    props.playlist,props["playlist-pos"],props["playlist-count"]=old_list,old_pos,old_count
+    props.playlist,props["playlist-pos"],props["playlist-playing-pos"],props["playlist-count"]=old_list,old_pos,old_playing,old_count
     props["loop-playlist"],props.speed,props.volume=nil,old_speed,85
     mock_json=nil
 end
@@ -2312,6 +2500,21 @@ do
     Pages.open_clipboard()
     check("rejected clipboard load surfaces failure",commands[#commands][1]=="osd" and commands[#commands][2]=="Could not open file")
     package.loaded.mp.commandv=old_command
+    local old_platform=package.config
+    package.config="\\"
+    for _,value in ipairs({"file://remote.example/share/a.mkv",[[\\remote.example\share\a.mkv]],"smb://remote.example/share/a.mkv"}) do
+        props["clipboard/text"]=value
+        local before=#commands
+        Pages.open_clipboard()
+        check("network clipboard refuses before loadfile",#commands==before+1 and commands[#commands][1]=="osd"
+            and commands[#commands][2]=="Enter a network path explicitly")
+    end
+    Pages.open_file()
+    picker.submit([[\\remote.example\share\a.mkv]])
+    check("explicit typed UNC is a single literal load argument",commands[#commands][1]=="loadfile"
+        and commands[#commands][2]==[[\\remote.example\share\a.mkv]])
+    package.config=old_platform
+    props["clipboard/text"]="/tmp/film.mkv"
     package.loaded.mp.set_property=function(key,value)
         if key=="clipboard/text" or key=="loop-playlist" then return false end
         return old_set(key,value)

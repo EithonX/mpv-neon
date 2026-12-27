@@ -46,24 +46,27 @@ local width_cache = {}
 local width_cache_count = 0
 local WIDTH_CACHE_LIMIT = 4096
 
-function M.clean_clipboard_path(text, windows)
+function M.clean_clipboard_path(text, windows, allow_network_path)
     if type(text) ~= "string" then return "" end
     if windows == nil then windows = package.config:sub(1,1) == "\\" end
     local trimmed = text:match("^%s*(.-)%s*$") or ""
     trimmed = trimmed:match('^"(.*)"$') or trimmed:match("^'(.*)'$") or trimmed
     if trimmed:find("%c") then return "" end
-    if trimmed:sub(1,7):lower()=="file://" then
-        local host, path = trimmed:sub(8):match("^([^/]*)(/.*)$")
+    local function unc(path)
+        return path:match("^[\\/][\\/]") ~= nil
+    end
+    if trimmed:sub(1,5):lower()=="file:" then
+        if trimmed:sub(1,7):lower()~="file://" then return "", "remote" end
+        local host,path = trimmed:sub(8):match("^([^/]*)(/.*)$")
         if not path then return "" end
-        if host~="" and host:lower()~="localhost" then
-            if not windows or not host:match("^[%w%.%-_]+$") then return "" end
-            path="//"..host..path
-        elseif windows and path:match("^/[a-zA-Z]:/") then
-            path=path:sub(2)
-        end
+        if host~="" and host:lower()~="localhost" then return "", "remote" end
         path=path:gsub("%%(%x%x)",function(hex) return string.char(tonumber(hex,16)) end)
+        if unc(path) then return "", "remote" end
+        if windows and path:match("^/[a-zA-Z]:/") then path=path:sub(2) end
         return path:find("%c") and "" or path
     end
+    if windows and not allow_network_path
+        and (unc(trimmed) or trimmed:sub(1,6):lower()=="smb://") then return "", "remote" end
     return trimmed
 end
 
@@ -79,13 +82,10 @@ function M.hex_to_bgr(hex)
 end
 
 function M.ass_escape(str)
-    local s = tostring(str or "")
-    s = s:gsub("\\", "\\\\")
-    s = s:gsub("{", "\\{")
-    s = s:gsub("}", "\\}")
-    s = s:gsub("\r", "")
-    s = s:gsub("\n", " ")
-    return s
+    local s = tostring(str or ""):gsub("[%z\1-\31\127]", " ")
+    -- libass treats \N, \n and \h as controls even after a literal backslash.
+    -- Match mpv's escape-ass command without a native call for every OSD row.
+    return (s:gsub("\\", "\\\226\129\160"):gsub("{", "\\{"))
 end
 
 local function extender(code)
@@ -358,7 +358,12 @@ function M.render_panel(panel, accent_hex, marquee_offset)
     if panel.title then
         local count_txt = nil
         if #items > (panel.max_rows or 10) then
-            count_txt = panel.selected==0 and tostring(#items) or string.format("%d/%d", panel.selected or 1, #items)
+            if panel.selected == 0 then
+                local first = panel.scroll or 1
+                count_txt = string.format("%d–%d/%d", first, math.min(#items, first + (panel.max_rows or 10) - 1), #items)
+            else
+                count_txt = string.format("%d/%d", panel.selected or 1, #items)
+            end
         end
         local count_w = count_txt and (M.estimate_width(count_txt, font_value) + M.scaled(12, scale)) or 0
         local title_x = x + pad + M.scaled(8, scale)

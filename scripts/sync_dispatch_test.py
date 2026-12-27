@@ -2,9 +2,14 @@
 import base64
 import hashlib
 import unittest
+from unittest.mock import patch
 
 from dispatch_upstream_sync import DispatchError, REF, dispatch_command, verified_head
-from sync_upstream import GitHubRedirect, SyncError, asset_url_matches, pin_is_valid, substitute_version, transition_requires_review
+from sync_upstream import (
+    GitHubRedirect, HASH_CHUNK_BYTES, MAX_PAYLOAD_BYTES, MAX_RUNTIME_BYTES,
+    SyncError, asset_url_matches, bounded_chunks, pin_is_valid, sha256_url,
+    substitute_version, transition_requires_review, verified_release_asset_digest,
+)
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -70,6 +75,25 @@ class DispatchGuardTest(unittest.TestCase):
         self.assertFalse(asset_url_matches(dict(asset, url="https://raw.githubusercontent.com/owner/foreign/v1.2.3/script.lua")))
         self.assertFalse(asset_url_matches(dict(asset, url="https://raw.githubusercontent.com/owner/project/v1.2.30/script.lua")))
 
+    def test_release_asset_digest_requires_matching_api_metadata_and_bytes(self):
+        url = "https://github.com/owner/project/releases/download/v1.2.3/tool.zip"
+        asset = {"name": "tool.zip", "browser_download_url": url,
+                 "digest": "sha256:" + DIGEST, "state": "uploaded"}
+        release = {"assets": [asset]}
+        self.assertEqual(verified_release_asset_digest(release, url, {(url, MAX_PAYLOAD_BYTES): DIGEST}), DIGEST)
+        for changed in (
+            dict(asset, digest=None),
+            dict(asset, state="starter"),
+            dict(asset, browser_download_url=url + ".different"),
+            dict(asset, digest="sha256:" + "0" * 64),
+        ):
+            with self.assertRaises(SyncError):
+                verified_release_asset_digest({"assets": [changed]}, url, {(url, MAX_PAYLOAD_BYTES): DIGEST})
+        with self.assertRaises(SyncError):
+            verified_release_asset_digest({"assets": [asset, asset]}, url, {(url, MAX_PAYLOAD_BYTES): DIGEST})
+        with self.assertRaises(SyncError):
+            verified_release_asset_digest(release, url, {(url, MAX_PAYLOAD_BYTES): "0" * 64})
+
     def test_downgrades_and_unknown_versions_fail_closed(self):
         for old, new in (("v1.10", "v1.9"), ("2026-12-26-abcd", "2026-12-25-abcd"), ("release-a", "release-b")):
             with self.assertRaises(SyncError):
@@ -105,6 +129,64 @@ class DispatchGuardTest(unittest.TestCase):
     def test_wrong_encoding(self):
         with self.assertRaisesRegex(DispatchError, "bounded regular file"):
             verified_head(api_fixture(encoding="none"), BASE, DIGEST)
+
+
+class ChunkResponse:
+    def __init__(self, size, declared=None):
+        self.remaining = size
+        self.headers = {} if declared is None else {"Content-Length": str(declared)}
+        self.reads = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def read(self, size):
+        self.reads.append(size)
+        count = min(size, self.remaining)
+        self.remaining -= count
+        return b"x" * count
+
+
+class UpstreamHashTest(unittest.TestCase):
+    url = "https://github.com/owner/project/releases/download/v1/runtime.7z"
+
+    def test_runtime_stream_over_asset_cap_with_separate_cache_entries(self):
+        size = MAX_PAYLOAD_BYTES + HASH_CHUNK_BYTES
+        runtime = ChunkResponse(size, size)
+        asset = ChunkResponse(size, size)
+        expected = hashlib.sha256()
+        for _ in range(size // HASH_CHUNK_BYTES):
+            expected.update(b"x" * HASH_CHUNK_BYTES)
+        cache = {}
+        with patch("sync_upstream.http_open", side_effect=[runtime, asset]) as opener:
+            self.assertEqual(sha256_url(self.url, cache, MAX_RUNTIME_BYTES), expected.hexdigest())
+            self.assertEqual(sha256_url(self.url, cache, MAX_RUNTIME_BYTES), expected.hexdigest())
+            with self.assertRaisesRegex(SyncError, "oversized"):
+                sha256_url(self.url, cache)
+            self.assertEqual(opener.call_count, 2)
+        self.assertEqual(runtime.remaining, 0)
+        self.assertLessEqual(max(runtime.reads), HASH_CHUNK_BYTES)
+        self.assertFalse(asset.reads)
+
+    def test_size_bound_even_without_content_length(self):
+        response = ChunkResponse(11)
+        with patch("sync_upstream.http_open", return_value=response):
+            with self.assertRaisesRegex(SyncError, "size cap"):
+                list(bounded_chunks(self.url, 10))
+        self.assertEqual(response.reads, [11])
+
+    def test_incomplete_empty_and_malformed_responses_never_cache(self):
+        for size, declared, error in ((5, 8, "incomplete"), (0, None, "empty"), (4, "bad", "invalid")):
+            cache = {}
+            with self.subTest(size=size, declared=declared), patch(
+                "sync_upstream.http_open", return_value=ChunkResponse(size, declared)
+            ):
+                with self.assertRaisesRegex(SyncError, error):
+                    sha256_url(self.url, cache)
+                self.assertFalse(cache)
 
 
 if __name__ == "__main__":

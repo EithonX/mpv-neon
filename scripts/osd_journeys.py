@@ -177,9 +177,14 @@ def main():
                         "anullsrc=d=20", "-c:v", "mpeg4", "-c:a", "aac", media],
                        check=True, timeout=30)
         driver = cfg / "notice_probe.lua"
-        driver.write_text("""local mp=require 'mp'
+        driver.write_text(r"""local mp=require 'mp'
 package.path=os.getenv('NEON_TEST_OSD_UI')..'/?.lua;'..package.path
 local R=require 'renderer'
+for _,sample in ipairs({[[C:\New\home\name.mkv]], [[Title {\fs90} next]], "A\nB\tC\rD"}) do
+    local flattened=sample:gsub("[%z\1-\31\127]"," ")
+    assert(R.ass_escape(sample)==mp.command_native({"escape-ass",flattened}),"OSD text escaping diverges from mpv")
+end
+mp.set_property("user-data/neon-test/escape-ass","verified")
 mp.register_script_message('neon-test-invalid-notice',function()
     R.notice('Invalid duration guard',1400)
 end)
@@ -195,6 +200,7 @@ end)
                     and p.prop("idle-active") == "no" and p.prop("user-data/neon/state") is not None,
                     6, "player did not configure")
             p.settle(1.2)
+            assert p.prop("user-data/neon-test/escape-ass") in ("verified", '"verified"'), "native ASS text parity did not run"
             assert p.prop("pause") == "yes", "fixture must stay paused"
             message = lambda *args: p.command("script-message", *args)
             p.transient("locked notice", lambda: message("neon-lock-controls"))
@@ -212,6 +218,28 @@ end)
             p.until(lambda n: n > 200, 2, "menu did not render")
             p.command("keypress", "q")
             p.until(lambda n: n < 10, 2, "menu did not clear")
+            message("neon-menu-open-standalone", "session")
+            p.settle(.4)
+            first = p.pixels_rgb0()
+            # Test the read-only content, not the header range or scrollbar.
+            def changed_rows(a, b):
+                return sum(a[i:i+3] != b[i:i+3] for y in range(90, 330)
+                           for x in range(55, 330) for i in ((y*p.width+x)*4,))
+            p.command("mouse", 120, 160)
+            p.command("keypress", "WHEEL_DOWN")
+            p.settle(.3)
+            wheel = p.pixels_rgb0()
+            assert changed_rows(first, wheel) > 150, "read-only wheel did not redraw diagnostic rows"
+            p.command("keypress", "HOME")
+            p.settle(.3)
+            home = p.pixels_rgb0()
+            assert changed_rows(wheel, home) > 150, "read-only Home did not return to first rows"
+            p.command("keypress", "END")
+            p.settle(.3)
+            end = p.pixels_rgb0()
+            assert changed_rows(home, end) > 150, "read-only End did not show last rows"
+            p.command("keypress", "ESC")
+            p.until(lambda n: n < 10, 2, "diagnostic menu did not close")
             p.command("set","speed","1.35")
             message("neon-menu-open-standalone","speed")
             p.until(lambda n:n>75,2,"custom speed menu did not render")

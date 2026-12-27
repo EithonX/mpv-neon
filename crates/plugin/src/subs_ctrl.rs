@@ -395,10 +395,7 @@ impl RetrySelection {
                 let mut verified = !write.failed && matches;
                 if verified
                     && let Some(visible) = self.visible[i]
-                    && !["set-from-commandline", "set-locally"].iter().any(|flag| {
-                        mpv.get_property_flag(&format!("option-info/{}/{flag}", visibility[i]))
-                            == Some(true)
-                    })
+                    && !mpv.explicit_option(visibility[i])
                 {
                     verified = mpv
                         .set_property_string(visibility[i], if visible { "yes" } else { "no" })
@@ -449,6 +446,27 @@ pub struct SubtitleWrite {
 }
 
 impl SubtitleWrite {
+    pub(crate) fn observed_status(
+        self,
+        mpv: &MpvHandle,
+        observed: [Option<i64>; 2],
+        visible: [Option<bool>; 2],
+        known: bool,
+        pinned: [bool; 2],
+    ) -> &'static str {
+        let custom =
+            ["sub-visibility", "secondary-sub-visibility"].map(|key| mpv.explicit_option(key));
+        let protected = std::array::from_fn(|i| pinned[i] || custom[i]);
+        let status = self.status(observed, visible, known, protected);
+        if status == "applied"
+            && (0..2).any(|i| !pinned[i] && custom[i] && visible[i] != Some(self.ids[i].is_some()))
+        {
+            "custom_visibility"
+        } else {
+            status
+        }
+    }
+
     pub fn status(
         self,
         observed: [Option<i64>; 2],
@@ -526,6 +544,15 @@ pub(crate) fn write_slots(
     ids: [Option<i64>; 2],
     preserve: [bool; 2],
 ) -> SubtitleWrite {
+    write_slots_with_visibility(mpv, ids, preserve, false)
+}
+
+fn write_slots_with_visibility(
+    mpv: &MpvHandle,
+    ids: [Option<i64>; 2],
+    preserve: [bool; 2],
+    manual: bool,
+) -> SubtitleWrite {
     let cur_sec = mpv.get_property_i64("secondary-sid");
     let mut failed = false;
     let mut set = |name: &str, value: &str| {
@@ -552,7 +579,9 @@ pub(crate) fn write_slots(
         }
         let value = id.map_or_else(|| "no".into(), |v| v.to_string());
         set(name, &value);
-        set(visibility, if id.is_some() { "yes" } else { "no" });
+        if manual || !mpv.explicit_option(visibility) {
+            set(visibility, if id.is_some() { "yes" } else { "no" });
+        }
     }
     SubtitleWrite { ids, failed }
 }
@@ -580,7 +609,7 @@ pub fn manual(
     ids[slot] = id;
     pins[slot] = true;
     keep[slot] = false;
-    Some(write_slots(mpv, ids, keep))
+    Some(write_slots_with_visibility(mpv, ids, keep, true))
 }
 
 pub fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Vec<SubTrack>) {
