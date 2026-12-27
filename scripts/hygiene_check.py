@@ -8,7 +8,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 GENERATED_NAMES = {
     "neon-state.json", "neon-history.jsonl", "neon-history.json",
-    "neon-calibration.json", "neon-battery.json", "neon.toml",
+    "neon-calibration.json", "neon-battery.json", "neon.toml", "neon-moments.json", "user.conf",
     "installed-versions.json", ".neon-ownership.json", ".neon-release",
 }
 BUILD_SUFFIXES = {".exe", ".dll", ".so", ".dylib", ".pdb", ".pyc"}
@@ -28,6 +28,8 @@ def check_paths(paths):
         if (path.name in GENERATED_NAMES
                 or path.suffix.lower() in BUILD_SUFFIXES
                 or (path.suffix == ".lock" and path.name != "Cargo.lock")
+                or name.startswith("dist/")
+                or path.name.startswith("neon-moments.json.")
                 or any(part in BUILD_DIRS for part in path.parts)):
             yield f"{name}: generated state or build output is tracked"
         if name.startswith("ui/neon_ui/") and path.suffix == ".lua":

@@ -14,7 +14,7 @@ on:
           - beta
           - stable
       tag:
-        description: Release tag when channel is stable (for example v0.1.1)
+        description: Optional exact tag (defaults to next beta or workspace version)
         type: string
         required: false
 
@@ -31,14 +31,13 @@ permissions:
 jobs:
   prepare:
     name: Prepare release metadata
+    permissions:
+      contents: write # GitHub requires push access to list draft releases.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      should_run: ${{ steps.meta.outputs.should_run }}
       tag: ${{ steps.meta.outputs.tag }}
-      title: ${{ steps.meta.outputs.title }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
-      short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -46,92 +45,51 @@ jobs:
           fetch-depth: 0
       - id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_CHANNEL: ${{ inputs.channel || 'beta' }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
-          PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
-          [[ "$PKG_VER" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Invalid Cargo.toml version: $PKG_VER" >&2; exit 1; }
-          validate_tag() {
-            [[ "$1" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-beta[.][1-9][0-9]{0,8})?$ ]] || { echo "Invalid release tag: $1" >&2; exit 1; }
-            if [[ "$1" != "v${PKG_VER}" && "$1" != v${PKG_VER}-* ]]; then
-              echo "Tag $1 does not match Cargo.toml version v${PKG_VER}" >&2
-              exit 1
-            fi
-            if git show-ref --verify --quiet "refs/tags/$1"; then
-              [[ "$(git rev-parse "refs/tags/$1^{commit}")" == "$(git rev-parse HEAD)" ]] || { echo "Release tag $1 points to a different commit" >&2; exit 1; }
-            fi
-          }
+          set -euo pipefail
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD origin/main || { echo "Release commit must be on main" >&2; exit 1; }
 
-          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
-            TAG="$REF_NAME"
-            validate_tag "$TAG"
-            {
-              echo "tag=$TAG"
-              echo "title=$TAG"
-              echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)"
-              echo "should_run=true"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
+          if [[ "$EVENT_NAME" == push && "$REF_TYPE" == tag ]]; then
+            REQUESTED="$REF_NAME"
+            CHANNEL=stable
+            [[ "$REQUESTED" != *-beta.* ]] || CHANNEL=beta
+          elif [[ "$EVENT_NAME" == workflow_dispatch && "$REF_TYPE" == branch && "$REF_NAME" == main ]]; then
+            REQUESTED="$INPUT_TAG"
+            CHANNEL="$INPUT_CHANNEL"
+          else
+            echo "Dispatch Release from main or push a matching tag" >&2
+            exit 1
           fi
 
-          [[ "$REF_TYPE" == "branch" && "$REF_NAME" == "main" ]] || { echo "Dispatch from main"; exit 1; }
-          CHANNEL="$INPUT_CHANNEL"
-          if [[ "$CHANNEL" == "stable" ]]; then
-            [[ "$EVENT_NAME" == "workflow_dispatch" && "$REF_TYPE" == "branch" && "$REF_NAME" == "main" ]] || { echo "Stable releases must be dispatched from main" >&2; exit 1; }
-            TAG="$INPUT_TAG"
-            validate_tag "$TAG"
-            [[ "$TAG" != *-* ]] || { echo "Stable tag must not have a prerelease suffix: $TAG" >&2; exit 1; }
-            {
-              echo "tag=$TAG"
-              echo "title=$TAG"
-              echo "prerelease=$([[ "$TAG" == *-* ]] && echo true || echo false)"
-              echo "should_run=true"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
+          TAG="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq '[.[][] | {tag_name,draft,target_commitish}]' |
+            python3 scripts/release_check.py --plan "$CHANNEL" "$REQUESTED")"
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$(git rev-parse HEAD)" ]] || { echo "Release tag points to a different commit" >&2; exit 1; }
           fi
-
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            [[ "$REF_TYPE" == "branch" && "$REF_NAME" == "main" ]] || { echo "Beta releases must be dispatched from main" >&2; exit 1; }
-          fi
-
-          MAX_BETA=0
-          while IFS= read -r existing; do
-            if [[ "$existing" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.]([1-9][0-9]{0,8})$ ]]; then
-              num="${BASH_REMATCH[1]}"
-              if (( num > MAX_BETA )); then
-                MAX_BETA="$num"
-              fi
-            fi
-          done < <(git tag -l "v${PKG_VER}-beta.*")
-
-          NEXT_BETA=$((MAX_BETA + 1))
-          TAG="v${PKG_VER}-beta.${NEXT_BETA}"
           {
             echo "tag=$TAG"
-            echo "title=$TAG"
-            echo "prerelease=true"
-            echo "should_run=true"
+            echo "prerelease=$([[ "$CHANNEL" == beta ]] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
   verify:
     needs: [prepare]
-    if: needs.prepare.outputs.should_run == 'true'
     uses: ./.github/workflows/ci.yml
 
   audit:
     needs: [prepare]
-    if: needs.prepare.outputs.should_run == 'true'
     uses: ./.github/workflows/audit.yml
 
   upstream:
     name: Verify pinned upstream assets
     needs: [prepare]
-    if: needs.prepare.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -143,7 +101,7 @@ jobs:
   package-linux:
     name: Package Linux (x86_64)
     needs: [prepare, verify, audit, upstream]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -159,13 +117,9 @@ jobs:
       - name: Build and archive x86_64-unknown-linux-gnu
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p neon-cli -p neon-plugin
-          mkdir -p dist/stage/ui
-          cp target/x86_64-unknown-linux-gnu/release/neon dist/stage/
-          cp target/x86_64-unknown-linux-gnu/release/libneon.so dist/stage/
-          cp -R ui/neon_ui dist/stage/ui/
-          cp manifest.json LICENSE THIRD_PARTY_NOTICES.txt dist/stage/
-          chmod 755 dist/stage/neon
-          tar --format=ustar -czf dist/neon-x86_64-unknown-linux-gnu.tar.gz -C dist/stage .
+          target/x86_64-unknown-linux-gnu/release/neon --version
+          python3 scripts/release_check.py --linux-abi target/x86_64-unknown-linux-gnu/release
+          python3 scripts/release_check.py --package dist/neon-x86_64-unknown-linux-gnu.tar.gz target/x86_64-unknown-linux-gnu/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-linux
@@ -198,12 +152,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_pe_exports.py target/x86_64-pc-windows-msvc/release/neon.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path dist/stage/ui | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/neon.exe dist/stage/
-          Copy-Item target/x86_64-pc-windows-msvc/release/neon.dll dist/stage/
-          Copy-Item -Recurse ui/neon_ui dist/stage/ui/
-          Copy-Item manifest.json, LICENSE, THIRD_PARTY_NOTICES.txt dist/stage/
-          Compress-Archive -Path dist/stage/* -DestinationPath dist/neon-x86_64-pc-windows-msvc.zip -Force
+          & target/x86_64-pc-windows-msvc/release/neon.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/release_check.py --package dist/neon-x86_64-pc-windows-msvc.zip target/x86_64-pc-windows-msvc/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows
@@ -216,8 +168,6 @@ jobs:
     needs: [prepare, verify, audit, upstream]
     runs-on: macos-latest
     timeout-minutes: 30
-    env:
-      COPYFILE_DISABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -232,17 +182,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
       - name: Build and archive both Apple targets in one runner
         run: |
-          mkdir -p dist
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --locked --release --target "$target" -p neon-cli -p neon-plugin
-            rm -rf dist/stage
-            mkdir -p dist/stage/ui
-            cp "target/$target/release/neon" dist/stage/
-            cp "target/$target/release/libneon.dylib" dist/stage/
-            cp -R ui/neon_ui dist/stage/ui/
-            cp manifest.json LICENSE THIRD_PARTY_NOTICES.txt dist/stage/
-            chmod 755 dist/stage/neon
-            tar --format=ustar -czf "dist/neon-${target}.tar.gz" -C dist/stage .
+            if [[ "$target" == aarch64-apple-darwin ]]; then
+              "target/$target/release/neon" --version
+            fi
+            python3 scripts/release_check.py --package "dist/neon-${target}.tar.gz" "target/$target/release"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -256,6 +201,10 @@ jobs:
     outputs:
       digest: ${{ steps.receipt.outputs.digest }}
     needs: [prepare, package-linux, package-windows, package-macos]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -291,6 +240,16 @@ jobs:
             echo "Manifest $digest"
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest verified release archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/neon-x86_64-pc-windows-msvc.zip
+            dist/neon-x86_64-unknown-linux-gnu.tar.gz
+            dist/neon-aarch64-apple-darwin.tar.gz
+            dist/neon-x86_64-apple-darwin.tar.gz
+            dist/SHA256SUMS.txt
+          create-storage-record: false
 
   publish:
     name: Publish verified archives
@@ -317,63 +276,75 @@ jobs:
         run: |
           sha256sum neon-x86_64-pc-windows-msvc.zip neon-x86_64-unknown-linux-gnu.tar.gz neon-aarch64-apple-darwin.tar.gz neon-x86_64-apple-darwin.tar.gz > SHA256SUMS.txt
           echo "$APPROVED  SHA256SUMS.txt" | sha256sum --check --strict
-      - name: Publish release without duplicate assets
+      - name: Verify and publish release
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-          TITLE: ${{ needs.prepare.outputs.title }}
           PRE: ${{ needs.prepare.outputs.prerelease }}
-          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           SHA="$(git rev-parse HEAD)"
-
-          PKG_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
-          if [[ "$TAG" != "v${PKG_VER}" && "$TAG" != v${PKG_VER}-* ]]; then
-            echo "Tag $TAG does not match Cargo.toml version v${PKG_VER}" >&2
-            exit 1
-          fi
-
           git fetch --tags origin
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]] || { echo "Release tag points to a different commit" >&2; exit 1; }
           fi
 
-          archives=(dist/neon-x86_64-pc-windows-msvc.zip dist/neon-x86_64-unknown-linux-gnu.tar.gz dist/neon-aarch64-apple-darwin.tar.gz dist/neon-x86_64-apple-darwin.tar.gz)
-          assets=("${archives[@]}" dist/SHA256SUMS.txt)
-          for file in "${assets[@]}"; do
-            [[ -s "$file" ]]
-          done
+          assets=(dist/neon-x86_64-pc-windows-msvc.zip dist/neon-x86_64-unknown-linux-gnu.tar.gz dist/neon-aarch64-apple-darwin.tar.gz dist/neon-x86_64-apple-darwin.tar.gz dist/SHA256SUMS.txt)
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || {
+          release_by_tag() {
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+                if length > 1 then error("Duplicate release tag") else .[0] // null end'
+          }
+          draft="$(release_by_tag)"
+          if [[ "$draft" != null ]]; then
+            [[ "$(jq -r .draft <<< "$draft")" == true ]] || {
               echo "Release $TAG is already published. Choose a new tag."
               exit 1
             }
-            draft="$(gh release view "$TAG" --json targetCommitish,assets)"
             if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
-              [[ "$(jq -r .targetCommitish <<< "$draft")" == "$SHA" ]] || {
+              [[ "$(jq -r .target_commitish <<< "$draft")" == "$SHA" ]] || {
                 echo "Draft $TAG targets a different revision."
                 exit 1
               }
             fi
-            while IFS= read -r name; do
-              case "$name" in
-                neon-x86_64-pc-windows-msvc.zip|neon-x86_64-unknown-linux-gnu.tar.gz|neon-aarch64-apple-darwin.tar.gz|neon-x86_64-apple-darwin.tar.gz|SHA256SUMS.txt) ;;
-                *) echo "Unexpected draft asset: $name"; exit 1 ;;
-              esac
-            done < <(jq -r '.assets[].name' <<< "$draft")
+            names="$(jq -r '.assets[].name' <<< "$draft")"
+            if [[ -n "$names" ]]; then
+              while IFS= read -r name; do
+                case "$name" in
+                  neon-x86_64-pc-windows-msvc.zip|neon-x86_64-unknown-linux-gnu.tar.gz|neon-aarch64-apple-darwin.tar.gz|neon-x86_64-apple-darwin.tar.gz|SHA256SUMS.txt) ;;
+                  *) echo "Unexpected draft asset: $name"; exit 1 ;;
+                esac
+              done <<< "$names"
+            fi
             gh release upload "$TAG" "${assets[@]}" --clobber
-            if [[ "$PRE" == "true" ]]; then
-              gh release edit "$TAG" --title "$TITLE" --draft=false --prerelease --latest=false
-            else
-              gh release edit "$TAG" --title "$TITLE" --draft=false --prerelease=false --latest
-            fi
           else
-            if [[ "$PRE" == "true" ]]; then
-              gh release create "$TAG" "${archives[@]}" dist/SHA256SUMS.txt --target "$SHA" --title "$TITLE" --generate-notes --draft --prerelease
-              gh release edit "$TAG" --draft=false --prerelease --latest=false
-            else
-              gh release create "$TAG" "${archives[@]}" dist/SHA256SUMS.txt --target "$SHA" --title "$TITLE" --generate-notes --draft
-              gh release edit "$TAG" --draft=false --prerelease=false --latest
-            fi
+            create_args=(--target "$SHA" --title "$TAG" --generate-notes --draft)
+            if [[ "$PRE" == true ]]; then create_args+=(--prerelease); fi
+            gh release create "$TAG" "${assets[@]}" "${create_args[@]}"
+            draft="$(release_by_tag)"
+          fi
+
+          release_id="$(jq -r .id <<< "$draft")"
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
+            python3 scripts/release_check.py --uploaded dist "$TAG" "$PRE" true
+
+          git fetch --tags origin
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]] || { echo "Release tag points to a different commit" >&2; exit 1; }
+          else
+            target="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq .target_commitish)"
+            [[ "$target" == "$SHA" ]] || { echo "Draft target changed" >&2; exit 1; }
+          fi
+          if [[ "$PRE" == true ]]; then
+            gh release edit "$TAG" --title "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --title "$TAG" --draft=false --prerelease=false --latest
+          fi
+
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
+            python3 scripts/release_check.py --uploaded dist "$TAG" "$PRE" false; then
+            echo "Release may already be published. Inspect $TAG before retrying." >&2
+            exit 1
           fi

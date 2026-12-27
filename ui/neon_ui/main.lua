@@ -10,8 +10,16 @@ local menu_ov = mp.create_osd_overlay("ass-events")
 local widget_ov = mp.create_osd_overlay("ass-events")
 
 local telemetry = nil
+local function apply_restored_timing(item,current)
+    if current~=item.delay and (not mp.set_property_number("file-local-options/"..item.prop,item.delay)
+        or math.abs(mp.get_property_number(item.prop,math.huge)-item.delay)>.001) then
+        R.notice(T("Timing not applied"),1.8)
+    end
+end
+
 local restore_pending_sub_timing = function() end
 local cancel_pending_sub_timing = function() end
+local observe_stop_after = function() end
 local skip_state = nil
 local history_entries = {}
 local search_state = nil
@@ -29,6 +37,7 @@ local search_hits = {}
 local search_rect
 local search_wait_timer
 local hub_selected = 1
+local hub_focus_key
 local hub_hits = {}
 local skip_rect = nil
 local skip_hide_timer = nil
@@ -266,6 +275,7 @@ render_widgets = function()
     local osd_w, osd_h = osd_dims()
     local parts = {}
     skip_rect = nil
+    hub_focus_key = hub_hits[hub_selected] and hub_hits[hub_selected].key or hub_focus_key
     hub_hits = {}
     search_hits = {}
     search_rect = nil
@@ -291,12 +301,23 @@ render_widgets = function()
                 parts[#parts + 1] = txt
                 hub_hits = hits
                 hub_visible = true
-                if hub_selected > #hub_hits then
-                    hub_selected = math.max(1, #hub_hits)
+                local selected = math.max(1, math.min(hub_selected, #hub_hits))
+                if hub_focus_key then
+                    local matching, open
+                    for i,hit in ipairs(hub_hits) do
+                        if hit.key==hub_focus_key then matching=i end
+                        if hit.key=="action:open" then open=i end
+                    end
+                    selected=matching or open or selected
+                end
+                if selected~=hub_selected then
+                    hub_selected=selected
                     txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry)
                     parts[#parts] = txt
                     hub_hits = hits
                 end
+                hub_focus_key=hub_hits[hub_selected] and hub_hits[hub_selected].key
+
             end
         elseif skip_state and skip_state.active and not locked then
             local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
@@ -605,8 +626,25 @@ local function pop_panel(from_pointer)
     render_menus()
 end
 
+local function same_row(a,b)
+    if not a or not b or b.disabled or b.kind=="separator" or a.kind~=b.kind then return false end
+    if a.key or b.key then return a.key~=nil and a.key==b.key end
+    return a.label==b.label and a.submenu==b.submenu and a.queue_id==b.queue_id
+end
+
+local function same_layout(a,b)
+    return a and b and a.id==b.id and a.x==b.x and a.y==b.y and a.w==b.w
+        and a.h==b.h and a.scroll==b.scroll and a.row_h==b.row_h
+        and a.pad==b.pad and a.header_h==b.header_h
+end
+
+local function valid_hover(pending)
+    local panel=pending and panels[pending.panel]
+    return panel and same_layout(pending.layout,panel)
+        and panel.selected==pending.row and same_row(pending.item,panel.items[pending.row])
+end
+
 local function rebuild_panels()
-    cancel_hover_switch()
     for i = 1, #panels do
         local old = panels[i]
         local parent_row
@@ -618,7 +656,8 @@ local function rebuild_panels()
                     break
                 end
             end
-            if not parent_row then
+            if not parent_row or (parent.selected~=parent_row
+                and not (hover_pending and hover_pending.panel==i-1 and valid_hover(hover_pending))) then
                 while #panels >= i do table.remove(panels) end
                 slider_drag = nil
                 break
@@ -674,7 +713,23 @@ local function rebuild_panels()
         end
         fresh.hovered = hov
         ensure_scroll(fresh)
+        if slider_drag and slider_drag.panel==i
+            and (not same_layout(old,fresh) or not same_row(slider_drag.item,fresh.items[slider_drag.row])) then
+            slider_drag=nil
+        end
         panels[i] = fresh
+    end
+    if hover_pending and not valid_hover(hover_pending) then cancel_hover_switch() end
+end
+
+Pages.on_sleep_update = function()
+    if not menu_open then return end
+    for _,panel in ipairs(panels) do
+        if panel.id=="playback" or panel.id=="sleep_timer" then
+            rebuild_panels()
+            render_menus()
+            return
+        end
     end
 end
 
@@ -743,8 +798,10 @@ local function handle_menu_mouse_move()
     if slider_drag then
         local panel = panels[slider_drag.panel]
         local item = panel and panel.items[slider_drag.row]
-        if item and item.kind == "slider" then
-            apply_slider(panel, item, mx)
+        if item and item.kind=="slider" and same_row(slider_drag.item,item) then
+            apply_slider(panel,item,mx)
+        else
+            slider_drag=nil
         end
         return
     end
@@ -770,19 +827,14 @@ local function handle_menu_mouse_move()
             if wants_switch then
                 if not (hover_pending and hover_pending.panel == pi and hover_pending.row == row) then
                     cancel_hover_switch()
-                    hover_pending = { panel = pi, row = row }
+                    hover_pending = { panel=pi,row=row,item=item,layout=p }
                     hover_timer = mp.add_timeout(0.12, function()
                         hover_timer = nil
                         local pending = hover_pending
                         hover_pending = nil
-                        if not menu_open or not pending then
-                            return
-                        end
+                        if not menu_open or not valid_hover(pending) then return end
                         local panel = panels[pending.panel]
-                        local it = panel and panel.items[pending.row]
-                        if not it or panel.selected ~= pending.row then
-                            return
-                        end
+                        local it = panel.items[pending.row]
                         if it.submenu then
                             open_child_submenu(pending.panel, pending.row, "hover")
                         elseif pending.panel < #panels then
@@ -842,7 +894,7 @@ local function handle_menu_click(ev)
             if item.kind == "slider" then
                 local grace = R.scaled(12, p.scale)
                 if item._track_x and mx >= item._track_x - grace then
-                    slider_drag = { panel = pi, row = row }
+                    slider_drag = ev and ev.event=="down" and {panel=pi,row=row,item=item} or nil
                     apply_slider(p, item, mx)
                 else
                     render_menus()
@@ -968,6 +1020,13 @@ local function open_menu(page_id, at_mouse)
         for pi = #panels, visible_start(), -1 do
             local p = panels[pi]
             if R.point_in_rect(mx, my, p) then
+                slider_drag=nil
+                if pi<#panels then
+                    while #panels>pi do table.remove(panels) end
+                    menu_entry_guard=nil
+                    typeahead_buffer,typeahead_until="",0
+                    marquee_offset=0
+                end
                 local max_scroll = math.max(1, #p.items - p.max_rows + 1)
                 p.scroll = math.max(1, math.min(max_scroll, p.scroll + delta))
                 if p.selected < p.scroll or p.selected >= p.scroll + p.max_rows then
@@ -1389,6 +1448,27 @@ mp.register_script_message("neon-primary-click", function(mode)
     end)
 end)
 
+mp.register_script_message("neon-adjust-timing",function(kind,amount)
+    if locked or menu_open or search_open or Pages.input_active() then return end
+    local n=tonumber(amount)
+    local ok
+    if kind=="reset" then
+        local a=Pages.adjust_audio_delay(0,true)
+        local s=Pages.adjust_primary_delay(0,true)
+        if a and s then R.notice(string.format("%s: %+.3f  ·  %s: %+.3f",T("Audio"),
+            mp.get_property_number("audio-delay",0),T("Primary Track"),mp.get_property_number("sub-delay",0)),1.5); return end
+    elseif n and math.abs(n)<=1 then
+        if kind=="audio" then
+            ok=Pages.adjust_audio_delay(n,false)
+            if ok then R.notice(string.format("%s: %+.3f s",T("Audio"),mp.get_property_number("audio-delay",0)),1.5); return end
+        elseif kind=="subtitle" then
+            ok=Pages.adjust_primary_delay(n,false)
+            if ok then R.notice(string.format("%s: %+.3f s",T("Primary Track"),mp.get_property_number("sub-delay",0)),1.5); return end
+        end
+    end
+    R.notice(T("Timing not applied"),1.8)
+end)
+
 mp.register_script_message("neon-primary-double", function()
     if locked or Pages.input_active() or mp.get_time()<pointer_suppress_until then return end
     if pause_timer then
@@ -1528,13 +1608,14 @@ for _, prop in ipairs({
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
     "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
-    "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "keep-open", "media-title",
+    "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "ab-loop-count", "remaining-ab-loops", "keep-open", "keep-open-pause", "media-title",
     "af", "interpolation", "video-sync", "tscale",
     "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments", "user-data/neon/moments",
     "user-data/neon/lookup", "user-data/neon/skipdb-lookup",
 }) do
     mp.observe_property(prop, "native", function()
-        if prop=="sid" or prop=="secondary-sid" then Pages.track_changed() end
+        observe_stop_after(prop)
+        if prop=="sid" or prop=="secondary-sid" or prop=="track-list" then Pages.track_changed() end
         if search_open and ((prop == search_slot and mp.get_property_number(prop, 0) ~= search_id)
             or (prop=="track-list" and subtitle_identity(search_slot) ~= search_identity)) then
             search_state, search_hits, search_selected = nil, {}, 1
@@ -1564,6 +1645,7 @@ mp.observe_property("osd-dimensions", "native", function()
 end)
 
 local function reset_file_ui()
+    hub_selected,hub_focus_key,hub_hits=1,nil,{}
     cancel_pending_sub_timing()
     Pages.cancel_input()
     Pages.cancel_find()
@@ -1867,14 +1949,14 @@ end
 local function restore_audio(s)
     if s.size<=0 then return end
     if s.aid=="no" then
-        mp.set_property("aid","no")
+        mp.set_property("file-local-options/aid","no")
     elseif s.audio then
         for _,t in ipairs(mp.get_property_native("track-list") or {}) do
             if t.type=="audio" and t.id==s.audio.id then
                 local key=track_signature(t)
                 if key and key.lang==s.audio.lang and key.title==s.audio.title and key.codec==s.audio.codec then
-                    if mp.get_property_number("aid")~=key.id then mp.set_property_number("aid",key.id) end
-                    if s.audio_delay then mp.set_property_number("audio-delay",s.audio_delay) end
+                    if mp.get_property_number("aid")~=key.id then mp.set_property_number("file-local-options/aid",key.id) end
+                    if s.audio_delay then mp.set_property_number("file-local-options/audio-delay",s.audio_delay) end
                 end
                 break
             end
@@ -1908,7 +1990,7 @@ restore_pending_sub_timing = function()
             pending.items[slot]=nil
         elseif item.off then
             if mp.get_property_number(slot,0)==0 then
-                if current~=item.delay then mp.set_property_number(item.prop,item.delay) end
+                apply_restored_timing(item,current)
                 pending.items[slot]=nil
             end
         elseif item.key and mp.get_property_number(slot)==item.key.id then
@@ -1916,7 +1998,7 @@ restore_pending_sub_timing = function()
                 if track.type=="sub" and track.id==item.key.id then
                     local key=track_signature(track)
                     if key and key.lang==item.key.lang and key.title==item.key.title and key.codec==item.key.codec then
-                        if current~=item.delay then mp.set_property_number(item.prop,item.delay) end
+                        apply_restored_timing(item,current)
                         pending.items[slot]=nil
                     end
                     break
@@ -1946,27 +2028,56 @@ local reload
 local function stop_after(enable)
     local id = entry()
     local current = Pages.stop_after
+    local restored=true
     if current then
         Pages.stop_after = nil
         if current.id == id then
             for k, v in pairs(current.original) do
-                if mp.get_property(k) == current.applied[k] then
-                    mp.set_property("file-local-options/" .. k, v)
+                if current.applied[k] and mp.get_property(k) == current.applied[k] then
+                    if not mp.set_property("file-local-options/" .. k, v) or mp.get_property(k)~=v then
+                        restored=false
+                    end
                 end
             end
         end
     end
-    if not enable or not id or mp.get_property_bool("eof-reached") then return end
+    if not restored then
+        R.notice(T("Playback options not fully restored"),1.8)
+        return false
+    end
+    if not enable then return true end
+    if not id or mp.get_property_bool("eof-reached") then return false end
     if stream then hold_queue(stream, false) end
-    local request = {id=id, original={}, applied={}}
-    Pages.stop_after = request
-    for k,v in pairs({["keep-open"]="always", ["keep-open-pause"]="yes", ["loop-file"]="no"}) do
-        request.original[k] = mp.get_property(k)
-        if not request.original[k] or not mp.set_property("file-local-options/" .. k, v) then
-            stop_after(false)
-            return
+    local request = {id=id, original={}, applied={}, committing=true}
+    local changes={{"keep-open","always"},{"keep-open-pause","yes"},{"loop-file","no"},{"ab-loop-count","0"}}
+    for _, change in ipairs(changes) do
+        local k=change[1]
+        local actual=mp.get_property(k)
+        if actual==nil or actual=="" then
+            R.notice(T("Stop after unavailable"),1.8)
+            return false
         end
-        request.applied[k] = v
+        request.original[k]=actual
+    end
+    Pages.stop_after=request
+    for _,change in ipairs(changes) do
+        local k,v=change[1],change[2]
+        local written=mp.set_property("file-local-options/"..k,v)
+        if mp.get_property(k)==v then request.applied[k]=v end
+        if not written or not request.applied[k] then
+            if stop_after(false) then R.notice(T("Stop after unavailable"),1.8) end
+            return false
+        end
+    end
+    request.committing=false
+    return true
+end
+
+observe_stop_after = function(option)
+    local request=Pages.stop_after
+    if not request or request.committing or request.id~=entry() then return end
+    if request.applied[option] and mp.get_property(option)~=request.applied[option] then
+        if stop_after(false) then R.notice(T("Stop after cancelled · Playback options changed"),1.8) end
     end
 end
 

@@ -42,7 +42,11 @@ package.loaded["mp"] = {
     get_property = function(k, d) return props[k] or d or "" end,
     set_property = function(k, v) props[k] = v return true end,
     set_property_bool = function(k, v) props[k] = v end,
-    set_property_number = function(k, v) props[k] = v end,
+    set_property_number = function(k, v)
+        local local_key=k:match("^file%-local%-options/(.+)$")
+        props[local_key or k]=v
+        return true
+    end,
     osd_message = function(m, duration) commands[#commands + 1] = { "osd", m, duration } end,
     get_time = function() return now end,
     get_mouse_pos = function() return mouse_x, mouse_y end,
@@ -223,6 +227,88 @@ do
 end
 
 do
+    local saved_props={}
+    for k,v in pairs(props) do saved_props[k]=v end
+    local old_now,old_periodic=now,periodic
+    local nav={generation=81,subtitles={}}
+    mock_json=nav
+    props["user-data/neon/state"]="{}"
+    props["playlist-playing-pos"],props["playlist/0/id"],props.path=0,18,"loop.mkv"
+    props.seekable,props.duration,props["time-pos"],props.pause=true,40,5.125,true
+    props["ab-loop-a"],props["ab-loop-b"],props["ab-loop-count"],props["remaining-ab-loops"]="no","no","inf",-1
+    local original_set=package.loaded["mp"].set_property
+    package.loaded["mp"].set_property=function(key,value)
+        local k=key:match("^file%-local%-options/(ab%-loop%-.+)$")
+        if k then
+            props[k]=k=="ab-loop-count" and value or tonumber(value) or value
+            if k=="ab-loop-count" then props["remaining-ab-loops"]=value=="inf" and -1 or tonumber(value) end
+            return true
+        end
+        return original_set(key,value)
+    end
+    local function row(page,key)
+        for _,item in ipairs(Pages.build_page(page,nav).items) do
+            if item.label==key or item.key==key then return item end
+        end
+    end
+    check("loop in playback menu",row("playback","A-B Loop").submenu=="ab_loop")
+    check("end disabled before start",row("ab_loop","Set end here").disabled)
+    row("ab_loop","Set start here").action()
+    check("A point applied and exact",props["ab-loop-a"]==5.125 and props["ab-loop-b"]=="no")
+    props["time-pos"]=4
+    row("ab_loop","Set end here").action()
+    check("reversed point rejected",props["ab-loop-b"]=="no")
+    props["time-pos"]=10
+    row("ab_loop","Set end here").action()
+    check("B point applied",props["ab-loop-b"]==10)
+    check("loop status describes actual range",row("playback","A-B Loop").value=="00:05 – 00:10")
+    row("loop_count","3").action()
+    check("loop count changes file-local",props["ab-loop-count"]=="3")
+    row("ab_loop","Edit end").action()
+    picker.submit("2")
+    check("invalid time keeps edit open",Pages.input_active() and picker.prompt=="Set start before end")
+    picker.submit("12.375")
+    check("valid end precise",props["ab-loop-b"]==12.375 and not Pages.input_active())
+    local stale=row("ab_loop","Clear loop")
+    props["ab-loop-b"]=13
+    stale.action()
+    check("stale clear cannot erase new range",props["ab-loop-a"]==5.125 and props["ab-loop-b"]==13)
+    row("ab_loop","Clear loop").action()
+    check("clear verifies both markers",props["ab-loop-a"]=="no" and props["ab-loop-b"]=="no")
+    check("loop controls preserve paused state",props.pause==true)
+    package.loaded["mp"].set_property=original_set
+    props.pause=false
+    row("sleep_timer","Custom time…").action()
+    picker.submit("0")
+    check("invalid sleep time retains editable prompt",Pages.input_active() and picker.prompt=="Enter 1–720 minutes")
+    picker.submit("1")
+    check("one-minute timer armed",row("playback","Sleep timer").value=="01:00")
+    advance(59)
+    check("timer has not paused early",not props.pause and row("playback","Sleep timer").value=="00:01")
+    advance(1)
+    check("timer pauses once and clears",props.pause and row("playback","Sleep timer").value=="Off")
+    props.pause=false
+    row("sleep_timer","15 min").action()
+    local cancel=row("sleep_timer","Cancel timer")
+    cancel.action()
+    advance(901)
+    check("cancelled timer cannot pause later",not props.pause and row("playback","Sleep timer").value=="Off")
+    row("sleep_timer","Custom time…").action(); picker.submit("1")
+    local previous=row("sleep_timer","Cancel timer")
+    row("sleep_timer","30 min").action()
+    previous.action()
+    check("stale cancel cannot cancel replacement",row("playback","Sleep timer").value=="30:00")
+    advance(61)
+    check("replaced shorter timer is inert",not props.pause)
+    row("sleep_timer","Cancel timer").action()
+    check("sleep timers release periodic ownership",periodic==old_periodic)
+    now=old_now
+    for k in pairs(props) do props[k]=nil end
+    for k,v in pairs(saved_props) do props[k]=v end
+    mock_json,picker=nil,nil
+end
+
+do
     props.playlist = {
         {id=71,filename="https://user:pw@cdn.domain/Folder/Title+One%20E01.mkv?sig=secret",title="https://user:pw@cdn.domain/secret"},
         {id=72,filename="https://cdn.domain/Show%2Fsecret.mkv"},
@@ -292,6 +378,36 @@ do
             if item.label==label then return item end
         end
         error("Missing "..label)
+    end
+    do
+        local tracks, aid = props["track-list"], props.aid
+        props["track-list"]={{id=7,type="audio",lang="en",title="Dub"}}
+        state.generation=46
+        state.track_continuity={scope="series",audio="unavailable",primary="ambiguous",secondary="carried"}
+        check("audio continuity scope",row("audio","Track continuity").value=="Same series")
+        check("subtitle continuity shared",row("subtitles","Track continuity").submenu=="track_continuity")
+        check("unavailable remembered audio shown",row("track_continuity","Audio").value=="Unavailable · defaults")
+        check("ambiguous remembered subtitle shown",row("track_continuity","Primary Track").value=="Ambiguous · defaults")
+        check("carried secondary shown",row("track_continuity","Secondary Track").value=="Remembered")
+        row("track_continuity","Keep choices for playlist").action()
+        check("playlist scope generation",commands[#commands][2]=="neon-track-scope"
+            and commands[#commands][3]=="playlist" and commands[#commands][4]=="46")
+        state.track_continuity.scope="playlist"
+        row("track_continuity","Keep choices for playlist").action()
+        check("disable playlist scope",commands[#commands][3]=="series")
+        row("track_continuity","Use defaults").action()
+        check("clear choices generation",commands[#commands][2]=="neon-track-defaults" and commands[#commands][3]=="46")
+        row("audio","Dub [en]").action()
+        check("audio selection guarded",commands[#commands][2]=="neon-select-audio"
+            and commands[#commands][3]=="7" and commands[#commands][4]=="46")
+        props.aid="no"
+        check("actual Off checked",row("audio","None").checked)
+        props.aid=nil
+        check("unknown audio not Off",not row("audio","None").checked)
+        row("audio","None").action()
+        check("audio Off guarded",commands[#commands][2]=="neon-select-audio" and commands[#commands][3]=="0")
+        props["track-list"],props.aid=tracks,aid
+        state.generation,state.track_continuity=nil,nil
     end
     props["audio-delay"],props["avsync"]=0,-0.043
     local actions=Pages.build_page("audio_sync",state).items
@@ -678,6 +794,29 @@ idle=true observers["idle-active"]("idle-active",true)
 check("hub keys bound idle", keys["neon-hub-enter"]~=nil)
 keys["neon-hub-end"]() keys["neon-hub-down"]() keys["neon-hub-up"]() keys["neon-hub-home"]()
 mouse_x,mouse_y=10,10 keys["neon-hub-wheel-down"]()
+local hist_a={path="/tmp/a.mkv",title="A",time_pos=18,duration=40}
+local hist_b={path="/tmp/b.mkv",title="B",time_pos=18,duration=40}
+local hist_c={path="/tmp/c.mkv",title="C",time_pos=18,duration=40}
+mock_json={hist_a,hist_b,hist_c}
+observers["user-data/neon/history"]("history","[]")
+keys["neon-hub-home"]() keys["neon-hub-down"]()
+mock_json={hist_c,hist_a,hist_b}
+observers["user-data/neon/history"]("history","[]")
+commands={}
+keys["neon-hub-enter"]()
+check("history reorder retains selected media identity",commands[#commands] and commands[#commands][3]==hist_b.path,commands[#commands] and commands[#commands][3])
+mock_json={hist_a,hist_b,hist_c}
+observers["user-data/neon/history"]("history","[]")
+keys["neon-hub-home"]() keys["neon-hub-down"]()
+mock_json={hist_a,hist_c}
+observers["user-data/neon/history"]("history","[]")
+commands={}
+keys["neon-hub-enter"]()
+check("history removal focuses Open file instead of a different title",Pages.input_active() and not commands[#commands])
+Pages.cancel_input()
+mock_json={}
+observers["user-data/neon/history"]("history","[]")
+mock_json=nil
 events["end-file"]() idle=false observers["idle-active"]("idle-active",false)
 stub() mouse_x,mouse_y=200,200 handlers["neon-menu-open-here"]()
 keys["neon-menu-down"]()
@@ -821,25 +960,42 @@ advance(0.20)
 check("keyboard step cancels pending hover submenu", #panels()==1, #panels())
 close_all()
 
-local long_parent = {}
-for i=1,20 do long_parent[i]={label="Row "..i, submenu=(i==1) and "child" or nil, action=function() end} end
+stub()
+local hover_parent=open_stub(200,200)
+mouse_x,mouse_y=row_xy(hover_parent,3)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+advance(.06)
+mock_json={idle_hub=true,accent_color="#FF8232"}
+act(function() observers["user-data/neon/state"]("x","{}") end)
+mock_json=nil
+act(function() advance(.08) end)
+check("telemetry refresh retains verified pending hover",#panels()==2 and top().id=="child",#panels())
+close_all()
+local long_parent, wheel_activated = {}, nil
+for i=1,20 do
+    local row=i
+    long_parent[i]={label="Row "..i, submenu=(i==1) and "child" or nil, action=function() wheel_activated=row end}
+end
 Pages.build_page=function(id)
     if id=="child" then
-        return {title="Child",width=260,items={{label="C1",action=function() end},{label="C2",action=function() end},{label="C3",action=function() end}}}
+        return {title="Child",width=260,items={{label="C1",action=function() wheel_activated="child1" end},
+            {label="C2",action=function() wheel_activated="child2" end},{label="C3",action=function() wheel_activated="child3" end}}}
     end
     return {title="Long",width=300,items=long_parent}
 end
 mouse_x,mouse_y=200,200
 act(function() handlers["neon-menu-open-here"]() keys["neon-menu-right"]() end)
 local ps = panels()
-local parent_p, child_p = ps[1], ps[2]
+local parent_p = ps[1]
 act(function() keys["neon-menu-down"]() end)
-local child_sel_before = top().selected
 mouse_x,mouse_y=parent_p.x+20, parent_p.y+parent_p.pad+parent_p.header_h+10
 act(function() keys["neon-menu-wheel-down"]() end)
 local ps2 = panels()
-check("parent wheel keeps child selection intact", ps2[2] and ps2[2].selected==child_sel_before, ps2[2] and ps2[2].selected)
+check("parent wheel transfers focus and closes old submenu", #ps2==1, #ps2)
 check("parent wheel updates parent selection into view", ps2[1] and ps2[1].selected>=ps2[1].scroll, ps2[1] and (ps2[1].selected.."/"..ps2[1].scroll))
+local expected=ps2[1].selected
+keys["neon-menu-enter"]()
+check("Enter after parent wheel activates the highlighted parent row",wheel_activated==expected,wheel_activated)
 close_all()
 Pages.build_page=orig_build
 
@@ -902,6 +1058,40 @@ act(function() keys["neon-menu-click"]({event="down"}) end)
 check("slider label click does not set volume", props.volume==50, props.volume)
 act(function() keys["neon-menu-click"]({event="up"}) end)
 close_all()
+-- A one-shot press has no matching release; subsequent mouse motion must not drag.
+stub() p=open_stub(200,200)
+local slider=top().items[5]
+local _,sy=row_xy(top(),5)
+mouse_x,mouse_y=slider._track_x+slider._track_w*0.4,sy
+act(function() keys["neon-menu-click"]({event="press"}) end)
+local once=props.volume
+mouse_x=slider._track_x+slider._track_w*0.9
+act(function() keys["neon-menu-move"]({event="press"}) end)
+check("one-shot slider press does not leave drag captured",props.volume==once,props.volume)
+close_all() props.volume=50
+local drag_shift=false
+local unrelated=0
+Pages.build_page=function()
+    local volume={kind="slider",key="volume",label="Volume",slider_value=props.volume/100,
+        on_slider=function(f) props.volume=math.floor(f*100+.5) end}
+    local other={kind="slider",key="other",label="Unrelated",slider_value=0,
+        on_slider=function(f) unrelated=f end}
+    return {title="Sliders",width=300,items=drag_shift and {other,volume} or {volume,other}}
+end
+p=open_stub(200,200)
+local original_slider=top().items[1]
+local _,original_y=row_xy(top(),1)
+mouse_x,mouse_y=original_slider._track_x+original_slider._track_w*.4,original_y
+act(function() keys["neon-menu-click"]({event="down"}) end)
+local before_shift=props.volume
+drag_shift=true
+mock_json={idle_hub=true,accent_color="#FF8232"}
+act(function() observers["user-data/neon/state"]("x","{}") end)
+mock_json=nil
+mouse_x=original_slider._track_x+original_slider._track_w*.9
+act(function() keys["neon-menu-move"]({event="press"}) end)
+check("slider drag cannot retarget a different row after rebuild",unrelated==0 and props.volume==before_shift,unrelated)
+close_all() stub() props.volume=50
 check("menu right repeatable binding", key_opts["neon-menu-right"] and key_opts["neon-menu-right"].repeatable==true)
 check("menu left repeatable binding", key_opts["neon-menu-left"] and key_opts["neon-menu-left"].repeatable==true)
 p=open_stub(200,200)
@@ -1139,6 +1329,18 @@ do
     end
     if undo then undo.action() end
     check("undo restores previous delay", undo and props["secondary-sub-delay"]==0.5)
+    table.insert(props["track-list"],{id=3,type="sub",codec="subrip"})
+    check("first owned subtitle adjustment",Pages.adjust_delay("secondary-sid",2,.7))
+    check("second owned subtitle adjustment",Pages.adjust_delay("secondary-sid",2,.9))
+    props["secondary-sid"]=3; observers["secondary-sid"]()
+    check("switch restores track original timing",math.abs(props["secondary-sub-delay"]-.5)<1e-6)
+    props["secondary-sid"]=2; observers["secondary-sid"]()
+    check("adjustment before external override",Pages.adjust_delay("secondary-sid",2,.7))
+    props["secondary-sub-delay"]=.8
+    props["secondary-sid"]=3; observers["secondary-sid"]()
+    check("switch preserves independent timing override",props["secondary-sub-delay"]==.8)
+    props["secondary-sub-delay"],props["secondary-sid"]=.5,2
+    table.remove(props["track-list"],3)
     props["sub-delay"],props["sub-speed"],props["secondary-sid"]=0.25,1,0
     local function marks(middle,last,slot)
         picker=nil
@@ -1425,9 +1627,11 @@ do
     Pages.recent=hit[1]
     local recent=Pages.build_page("recent",{})
     recent.items[1].action()
-    check("recent resumes at saved time",commands[#commands][2].options.start=="11.00")
+    check("recent resume requests exact stored snapshot",commands[#commands][2]=="neon-history-open"
+        and commands[#commands][3]=="/a b.mkv" and commands[#commands][4]=="11" and commands[#commands][5]=="60")
     recent.items[2].action()
-    check("recent explicit restart",commands[#commands][2].options.start=="0")
+    check("recent explicit restart",commands[#commands][2].options.start=="0"
+        and commands[#commands][2].options["resume-playback"]=="no")
     recent.items[4].action()
     check("remove uses identity and position",commands[#commands][3]=="/a b.mkv" and commands[#commands][4]=="11")
     check("clear defaults to cancel",Pages.build_page("clear_history",{}).items[1].label=="Cancel")

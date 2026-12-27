@@ -17,7 +17,7 @@ Neon is currently in beta.
 $env:NEON_CHANNEL = "beta"; irm https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.ps1 | iex
 ```
 
-**Linux / macOS** · mpv 0.42+, FFmpeg, Python 3
+**Linux / macOS** · mpv 0.42+, FFmpeg, Python 3 (Linux x86_64, glibc 2.39+)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/EithonX/mpv-neon/main/scripts/install.sh | bash -s -- --beta
@@ -28,8 +28,8 @@ Prefer to inspect the installer first? [PowerShell](scripts/install.ps1) · [She
 ## Watch your way
 
 - Adaptive picture processing with measured GPU limits.
-- Language-aware subtitles, inline online search and manual control.
-- Local history, saved moments, source-labelled skips and dialogue navigation.
+- Language-aware audio and subtitles, inline online search and track continuity.
+- Local history, saved moments, source-labelled skips and precise playback tools.
 - Native preferences, diagnostic tools and reversible updates.
 
 Right-click in the player to explore. Run `neon settings` to make it yours.

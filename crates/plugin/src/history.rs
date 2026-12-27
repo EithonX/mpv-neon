@@ -12,6 +12,46 @@ pub struct TrackedMedia {
     pub duration: f64,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeRequest {
+    pub path: String,
+    pub time_pos: f64,
+    pub duration: f64,
+}
+
+impl ResumeRequest {
+    pub fn new(path: String, time_pos: f64, duration: f64) -> Option<Self> {
+        let request = Self {
+            path,
+            time_pos,
+            duration,
+        };
+        request.valid().then_some(request)
+    }
+
+    pub fn from_launch() -> Option<Self> {
+        let value = std::env::var("NEON_HISTORY_RESUME").ok()?;
+        let request: Self = serde_json::from_str(&value).ok()?;
+        request.valid().then_some(request)
+    }
+
+    fn valid(&self) -> bool {
+        self.path.len() <= 32768
+            && Path::new(&self.path).is_absolute()
+            && local_path(&self.path).as_deref() == Some(self.path.as_str())
+            && self.time_pos.is_finite()
+            && self.duration.is_finite()
+            && resume_pos(self.time_pos, self.duration) > 0.0
+    }
+
+    fn matches(&self, entry: &HistoryEntry) -> bool {
+        self.path == entry.path
+            && (self.time_pos - entry.time_pos).abs() < 0.001
+            && (self.duration - entry.duration).abs() < 0.001
+    }
+}
+
 pub struct HistoryState {
     pub save: bool,
     current: Option<TrackedMedia>,
@@ -183,6 +223,28 @@ impl HistoryState {
         }))
     }
 
+    pub fn resume_requested(
+        dir: &Path,
+        request: &ResumeRequest,
+        actual_duration: f64,
+    ) -> Result<Option<f64>, &'static str> {
+        if !valid_state_dir(dir) {
+            return Err("History folder unavailable");
+        }
+        if !actual_duration.is_finite()
+            || (actual_duration - request.duration).abs() >= 1.0
+            || resume_pos(request.time_pos, actual_duration) <= 0.0
+        {
+            return Ok(None);
+        }
+        let text = read_history(&dir.join("neon-history.jsonl"))?;
+        Ok(parse_watch_history(&text, 200)
+            .into_iter()
+            .find(|entry| entry.path == request.path)
+            .filter(|entry| request.matches(entry))
+            .map(|entry| entry.time_pos))
+    }
+
     pub fn entries(config_dir: Option<&Path>) -> Result<Vec<HistoryEntry>, &'static str> {
         let Some(dir) = config_dir else {
             return Ok(Vec::new());
@@ -270,6 +332,35 @@ impl Drop for HistoryLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_resume_requires_same_snapshot_and_duration() {
+        let dir =
+            std::env::temp_dir().join(format!("neon-explicit-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("film.mkv");
+        let path = path.to_str().unwrap();
+        let request = ResumeRequest::new(path.into(), 18.0, 40.0).unwrap();
+        let history = dir.join("neon-history.jsonl");
+        std::fs::write(&history, serialize_history_line(path, "Film", 18.0, 40.0)).unwrap();
+        assert_eq!(
+            HistoryState::resume_requested(&dir, &request, 40.0),
+            Ok(Some(18.0))
+        );
+        assert_eq!(
+            HistoryState::resume_requested(&dir, &request, 60.0),
+            Ok(None)
+        );
+        std::fs::write(&history, serialize_history_line(path, "Film", 20.0, 40.0)).unwrap();
+        assert_eq!(
+            HistoryState::resume_requested(&dir, &request, 40.0),
+            Ok(None)
+        );
+        assert!(ResumeRequest::new("https://example.invalid/file".into(), 18.0, 40.0).is_none());
+        assert!(ResumeRequest::new(path.into(), 39.0, 40.0).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn resume_preserves_credits_until_the_final_seconds() {

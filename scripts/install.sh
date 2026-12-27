@@ -182,7 +182,10 @@ python_usable() {
 beta_tag_from_json() {
     python3 -c '
 import json, re, sys
-items = json.load(sys.stdin)
+try:
+    items = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
 if not isinstance(items, list):
     sys.exit(2)
 tags = []
@@ -219,6 +222,28 @@ tag_is_newer() {
     [[ "$(tag_key "$1")" > "$(tag_key "$2")" ]]
 }
 
+verified_install_manager() {
+    local manager="$1" receipt="$INSTALL_DIR/installed-versions.json" expected
+    [[ -f "$manager" && -x "$manager" && ! -L "$manager" ]] || return 1
+    [[ -f "$receipt" && ! -L "$receipt" ]] || return 1
+    python_usable || return 1
+    expected="$(python3 -c '
+import json, re, sys
+try:
+    with open(sys.argv[1], "rb") as receipt:
+        data = receipt.read(1048577)
+    if len(data) > 1048576:
+        sys.exit(2)
+    row = json.loads(data)["files"]["neon"]
+    if not isinstance(row, list) or len(row) != 2 or not isinstance(row[1], str) or not re.fullmatch(r"[0-9a-fA-F]{64}", row[1]):
+        sys.exit(2)
+    print(row[1].lower())
+except (OSError, ValueError, TypeError, KeyError, IndexError):
+    sys.exit(2)
+' "$receipt")" || return 1
+    [[ "$(file_sha256 "$manager")" == "$expected" ]]
+}
+
 resolve_beta_tag() {
     local page api_json parsed line beta=""
     python_usable || die "Beta release selection needs Python 3"
@@ -239,6 +264,27 @@ resolve_beta_tag() {
     printf '%s' "$beta"
 }
 
+resolve_stable_tag() {
+    local api_json tag
+    python_usable || die "Stable release selection needs Python 3"
+    api_json="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/latest")" \
+        || die "could not resolve the stable release; if only betas are published, use --beta"
+    tag="$(printf '%s' "$api_json" | python3 -c '
+import json, re, sys
+try:
+    release = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
+if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
+    sys.exit(2)
+tag = release.get("tag_name")
+if not isinstance(tag, str) or not re.fullmatch(r"v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", tag):
+    sys.exit(2)
+print(tag)
+')" || die "no valid published stable release; use --beta if desired"
+    printf '%s' "$tag"
+}
+
 download() {
     local url="$1" out="$2"
     curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 "$url" -o "$out" \
@@ -247,14 +293,17 @@ download() {
 
 acquire_lock
 
-if [[ -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
+if [[ -e "$INSTALL_DIR/installed-versions.json" || -L "$INSTALL_DIR/installed-versions.json" ||
+      -e "$INSTALL_DIR/.neon-ownership.json" || -L "$INSTALL_DIR/.neon-ownership.json" ||
+      ( -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ) ]]; then
     manager=""
-    if [[ -x "$INSTALL_DIR/neon" && ! -L "$INSTALL_DIR/neon" ]]; then
-        manager="$INSTALL_DIR/neon"
-    elif owned_path_manager; then
+    if [[ -e "$INSTALL_DIR/neon" || -L "$INSTALL_DIR/neon" ]]; then
+        verified_install_manager "$INSTALL_DIR/neon" && manager="$INSTALL_DIR/neon"
+    elif owned_path_manager && verified_install_manager "$BIN_DIR/neon"; then
         manager="$BIN_DIR/neon"
+        printf 'PATH  using the verified shared manager for this installation\n' >&2
     fi
-    [[ -n "$manager" ]] || die "existing installation has no verified manager; restore its release manager before updating"
+    [[ -n "$manager" ]] || die "existing manager does not match the installed receipt; run the manager from a verified release bundle with --dir <installation> repair, or choose a new directory if the receipt is missing"
     update_args=(--dir "$INSTALL_DIR" update)
     if [[ "$CHANNEL_EXPLICIT" -eq 1 ]]; then update_args+=(--channel "$CHANNEL"); fi
     if [[ -t 1 && -t 2 && -z "${CI:-}" && -z "${NEON_NONINTERACTIVE:-}" ]] && { exec 3</dev/tty; } 2>/dev/null; then
@@ -273,15 +322,18 @@ if [[ -f "$INSTALL_DIR/neon.toml" && -f "$INSTALL_DIR/mpv.conf" ]]; then
     exit 0
 fi
 
+if [[ -e "$INSTALL_DIR/neon" || -L "$INSTALL_DIR/neon" ]]; then
+    die "existing unrelated manager in $INSTALL_DIR; choose another install directory"
+fi
 if [[ "$CHANNEL" == "beta" ]]; then
-    BETA_TAG="$(resolve_beta_tag)"
-    if [[ -z "$BETA_TAG" ]]; then
+    RELEASE_TAG="$(resolve_beta_tag)"
+    if [[ -z "$RELEASE_TAG" ]]; then
         die "no published beta prerelease found for ${REPO}"
     fi
-    BASE_URL="https://github.com/${REPO}/releases/download/${BETA_TAG}"
 else
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+    RELEASE_TAG="$(resolve_stable_tag)"
 fi
+BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
 
 TMP_DIR="$(mktemp -d)" || die "could not create a temporary directory"
 
@@ -337,7 +389,7 @@ done
 MANAGER_STAGE="$(mktemp -d "$TMP_DIR/.neon-install.XXXXXX")" || die "cannot stage Neon in temporary storage"
 install -m 0755 "$BUNDLE_DIR/neon" "$MANAGER_STAGE/neon" || die "could not stage neon in $INSTALL_DIR"
 export NEON_BUNDLE_SHA256="$ACTUAL"
-export NEON_BUNDLE_TAG="${BETA_TAG:-}"
+export NEON_BUNDLE_TAG="$RELEASE_TAG"
 export NEON_RELEASE_SUMMARY="$ARCHIVE (sha256 ${ACTUAL:0:12})"
 export NEON_BOOTSTRAP_PATH_MANAGER=1
 export NEON_BOOTSTRAP_HANDOFF=1

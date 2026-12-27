@@ -328,7 +328,7 @@ fn protect_compact_aliases(input: &str) -> String {
     out
 }
 
-pub(crate) fn normalize_text(input: &str) -> String {
+pub fn normalize_text(input: &str) -> String {
     let protected =
         protect_compact_aliases(&input.chars().take(1024).collect::<String>().to_lowercase());
     let mut out = String::with_capacity(protected.len() + 2);
@@ -656,13 +656,13 @@ fn parsed_preferred_langs(preferred_langs: &[String]) -> Vec<LangTag> {
     out
 }
 
-fn audio_lang_tag(audio: Option<&AudioTrack>) -> Option<LangTag> {
+pub fn audio_lang_tag(audio: Option<&AudioTrack>) -> Option<LangTag> {
     let t = audio?;
     let padded = normalize_text(&t.title);
     LangTag::parse(&t.lang).or_else(|| infer_lang_from_title(&padded))
 }
 
-fn audio_variant_hint(audio: Option<&AudioTrack>) -> Option<String> {
+pub fn audio_variant_hint(audio: Option<&AudioTrack>) -> Option<String> {
     let t = audio?;
     let padded = normalize_text(&t.title);
     extract_dub_variant(&padded)

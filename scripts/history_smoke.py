@@ -7,19 +7,92 @@ import tempfile
 
 from e2e_smoke import locate_binaries
 
-DRIVER = """
+DRIVER = r"""
 local mp=require "mp"
 local utils=require "mp.utils"
 local mode=os.getenv("HISTORY_CASE")
 local start=mp.get_time()
 local sent=false
+local sent_at
 mp.add_periodic_timer(0.05,function()
     if mp.get_time()-start>5 then print("timeout",mode) mp.commandv("quit","1") return end
     local data=mp.get_property_native("user-data/neon/history")
     if not data then return end
     local items=utils.parse_json(data)
     if not items then return end
-    if mode=="hidden" or mode=="private" or mode=="brief" then
+    if mode=="launch_resume" or mode=="normal_open" or mode=="private_launch" then
+        local pos=mp.get_property_number("time-pos")
+        if not pos or mp.get_property_bool("seeking") or mp.get_time()-start<0.6 then return end
+        local target=mode=="launch_resume" and 18 or 0
+        if math.abs(pos-target)>0.2 then
+            print("Wrong launch position",mode,pos,target)
+            mp.commandv("quit","1")
+            return
+        end
+    elseif mode=="manual_saved" or mode=="manual_stale" then
+        local pos=mp.get_property_number("time-pos")
+        if not pos or mp.get_property_bool("seeking") then return end
+        if not sent then
+            local state=utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
+            if not state or not state.generation or state.generation==0
+                or tonumber(mp.get_property_native("user-data/neon/resume"))~=18 then return end
+            package.path="ui/neon_ui/?.lua;"..package.path
+            local pages=require "pages"
+            if mode=="manual_stale" then
+                local f=assert(io.open(os.getenv("HISTORY_FILE"),"w"))
+                f:write(utils.format_json({path=mp.get_property("path"),time_pos=20,duration=40}).."\n")
+                f:close()
+            end
+            for _,row in ipairs(pages.build_page("playback",state).items) do
+                if row.label=="Saved position" then row.action(); sent,sent_at=true,mp.get_time(); break end
+            end
+            return
+        end
+        if mp.get_time()-sent_at<0.6 then return end
+        local target=mode=="manual_saved" and 18 or 0
+        if math.abs(pos-target)>0.2 then
+            print("Wrong manual resume position",mode,pos,target)
+            mp.commandv("quit","1")
+            return
+        end
+        if mode=="manual_stale" and tonumber(mp.get_property_native("user-data/neon/resume"))~=20 then
+            print("Stale manual resume row was not refreshed")
+            mp.commandv("quit","1")
+            return
+        end
+    elseif mode=="ui_resume" or mode=="ui_changed" or mode=="ui_stale" then
+        if not sent then
+            if not mp.get_property_bool("idle-active") or #items~=1 then return end
+            package.path="ui/neon_ui/?.lua;"..package.path
+            local widgets=require "widgets"
+            local _,hits=widgets.render_idle_hub(items,1,1280,720,{})
+            if mode=="ui_stale" then
+                local f=assert(io.open(os.getenv("HISTORY_FILE"),"w"))
+                f:write(utils.format_json({path=items[1].path,time_pos=20,duration=items[1].duration}).."\n")
+                f:close()
+            end
+            hits[1].action()
+            sent,sent_at=true,mp.get_time()
+            return
+        end
+        if mp.get_time()-sent_at<0.6 then return end
+        if mode=="ui_stale" then
+            if not mp.get_property_bool("idle-active") then
+                print("Stale history selection opened media")
+                mp.commandv("quit","1")
+                return
+            end
+        else
+            local pos=mp.get_property_number("time-pos")
+            if not pos or mp.get_property_bool("seeking") then return end
+            local target=mode=="ui_resume" and 18 or 0
+            if math.abs(pos-target)>0.2 then
+                print("Wrong hub position",mode,pos,target)
+                mp.commandv("quit","1")
+                return
+            end
+        end
+    elseif mode=="hidden" or mode=="private" or mode=="brief" then
         local resume=tonumber((mp.get_property_native("user-data/neon/resume")))
         if not resume or not mp.get_property_number("time-pos") then return end
         if #items~=0 or resume~=(mode=="private" and 0 or 18) then return end
@@ -82,3 +155,25 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             assert not history.exists()
     print("Private playback, hidden resume, remove and clear passed")
+
+    changed = root / "Changed edition.mkv"
+    subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=s=160x90:r=24:d=60",
+                    "-c:v","ffv1",changed],check=True)
+    (root / "neon.toml").write_text("schema_version=2\n")
+    for mode in ("normal_open","launch_resume","private_launch","ui_resume","ui_changed","ui_stale","manual_saved","manual_stale"):
+        clip = changed if mode=="ui_changed" else clips[0]
+        record = dict(path=str(clip),time_pos=18,duration=40)
+        history.write_text(json.dumps(record)+"\n")
+        env=dict(os.environ,HISTORY_CASE=mode,HISTORY_FILE=str(history),NEON_OFFLINE="1",
+                 NEON_PRIVATE="1" if mode=="private_launch" else "0")
+        env.pop("NEON_HISTORY_RESUME", None)
+        if mode in ("launch_resume","private_launch"):
+            env["NEON_HISTORY_RESUME"]=json.dumps(record)
+        media = [clip] if mode in ("normal_open","launch_resume","private_launch","manual_saved","manual_stale") else []
+        result = subprocess.run([
+            "mpv", f"--config-dir={root}", f"--script={driver}", f"--script={plugin}",
+            "--idle=yes", "--vo=null", "--ao=null", "--pause", "--resume-playback=no",
+            "--term-status-msg=", *media], env=env,capture_output=True,text=True,timeout=12)
+        if result.returncode or "HISTORY_OK" not in result.stdout:
+            raise SystemExit(mode+" failed\n"+result.stdout+result.stderr)
+        print(mode,"passed")

@@ -23,7 +23,8 @@ def run_case(
     name, *, manager_exit=0, bad_hash=False, failed_download=False,
     existing=False, update=False, no_path=False, beta=False, missing_ui=False,
     archive_fault=None, spaced_dir=False, foreign=False, unrelated=False,
-    missing_handoff=False, foreign_update=False, symlinked_dir=False,
+    missing_handoff=False, foreign_update=False, symlinked_dir=False, stable_fault=None,
+    tampered_manager=False, unrelated_root=False,
 ):
     with tempfile.TemporaryDirectory(prefix="neon-bootstrap-") as tmp:
         root = Path(tmp)
@@ -35,6 +36,7 @@ def run_case(
             directory.mkdir(parents=True)
         manager = bundle / "neon"
         handoff = (
+            'printf "%s\\n" "$NEON_BUNDLE_TAG" > "$RELEASE/handoff-tag"\n'
             'mkdir -p "$2"\n'
             'cp "$0" "$2/neon"\n'
             'chmod +x "$2/neon"\n'
@@ -98,6 +100,14 @@ def run_case(
             {"tag_name": "v0.2.0-beta.1", "draft": False, "prerelease": True},
             {"tag_name": "v0.2.0-beta.10", "draft": False, "prerelease": True},
         ]))
+        stable = {"tag_name": "v0.2.0", "draft": False, "prerelease": False}
+        if stable_fault == "draft":
+            stable["draft"] = True
+        elif stable_fault == "prerelease":
+            stable.update(tag_name="v0.2.0-beta.10", prerelease=True)
+        elif stable_fault == "tag":
+            stable["tag_name"] = "../wrong"
+        (release / "stable.json").write_text(json.dumps(stable))
         curl = tools / "curl"
         curl.write_text(
             '#!/bin/sh\n'
@@ -110,7 +120,9 @@ def run_case(
             '  esac\n'
             'done\n'
             'printf "%s\n" "$url" >> "$RELEASE/urls.log"\n'
-            'case "$url" in *api.github.com*) case "$url" in *page=1) cat "$RELEASE/releases.json";; *) printf "[]";; esac; exit 0;; esac\n'
+            'case "$url" in *api.github.com*) case "$url" in\n'
+            '  */releases/latest) [ "$STABLE_FAULT" != missing ] || exit 22; cat "$RELEASE/stable.json";;\n'
+            '  *page=1) cat "$RELEASE/releases.json";; *) printf "[]";; esac; exit 0;; esac\n'
             'if [ "$FAIL_DOWNLOAD" = 1 ]; then exit 22; fi\n'
             'cp "$RELEASE/${url##*/}" "$out"\n'
         )
@@ -144,8 +156,18 @@ def run_case(
             for config_name in ("neon.toml", "mpv.conf"):
                 (install_dir / config_name).write_text("existing config")
             if update:
-                (install_dir / "neon").write_text(f"#!/bin/sh\nexit {manager_exit}\n")
-                (install_dir / "neon").chmod(0o755)
+                installed = install_dir / "neon"
+                installed.write_text(f"#!/bin/sh\ntouch '{root / 'update-called'}'\nexit {manager_exit}\n")
+                installed.chmod(0o755)
+                (install_dir / "installed-versions.json").write_text(json.dumps({
+                    "files": {"neon": ["legacy-version", hashlib.sha256(installed.read_bytes()).hexdigest()]}
+                }))
+                if tampered_manager:
+                    installed.write_text(f"#!/bin/sh\ntouch '{root / 'invalid-manager-called'}'\nexit 0\n")
+        if unrelated_root:
+            install_dir.mkdir()
+            (install_dir / "neon").write_bytes(b"unrelated root manager")
+            (install_dir / "neon").chmod(0o755)
         if foreign or unrelated or foreign_update:
             binary.parent.mkdir(parents=True, exist_ok=True)
             binary.write_text(f"#!/bin/sh\ntouch '{root / 'foreign-called'}'\nexit 0\n")
@@ -163,18 +185,21 @@ def run_case(
                    PATH=f"{tools}:{os.environ['PATH']}", RELEASE=str(release),
                    FAIL_DOWNLOAD=str(int(failed_download)), NO_COLOR="1",
                    TAR_LOG=str(root / "tar.log"), REAL_TAR=shutil.which("tar"),
-                   ARCHIVE_FAULT=archive_fault or "")
+                   ARCHIVE_FAULT=archive_fault or "", STABLE_FAULT=stable_fault or "")
         env.pop("NEON_CHANNEL", None)
         env.pop("NEON_DIR", None)
         args = ["bash", SCRIPT, "--channel", "beta" if beta else "stable", "--dir", install_dir]
         if no_path:
             args.append("--no-path")
         result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=15)
-        success = not (manager_exit or bad_hash or failed_download or missing_ui or archive_fault or missing_handoff or foreign_update)
+        success = not (manager_exit or bad_hash or failed_download or missing_ui or archive_fault or missing_handoff or foreign_update or stable_fault or tampered_manager or unrelated_root)
         assert (result.returncode == 0) == success, (name, result)
-        assert profile.exists() == (success and not no_path and not foreign and not unrelated), (name, "unexpected PATH state", result)
+        assert profile.exists() == (success and not no_path and not foreign and not unrelated and not update), (name, "unexpected PATH state", result)
         marker = binary.parent / ".neon-manager-owner"
-        if success and (foreign or unrelated):
+        if success and update:
+            assert (root / "update-called").exists(), name
+            assert binary.read_bytes() == previous, name
+        elif success and (foreign or unrelated):
             assert binary.read_bytes() == previous, name
             assert (marker.read_bytes() if marker.exists() else None) == previous_marker, name
             assert (install_dir / "neon").read_bytes() == manager.read_bytes(), name
@@ -195,9 +220,29 @@ def run_case(
         assert not list(binary.parent.glob(".neon-install.*")), name
         assert not list(install_dir.glob(".neon-install.*")), name
         assert not (root / "foreign-called").exists(), "Unrelated manager executed"
-        if beta:
+        if update and not tampered_manager:
+            assert (root / "update-called").exists(), "Verified manager was not executed"
+        if tampered_manager:
+            assert not (root / "invalid-manager-called").exists(), "Tampered manager executed"
+            assert "does not match the installed receipt" in result.stderr, (name, result)
+        if unrelated_root:
+            assert (install_dir / "neon").read_bytes() == b"unrelated root manager", name
+            assert "unrelated manager" in result.stderr, (name, result)
+            assert not (release / "urls.log").exists(), name
+        if not update and not foreign_update and not unrelated_root:
             urls = (release / "urls.log").read_text()
-            assert "download/v0.2.0-beta.10/" in urls, (name, urls)
+            if stable_fault:
+                assert "releases/latest" in urls and "releases/download" not in urls, (name, urls)
+                assert "stable release" in result.stderr, (name, result)
+                assert not (release / "handoff-tag").exists(), name
+            else:
+                tag = "v0.2.0-beta.10" if beta else "v0.2.0"
+                assert f"download/{tag}/{ARCHIVE}" in urls, (name, urls)
+                if not failed_download:
+                    assert f"download/{tag}/SHA256SUMS.txt" in urls, (name, urls)
+                assert "latest/download" not in urls, (name, urls)
+                if success:
+                    assert (release / "handoff-tag").read_text().strip() == tag, name
         if archive_fault:
             expected = {
                 "symlink": "release archive contains a link entry",
@@ -223,7 +268,14 @@ if __name__ == "__main__":
     run_case("successful install")
     run_case("successful install without PATH", no_path=True)
     run_case("failed update without PATH mutation", manager_exit=3, existing=True, update=True)
+    run_case("verified legacy receipt update", existing=True, update=True)
+    run_case("tampered root manager never executes", existing=True, update=True, tampered_manager=True)
+    run_case("unrelated root manager is not overwritten", unrelated_root=True)
     run_case("beta picks highest version", beta=True)
+    run_case("stable missing", stable_fault="missing")
+    run_case("stable endpoint returns draft", stable_fault="draft")
+    run_case("stable endpoint returns prerelease", stable_fault="prerelease")
+    run_case("stable endpoint returns unsafe tag", stable_fault="tag")
     run_case("incomplete bundle rejected", missing_ui=True)
     run_case("unsafe tar link rejected", archive_fault="symlink")
     run_case("unsafe tar link in large archive rejected", archive_fault="large_symlink")

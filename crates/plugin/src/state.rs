@@ -142,7 +142,7 @@ pub struct LiveTelemetry {
     pub shaders: Vec<String>,
     pub deband: bool,
     pub effective_bpp: Option<f64>,
-    pub drops: u64,
+    pub drops: Option<u64>,
     pub power: String,
     pub acoustics: String,
     #[serde(default)]
@@ -163,6 +163,8 @@ pub struct LiveTelemetry {
     pub config_error: Option<String>,
     #[serde(default)]
     pub history_error: Option<String>,
+    #[serde(default)]
+    pub track_continuity: crate::continuity::ContinuityStatus,
     #[serde(default)]
     pub preferences_error: Option<String>,
     #[serde(default)]
@@ -321,7 +323,7 @@ mod tests {
             shaders: vec!["Anime4K_Upscale.glsl".into()],
             deband: true,
             effective_bpp: Some(0.12),
-            drops: 3,
+            drops: Some(3),
             power: "AC".into(),
             acoustics: "reference".into(),
             acoustics_applied: Some("reference".into()),
@@ -345,6 +347,7 @@ mod tests {
             },
             config_error: None,
             history_error: None,
+            track_continuity: Default::default(),
             preferences_error: None,
             aniskip_status: None,
             skipdb_status: None,

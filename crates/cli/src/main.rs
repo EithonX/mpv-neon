@@ -318,11 +318,14 @@ fn main() -> ExitCode {
         return match cmd_open(
             &paths,
             explicit_dir,
-            media_paths,
-            *private,
-            *safe,
-            *disk_buffer || *online_previews,
-            *online_previews,
+            OpenRequest {
+                media_paths,
+                private: *private,
+                safe: *safe,
+                disk_buffer: *disk_buffer || *online_previews,
+                online_previews: *online_previews,
+                history_resume: None,
+            },
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => ui::command_error(&format!("error: {e}")),
@@ -469,9 +472,7 @@ fn main() -> ExitCode {
             setup: None,
         };
         if foreign_mpv_install(&paths, &opts) {
-            ui::error_line(
-                "Existing non-Neon mpv configuration found. Choose another directory with --dir.",
-            );
+            ui::error_line("Existing non-Neon files found. Choose another directory with --dir.");
             return ExitCode::FAILURE;
         }
         let mut cfg = NeonConfig::default();
@@ -948,16 +949,33 @@ fn open_args(
     args
 }
 
-fn cmd_open(
-    paths: &InstallPaths,
-    explicit_dir: bool,
-    media_paths: &[String],
+#[derive(Clone, Copy)]
+struct OpenRequest<'a> {
+    media_paths: &'a [String],
     private: bool,
     safe: bool,
     disk_buffer: bool,
     online_previews: bool,
+    history_resume: Option<&'a neon_core::history::HistoryEntry>,
+}
+
+fn cmd_open(
+    paths: &InstallPaths,
+    explicit_dir: bool,
+    request: OpenRequest<'_>,
 ) -> Result<(), String> {
+    let OpenRequest {
+        media_paths,
+        private,
+        safe,
+        disk_buffer,
+        online_previews,
+        history_resume,
+    } = request;
     let private = private || std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
+    if history_resume.is_some() && (private || safe) {
+        return Err("Saved history is unavailable during private or safe playback.".into());
+    }
     if !safe
         && (atomic::has_transaction_journal(&paths.root_dir)
             || atomic::has_install_marker(&paths.root_dir, &paths.config_dir))
@@ -970,6 +988,17 @@ fn cmd_open(
         })?;
     }
     let mut cmd = Command::new(&paths.mpv_bin);
+    cmd.env_remove("NEON_HISTORY_RESUME");
+    if let Some(entry) = history_resume {
+        cmd.args(["--resume-playback=no", "--start=0"]);
+        cmd.env(
+            "NEON_HISTORY_RESUME",
+            serde_json::json!({
+                "path":entry.path, "time_pos":entry.time_pos, "duration":entry.duration
+            })
+            .to_string(),
+        );
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1216,6 +1245,23 @@ fn foreign_mpv_install(paths: &InstallPaths, opts: &InstallOpts) -> bool {
     if atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
         return false;
     }
+    let root_manager = paths.root_dir.join(atomic::manager_filename());
+    match std::fs::symlink_metadata(&root_manager) {
+        Ok(meta) => {
+            if !meta.is_file()
+                || meta.is_symlink()
+                || !std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| provision::digest(&exe).ok())
+                    .zip(provision::digest(&root_manager).ok())
+                    .is_some_and(|(current, existing)| current == existing)
+            {
+                return true;
+            }
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return true,
+        Err(_) => {}
+    }
     if paths.config_dir.join("mpv.conf").is_file()
         || paths.config_dir.join("input.conf").is_file()
         || paths.config_dir.join("neon.toml").is_file()
@@ -1239,7 +1285,7 @@ fn cmd_install_with_manifest(
 ) -> Result<(), String> {
     if foreign_mpv_install(paths, opts) {
         return Err(format!(
-            "Existing non-Neon mpv configuration found at {}; choose another directory with --dir. Nothing was changed.",
+            "Existing non-Neon files found at {}; choose another directory with --dir. Nothing was changed.",
             paths.root_dir.display()
         ));
     }
@@ -1894,9 +1940,15 @@ fn apply_calibration(
         ui::phase_done(
             "Battery",
             &format!(
-                "24 fps · {}    60 fps · {}",
+                "24 fps · {}{}    60 fps · {}{}",
                 profile.cinema.as_str(),
-                profile.fast.as_str()
+                if profile.cinema_tight { " (tight)" } else { "" },
+                profile.fast.as_str(),
+                if profile.fast_qualified == Some(false) {
+                    " (safety cap; benchmark missed deadline)"
+                } else {
+                    ""
+                }
             ),
         );
         return Ok(CalibrationApply::Applied);
@@ -1905,14 +1957,20 @@ fn apply_calibration(
     cfg.hardware.calibrated_tier = result.chosen_tier;
     apply_config_transaction(paths, &cfg, true, result.profile.as_ref())?;
     if let Some(profile) = result.profile {
-        ui::detail(&format!(
-            "24 fps · {}    60 fps · {}    {}×{} · {}",
-            profile.cinema.as_str(),
-            profile.fast.as_str(),
-            profile.width,
-            profile.height,
-            profile.api
-        ));
+        if profile.fast_qualified == Some(false) {
+            ui::phase_warn("60 fps", "Lite safety cap · benchmark missed deadline");
+        } else {
+            ui::phase_info(
+                "60 fps",
+                &format!(
+                    "{} · {}×{} · {}",
+                    profile.fast.as_str(),
+                    profile.width,
+                    profile.height,
+                    profile.api
+                ),
+            );
+        }
     }
 
     ui::phase_done(
@@ -3789,6 +3847,39 @@ echo neon-compiled-v1
             "vo=gpu\n"
         );
         assert!(!atomic::ownership_path(&paths.config_dir).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unrelated_root_manager_is_not_replaced_by_install() {
+        let base =
+            std::env::temp_dir().join(format!("neon-foreign-manager-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(&paths.root_dir).unwrap();
+        let manager = paths.root_dir.join(atomic::manager_filename());
+        std::fs::write(&manager, "unrelated manager").unwrap();
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        let opts = InstallOpts {
+            tier: None,
+            preset: None,
+            channel: None,
+            bundle_dir: None,
+            offline: false,
+            skip_binaries: true,
+            skip_calibrate: true,
+            no_header: true,
+            setup: None,
+        };
+        let err = cmd_install_with_manifest(&paths, &opts, &manifest).unwrap_err();
+        assert!(err.contains("non-Neon"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&manager).unwrap(),
+            "unrelated manager"
+        );
+        assert!(!atomic::ownership_path(&paths.config_dir).exists());
+        std::fs::copy(std::env::current_exe().unwrap(), &manager).unwrap();
+        assert!(!foreign_mpv_install(&paths, &opts));
         let _ = std::fs::remove_dir_all(&base);
     }
 

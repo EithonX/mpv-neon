@@ -1,5 +1,6 @@
 """Exercise playback controls through mpv with duplicate queue entries."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ local pages=require "pages"
 local utils=require "mp.utils"
 local step, ids, start = 0, {}, mp.get_time()
 local loads = 0
+local timer
 mp.register_event("file-loaded", function() loads=loads+1 end)
 local function message(name) mp.commandv("script-message",name) end
 local function queue()
@@ -94,13 +96,26 @@ local function check()
         assert(not item(5) and item(4)==ids[4])
         pages.undo_queue()
         assert(item(8) and item(4)==ids[4] and mp.get_property_number("playlist-pos")==3)
+        local orphan=os.getenv("NEON_TEST_ORPHAN")
+        assert(mp.commandv("loadfile",orphan,"append"))
+        local orphan_id=item(9)
+        click("Remove from playlist",orphan_id)
+        assert(not item(9))
+        assert(os.rename(orphan,orphan..".moved"))
+        pages.undo_queue()
+        assert(not item(9), "Undo restored a missing local file")
+        assert(os.rename(orphan..".moved",orphan))
+        pages.undo_queue()
+        assert(item(9) and mp.get_property("playlist/8/filename")==orphan,
+            "Undo was lost when the missing file returned")
+        timer:kill()
         print("QUEUE_OK")
         mp.commandv("quit","0")
     end
 end
-mp.add_periodic_timer(0.05,function()
+timer=mp.add_periodic_timer(0.05,function()
     local ok,err=pcall(check)
-    if not ok then print(err) mp.commandv("quit","1") end
+    if not ok then timer:kill(); print(err) mp.commandv("quit","1") end
 end)
 """
 
@@ -114,12 +129,15 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "input.conf").write_text("Ctrl+i ignore\nF8 script-message neon-hud-toggle\n")
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
                     "color=black:s=160x90:r=24:d=20", "-c:v", "ffv1", clip], check=True)
+    orphan = root / "Removed episode.mkv"
+    shutil.copyfile(clip, orphan)
     result = subprocess.run([
         "mpv", f"--config-dir={root}", "--script=ui/neon_ui", f"--script={plugin}",
         f"--script={driver}", "--vo=null", "--ao=null", "--pause", "--playlist-start=2",
         "--keep-open=yes", "--loop-file=inf", "--loop-playlist=inf", "--term-status-msg=",
         *([clip] * 8)], capture_output=True, text=True, timeout=15,
-        env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="1", NEON_LANGUAGE="en"))
+        env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="1", NEON_LANGUAGE="en",
+                 NEON_TEST_ORPHAN=str(orphan)))
     if result.returncode or "QUEUE_OK" not in result.stdout:
         raise SystemExit(result.stdout + result.stderr)
     print("Queue reload, pause, stop and repeat passed")

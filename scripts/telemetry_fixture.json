@@ -75,6 +75,7 @@
   },
   "config_error": null,
   "history_error": null,
+  "track_continuity": {"scope":"series","audio":"automatic","primary":"automatic","secondary":"automatic"},
   "preferences_error": null,
   "aniskip_status": null,
   "skipdb_status": null,

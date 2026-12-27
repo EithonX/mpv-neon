@@ -101,6 +101,37 @@ def main():
         rows = json.loads(result.stdout)
         assert rows[0]["id"] == hashlib.sha256(str(media).encode()).hexdigest()[:12]
         valid_history = history.read_text()
+        fake_bin = base / "fake-bin"
+        fake_bin.mkdir()
+        fake_mpv = fake_bin / "mpv"
+        fake_mpv.write_text(
+            '#!/bin/sh\n{ printf "%s\\n" "${NEON_HISTORY_RESUME-}"; printf "%s\\n" "$@"; } > "$NEON_CAPTURE.tmp"\n'
+            'mv "$NEON_CAPTURE.tmp" "$NEON_CAPTURE"\n'
+        )
+        fake_mpv.chmod(0o700)
+        captured = base / "mpv-args"
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                   NEON_CAPTURE=str(captured), NEON_HISTORY_RESUME="inherited-stale", NEON_PRIVATE="0")
+        def launch(args):
+            captured.unlink(missing_ok=True)
+            result = subprocess.run([BIN, "--dir", root, *args], env=env, capture_output=True)
+            assert result.returncode == 0, result.stderr
+            for _ in range(100):
+                if captured.exists():
+                    return captured.read_text().splitlines()
+                time.sleep(0.02)
+            raise AssertionError("Player launch was not captured")
+        opened = launch(["open", str(media)])
+        assert opened[0] == "" and "--start=0" not in opened, opened
+        resumed = launch(["history", "resume", rows[0]["id"]])
+        assert json.loads(resumed[0]) == {"path":str(media),"time_pos":50,"duration":100}, resumed
+        assert "--start=0" in resumed and "--resume-playback=no" in resumed
+        assert resumed[resumed.index("--")+1:] == [str(media)]
+        captured.unlink()
+        private_resume = subprocess.run(
+            [BIN,"--dir",root,"history","resume",rows[0]["id"]],
+            env=dict(env,NEON_PRIVATE="1"),capture_output=True)
+        assert private_resume.returncode!=0 and not captured.exists(), private_resume
         history.write_text(valid_history + "invalid entry\n")
         corrupt = subprocess.run([BIN, "--dir", root, "history", "--json"], capture_output=True)
         assert corrupt.returncode != 0 and "line 2" in json.loads(corrupt.stdout)["error"], corrupt

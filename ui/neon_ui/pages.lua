@@ -446,20 +446,47 @@ local function remember(change)
     undo=change
 end
 
+local function restore_available(path)
+    if type(path)~="string" or path=="" then return false end
+    if path:find("://",1,true) or path=="-" then return true end
+    local info=require("mp.utils").file_info(path)
+    return type(info)=="table" and (info.is_file or info.is_dir)
+end
+
 function M.undo_queue()
     local list=mp.get_property_native("playlist") or {}
     local op=undo
-    undo=nil
-    if not op or not op.after or op.after~=signature(list) then return changed() end
+    if not op or not op.after or op.after~=signature(list) then
+        undo=nil
+        return changed()
+    end
     if op.from then
-        if not move(op.to,op.from) then changed() end
+        if move(op.to,op.from) then undo=nil
+        else R.notice(T("Could not restore playlist edit"),1.4) end
         return
     end
+    for _,path in ipairs(op.paths) do
+        if not restore_available(path) then
+            return R.notice(T("Removed file unavailable"),1.6)
+        end
+    end
+    undo=nil
     for i,path in ipairs(op.paths) do
-        if not mp.commandv("loadfile",path,"append") then return changed() end
         local n=#list+i
         local at=op.index+i-1
-        if n~=at and not move(n,at) then return changed() end
+        if not mp.commandv("loadfile",path,"append") then
+            if i==1 and signature(mp.get_property_native("playlist") or {})==op.after then
+                undo=op
+                return R.notice(T("Could not restore playlist edit"),1.4)
+            end
+            return R.notice(T("Playlist restore incomplete"),1.6)
+        end
+        local added=mp.get_property_native("playlist") or {}
+        local id=added[n] and added[n].id
+        if #added~=n or not id or (n~=at and not move(n,at))
+            or mp.get_property_native("playlist/"..(at-1).."/id")~=id then
+            return R.notice(T("Playlist restore incomplete"),1.6)
+        end
     end
 end
 
@@ -489,7 +516,8 @@ local function clear_upcoming(expected)
     for i=#list,pos+1,-1 do
         if not list[i].filename or mp.get_property_native("playlist/"..(i-1).."/id")~=list[i].id
             or not mp.commandv("playlist-remove",i-1) then
-            changed()
+            if #paths>0 then R.notice(T("Only some upcoming items removed"),1.6)
+            else changed() end
             break
         end
         table.insert(paths,1,list[i].filename)
@@ -588,7 +616,12 @@ local function build_playlist(state)
         pill = (loop_pl ~= "no") and "ON" or nil,
         pill_active = (loop_pl ~= "no"),
         keep_open = true,
-        action = function() mp.commandv("cycle-values", "loop-playlist", "inf", "no") end,
+        action = function()
+            local desired=mp.get_property("loop-playlist")=="no" and "inf" or "no"
+            if not mp.set_property("loop-playlist",desired) or mp.get_property("loop-playlist")~=desired then
+                R.notice(T("Loop setting not applied"),1.8)
+            end
+        end,
     }
     items[#items + 1] = {
         label = T("Shuffle Playlist"),
@@ -985,10 +1018,65 @@ local function build_acoustics(state)
     return { title = T("Acoustics"), width = 310, items = items }
 end
 
+local function continuity_data(state)
+    if type(state)=="table" and type(state.generation)=="number" and type(state.track_continuity)=="table"
+        and not state.config_error then return state.track_continuity end
+end
+
+local function continuity_row(state)
+    local data=continuity_data(state)
+    return {label=T("Track continuity"),submenu="track_continuity",disabled=not data,
+        value=data and (data.scope=="playlist" and T("Playlist") or T("Same series")) or T("Unavailable")}
+end
+
+local function build_track_continuity(state)
+    local data=continuity_data(state)
+    if not data then return {title=T("Track continuity"),width=360,items={{label=T("Unavailable"),disabled=true}}} end
+    local statuses={
+        automatic=T("Automatic"),manual=T("Manual"),carried=T("Remembered"),
+        unavailable=T("Unavailable · defaults"),ambiguous=T("Ambiguous · defaults"),
+        explicit=T("mpv override"),failed=T("Not applied"),
+    }
+    local generation=string.format("%.0f",state.generation)
+    local playlist=data.scope=="playlist"
+    return {title=T("Track continuity"),width=410,items={
+        {label=T("Audio"),value=statuses[data.audio] or T("Unavailable"),disabled=true},
+        {label=T("Primary Track"),value=statuses[data.primary] or T("Unavailable"),disabled=true},
+        {label=T("Secondary Track"),value=statuses[data.secondary] or T("Unavailable"),disabled=true},
+        {kind="separator"},
+        {label=T("Keep choices for playlist"),value=playlist and T("Playlist") or T("Same series"),
+            toggle=playlist,pill=playlist and "ON" or "OFF",pill_active=playlist,keep_open=true,
+            action=function() mp.commandv("script-message","neon-track-scope",playlist and "series" or "playlist",generation) end},
+        {label=T("Use defaults"),action=function() mp.commandv("script-message","neon-track-defaults",generation) end},
+    }}
+end
+
+local function local_timing_value(key,value)
+    if type(value)~="number" or value~=value or math.abs(value)>3600
+        or mp.get_property_bool("idle-active") then return false end
+    local ok=mp.set_property_number("file-local-options/"..key,value)
+    local actual=mp.get_property_number(key)
+    return ok and type(actual)=="number" and math.abs(actual-value)<.001
+end
+
+function M.adjust_audio_delay(delta,absolute)
+    local before=mp.get_property_number("audio-delay")
+    if type(before)~="number" then return false end
+    local target=absolute and delta or before+delta
+    return local_timing_value("audio-delay",target)
+end
+
 local function build_audio(state)
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
     local aid = mp.get_property_number("aid", 0)
+    local function select_audio(id)
+        if continuity_data(state) then
+            mp.commandv("script-message","neon-select-audio",tostring(id),string.format("%.0f",state.generation))
+        else
+            mp.set_property("aid",id==0 and "no" or tostring(id))
+        end
+    end
     for _, t in ipairs(tracks) do
         if t.type == "audio" then
             local parts = {}
@@ -1004,17 +1092,18 @@ local function build_audio(state)
                 key = "audio:"..t.id,
                 value = (#meta > 0) and table.concat(meta, " · ") or nil,
                 checked = active,
-                action = function() mp.set_property_number("aid", t.id) end,
+                action = function() select_audio(t.id) end,
             }
         end
     end
     if #items>0 then
-        items[#items+1]={label=T("None"),key="audio:off",checked=aid==0,
-            action=function() mp.set_property("aid","no") end}
+        items[#items+1]={label=T("None"),key="audio:off",checked=mp.get_property("aid")=="no",
+            action=function() select_audio(0) end}
     else
         items[#items+1]={label=T("No audio tracks"),disabled=true}
     end
     items[#items + 1] = { kind = "separator" }
+    items[#items + 1] = continuity_row(state)
     items[#items + 1] = { label = T("Output Device"), submenu = "audio_devices" }
     items[#items + 1] = {
         label = T("Acoustics"),
@@ -1035,6 +1124,7 @@ local function build_audio(state)
     if volume_max ~= volume_max or volume_max < 1 then volume_max = 200 end
     items[#items + 1] = {
         kind = "slider",
+        key = "audio:volume",
         label = T("Volume"),
         value = tostring(math.floor(volume + 0.5)) .. "%",
         slider_value = math.max(0, math.min(1, volume / volume_max)),
@@ -1048,12 +1138,16 @@ local function build_audio(state)
         label = T("Audio Delay +0.1s"),
         value = string.format("%.1fs", mp.get_property_number("audio-delay", 0)),
         keep_open = true,
-        action = function() mp.commandv("add", "audio-delay", "0.1") end,
+        action = function()
+            if not M.adjust_audio_delay(.1,false) then R.notice(T("Timing not applied"),1.8) end
+        end,
     }
     items[#items + 1] = {
         label = T("Audio Delay -0.1s"),
         keep_open = true,
-        action = function() mp.commandv("add", "audio-delay", "-0.1") end,
+        action = function()
+            if not M.adjust_audio_delay(-.1,false) then R.notice(T("Timing not applied"),1.8) end
+        end,
     }
     items[#items+1]={label=T("Fine sync"),submenu="audio_sync"}
     items[#items+1]={label=T("Signal"),submenu="audio_signal"}
@@ -1062,40 +1156,73 @@ end
 
 local timing = {}
 
-local anchors, correction = {}, nil
+local anchors, correction, owned_speed = {}, nil, false
+
+local function timing_context()
+    local path=mp.get_property("path","")
+    local pos=mp.get_property_number("playlist-playing-pos",-1)
+    local id=pos>=0 and mp.get_property_native("playlist/"..pos.."/id") or nil
+    return tostring(id or "").."\0"..path.."\0"..tostring(mp.get_property_number("current-edition") or "")
+end
+
+local function timing_track(slot)
+    local id=mp.get_property_number(slot,0)
+    if type(id)~="number" or id<=0 then return end
+    for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type=="sub" and track.id==id then
+            return table.concat({tostring(id),tostring(track["external-filename"] or ""),
+                tostring(track["ff-index"] or ""),tostring(track.codec or "")},"\0")
+        end
+    end
+end
 
 local function delay_key(slot)
     return slot == "sid" and "sub-delay" or "secondary-sub-delay"
 end
 
-local function undo_correction()
+local function undo_correction(restore_origin)
     local c = correction
     correction = nil
-    if not c then return end
+    if not c or c.context~=timing_context() then return end
     if c.ratio and mp.get_property_number("sub-speed",1) == c.ratio then
-        mp.set_property_number("sub-speed",1)
-    end
+        owned_speed=local_timing_value("sub-speed",1)
+    elseif c.ratio then owned_speed=false end
     if mp.get_property_number(c.key,0) == c.offset then
-        mp.set_property_number(c.key,c.original)
+        local target=restore_origin and c.previous and c.previous.origin or c.original
+        if local_timing_value(c.key,target) and not restore_origin and c.previous then
+            timing[c.slot]=c.previous
+        elseif mp.get_property_number(c.key,0)~=target then
+            R.notice(T("Timing not applied"),1.8)
+        end
+    elseif not restore_origin then
+        R.notice(T("Subtitle timing changed"),1.8)
     end
 end
 
 function M.track_changed()
+    local context=timing_context()
     for slot, change in pairs(timing) do
-        if mp.get_property_number(slot,0) ~= change.id then timing[slot] = nil end
+        if change.context~=context or timing_track(slot)~=change.track then
+            timing[slot] = nil
+            local key=delay_key(slot)
+            if change.context==context and mp.get_property_number(key,0)==change.applied
+                and not local_timing_value(key,change.origin) then R.notice(T("Timing not applied"),1.8) end
+        end
     end
     for slot, set in pairs(anchors) do
-        if mp.get_property_number(slot,0) ~= set.id then anchors[slot] = nil end
+        if set.context~=context or timing_track(slot)~=set.track then anchors[slot]=nil end
     end
-    local c = correction
-    if c and (mp.get_property_number(c.slot,0) ~= c.id or
-        (c.ratio and mp.get_property_number("secondary-sid",0)>0)) then undo_correction() end
+    local c=correction
+    if c then
+        local changed=c.context~=context or timing_track(c.slot)~=c.track
+        if changed or (c.ratio and mp.get_property_number("secondary-sid",0)>0) then undo_correction(changed) end
+    end
 end
 
 local function speed_allowed(slot, local_text)
     return slot=="sid" and local_text and mp.get_property_number("secondary-sid",0)==0
         and not mp.get_property_bool("option-info/sub-speed/set-from-commandline")
-        and not mp.get_property_bool("option-info/sub-speed/set-locally")
+        and (owned_speed or not mp.get_property_bool("option-info/sub-speed/set-locally"))
 end
 
 function M.mark_line(slot,id,cue,pos,local_text)
@@ -1105,9 +1232,11 @@ function M.mark_line(slot,id,cue,pos,local_text)
         or correction then return false end
     local key=delay_key(slot)
     local before=mp.get_property_number(key,0)
+    local context,track=timing_context(),timing_track(slot)
+    if not track then return false end
     local set=anchors[slot]
-    if not set or set.id~=id or set.before~=before or #set==3 then
-        set={id=id,before=before,local_text=local_text}
+    if not set or set.track~=track or set.context~=context or set.before~=before or #set==3 then
+        set={id=id,before=before,local_text=local_text,context=context,track=track}
         anchors[slot]=set
     end
     if #set>0 and cue-set[#set].cue<60 then
@@ -1142,43 +1271,62 @@ function M.mark_line(slot,id,cue,pos,local_text)
             if anchors[slot]~=set then return end
             anchors[slot]=nil
             if index~=2 or correction or not mp.get_property_bool("pause")
-                or mp.get_property_number(slot,0)~=id or mp.get_property_number(key,0)~=before
+                or timing_context()~=context or timing_track(slot)~=track or mp.get_property_number(key,0)~=before
                 or mp.get_property_number("sub-speed",1)~=1 or mp.get_property_number("sub-fps",0)~=0
                 or (drift and not speed_allowed(slot,local_text)) then return end
             if drift then
-                mp.set_property_number("sub-speed",ratio)
-                local actual=mp.get_property_number("sub-speed",1)
-                if math.abs(actual-ratio)>0.000001 then
-                    if actual~=1 then mp.set_property_number("sub-speed",1) end
-                    return
+                if not local_timing_value("sub-speed",ratio) then
+                    if mp.get_property_number("sub-speed",1)~=1 then local_timing_value("sub-speed",1) end
+                    R.notice(T("Timing not applied"),1.8); return
                 end
-                ratio=actual
+                owned_speed=true
+                ratio=mp.get_property_number("sub-speed",1)
             end
-            mp.set_property_number(key,offset)
-            correction={id=id,slot=slot,key=key,original=before,offset=mp.get_property_number(key,0),ratio=drift and ratio}
-            if math.abs(correction.offset-offset)>0.001 then undo_correction() end
+            local previous=timing[slot]
+            correction={id=id,slot=slot,key=key,original=before,offset=offset,ratio=drift and ratio,
+                context=context,track=track,previous=previous}
             timing[slot]=nil
+            if not local_timing_value(key,offset) then
+                correction.offset=mp.get_property_number(key,0)
+                undo_correction()
+                R.notice(T("Timing not applied"),1.8)
+            end
         end
     })
     return true
 end
 
 function M.reset_timing()
-    anchors={}
-    undo_correction()
-    timing = {}
+    anchors,correction,timing,owned_speed={},nil,{},false
 end
 
 function M.adjust_delay(slot, id, seconds)
-    if id <= 0 or mp.get_property_number(slot, 0) ~= id or seconds ~= seconds or math.abs(seconds) > 3600 then return false end
-    local key = slot == "sid" and "sub-delay" or "secondary-sub-delay"
-    local before = mp.get_property_number(key, 0)
-    if math.abs(before - seconds) < 0.0001 then return false end
-    mp.set_property_number(key, seconds)
-    local applied = mp.get_property_number(key, before)
-    if applied == before then return false end
-    timing[slot] = {id=id, before=before, applied=applied}
+    if id <= 0 or mp.get_property_number(slot, 0) ~= id or type(seconds)~="number"
+        or seconds ~= seconds or math.abs(seconds) > 3600 then return false end
+    local context,track=timing_context(),timing_track(slot)
+    if not track then return false end
+    local key=delay_key(slot)
+    local before=mp.get_property_number(key,0)
+    if math.abs(before-seconds)<.0001 then return true end
+    if not local_timing_value(key,seconds) then return false end
+    local applied=mp.get_property_number(key,before)
+    local c=correction
+    if c and c.slot==slot and c.context==context and c.track==track then
+        c.offset=applied
+        return true
+    end
+    local change=timing[slot]
+    local origin=change and change.context==context and change.track==track
+        and change.applied==before and change.origin or before
+    timing[slot]={id=id,track=track,context=context,before=before,applied=applied,origin=origin}
     return true
+end
+
+function M.adjust_primary_delay(delta,absolute)
+    local id=mp.get_property_number("sid",0)
+    local before=mp.get_property_number("sub-delay")
+    if id>0 and type(before)=="number" then return M.adjust_delay("sid",id,absolute and delta or before+delta) end
+    return absolute and local_timing_value("sub-delay",delta) or false
 end
 
 local function display_release(release, query)
@@ -1393,13 +1541,17 @@ local function build_sub_tracks(is_secondary, state)
             end}
         end
         local change = timing[prop]
-        if change and change.id == cur and change.applied == delay then
+        if change and change.id == cur and change.before~=nil and change.applied == delay then
             items[#items + 1] = {
                 label = T("Undo timing"), value = string.format("%+.0f ms", change.before * 1000),
                 keep_open = true,
                 action = function()
                     if timing[prop] == change and mp.get_property_number(prefix .. "delay", 0) == change.applied
-                        and M.adjust_delay(prop, cur, change.before) then timing[prop] = nil end
+                        and M.adjust_delay(prop, cur, change.before) then
+                            local updated=timing[prop]
+                            if updated and updated.applied==updated.origin then timing[prop]=nil
+                            elseif updated then updated.before=nil end
+                        end
                 end,
             }
         end
@@ -1625,6 +1777,7 @@ local function build_subtitles(state)
             },
             {label=T("Dialogue navigation"),submenu="dialogue_navigation",
                 disabled=not seek_duration() or not seek_context(state)},
+            continuity_row(state),
             { kind = "separator" },
             {
                 label = T("Visibility"), toggle = (vis),
@@ -1637,12 +1790,16 @@ local function build_subtitles(state)
                 label = T("Sub Delay +0.1s"),
                 value = string.format("%.1fs", mp.get_property_number("sub-delay", 0)),
                 keep_open = true,
-                action = function() mp.commandv("add", "sub-delay", "0.1") end,
+                action = function()
+                    if not M.adjust_primary_delay(.1,false) then R.notice(T("Timing not applied"),1.8) end
+                end,
             },
             {
                 label = T("Sub Delay -0.1s"),
                 keep_open = true,
-                action = function() mp.commandv("add", "sub-delay", "-0.1") end,
+                action = function()
+                    if not M.adjust_primary_delay(-.1,false) then R.notice(T("Timing not applied"),1.8) end
+                end,
             },
             {
                 label = T("Sub Scale +0.1"),
@@ -1815,7 +1972,9 @@ local function recent_actions()
             items[#items+1] = {label=T("Resume"), value=format_time(e.time_pos), action=hit.action}
         end
         items[#items+1] = {label=T("Play from start"), action=function()
-            mp.command_native({name="loadfile",url=e.path,flags="replace",options={start="0"}})
+            local _,err=mp.command_native({name="loadfile",url=e.path,flags="replace",
+                options={start="0",["resume-playback"]="no"}})
+            if err then R.notice(T("Could not open file"),1.6) end
         end}
         items[#items+1] = {kind="separator"}
         items[#items+1] = {label=T("Remove from recent"), action=function()
@@ -1886,6 +2045,209 @@ local function open_time_entry(context, draft, prompt)
     })
 end
 
+local function loop_points()
+    local a,b=mp.get_property_number("ab-loop-a"),mp.get_property_number("ab-loop-b")
+    return finite(a) and a>=0 and a or nil, finite(b) and b>=0 and b or nil
+end
+
+local function same_loop(context,a,b)
+    local now_a,now_b=loop_points()
+    return same_media(context) and now_a==a and now_b==b
+end
+
+local function loop_summary()
+    local a,b=loop_points()
+    if not a and not b then return T("Off") end
+    if not a or not b then return (a and "A · "..format_time(a) or "B · "..format_time(b)) end
+    if a>=b or (seek_duration() and b>=seek_duration()) then return T("Check loop points") end
+    if mp.get_property("ab-loop-count")=="0" then return T("Disabled") end
+    if mp.get_property_number("remaining-ab-loops")==0 then return T("No repeats left") end
+    return format_time(a).." – "..format_time(b)
+end
+
+local function valid_loop_target(context,a,b,key,target)
+    if M.stop_after or not same_loop(context,a,b) then return T("Loop points changed") end
+    local duration=seek_duration()
+    if not duration then return T("Playback is not seekable") end
+    if not finite(target) or target<0 or target>=duration then return T("Time is outside this video") end
+    if (key=="ab-loop-a" and b and target>=b) or (key=="ab-loop-b" and (not a or target<=a)) then
+        return T("Set start before end")
+    end
+end
+
+local function write_loop_point(context,a,b,key,target)
+    local error=valid_loop_target(context,a,b,key,target)
+    if error then R.notice(error,1.6); return false end
+    if not mp.set_property("file-local-options/"..key,string.format("%.6f",target))
+        or math.abs((mp.get_property_number(key,-1))-target)>.001 then
+        R.notice(T("Loop point not applied"),1.8); return false
+    end
+    return true
+end
+
+local function edit_loop(context,a,b,key,draft,prompt)
+    if not same_loop(context,a,b) then R.notice(T("Loop points changed"),1.6); return end
+    M.open_input("get",{
+        id="neon-loop-time",
+        prompt=prompt or (key=="ab-loop-a" and T("Loop start time") or T("Loop end time")),
+        default_text=draft or precise_time((key=="ab-loop-a" and a) or (key=="ab-loop-b" and b) or mp.get_property_number("time-pos")),
+        submit=function(text)
+            local target=parse_time(text)
+            if not same_loop(context,a,b) then R.notice(T("Loop points changed"),1.6); return end
+            local error=target and valid_loop_target(context,a,b,key,target) or (not target and T("Enter a time like 1:23:45.250"))
+            if error then
+                edit_loop(context,a,b,key,type(text)=="string" and text:sub(1,32):gsub("%c"," ") or "",error)
+            else write_loop_point(context,a,b,key,target) end
+        end,
+    })
+end
+
+local function build_loop(state)
+    local a,b=loop_points()
+    local context=seek_context(state)
+    local duration=seek_duration()
+    local ready=context and duration and not M.stop_after
+    local valid=ready and a and b and a<b and b<duration
+    local remaining=valid and mp.get_property_number("remaining-ab-loops") or nil
+    local loop_count=mp.get_property("ab-loop-count")
+    local items={
+        {label=T("Start"),value=a and precise_time(a) or "–",disabled=true},
+        {label=T("End"),value=b and precise_time(b) or "–",disabled=true},
+        {kind="separator"},
+        {key="loop:a",label=T("Set start here"),disabled=not ready,keep_open=true,
+            action=function() write_loop_point(context,a,b,"ab-loop-a",mp.get_property_number("time-pos")) end},
+        {key="loop:b",label=T("Set end here"),disabled=not ready or not a,keep_open=true,
+            action=function() write_loop_point(context,a,b,"ab-loop-b",mp.get_property_number("time-pos")) end},
+        {label=T("Edit start"),disabled=not ready or not has_input,
+            action=function() edit_loop(context,a,b,"ab-loop-a") end},
+        {label=T("Edit end"),disabled=not ready or not a or not has_input,
+            action=function() edit_loop(context,a,b,"ab-loop-b") end},
+        {kind="separator"},
+        {label=T("Loop repetitions"),value=loop_count=="inf" and T("Unlimited") or loop_count=="0" and T("Disabled") or loop_count,
+            submenu="loop_count",disabled=not valid or not loop_count or loop_count==""},
+        {label=T("Returns left"),value=(remaining==-1 and T("Unlimited") or (finite(remaining) and remaining>=0 and tostring(remaining) or "–")),
+            disabled=true},
+        {label=T("Go to start"),disabled=not ready or not a or a>=duration,
+            action=function()
+                if same_loop(context,a,b) and seek_duration() and mp.commandv("seek",string.format("%.6f",a),"absolute+exact") then return end
+                R.notice(T("Loop points changed"),1.6)
+            end},
+        {label=T("Clear loop"),disabled=not context or (not a and not b),keep_open=true,
+            action=function()
+                if not same_loop(context,a,b) then R.notice(T("Loop points changed"),1.6); return end
+                mp.set_property("file-local-options/ab-loop-a","no")
+                mp.set_property("file-local-options/ab-loop-b","no")
+                if mp.get_property("ab-loop-a")~="no" or mp.get_property("ab-loop-b")~="no" then
+                    R.notice(T("Loop not fully cleared"),1.8)
+                end
+            end},
+        {kind="separator"},
+        {label=T("Export Lossless A-B Clip"),value=state and state.clip_exporting and T("Exporting clip") or T("Keyframe-aligned cut"),
+            disabled=not valid or not state or state.clip_exporting or not context.path
+                or context.path:find("://",1,true)~=nil,action=function()
+                if same_loop(context,a,b) then
+                    mp.commandv("script-message","neon-export-ab-clip",string.format("%.0f",state.generation))
+                else R.notice(T("Loop points changed"),1.6) end
+            end}
+    }
+    return {title=T("A-B Loop"),width=420,items=items}
+end
+
+local function build_loop_count(state)
+    local context=seek_context(state)
+    local a,b=loop_points()
+    local current=mp.get_property("ab-loop-count")
+    local items={}
+    local duration=seek_duration()
+    for _,value in ipairs({"inf","1","3","5","10","0"}) do
+        local selected=current==value
+        items[#items+1]={label=value=="inf" and T("Unlimited") or value=="0" and T("Disabled") or value,
+            pill_active=selected,disabled=M.stop_after~=nil or not context or not duration or not a or not b or a>=b or b>=duration,
+            keep_open=true,action=function()
+                if M.stop_after or not same_loop(context,a,b) or mp.get_property("ab-loop-count")~=current then
+                    R.notice(T("Loop points changed"),1.6); return
+                end
+                if not mp.set_property("file-local-options/ab-loop-count",value) or mp.get_property("ab-loop-count")~=value then
+                    R.notice(T("Loop count not applied"),1.8)
+                end
+            end}
+    end
+    return {title=T("Loop repetitions"),width=260,items=items}
+end
+
+local sleep_timer
+local function clear_sleep()
+    local timer=sleep_timer
+    sleep_timer=nil
+    if timer then
+        if timer.timeout then timer.timeout:kill() end
+        if timer.tick then timer.tick:kill() end
+    end
+end
+
+local function sleep_summary()
+    if not sleep_timer then return T("Off") end
+    return format_time(math.max(0,math.ceil(sleep_timer.deadline-mp.get_time())))
+end
+
+local function set_sleep(minutes)
+    if not finite(minutes) or minutes%1~=0 or minutes<1 or minutes>720 then return false end
+    clear_sleep()
+    local timer={deadline=mp.get_time()+minutes*60}
+    sleep_timer=timer
+    timer.timeout=mp.add_timeout(minutes*60,function()
+        if sleep_timer~=timer then return end
+        clear_sleep()
+        if not mp.get_property_bool("idle-active") then
+            mp.set_property_bool("pause",true)
+            if mp.get_property_bool("pause") then R.notice(T("Sleep timer · Paused"),1.8)
+            else R.notice(T("Sleep timer could not pause playback"),1.8) end
+        end
+        if M.on_sleep_update then M.on_sleep_update() end
+    end)
+    timer.tick=mp.add_periodic_timer(1,function()
+        if sleep_timer==timer and M.on_sleep_update then M.on_sleep_update() end
+    end)
+    return true
+end
+
+local function edit_sleep(draft, prompt, expected)
+    M.open_input("get",{
+        id="neon-sleep-timer",
+        prompt=prompt or T("Pause in minutes (1–720)"),
+        default_text=draft or "30",
+        submit=function(text)
+            if sleep_timer~=expected then R.notice(T("Sleep timer changed"),1.6); return end
+            local n=type(text)=="string" and text:match("^%s*(%d+)%s*$") and tonumber(text)
+            if not n or not set_sleep(n) then
+                edit_sleep(type(text)=="string" and text:sub(1,16):gsub("%c"," ") or "",T("Enter 1–720 minutes"),expected)
+            else R.notice(T("Sleep timer set"),1.4) end
+        end,
+    })
+end
+
+local function build_sleep()
+    local timer=sleep_timer
+    local items={
+        {label=T("Pause in"),value=sleep_summary(),disabled=true},
+        {kind="separator"},
+    }
+    for _,minutes in ipairs({15,30,60,90,120}) do
+        items[#items+1]={label=string.format(T("%d min"),minutes),keep_open=true,action=function()
+            if sleep_timer~=timer then R.notice(T("Sleep timer changed"),1.6); return end
+            if set_sleep(minutes) then R.notice(T("Sleep timer set"),1.4) end
+        end}
+    end
+    items[#items+1]={label=T("Custom time…"),disabled=not has_input,action=function() edit_sleep(nil,nil,timer) end}
+    if timer then
+        items[#items+1]={kind="separator"}
+        items[#items+1]={label=T("Cancel timer"),keep_open=true,action=function()
+            if sleep_timer==timer then clear_sleep(); R.notice(T("Sleep timer cancelled"),1.4) end
+        end}
+    end
+    return {title=T("Sleep timer"),width=320,items=items}
+end
+
 local function build_playback(state)
     local paused = mp.get_property_bool("pause", false)
     local loop_f = mp.get_property("loop-file", "no")
@@ -1908,20 +2270,31 @@ local function build_playback(state)
                 submenu = "speed",
             },
             {
-                label = T("A-B Loop"),
-                action = function() mp.commandv("ab-loop") end,
+                label = T("A-B Loop"), value=M.stop_after and T("Stop after this video") or loop_summary(), submenu="ab_loop",
+                disabled=not context or not seek_duration() or M.stop_after~=nil,
             },
             {
                 label = T("Loop File"), toggle = (loop_f ~= "no"),
+                disabled=not context or M.stop_after~=nil,
+                value=M.stop_after and T("Stop after this video") or nil,
                 pill = (loop_f ~= "no") and "ON" or nil,
-                pill_active = (loop_f ~= "no"),
+                pill_active = loop_f ~= "no",
                 keep_open = true,
-                action = function() mp.commandv("cycle-values", "loop-file", "inf", "no") end,
+                action = function()
+                    if M.stop_after or not same_media(context) then R.notice(T("Playback changed"),1.5); return end
+                    local desired=mp.get_property("loop-file")=="no" and "inf" or "no"
+                    if not mp.set_property("file-local-options/loop-file",desired) or mp.get_property("loop-file")~=desired then
+                        R.notice(T("Loop setting not applied"),1.8)
+                    end
+                end,
             },
             {
                 label = T("Reload Current"),
                 disabled = not mp.get_property_bool("seekable") or mp.get_property_number("duration",0)<=0,
                 action = function() mp.commandv("script-message", "neon-reload-current") end,
+            },
+            {
+                label = T("Sleep timer"),value=sleep_summary(),submenu="sleep_timer",
             },
             {
                 label = T("Stop after this video"), toggle = (M.stop_after ~= nil),
@@ -1943,11 +2316,11 @@ local function build_playback(state)
             end
         end})
     end
-    if saved and saved>5 and id and mp.get_property_bool("seekable") then
+    if saved and saved>5 and id and state and type(state.generation)=="number" and mp.get_property_bool("seekable") then
         table.insert(page.items,2,{label=T("Saved position"),value=format_time(saved),action=function()
             if id==active_entry() then
-                mp.commandv("seek",tostring(saved),"absolute+exact")
-            end
+                mp.commandv("script-message","neon-history-seek",string.format("%.0f",state.generation),tostring(saved))
+            else R.notice(T("Saved position unavailable"),1.6) end
         end})
     end
     return page
@@ -2103,8 +2476,7 @@ local function audio_sync()
         local label=ms==0 and T("Reset delay") or string.format("%+d ms",ms)
         items[#items+1]={label=label,value=ms==0 and signed_ms("audio-delay") or nil,keep_open=true,
             action=function()
-                local delay=mp.get_property_number("audio-delay",0)
-                mp.set_property_number("audio-delay",ms==0 and 0 or delay+ms/1000)
+                if not M.adjust_audio_delay(ms/1000,ms==0) then R.notice(T("Timing not applied"),1.8) end
             end}
     end
     return {title=T("Fine sync"),width=320,items=items}
@@ -2406,6 +2778,7 @@ function M.build_page(id, state)
     if id == "segments" then return build_segments(state) end
     if id:match("^segment:") then return build_segment_detail(id,state) end
     if id == "audio" then return build_audio(state) end
+    if id == "track_continuity" then return build_track_continuity(state) end
     if id == "audio_devices" then return build_audio_devices() end
     if id == "acoustics" then return build_acoustics(state) end
     if id == "subtitles" then return build_subtitles(state) end
@@ -2415,6 +2788,9 @@ function M.build_page(id, state)
     if id == "video" then return build_video(state) end
     if id == "shader_modes" then return build_shader_modes(state) end
     if id == "playback" then return build_playback(state) end
+    if id == "ab_loop" then return build_loop(state) end
+    if id == "loop_count" then return build_loop_count(state) end
+    if id == "sleep_timer" then return build_sleep() end
     if id == "speed" then return build_speed() end
     if id == "window" then return build_window() end
     if id == "session" then return session_page(state) end

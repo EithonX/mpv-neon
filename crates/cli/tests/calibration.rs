@@ -182,7 +182,9 @@ fn early_quit_after_start_preserves_existing_configuration() {
 #[test]
 fn missing_shaders_skip_benchmark_window() {
     let f = Fixture::new("missing-shaders");
-    f.mpv_result("printf 'lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    f.mpv_result(
+        "printf 'lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\\n' > \"$out\"",
+    );
     let before = f.config();
     let result = f.run("calibrate");
     assert_eq!(result.status.code(), Some(1));
@@ -209,7 +211,7 @@ fn empty_sample_skips_benchmark_window() {
     let f = Fixture::new("empty-sample");
     f.shaders();
     f.tool("ffmpeg", "#!/bin/sh\nfor arg do :; done\n: > \"$arg\"\n");
-    f.mpv_result("printf 'balanced 10.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    f.mpv_result("printf 'balanced 10.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 10.0 0 1\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\\n' > \"$out\"");
     let before = f.config();
     let result = f.run("calibrate");
     assert_eq!(result.status.code(), Some(1));
@@ -222,7 +224,7 @@ fn empty_sample_skips_benchmark_window() {
 fn unverified_shader_passes_leave_the_previous_calibration_untouched() {
     let f = Fixture::new("shader-failure");
     f.shaders();
-    f.mpv_result("printf 'balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\\n' > \"$out\"");
+    f.mpv_result("printf 'balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1 4.0 0 1\\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\\n' > \"$out\"");
     let before = f.config();
     let result = f.run("calibrate");
     assert_eq!(result.status.code(), Some(1));
@@ -238,7 +240,7 @@ fn unverified_shader_passes_leave_the_previous_calibration_untouched() {
 fn unsustained_lite_baseline_does_not_replace_previous_calibration() {
     let f = Fixture::new("lite-missed-deadline");
     f.shaders();
-    f.mpv_result("printf 'balanced 45.0 3 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 50\\nlite 43.0 3 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 49\\n' > \"$out\"");
+    f.mpv_result("printf 'balanced 45.0 3 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 50 0 1\\nlite 43.0 3 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 49 0 1\\n' > \"$out\"");
     let before = f.config();
     let result = f.run("calibrate");
     assert_eq!(result.status.code(), Some(1));
@@ -253,7 +255,7 @@ fn unsustained_lite_baseline_does_not_replace_previous_calibration() {
 fn impossible_samples_are_rejected() {
     let f = Fixture::new("impossible-samples");
     f.shaders();
-    f.mpv_result("printf 'lite 4.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 3 0\\nbalanced 10.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 9 0\\n' > \"$out\"");
+    f.mpv_result("printf 'lite 4.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\\nbalanced 10.0 0 999 1920 1080 gpu-next vulkan 1 1280 720 9 0 10.0 0 1\\n' > \"$out\"");
     let before = f.config();
     let result = f.run("calibrate");
     assert_eq!(result.status.code(), Some(1));
@@ -351,7 +353,7 @@ fn smaller_window_retries_with_a_distinct_source_and_preserves_scaling() {
     f.shaders();
     let dir = f.0.join("install");
     fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
-    let normal = "balanced 5 0 40 1200 675 gpu-next vulkan 1 854 480 9 0 7\nlite 2 0 40 1200 675 gpu-next vulkan 1 854 480 3 0 4";
+    let normal = "balanced 5 0 40 1200 675 gpu-next vulkan 1 854 480 9 0 7 0 1\nlite 2 0 40 1200 675 gpu-next vulkan 1 854 480 3 0 4 0 1";
     f.mpv_result(&format!(
         r#"if grep -q 'source_width,source_height=854,480' "$script"; then
 printf '{normal}\nfast\n{normal}\n' > "$out"
@@ -369,7 +371,7 @@ fi"#
     );
     assert_eq!(
         profile.limit([1920, 1080], [1920, 1080], 24., "vulkan"),
-        Some(neon_core::config::HardwareTier::Lite)
+        None
     );
 }
 
@@ -380,8 +382,8 @@ fn schema_two_retains_independent_rates_across_apply_and_interrupted_retest() {
     let dir = f.0.join("install");
     let raw = "schema_version = 2\n# keep this comment\n";
     fs::write(dir.join("neon.toml"), raw).unwrap();
-    let normal = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4";
-    let fast = normal.replace("9 0 7", "9 0 16");
+    let normal = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7 0 1\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
+    let fast = normal.replace("9 0 7", "9 0 18");
     f.mpv_result(&format!("printf '{normal}\\nfast\\n{fast}\\n' > \"$out\""));
     let result = f.run("calibrate");
     assert!(result.status.success(), "{result:?}");
@@ -417,8 +419,8 @@ fn compact_measured_when_normal_workload_misses_deadline() {
     f.shaders();
     let dir = f.0.join("install");
     fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
-    let normal = "balanced 40 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 40\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5";
-    let compact = "balanced 22 0 40 1920 1080 gpu-next vulkan 1 854 480 9 0 27\nlite 3 0 40 1920 1080 gpu-next vulkan 1 854 480 3 0 4";
+    let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
+    let compact = "balanced 22 0 40 1920 1080 gpu-next vulkan 1 854 480 9 0 27 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 854 480 3 0 4 0 1";
     f.mpv_result(&format!(
         r#"if grep -q 'source_width,source_height=854,480' "$script"; then
 printf '{compact}\nfast\n{compact}\n' > "$out"
@@ -434,11 +436,40 @@ fi"#
     assert_eq!(profile.fast, neon_core::config::HardwareTier::Lite);
     assert_eq!(
         profile.limit([1280, 720], [1920, 1080], 24., "vulkan"),
-        Some(neon_core::config::HardwareTier::Lite)
+        None
     );
     let output = String::from_utf8_lossy(&result.stderr);
     assert!(
         output.contains("rejected") && output.contains("720p"),
         "{output}"
     );
+}
+
+#[test]
+fn tight_balanced_is_saved_without_claiming_a_failed_fast_baseline() {
+    use neon_core::config::HardwareTier;
+    let f = Fixture::new("tight-measurement");
+    f.shaders();
+    let dir = f.0.join("install");
+    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
+    let cinema = "balanced 40 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 40.5 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
+    let fast = "balanced 18 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 19 0 0\nlite 17 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 18 0 0";
+    f.mpv_result(&format!("printf '{cinema}\nfast\n{fast}\n' > \"$out\""));
+    let result = f.run("calibrate");
+    assert!(result.status.success(), "{result:?}");
+    let profile = neon_core::workload::Workload::load(&dir).unwrap();
+    assert_eq!(profile.cinema, HardwareTier::Balanced);
+    assert!(profile.cinema_tight);
+    assert_eq!(profile.fast, HardwareTier::Lite);
+    assert_eq!(profile.fast_qualified, Some(false));
+    assert_eq!(
+        profile.limit([1280, 720], [1920, 1080], 24., "vulkan"),
+        Some(HardwareTier::Balanced)
+    );
+    assert_eq!(
+        profile.limit([1280, 720], [1920, 1080], 25., "vulkan"),
+        None
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("tight margin"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("safety cap"));
 }

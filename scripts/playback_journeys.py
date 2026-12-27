@@ -388,6 +388,72 @@ mp.add_periodic_timer(.05,function()
     end
 end)
 """
+TRACK_CONTINUITY = r"""
+local function at(position, audio, primary, secondary)
+    return mp.get_property_number("playlist-playing-pos")==position
+        and mp.get_property_number("aid")==audio and selected(primary,secondary)
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("series continuity"); return end
+    local s=state()
+    if not s or not s.track_continuity or s.generation==0 then return end
+    local t=s.track_continuity
+    local g=tostring(s.generation)
+    if step==1 and mp.get_property_number("playlist-playing-pos")==0
+        and mp.get_property_number("aid")==1 then
+        next_step(); mp.set_property_number("aid",2)
+    elseif step==2 and t.audio=="manual" and mp.get_property_number("aid")==2 then
+        next_step(); msg("neon-select-sub","sid","2",g)
+    elseif step==3 and t.primary=="manual" then
+        next_step(); msg("neon-select-sub","secondary-sid","3",g)
+    elseif step==4 and at(0,2,2,3) and t.secondary=="manual" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==5 and at(1,1,3,1) and t.audio=="carried"
+        and t.primary=="carried" and t.secondary=="carried" then
+        next_step(); mp.commandv("playlist-prev","force")
+    elseif step==6 and at(0,2,2,3) and t.audio=="carried" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==7 and at(1,1,3,1) and t.audio=="carried" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==8 and mp.get_property_number("playlist-playing-pos")==2
+        and mp.get_property_number("aid")==1 and t.audio=="unavailable"
+        and t.primary=="unavailable" and t.secondary=="carried"
+        and mp.get_property_number("secondary-sid")==2 then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==9 and at(3,1,3,1) and t.audio=="carried"
+        and t.primary=="carried" and t.secondary=="carried" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==10 and mp.get_property_number("playlist-playing-pos")==4
+        and mp.get_property_number("aid")==1 and t.audio=="automatic"
+        and t.primary=="automatic" and t.secondary=="automatic" then ok() end
+end)
+"""
+PLAYLIST_SCOPE = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("opt-in playlist continuity"); return end
+    local s=state()
+    if not s or not s.track_continuity or s.generation==0 then return end
+    local t=s.track_continuity
+    local g=tostring(s.generation)
+    if step==1 and mp.get_property_number("aid")==1 then
+        next_step(); msg("neon-track-scope","playlist",g)
+    elseif step==2 and t.scope=="playlist" then
+        next_step(); msg("neon-select-audio","2",g)
+    elseif step==3 and t.audio=="manual" and mp.get_property_number("aid")==2 then
+        next_step(); msg("neon-select-sub","sid","2",g)
+    elseif step==4 and t.primary=="manual" then
+        next_step(); msg("neon-select-sub","secondary-sid","0",g)
+    elseif step==5 and t.secondary=="manual" and selected(2,nil) then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==6 and mp.get_property_number("playlist-playing-pos")==1 and selected(3,nil)
+        and mp.get_property_number("aid")==1 and t.scope=="playlist"
+        and t.audio=="carried" and t.primary=="carried" and t.secondary=="carried" then
+        next_step(); msg("neon-track-defaults",g)
+    elseif step==7 and t.scope=="series" and t.audio=="automatic" and t.primary=="automatic"
+        and t.secondary=="automatic" and mp.get_property_number("aid")==2 then ok() end
+end)
+"""
+
 HISTORY = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("history"); return end
@@ -500,6 +566,33 @@ def main():
         run("reload_preserves_embedded_selection_visibility_and_timing", RELOAD,
             profile("reload", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", ui=True)
         run("lock_real_input", LOCK, profile("lock", ""), clip, "--aid=1", ui=True)
+        episodes = [root / f"Show.S01E{n:02d}.mkv" for n in range(1, 5)]
+        movie, movie2 = root / "Movie.mkv", root / "Another Movie.mkv"
+
+        def remux(destination, audio_order, sub_order):
+            audio_titles = ["Japanese Original", "English Dub"]
+            sub_titles = ["Signs & Songs", "Full Dialogue", "English Dub Captions"]
+            args = ["ffmpeg", "-v", "error", "-i", clip, "-map", "0:v"]
+            for index, source in enumerate(audio_order):
+                args.extend(["-map", f"0:a:{source}", f"-metadata:s:a:{index}",
+                             f"title={audio_titles[source]}"])
+            for index, source in enumerate(sub_order):
+                args.extend(["-map", f"0:s:{source}", f"-metadata:s:s:{index}",
+                             f"title={sub_titles[source]}"])
+            subprocess.run([*args, "-c", "copy", destination], check=True, timeout=10)
+
+        remux(episodes[0], [0, 1], [0, 1, 2])
+        remux(episodes[1], [1, 0], [2, 0, 1])
+        remux(episodes[2], [0], [0, 2])
+        shutil.copyfile(episodes[1], episodes[3])
+        shutil.copyfile(episodes[0], movie)
+        shutil.copyfile(episodes[1], movie2)
+        continuity_settings = "[audio]\nalang=['ja']\n[subtitles]\ndefault_mode='dual'\n"
+        run("semantic_series_continuity", TRACK_CONTINUITY,
+            profile("continuity", continuity_settings), movie, *(str(p) for p in episodes))
+        run("explicit_movie_playlist_scope", PLAYLIST_SCOPE,
+            profile("movie_scope", continuity_settings), movie2, str(movie))
+
         nav_clip = root / "dialogue navigation.mkv"
         primary, secondary = root / "primary.srt", root / "secondary.srt"
         primary.write_text(

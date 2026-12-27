@@ -62,7 +62,9 @@ To keep saved positions off the home screen, set `show_recent = false` in `[ui]`
 **Saved moments** in the playback menu stores the current timestamp of a seekable local file with known duration. Open a saved entry to jump to it, rename it or confirm its deletion. Moments belong to the exact file and edition; a moved, modified or different cut does not inherit old timestamps. Private playback does not read or write them. Up to 64 moments per file and 1,024 total are retained without automatic eviction.
 
 - **Playback > Reload Current** reopens the same playlist entry. Resume needs a seekable file with matching duration, edition and known size when available. With known size and matching embedded track identity, pinned subtitle choices, visibility and per-slot delays are restored. Unverified external tracks are not restored; an explicit command-line selection still takes priority.
-- **Playback > Stop after this video** holds the last frame once. Choose the next item to continue.
+- **Playback > A-B Loop** exposes the actual start and end points, precise time editing, remaining repetitions, a jump to start and keyframe-aligned clip export. Loop changes made through this menu are local to the current file. Setting the end before the start or seeking a stale media item is refused.
+- **Playback > Sleep timer** pauses playback after the chosen wall-clock duration, including across playlist transitions. It never quits the player or deletes progress. Cancel it from the same menu. It is not persisted across launches.
+- **Playback > Stop after this video** holds the last frame once. It temporarily disables file and A-B repeating, restores still-owned settings if cancelled, and cancels explicitly when an outside action changes those settings. Choose the next item to continue.
 - **Playback > Go to time…** accepts seconds, `m:ss` or `h:mm:ss`, including up to three fractional digits. It preserves the current play/pause state.
 - **Playback > Go live** appears for network streams with a moving seek range and no known duration.
 - **Video > Editions** selects a cut when the file offers several. Neon uses local chapters and skips shared resume and external timing for these files.
@@ -70,11 +72,13 @@ To keep saved positions off the home screen, set `show_recent = false` in `[ui]`
 
 ## Track selection and search
 
-Select an occupied subtitle track to swap the two slots. Choosing None pins that slot off for the current file. Choosing a subtitle mode again returns both slots to automatic selection. Selecting a search result applies the current delay for that slot.
+Select an occupied subtitle track to swap the two slots. Choosing None pins that slot off. Choosing a subtitle mode again returns both slots to automatic selection. Selecting a search result applies the current delay for that slot.
+
+**Track continuity**, in Audio and Subtitles, remembers manual embedded track choices and Off across adjacent episodes of the same recognized series and season. Choose **Keep choices for playlist** to extend that intent to queued movies or other titles. Tracks match by language, role and metadata, not stream number. If the intended track is missing or ambiguous, configured automatic selection applies and the menu reports why. Use **Use defaults** to discard those choices. External subtitle files and their timing are not copied to other titles.
 
 **Subtitles > Dialogue navigation** jumps to the previous, current or next text cue on either selected slot, using that slot's delay and subtitle speed. It leaves playback paused or playing as before. Embedded cues must already be in mpv's memory; bitmap subtitles and unverified frame-rate mappings are unavailable. No fixed-time seek substitutes for a missing line.
 
-Right-click the subtitle button for the second track, audio for output devices, or playlist for chapters. Each subtitle slot has its own visibility and timing controls. **Load subtitle file** accepts an absolute path to an SRT, ASS, SSA or VTT file.
+Right-click the subtitle button for the second track, audio for output devices, or playlist for chapters. Each subtitle slot has its own visibility and timing controls. Neon timing corrections and generated timing shortcuts affect the current file rather than the next episode. Changing the selected subtitle restores a still-owned adjustment; explicit mpv properties or user configuration can set their own baseline. **Load subtitle file** accepts an absolute path to an SRT, ASS, SSA or VTT file.
 
 Choose **Find subtitles** in either subtitle slot. The public sources work without an account or API key. Correct the suggested title and language before searching. Title selection, release candidates, download progress, and errors appear in the same track menu. Close it without interrupting playback or reopen it to continue. Cancel lookup stops the current selection; a completed download appears with its source among the regular tracks. Available candidates remain until you clear results, change the selected track or load another file.
 
@@ -185,7 +189,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 
 ## Calibration and cache testing
 
-The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced requires median below 31.25 ms and p95 below 37.5 ms, with at most one dropped frame. A 40 ms render has little headroom and will not qualify by itself. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A compact result never promotes larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. Schema 2 saves both tiers. Auto uses the active picture dimensions and playback rate to limit shader work. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
+The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced normally requires median below 31.25 ms and p95 below 37.5 ms, with at most one renderer drop. A tight Balanced pass can qualify when median and p95 are below the actual 24 fps deadline (about 41.7 ms), playback is paced correctly, and both renderer and decoder report zero drops. Tight passes are limited to the measured 24 fps workload; a 40 ms render is not extrapolated to faster or larger unmeasured content. Missing drop telemetry or unpaced playback cannot qualify. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A compact result never promotes larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. The profile records both tiers and explicitly marks whether the fast workload met the deadline. If even Lite misses the fast deadline, Lite remains a safety cap, not a claim of smooth playback. Profile limits outside measured workload report unmatched instead of pretending the safe cap was measured. Auto uses the active picture dimensions and playback rate to limit shader work. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
 
 **Tools > Session** shows the selected filters. **Configured** means mpv read back the expected asset. **Timed pass** means a matching render pass reported positive timing in the fresh frame data. Some backends omit pass labels.
 
@@ -237,12 +241,19 @@ overridden with `--audio-stream INDEX`. No remote provider lookup, visible playb
 audio output or GPU benchmark is performed. Actual output size, color qualification,
 external subtitles, load and launch overrides are not known until playback.
 
+If the bootstrap installer refuses an unverified existing manager, download the
+recorded release archive and its `SHA256SUMS.txt` from [GitHub Releases](https://github.com/EithonX/mpv-neon/releases).
+Verify the archive checksum, extract it to a separate directory, and run the
+extracted manager with `--dir <installation-path> repair`. Do not execute the
+unverified manager. If the installed receipt is missing or corrupt, preserve
+your personal files and recover a verified backup or install into a new directory.
+
 `neon status` is offline; `neon check` compares with the selected channel.
 Both return a failure exit status for unverified local integrity or configuration
 drift. A network error is not reported as a current release.
 `neon repair` uses the exact recorded release tag and archive checksum rather
 than silently upgrading. `neon history` lists local records by stable ID;
-`neon history resume ID` opens the corresponding media if it remains available.
+`neon history resume ID` and the home-screen Resume command seek only after verifying the current local file, duration and saved history entry. Changed durations, alternate editions or unavailable positions do not receive stale seeks. Existing history matches the path and duration, not a full file fingerprint. Normal Open file does not request Neon resume.
 `neon history clear` clears only Neon's own history log after confirmation.
 If the history log is corrupt, Neon reports the error and preserves the file
 rather than erasing it on the next save.

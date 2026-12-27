@@ -207,6 +207,13 @@ impl Governor {
         true
     }
 
+    pub fn on_unobserved_sample(&mut self) {
+        self.last_sample_drops = None;
+        self.prev_delta = 0;
+        self.grace_rebaseline = true;
+        self.headroom = None;
+    }
+
     /// Expected to be called every ~2.0 seconds with current mpv frame-drop-count.
     pub fn on_sample(
         &mut self,
@@ -295,6 +302,17 @@ fn tier_label(tier: HardwareTier) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_counter_does_not_manufacture_a_drop_burst_when_it_returns() {
+        let mut gov = Governor::new(HardwareTier::High, true, true);
+        gov.on_file_loaded(0., 0);
+        assert_eq!(gov.on_sample(4., false, false, 10), GovernorAction::None);
+        gov.on_unobserved_sample();
+        assert_eq!(gov.on_sample(8., false, false, 500), GovernorAction::None);
+        assert_eq!(gov.on_sample(10., false, false, 501), GovernorAction::None);
+        assert_eq!(gov.current_tier(), HardwareTier::High);
+    }
 
     #[test]
     fn a_burst_or_counter_reset_does_not_justify_reduction() {

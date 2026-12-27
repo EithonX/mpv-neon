@@ -257,19 +257,14 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         hit_rows[#hit_rows + 1] = {
             x = x + R.scaled(14, scale), y = ry - R.scaled(4, scale),
             w = w - R.scaled(28, scale), h = row_h - R.scaled(4, scale),
-            entry = e, options_x = x + w - pad - more,
+            key = "history:"..e.path, entry = e, options_x = x + w - pad - more,
             action = function()
                 if type(e) ~= "table" or type(e.path) ~= "string" or e.path == "" then return end
-                if type(e.time_pos) == "number" and e.time_pos > 5 and e.time_pos < math.huge then
-                    local _, err = mp.command_native({
-                        name = "loadfile",
-                        url = e.path,
-                        flags = "replace",
-                        options = { start = string.format("%.2f", e.time_pos) },
-                    })
-                    if err then R.notice(T("Could not open file"), 1.6) end
-                elseif not mp.commandv("loadfile", e.path, "replace") then
-                    R.notice(T("Could not open file"), 1.6)
+                if type(e.time_pos)=="number" and e.time_pos>5 and e.time_pos<math.huge
+                    and type(e.duration)=="number" and e.duration>e.time_pos and e.duration<math.huge then
+                    mp.commandv("script-message","neon-history-open",e.path,tostring(e.time_pos),tostring(e.duration))
+                else
+                    R.notice(T("Saved position unavailable"),1.6)
                 end
             end,
         }
@@ -280,8 +275,8 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         R.TOKENS.border, "40", R.TOKENS.border, 0)
     local text_y = actions_y + R.scaled(18, scale)
     local actions = {
-        { label = T("Open file"), action = open_file_action },
-        { label = T("Play from clipboard"), action = clipboard_action },
+        { key="action:open", label = T("Open file"), action = open_file_action },
+        { key="action:clipboard", label = T("Play from clipboard"), action = clipboard_action },
     }
     local action_font = R.scaled(18, scale)
     local gap = R.scaled(18, scale)
@@ -310,7 +305,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         })
         hit_rows[#hit_rows + 1] = {
             x = ax - R.scaled(10, scale), y = text_y - R.scaled(6, scale),
-            w = aw, h = R.scaled(34, scale), action = act.action,
+            w = aw, h = R.scaled(34, scale), key=act.key, action = act.action,
         }
         ax = ax + aw + gap
     end

@@ -48,6 +48,11 @@ pub fn history(
     query: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {
+    if matches!(action, Some(HistoryAction::Resume { .. }))
+        && std::env::var("NEON_PRIVATE").as_deref() == Ok("1")
+    {
+        return Err("Saved history is unavailable during private playback.".into());
+    }
     let before = history_raw(paths)?;
     let raw = before.as_deref().unwrap_or_default();
     let invalid = validate_neon_history(raw).err();
@@ -71,14 +76,25 @@ pub fn history(
             if !Path::new(&entry.path).is_file() {
                 return Err("Media file is no longer available.".into());
             }
+            if !entry.time_pos.is_finite()
+                || !entry.duration.is_finite()
+                || entry.duration <= 30.0
+                || entry.time_pos <= 5.0
+                || entry.time_pos >= entry.duration - 5.0
+            {
+                return Err("No saved resume position. Open the file directly to play it.".into());
+            }
             crate::cmd_open(
                 paths,
                 true,
-                std::slice::from_ref(&entry.path),
-                false,
-                false,
-                false,
-                false,
+                crate::OpenRequest {
+                    media_paths: std::slice::from_ref(&entry.path),
+                    private: false,
+                    safe: false,
+                    disk_buffer: false,
+                    online_previews: false,
+                    history_resume: Some(entry),
+                },
             )?;
             println!("Opening {}", ui::sanitize_text(&entry.title));
         }

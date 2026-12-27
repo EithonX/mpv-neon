@@ -148,6 +148,44 @@ function Resolve-BetaTag {
 }
 
 
+function Test-InstalledManager {
+    param([string]$RootDir)
+    try {
+        $Config = Get-Item -LiteralPath (Join-Path $RootDir "portable_config") -ErrorAction Stop
+        $Manager = Get-Item -LiteralPath (Join-Path $RootDir "neon.exe") -ErrorAction Stop
+        $Receipt = Get-Item -LiteralPath (Join-Path $Config.FullName "installed-versions.json") -ErrorAction Stop
+        if (-not $Config.PSIsContainer -or $Manager.PSIsContainer -or $Receipt.PSIsContainer -or
+            $Config.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
+            $Manager.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
+            $Receipt.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or $Receipt.Length -gt 1MB) {
+            return $false
+        }
+        $Data = Get-Content -LiteralPath $Receipt.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ($Data.files.neon -isnot [array] -or $Data.files.neon.Count -ne 2 -or
+            $Data.files.neon[1] -isnot [string] -or $Data.files.neon[1] -cnotmatch '^[0-9a-fA-F]{64}$') {
+            return $false
+        }
+        return (Get-FileHash -LiteralPath $Manager.FullName -Algorithm SHA256).Hash -ieq $Data.files.neon[1]
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-StableTag {
+    param([string]$RepoName)
+    $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "neon-installer" }
+    try {
+        $Release = Invoke-RestMethod -TimeoutSec 60 -Uri "https://api.github.com/repos/$RepoName/releases/latest" -Headers $Headers
+    } catch {
+        throw "Stable release lookup failed: $($_.Exception.Message). If only betas are published, set NEON_CHANNEL=beta."
+    }
+    if ($Release.draft -isnot [bool] -or $Release.draft -or $Release.prerelease -isnot [bool] -or $Release.prerelease -or
+        $Release.tag_name -isnot [string] -or $Release.tag_name -cnotmatch '^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$') {
+        throw "No valid published stable release; select beta if desired."
+    }
+    return $Release.tag_name
+}
+
 if ($env:NEON_CHANNEL -and $env:NEON_CHANNEL -notin @("stable", "beta") -and -not $PSBoundParameters.ContainsKey("Channel")) {
     throw "Invalid NEON_CHANNEL '$env:NEON_CHANNEL' (expected stable or beta)."
 }
@@ -176,12 +214,16 @@ Remove-Item Env:NEON_PATH_SUMMARY -ErrorAction SilentlyContinue
 try {
     $ChannelExplicit = $PSBoundParameters.ContainsKey("Channel") -or (-not [string]::IsNullOrWhiteSpace($env:NEON_CHANNEL))
     $ExePath = Join-Path $Dir "neon.exe"
-    $HasExistingInstall = (Test-Path -LiteralPath $ExePath -PathType Leaf) -and (
-        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\.neon-ownership.json") -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\installed-versions.json") -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml") -PathType Leaf)
+    $HasExistingInstall = (
+        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\.neon-ownership.json")) -or
+        (Test-Path -LiteralPath (Join-Path $Dir "portable_config\installed-versions.json")) -or
+        ((Test-Path -LiteralPath (Join-Path $Dir "portable_config\neon.toml") -PathType Leaf) -and
+         (Test-Path -LiteralPath (Join-Path $Dir "portable_config\mpv.conf") -PathType Leaf))
     )
     if ($HasExistingInstall) {
+        if (-not (Test-InstalledManager $Dir)) {
+            throw "Existing manager does not match the installed receipt; run the manager from a verified release bundle with --dir <installation> repair, or choose a new directory if the receipt is missing."
+        }
         if ($ChannelExplicit) {
             & $ExePath --dir $Dir update --channel $Channel
         } else {
@@ -196,12 +238,15 @@ try {
         return
     }
 
-    $BaseUrl = if ($Channel -eq "beta") {
-        $BetaTag = Resolve-BetaTag -RepoName $Repo
-        "https://github.com/$Repo/releases/download/$BetaTag"
-    } else {
-        "https://github.com/$Repo/releases/latest/download"
+    if (Get-Item -LiteralPath $ExePath -Force -ErrorAction SilentlyContinue) {
+        throw "Existing unrelated manager in $Dir; choose another install directory."
     }
+    $ReleaseTag = if ($Channel -eq "beta") {
+        Resolve-BetaTag -RepoName $Repo
+    } else {
+        Resolve-StableTag -RepoName $Repo
+    }
+    $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
 
     $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
     $BundleDir = Join-Path $Tmp "bundle"
@@ -239,6 +284,7 @@ try {
     }
     $StagedExe = Join-Path $Tmp (".neon-install-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
     Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
+    $PreviousSummary = $env:NEON_RELEASE_SUMMARY
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline; $Downloading = $false }
     $PreviousDigest = $env:NEON_BUNDLE_SHA256
@@ -247,7 +293,7 @@ try {
     try {
         $env:NEON_BOOTSTRAP_HANDOFF = "1"
         $env:NEON_BUNDLE_SHA256 = $Actual
-        $env:NEON_BUNDLE_TAG = if ($Channel -eq "beta") { $BetaTag } else { $null }
+        $env:NEON_BUNDLE_TAG = $ReleaseTag
         $InstallArgs = @("--dir", $Dir, "install", "--bundle-dir", $BundleDir)
         if ($ChannelExplicit) {
             $InstallArgs += @("--channel", $Channel)
@@ -257,6 +303,7 @@ try {
         $env:NEON_BUNDLE_SHA256 = $PreviousDigest
         $env:NEON_BUNDLE_TAG = $PreviousTag
         $env:NEON_BOOTSTRAP_HANDOFF = $PreviousHandoff
+        $env:NEON_RELEASE_SUMMARY = $PreviousSummary
     }
     if ($LASTEXITCODE -eq 130) { return }
     if ($LASTEXITCODE -ne 0) { throw "Neon setup stopped ($LASTEXITCODE). Review the output above before retrying; PATH was not changed." }

@@ -308,7 +308,11 @@ pub fn apply_smart_subtitles(
     (dual_available, write)
 }
 
-fn write_slots(mpv: &MpvHandle, ids: [Option<i64>; 2], preserve: [bool; 2]) -> SubtitleWrite {
+pub(crate) fn write_slots(
+    mpv: &MpvHandle,
+    ids: [Option<i64>; 2],
+    preserve: [bool; 2],
+) -> SubtitleWrite {
     let cur_sec = mpv.get_property_i64("secondary-sid");
     let mut failed = false;
     let mut set = |name: &str, value: &str| {

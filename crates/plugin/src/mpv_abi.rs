@@ -673,8 +673,13 @@ impl MpvHandle {
         if rc == 0 { Some(val) } else { None }
     }
 
+    pub fn observed_frame_drops(&self) -> Option<u64> {
+        self.get_property_i64("frame-drop-count")
+            .and_then(|n| u64::try_from(n).ok())
+    }
+
     pub fn frame_drops(&self) -> u64 {
-        neon_core::nonneg_i64_to_u64(self.get_property_i64("frame-drop-count").unwrap_or(0))
+        self.observed_frame_drops().unwrap_or(0)
     }
 
     pub fn get_property_f64(&self, name: &str) -> Option<f64> {

@@ -1,6 +1,7 @@
 mod buffer;
 mod cache_ctrl;
 mod connectivity;
+mod continuity;
 mod discovery;
 mod history;
 mod http_tls;
@@ -37,7 +38,11 @@ use neon_core::subs::scorer::{SessionSubLearner, classify_audio};
 use neon_core::subs::search::search_cues;
 use neon_core::title::clean_local_basename;
 
-use crate::history::{HistoryState, TrackedMedia};
+use crate::continuity::{
+    AudioCandidate, Continuity, Resolution as TrackResolution, SUB_SLOTS, Scope as TrackScope,
+    Status as TrackStatus, audio_candidates, explicit_option, observed_slot,
+};
+use crate::history::{HistoryState, ResumeRequest, TrackedMedia};
 use crate::mpv_abi::{
     MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvHandle, OwnedMpvEvent,
     client_api_supported, client_api_version_parts,
@@ -75,6 +80,7 @@ struct PluginRuntime {
     settings_child: Option<std::process::Child>,
     volume_initialized: bool,
     history: HistoryState,
+    pending_history_resume: Option<ResumeRequest>,
     moments: moments::Moments,
     history_error: Option<&'static str>,
     cfg: NeonConfig,
@@ -115,6 +121,12 @@ struct PluginRuntime {
     sub_mode: SubtitleMode,
     sub_pins: [bool; 2],
     retry_selection: Option<subs_ctrl::RetrySelection>,
+    continuity: Continuity,
+    audio_inventory: Option<Vec<AudioCandidate>>,
+    audio_observed: Option<Option<i64>>,
+    audio_reset_on_load: bool,
+    explicit_audio: Option<String>,
+    explicit_subtitles: [Option<String>; 2],
     dual_available: bool,
     subs_ready_for_file: bool,
     manual_deband: Option<bool>,
@@ -250,6 +262,7 @@ impl PluginRuntime {
             settings_child: None,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
+            pending_history_resume: (!private).then(ResumeRequest::from_launch).flatten(),
             moments: moments::Moments::new(private),
             history_error: None,
             shader_mode: cfg.video.shader_mode,
@@ -258,6 +271,12 @@ impl PluginRuntime {
             sub_mode: cfg.subtitles.default_mode,
             sub_pins: [false; 2],
             retry_selection: None,
+            continuity: Continuity::default(),
+            audio_inventory: None,
+            audio_observed: None,
+            audio_reset_on_load: false,
+            explicit_audio: None,
+            explicit_subtitles: [None, None],
             dual_available: false,
             subs_ready_for_file: false,
             hud_visible: cfg.ui.render_hud,
@@ -318,6 +337,11 @@ impl PluginRuntime {
 
     fn on_file_loaded(&mut self, mpv: &MpvHandle) {
         self.subs_ready_for_file = false;
+        let transition = self.continuity.begin(mpv);
+        if !transition.reload {
+            self.explicit_audio = Self::explicit_track_option(mpv, "aid");
+            self.explicit_subtitles = SUB_SLOTS.map(|slot| Self::explicit_track_option(mpv, slot));
+        }
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
         self.skip_lookup_started = false;
@@ -353,10 +377,13 @@ impl PluginRuntime {
         self.resume_ac(mpv);
 
         let path = mpv.get_property_string("path").unwrap_or_default();
+        let single_edition = mpv
+            .get_property_json("edition-list")
+            .is_some_and(|list| list.as_array().is_some_and(|editions| editions.len() <= 1));
         let resume = match (
-            self.config_dir.as_deref().filter(|_| {
-                self.history.save && mpv.get_property_i64("editions").unwrap_or(0) <= 1
-            }),
+            self.config_dir
+                .as_deref()
+                .filter(|_| self.history.save && single_edition),
             history::local_path(&path),
             mpv.get_property_f64("duration"),
         ) {
@@ -378,6 +405,37 @@ impl PluginRuntime {
             "user-data/neon/resume",
             &resume.unwrap_or_default().to_string(),
         );
+        if let Some(request) = self.pending_history_resume.take() {
+            let result = match (
+                self.config_dir.as_deref(),
+                history::local_path(&path),
+                mpv.get_property_f64("duration"),
+            ) {
+                (Some(dir), Some(local), Some(duration))
+                    if local == request.path
+                        && single_edition
+                        && mpv.get_property_flag("seekable") == Some(true) =>
+                {
+                    HistoryState::resume_requested(dir, &request, duration)
+                }
+                _ => Ok(None),
+            };
+            match result {
+                Ok(Some(position)) => {
+                    if mpv.command(&["seek", &position.to_string(), "absolute+exact"]) < 0 {
+                        mpv.show_text("Could not resume saved position", 1800);
+                    }
+                }
+                Ok(None) => mpv.show_text(
+                    "Saved position no longer matches · Playing from beginning",
+                    2400,
+                ),
+                Err(error) => {
+                    self.observe_history_read(mpv, Some(error));
+                    mpv.show_text(error, 1800);
+                }
+            }
+        }
         let is_net = cache_ctrl::is_network_path(&path);
         self.played = is_net.then(Default::default);
         if is_net {
@@ -400,6 +458,20 @@ impl PluginRuntime {
 
         self.apply_quality_plan(mpv);
         self.apply_smart_cache(mpv, is_net);
+        let reset_audio = transition.reset_audio || std::mem::take(&mut self.audio_reset_on_load);
+        self.reconcile_audio(mpv, reset_audio);
+        if !self.cfg.subtitles.smart_subs || self.cfg.subtitles.slang.is_empty() {
+            for (i, slot) in SUB_SLOTS.into_iter().enumerate() {
+                if transition.reset_subs[i] && self.explicit_subtitles[i].is_none() {
+                    let _ = mpv.set_property_string(slot, if i == 0 { "auto" } else { "no" });
+                    let visibility = ["sub-visibility", "secondary-sub-visibility"][i];
+                    if !explicit_option(mpv, visibility) {
+                        let _ =
+                            mpv.set_property_string(visibility, if i == 0 { "yes" } else { "no" });
+                    }
+                }
+            }
+        }
         if let Some(saved) = self.retry_selection.take()
             && saved.restore(mpv, &mut self.sub_pins)
         {
@@ -409,6 +481,7 @@ impl PluginRuntime {
             let _ = mpv.set_property_string("user-data/neon/retrying", "no");
         }
         let _ = mpv.set_property_string("user-data/neon/reload-entry", "");
+        self.reconcile_subtitle_choices(mpv);
         self.apply_smart_subtitles(mpv);
         self.subs_ready_for_file = true;
         self.finder.catalog(mpv, self.gen_id);
@@ -438,7 +511,10 @@ impl PluginRuntime {
 
     fn on_sub_slot_change(&mut self, mpv: &MpvHandle, slot: usize) {
         let keys = ["sid", "secondary-sid"];
-        let id = mpv.get_property_i64(keys[slot]);
+        let Some(id) = observed_slot(mpv, keys[slot]) else {
+            self.publish_telemetry(mpv);
+            return;
+        };
         if self.subs_ready_for_file
             && self.cfg.subtitles.smart_subs
             && self.file_loaded_at.is_some()
@@ -451,6 +527,7 @@ impl PluginRuntime {
             // is not a manual selection and must not teach a new preference.
             if audio == self.sub_audio && inventory == self.sub_inventory {
                 self.sub_pins[slot] = true;
+                self.continuity.record_sub(slot, id, &inventory);
                 if let Some(write) = &mut self.sub_write {
                     write.ids[slot] = id;
                     if let Some(saved) =
@@ -469,6 +546,8 @@ impl PluginRuntime {
     }
 
     fn on_aid_change(&mut self, mpv: &MpvHandle) {
+        let previous = self.continuity.status;
+        self.observe_audio_selection(mpv);
         if self.subs_ready_for_file
             && self.file_loaded_at.is_some()
             && self.cfg.subtitles.smart_subs
@@ -476,10 +555,14 @@ impl PluginRuntime {
         {
             self.apply_smart_subtitles(mpv);
             self.publish_telemetry(mpv);
+        } else if previous != self.continuity.status {
+            self.publish_telemetry(mpv);
         }
     }
 
     fn on_sub_inventory_change(&mut self, mpv: &MpvHandle) {
+        let previous_continuity = self.continuity.status;
+        self.observe_audio_selection(mpv);
         let search_id = mpv.get_property_i64(self.search.slot());
         if self.search.track_id() > 0
             && !self.search.matches_identity(
@@ -493,6 +576,9 @@ impl PluginRuntime {
         }
         let (audio, inventory) = Self::subtitle_snapshot(mpv);
         if audio == self.sub_audio && inventory == self.sub_inventory {
+            if previous_continuity != self.continuity.status {
+                self.publish_telemetry(mpv);
+            }
             return;
         }
         let audio_changed = audio != self.sub_audio;
@@ -502,12 +588,24 @@ impl PluginRuntime {
         if let Some(write) = self.sub_write {
             for (slot, pinned) in self.sub_pins.iter_mut().enumerate() {
                 if *pinned
-                    && write.ids[slot].is_some_and(|id| !inventory.iter().any(|t| t.id == id))
+                    && write.ids[slot].is_some_and(|id| {
+                        inventory.iter().find(|t| t.id == id)
+                            != self.sub_inventory.iter().find(|t| t.id == id)
+                            || !inventory.iter().any(|t| t.id == id)
+                    })
                 {
                     *pinned = false;
+                    if matches!(
+                        self.continuity.sub_status(slot),
+                        TrackStatus::Carried | TrackStatus::Manual
+                    ) {
+                        self.continuity
+                            .set_sub_status(slot, TrackStatus::Unavailable);
+                    }
                 }
             }
         }
+        let continuity_changed = self.reconcile_subtitle_choices(mpv);
         self.refresh_dual_available(mpv);
         let missing_primary = self.sub_write.is_none_or(|w| {
             w.ids[0].is_none() || w.ids[0].is_some_and(|id| !inventory.iter().any(|t| t.id == id))
@@ -528,6 +626,7 @@ impl PluginRuntime {
             });
         if self.cfg.subtitles.smart_subs
             && (audio_changed
+                || continuity_changed
                 || changed_selected
                 || (missing_primary && !self.sub_pins[0])
                 || (missing_secondary && !self.sub_pins[1] && self.dual_available))
@@ -538,16 +637,19 @@ impl PluginRuntime {
             self.sub_inventory = inventory;
         }
         if old_dual != self.dual_available
+            || continuity_changed
             || audio_changed
             || changed_selected
             || missing_primary
             || missing_secondary
+            || previous_continuity != self.continuity.status
         {
             self.publish_telemetry(mpv);
         }
     }
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
+        self.pending_history_resume = None;
         self.finder.reset(mpv);
         self.persist_current_history(mpv);
         self.history.finish();
@@ -576,6 +678,9 @@ impl PluginRuntime {
         self.sub_audio = None;
         self.sub_inventory.clear();
         self.sub_pins = [false; 2];
+        self.audio_inventory = None;
+        self.audio_observed = None;
+        self.continuity.suspend();
         self.last_action_id = None;
         self.search.invalidate();
         self.comparison = None;
@@ -766,6 +871,7 @@ impl PluginRuntime {
             .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
         self.sub_pins = [false; 2];
         self.retry_selection = None;
+        self.continuity.clear_subs();
         let restore_mpv = delegated && mode == SubtitleMode::Primary;
         self.sub_mode = mode;
         if self.file_loaded_at.is_none() {
@@ -1144,25 +1250,289 @@ impl PluginRuntime {
     }
 
     fn apply_sub_selection(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
-        if let Some(write) =
+        let before = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+        let old_pins = self.sub_pins;
+        if let Some(mut write) =
             subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
         {
-            self.retry_selection = subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
-            if slot == 0
-                && id > 0
-                && !write.failed
-                && self.cfg.subtitles.smart_subs
-                && mpv.get_property_i64("sid") == Some(id)
-            {
+            let observed = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+            let verified = !write.failed && observed == write.ids.map(Some);
+            if verified {
                 let (audio, _, tracks) = subs_ctrl::parse_track_list(mpv);
-                if let Some(track) = tracks.iter().find(|t| t.id == id) {
+                for i in 0..2 {
+                    if i == slot || (before[i] != observed[i] && self.sub_pins[i]) {
+                        self.continuity.record_sub(i, write.ids[i], &tracks);
+                    }
+                }
+                self.retry_selection =
+                    subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
+                if slot == 0
+                    && id > 0
+                    && self.cfg.subtitles.smart_subs
+                    && let Some(track) = tracks.iter().find(|t| t.id == id)
+                {
                     self.sub_learner
                         .on_user_sid_change(classify_audio(audio.as_ref()), track);
                 }
+            } else {
+                self.sub_pins = old_pins;
+                self.retry_selection = None;
+                self.continuity.set_sub_status(slot, TrackStatus::Failed);
+                write.failed = true;
+                mpv.show_text("Subtitle selection not applied", 1500);
             }
             self.sub_write = Some(write);
             self.publish_telemetry(mpv);
         }
+    }
+
+    fn explicit_track_option(mpv: &MpvHandle, key: &str) -> Option<String> {
+        explicit_option(mpv, key)
+            .then(|| mpv.get_property_string(&format!("options/{key}")))
+            .flatten()
+    }
+
+    fn set_audio_selection(mpv: &MpvHandle, target: Option<i64>) -> bool {
+        let value = target.map_or_else(|| "no".into(), |id| id.to_string());
+        mpv.set_property_string("file-local-options/aid", &value) >= 0
+            && observed_slot(mpv, "aid") == Some(target)
+    }
+
+    fn reset_audio_selection(mpv: &MpvHandle) -> bool {
+        mpv.get_property_string("options/aid").as_deref() == Some("auto")
+            || (mpv.set_property_string("aid", "auto") >= 0
+                && mpv.get_property_string("options/aid").as_deref() == Some("auto"))
+    }
+
+    fn fresh_audio_observation(&mut self, mpv: &MpvHandle) {
+        self.audio_inventory = audio_candidates(mpv);
+        self.audio_observed = observed_slot(mpv, "aid");
+    }
+
+    fn reconcile_audio(&mut self, mpv: &MpvHandle, reset: bool) {
+        let tracks = audio_candidates(mpv);
+        if self.explicit_audio.is_some() && self.continuity.status.audio != TrackStatus::Manual {
+            self.continuity.status.audio = TrackStatus::Explicit;
+        } else if let Some(resolution) = tracks
+            .as_ref()
+            .and_then(|tracks| self.continuity.audio_resolution(tracks))
+        {
+            self.continuity.status.audio = match resolution {
+                TrackResolution::Selected(target) if Self::set_audio_selection(mpv, target) => {
+                    TrackStatus::Carried
+                }
+                TrackResolution::Selected(_) => TrackStatus::Failed,
+                TrackResolution::Missing => TrackStatus::Unavailable,
+                TrackResolution::Ambiguous => TrackStatus::Ambiguous,
+            };
+            if self.continuity.status.audio != TrackStatus::Carried
+                && !Self::reset_audio_selection(mpv)
+            {
+                self.continuity.status.audio = TrackStatus::Failed;
+            }
+        } else if reset && !Self::reset_audio_selection(mpv) {
+            self.continuity.status.audio = TrackStatus::Failed;
+        }
+        self.fresh_audio_observation(mpv);
+    }
+
+    fn observe_audio_selection(&mut self, mpv: &MpvHandle) {
+        if !self.subs_ready_for_file || self.file_loaded_at.is_none() {
+            return;
+        }
+        let inventory = audio_candidates(mpv);
+        let actual = observed_slot(mpv, "aid");
+        if inventory.is_some() && inventory == self.audio_inventory {
+            if actual.is_some() && self.audio_observed.is_some() && actual != self.audio_observed {
+                self.continuity
+                    .record_audio(actual.flatten(), inventory.as_deref().unwrap_or_default());
+            }
+            self.audio_observed = actual;
+        } else {
+            let selected_changed = self.audio_observed != actual
+                || self.audio_observed.flatten().is_some_and(|id| {
+                    self.audio_inventory
+                        .as_ref()
+                        .and_then(|tracks| tracks.iter().find(|t| t.id() == id))
+                        != inventory
+                            .as_ref()
+                            .and_then(|tracks| tracks.iter().find(|t| t.id() == id))
+                });
+            if inventory.is_some()
+                && matches!(
+                    self.continuity.status.audio,
+                    TrackStatus::Manual | TrackStatus::Carried
+                )
+                && selected_changed
+            {
+                self.continuity.status.audio = TrackStatus::Unavailable;
+            }
+            self.audio_inventory = inventory;
+            self.audio_observed = actual;
+            if matches!(
+                self.continuity.status.audio,
+                TrackStatus::Carried
+                    | TrackStatus::Unavailable
+                    | TrackStatus::Ambiguous
+                    | TrackStatus::Failed
+            ) {
+                self.reconcile_audio(mpv, false);
+            }
+        }
+    }
+
+    fn select_audio(&mut self, mpv: &MpvHandle, id: i64) {
+        let Some(tracks) = audio_candidates(mpv) else {
+            return;
+        };
+        let target = (id > 0).then_some(id);
+        if !tracks.iter().any(|track| track.id() == id) && target.is_some() {
+            return;
+        }
+        if Self::set_audio_selection(mpv, target) {
+            self.continuity.record_audio(target, &tracks);
+            self.fresh_audio_observation(mpv);
+            self.apply_smart_subtitles(mpv);
+        } else {
+            self.continuity.status.audio = TrackStatus::Failed;
+            mpv.show_text("Audio selection not applied", 1500);
+        }
+        self.publish_telemetry(mpv);
+    }
+
+    fn reconcile_subtitle_choices(&mut self, mpv: &MpvHandle) -> bool {
+        let (_, _, tracks) = subs_ctrl::parse_track_list(mpv);
+        let observed = SUB_SLOTS.map(|slot| observed_slot(mpv, slot));
+        let mut desired = observed.map(Option::flatten);
+        let mut plan = [false; 2];
+        let mut preserve = [true; 2];
+        for i in 0..2 {
+            if self.explicit_subtitles[i].is_some()
+                && self.continuity.sub_status(i) != TrackStatus::Manual
+            {
+                self.continuity.set_sub_status(i, TrackStatus::Explicit);
+                continue;
+            }
+            match self.continuity.sub_resolution(i, &tracks) {
+                Some(TrackResolution::Selected(id)) if observed.iter().all(Option::is_some) => {
+                    plan[i] = true;
+                    desired[i] = id;
+                    preserve[i] = self.sub_pins[i] && observed[i] == Some(id);
+                }
+                Some(TrackResolution::Selected(_)) => {
+                    self.sub_pins[i] = false;
+                    self.continuity.set_sub_status(i, TrackStatus::Failed);
+                }
+                Some(resolution @ (TrackResolution::Missing | TrackResolution::Ambiguous)) => {
+                    self.sub_pins[i] = false;
+                    let status = if resolution == TrackResolution::Ambiguous {
+                        TrackStatus::Ambiguous
+                    } else {
+                        TrackStatus::Unavailable
+                    };
+                    self.continuity.set_sub_status(i, status);
+                }
+                None => {}
+            }
+        }
+        if desired[0].is_some() && desired[0] == desired[1] {
+            match plan {
+                [true, true] => {
+                    for i in 0..2 {
+                        self.continuity.set_sub_status(i, TrackStatus::Ambiguous);
+                        self.sub_pins[i] = false;
+                    }
+                    return false;
+                }
+                [true, false] | [false, true] => {
+                    let slot = usize::from(plan[1]);
+                    let other = 1 - slot;
+                    if self.sub_pins[other] || self.explicit_subtitles[other].is_some() {
+                        self.continuity.set_sub_status(slot, TrackStatus::Ambiguous);
+                        self.sub_pins[slot] = false;
+                        return false;
+                    }
+                    desired[other] = None;
+                    preserve[other] = false;
+                }
+                _ => return false,
+            }
+        }
+        if !plan.contains(&true) {
+            return false;
+        }
+        if preserve == [true; 2] {
+            for (i, planned) in plan.into_iter().enumerate() {
+                if planned {
+                    self.continuity.set_sub_status(i, TrackStatus::Carried);
+                }
+            }
+            return false;
+        }
+        let write = subs_ctrl::write_slots(mpv, desired, preserve);
+        let actual = SUB_SLOTS.map(|slot| observed_slot(mpv, slot));
+        for i in 0..2 {
+            if plan[i] {
+                let verified = !write.failed
+                    && actual[i] == Some(desired[i])
+                    && (preserve[i]
+                        || mpv
+                            .get_property_flag(["sub-visibility", "secondary-sub-visibility"][i])
+                            == Some(desired[i].is_some()));
+                self.sub_pins[i] = verified;
+                self.continuity.set_sub_status(
+                    i,
+                    if verified {
+                        TrackStatus::Carried
+                    } else {
+                        TrackStatus::Failed
+                    },
+                );
+            }
+        }
+        self.sub_write = Some(write);
+        true
+    }
+
+    fn use_track_defaults(&mut self, mpv: &MpvHandle) {
+        self.finder
+            .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
+        self.continuity.clear();
+        self.retry_selection = None;
+        self.sub_mode = self.cfg.subtitles.default_mode;
+        if let Some(value) = self.explicit_audio.as_deref() {
+            self.continuity.status.audio = TrackStatus::Explicit;
+            if mpv.set_property_string("file-local-options/aid", value) < 0 {
+                self.continuity.status.audio = TrackStatus::Failed;
+            }
+        } else {
+            self.audio_reset_on_load = true;
+            if !Self::reset_audio_selection(mpv) {
+                self.continuity.status.audio = TrackStatus::Failed;
+            }
+        }
+        self.fresh_audio_observation(mpv);
+        self.sub_pins = [false; 2];
+        for (i, slot) in SUB_SLOTS.into_iter().enumerate() {
+            let fallback = if i == 0 { "auto" } else { "no" };
+            let value = self.explicit_subtitles[i].as_deref().unwrap_or(fallback);
+            if mpv.set_property_string(slot, value) < 0 {
+                self.continuity.set_sub_status(i, TrackStatus::Failed);
+            } else if self.explicit_subtitles[i].is_some() {
+                self.sub_pins[i] = value != "auto";
+                self.continuity.set_sub_status(i, TrackStatus::Explicit);
+            }
+            let visibility = ["sub-visibility", "secondary-sub-visibility"][i];
+            if !explicit_option(mpv, visibility) {
+                let value = if value == "no" { "no" } else { "yes" };
+                if mpv.set_property_string(visibility, value) < 0 {
+                    self.continuity.set_sub_status(i, TrackStatus::Failed);
+                }
+            }
+        }
+        self.sub_learner = SessionSubLearner::default();
+        self.apply_smart_subtitles(mpv);
+        self.publish_telemetry(mpv);
     }
 
     fn open_settings(&mut self, page: &str) -> Result<(), String> {
@@ -1223,6 +1593,99 @@ impl PluginRuntime {
         if cmd == "neon-moment" {
             if self.file_loaded_at.is_some() {
                 self.moments.handle(mpv, self.config_dir.as_deref(), args);
+            }
+            return;
+        }
+        if cmd == "neon-history-open" {
+            let request = match args {
+                [_, path, position, duration] => position
+                    .parse::<f64>()
+                    .ok()
+                    .zip(duration.parse::<f64>().ok())
+                    .and_then(|(p, d)| ResumeRequest::new(path.clone(), p, d)),
+                _ => None,
+            };
+            if !self.history.save
+                || !self.cfg.ui.show_recent
+                || self.file_loaded_at.is_some()
+                || mpv.get_property_flag("idle-active") != Some(true)
+                || self.pending_history_resume.is_some()
+            {
+                mpv.show_text("Saved position unavailable", 1800);
+                return;
+            }
+            if let (Some(request), Some(dir)) = (request, self.config_dir.as_deref())
+                && Path::new(&request.path).is_file()
+                && HistoryState::resume_requested(dir, &request, request.duration)
+                    .is_ok_and(|position| position.is_some())
+            {
+                if mpv.command(&[
+                    "loadfile",
+                    &request.path,
+                    "replace",
+                    "-1",
+                    "start=0,resume-playback=no",
+                ]) >= 0
+                {
+                    self.pending_history_resume = Some(request);
+                    return;
+                }
+                mpv.show_text("Could not open saved file", 1800);
+            } else {
+                mpv.show_text("Saved history changed or unavailable", 1800);
+                self.refresh_history(mpv);
+            }
+            return;
+        }
+        if cmd == "neon-history-seek" {
+            let expected = match args {
+                [_, generation, position]
+                    if generation.parse::<u64>().ok() == Some(self.gen_id) =>
+                {
+                    position.parse::<f64>().ok().filter(|p| p.is_finite())
+                }
+                _ => None,
+            };
+            let Some(expected) = expected else {
+                mpv.show_text("Saved position changed or unavailable", 1800);
+                return;
+            };
+            let current = match (
+                self.config_dir.as_deref(),
+                mpv.get_property_string("path")
+                    .and_then(|path| history::local_path(&path)),
+                mpv.get_property_f64("duration"),
+            ) {
+                (Some(dir), Some(path), Some(duration))
+                    if self.file_loaded_at.is_some()
+                        && self.history.save
+                        && mpv.get_property_flag("seekable") == Some(true)
+                        && mpv.get_property_json("edition-list").is_some_and(|list| {
+                            list.as_array().is_some_and(|editions| editions.len() <= 1)
+                        }) =>
+                {
+                    HistoryState::resume(dir, &path, duration)
+                }
+                _ => Ok(None),
+            };
+            match current {
+                Ok(Some(position)) if (expected - position).abs() < 0.001 => {
+                    if mpv.command(&["seek", &position.to_string(), "absolute+exact"]) < 0 {
+                        mpv.show_text("Could not resume saved position", 1800);
+                    }
+                }
+                Ok(position) => {
+                    let _ = mpv.set_property_string(
+                        "user-data/neon/resume",
+                        &position.unwrap_or_default().to_string(),
+                    );
+                    mpv.show_text("Saved position changed or unavailable", 1800);
+                }
+                Err(error) => {
+                    self.observe_history_read(mpv, Some(error));
+                    let _ = mpv.set_property_string("user-data/neon/resume", "0");
+                    mpv.show_text(error, 1800);
+                }
             }
             return;
         }
@@ -1330,6 +1793,34 @@ impl PluginRuntime {
                 );
                 self.publish_telemetry(mpv);
             }
+            "neon-select-audio" if self.subs_ready_for_file => {
+                if let [_, id, generation] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                    && let Ok(id) = id.parse::<i64>()
+                    && id >= 0
+                {
+                    self.select_audio(mpv, id);
+                }
+            }
+            "neon-track-scope" if self.subs_ready_for_file => {
+                if let [_, scope, generation] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                {
+                    match scope.as_str() {
+                        "series" => self.continuity.set_scope(TrackScope::Series),
+                        "playlist" => self.continuity.set_scope(TrackScope::Playlist),
+                        _ => return,
+                    }
+                    self.publish_telemetry(mpv);
+                }
+            }
+            "neon-track-defaults" if self.subs_ready_for_file => {
+                if let [_, generation] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                {
+                    self.use_track_defaults(mpv);
+                }
+            }
             "neon-select-sub" if self.subs_ready_for_file => {
                 let slot = match args.get(1).map(String::as_str) {
                     Some("sid") => 0,
@@ -1371,6 +1862,7 @@ impl PluginRuntime {
                     .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
                 self.sub_pins = [false; 2];
                 self.retry_selection = None;
+                self.continuity.clear_subs();
                 self.cfg.subtitles.always_dialogue = !self.cfg.subtitles.always_dialogue;
                 self.apply_smart_subtitles(mpv);
                 self.publish_telemetry(mpv);
@@ -2007,7 +2499,7 @@ impl PluginRuntime {
                 self.apply_quality_plan(mpv);
                 self.publish_telemetry(mpv);
             }
-            let drops = mpv.frame_drops();
+            let drops = mpv.observed_frame_drops();
             if self.active_cache.active {
                 self.rebuffer.adjust(
                     mpv,
@@ -2043,10 +2535,14 @@ impl PluginRuntime {
                     .active_plan
                     .as_ref()
                     .is_none_or(|p| p.shaders.is_empty());
-            if let GovernorAction::StepDown { .. } =
+            let action = if let Some(drops) = drops {
                 self.governor
                     .on_sample(self.elapsed_secs(), frozen, idle, drops)
-            {
+            } else {
+                self.governor.on_unobserved_sample();
+                GovernorAction::None
+            };
+            if let GovernorAction::StepDown { .. } = action {
                 self.apply_quality_plan(mpv);
                 self.publish_telemetry(mpv);
             } else if changed
@@ -2216,7 +2712,7 @@ impl PluginRuntime {
     }
 
     fn publish_telemetry(&self, mpv: &MpvHandle) {
-        let drops = mpv.frame_drops();
+        let drops = mpv.observed_frame_drops();
         let hwdec = mpv
             .get_property_string("hwdec-current")
             .filter(|s| !s.is_empty())
@@ -2434,6 +2930,7 @@ impl PluginRuntime {
             cache: self.active_cache.clone(),
             config_error: None,
             history_error: self.history_error.map(str::to_owned),
+            track_continuity: self.continuity.status,
             preferences_error: self.prefs.error().map(str::to_owned),
             aniskip_status: self.aniskip_status.map(str::to_owned),
             skipdb_status: self.skipdb_status.map(str::to_owned),
@@ -3117,6 +3614,8 @@ mod tests {
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
             width: 1920,
             height: 1080,
             api: "vulkan".into(),

@@ -5,7 +5,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'install.ps1'), [ref]$tokens, [ref]$errors
 )
 if ($errors.Count) { throw $errors[0] }
-foreach ($name in 'Get-ReleaseVersionKey', 'Resolve-BetaTag', 'Test-ReleaseArchive') {
+foreach ($name in 'Get-ReleaseVersionKey', 'Resolve-BetaTag', 'Resolve-StableTag', 'Test-InstalledManager', 'Test-ReleaseArchive') {
     $function = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -15,6 +15,10 @@ foreach ($name in 'Get-ReleaseVersionKey', 'Resolve-BetaTag', 'Test-ReleaseArchi
 }
 function Invoke-RestMethod {
     param($TimeoutSec, $Uri, $Headers)
+    if ($Uri -match '/releases/latest$') {
+        if ($null -eq $script:stable) { throw 'Fixture: missing release' }
+        return $script:stable
+    }
     if ($Uri -notmatch 'page=1$') { throw 'Unexpected additional request' }
     return $script:fixtures
 }
@@ -36,9 +40,39 @@ $script:fixtures += @(
 )
 if ((Resolve-BetaTag 'fixture') -ne 'v0.1.0-beta.10') { throw 'Wrong beta version' }
 
+$script:stable = @{ tag_name = 'v0.2.0'; draft = $false; prerelease = $false }
+if ((Resolve-StableTag 'fixture') -cne 'v0.2.0') { throw 'Wrong stable version' }
+foreach ($Bad in @(
+    @{ tag_name = 'v0.2.0-beta.1'; draft = $false; prerelease = $true },
+    @{ tag_name = 'v0.2.0'; draft = $true; prerelease = $false },
+    @{ tag_name = '../escape'; draft = $false; prerelease = $false },
+    @{ tag_name = 'v0.2.0'; draft = 'false'; prerelease = $false },
+    $null
+)) {
+    $script:stable = $Bad
+    $Rejected = $false
+    try { Resolve-StableTag 'fixture' } catch { $Rejected = $true }
+    if (-not $Rejected) { throw 'Invalid stable response accepted' }
+}
+
 $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-installer-test-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $Temp | Out-Null
 try {
+    $InstallRoot = Join-Path $Temp 'install'
+    $Config = Join-Path $InstallRoot 'portable_config'
+    New-Item -ItemType Directory -Path $Config -Force | Out-Null
+    $Manager = Join-Path $InstallRoot 'neon.exe'
+    $Receipt = Join-Path $Config 'installed-versions.json'
+    Set-Content -LiteralPath $Manager 'fixture manager'
+    if (Test-InstalledManager $InstallRoot) { throw 'Manager without receipt accepted' }
+    $Hash = (Get-FileHash -LiteralPath $Manager -Algorithm SHA256).Hash
+    @{ files = @{ neon = @('legacy-version', $Hash) } } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Receipt
+    if (-not (Test-InstalledManager $InstallRoot)) { throw 'Verified legacy receipt rejected' }
+    Set-Content -LiteralPath $Manager 'unrelated manager'
+    if (Test-InstalledManager $InstallRoot) { throw 'Tampered manager accepted' }
+    Set-Content -LiteralPath $Receipt '{invalid'
+    if (Test-InstalledManager $InstallRoot) { throw 'Corrupt receipt accepted' }
+
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $Required = @("neon.exe", "neon.dll", "manifest.json", "ui/neon_ui/main.lua", "ui/neon_ui/pages.lua", "ui/neon_ui/renderer.lua", "ui/neon_ui/widgets.lua", "ui/neon_ui/neon_i18n.lua")
     foreach ($Case in 'valid', 'missing', 'traversal', 'duplicate', 'symlink', 'empty') {

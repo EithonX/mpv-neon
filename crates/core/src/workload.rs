@@ -9,6 +9,10 @@ pub struct Workload {
     pub source: [u64; 2],
     pub cinema: HardwareTier,
     pub fast: HardwareTier,
+    #[serde(default)]
+    pub cinema_tight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_qualified: Option<bool>,
     pub width: u32,
     pub height: u32,
     pub api: String,
@@ -66,6 +70,8 @@ impl Workload {
             && data.width <= 32768
             && data.height <= 32768
             && data.fast <= data.cinema
+            && (!data.cinema_tight || data.cinema == HardwareTier::Balanced)
+            && (data.fast_qualified != Some(false) || data.fast == HardwareTier::Lite)
             && data.shaders == Self::fingerprint(dir)?
             && matches!(data.api.as_str(), "vulkan" | "d3d11" | "opengl"))
         .then_some(data)
@@ -104,19 +110,24 @@ impl Workload {
             && (pixels(input) > (self.source[0] * self.source[1]) as f64
                 || pixels(output) > pixels([self.width, self.height]))
         {
-            return Some(HardwareTier::Lite);
+            return None;
         }
         let load = hz
             * (pixels(input) / (self.source[0] * self.source[1]) as f64)
                 .max(pixels(output) / pixels([self.width, self.height]))
                 .max(1.);
-        Some(if load <= 25.0 {
-            self.cinema
-        } else if load <= 60.05 {
-            self.fast
+        let cinema_limit = if self.cinema_tight { 24.05 } else { 25.0 };
+        if load <= cinema_limit {
+            Some(self.cinema)
+        } else if load <= 60.05
+            && self
+                .fast_qualified
+                .unwrap_or(self.fast > HardwareTier::Lite)
+        {
+            Some(self.fast)
         } else {
-            HardwareTier::Lite
-        })
+            None
+        }
     }
 }
 
@@ -130,6 +141,8 @@ mod tests {
             source: [1280, 720],
             cinema: High,
             fast: Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
             width: 1920,
             height: 1080,
             api: "vulkan".into(),
@@ -141,9 +154,39 @@ mod tests {
         assert_eq!(measure([1920, 1080], 23.976), Some(High));
         assert_eq!(measure([1920, 1080], 24. * 1.35), Some(Balanced));
         assert_eq!(measure([1920, 1080], 59.94), Some(Balanced));
-        assert_eq!(measure([3840, 2160], 24.), Some(Lite));
+        assert_eq!(measure([3840, 2160], 24.), None);
         assert_eq!(measure([0, 1080], 60.), None);
         assert_eq!(w.limit([1280, 720], [1920, 1080], 24., "opengl"), None);
+    }
+
+    #[test]
+    fn tight_cinema_is_not_extrapolated_and_unqualified_fast_is_a_safety_cap() {
+        let w = Workload {
+            source: [1280, 720],
+            cinema: Balanced,
+            fast: Lite,
+            cinema_tight: true,
+            fast_qualified: Some(false),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: String::new(),
+            gpu: None,
+            driver: None,
+        };
+        let measure = |hz| w.limit([1280, 720], [1920, 1080], hz, "vulkan");
+        assert_eq!(measure(23.976), Some(Balanced));
+        assert_eq!(measure(24.), Some(Balanced));
+        assert_eq!(measure(25.), None);
+        assert_eq!(measure(60.), None);
+        let w = Workload {
+            fast_qualified: Some(true),
+            ..w
+        };
+        assert_eq!(
+            w.limit([1280, 720], [1920, 1080], 25., "vulkan"),
+            Some(Lite)
+        );
     }
 
     #[test]
@@ -152,6 +195,8 @@ mod tests {
             source: [1280, 720],
             cinema: High,
             fast: Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
             width: 1920,
             height: 1080,
             api: "d3d11".into(),

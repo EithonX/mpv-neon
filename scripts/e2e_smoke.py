@@ -517,18 +517,21 @@ local mp = require "mp"
 mp.register_event("file-loaded",function()
     local utils = require("mp.utils")
     local ticks = 0
-    mp.add_periodic_timer(0.05,function()
+    local timer
+    timer = mp.add_periodic_timer(0.05,function()
         ticks = ticks + 1
         local state = utils.parse_json(mp.get_property_native("user-data/neon/state") or "{}")
         if not state.generation or state.generation == 0 or not state.subtitles then
-            if ticks >= 60 then mp.commandv("quit","2") end
+            if ticks >= 60 then timer:kill(); mp.commandv("quit","2") end
             return
         end
         if state.subtitles.scope~="file" or mp.get_property_number("sid") then
             print("Unexpected launch selection",state.subtitles.scope,mp.get_property("sid"))
+            timer:kill()
             return mp.commandv("quit","3")
         end
         if ticks >= 6 then
+            timer:kill()
             print("OFF_OK")
             mp.commandv("quit")
         end

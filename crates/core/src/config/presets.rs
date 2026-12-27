@@ -56,11 +56,11 @@ c add speed 0.1
 z script-message neon-speed-toggle
 BS set speed 1.0
 
-Ctrl+Alt+UP osd-msg add audio-delay 0.100
-Ctrl+Alt+DOWN osd-msg add audio-delay -0.100
-Ctrl+Alt+LEFT osd-msg add sub-delay -0.100
-Ctrl+Alt+RIGHT osd-msg add sub-delay 0.100
-Ctrl+Alt+BS no-osd set audio-delay 0; no-osd set sub-delay 0; show-text \"Audio: ${audio-delay}  ·  Primary subtitle: ${sub-delay}\" 1500
+Ctrl+Alt+UP script-message neon-adjust-timing audio 0.100
+Ctrl+Alt+DOWN script-message neon-adjust-timing audio -0.100
+Ctrl+Alt+LEFT script-message neon-adjust-timing subtitle -0.100
+Ctrl+Alt+RIGHT script-message neon-adjust-timing subtitle 0.100
+Ctrl+Alt+BS script-message neon-adjust-timing reset
 
 Tab script-message neon-skip-accept
 Ctrl+z script-message neon-skip-undo

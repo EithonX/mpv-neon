@@ -14,7 +14,7 @@ use crate::ui;
 
 const BENCH_WARMUP_FRAMES: u64 = 30;
 const BENCH_LAST_SAMPLE_FRAME: u64 = 90;
-const MIN_BENCH_SAMPLES: u64 = 20;
+const MIN_BENCH_SAMPLES: u64 = 40;
 const MAX_BENCH_SAMPLES: u64 = BENCH_LAST_SAMPLE_FRAME - BENCH_WARMUP_FRAMES;
 const NORMAL: [u64; 2] = [SOURCE_WIDTH, SOURCE_HEIGHT];
 const COMPACT: [u64; 2] = [854, 480];
@@ -149,6 +149,8 @@ struct BenchmarkSample {
     ms_per_frame: f64,
     p95_ms: f64,
     drops: u64,
+    decoder_drops: u64,
+    paced: bool,
 }
 
 pub fn run_calibration(
@@ -332,13 +334,7 @@ pub fn run_calibration(
             "Shader passes could not be confirmed; previous recommendation kept".into(),
         ));
     }
-    let qualified_higher = outcome
-        .high
-        .is_some_and(|s| tier_accepted(HardwareTier::High, &s))
-        || outcome
-            .balanced
-            .is_some_and(|s| tier_accepted(HardwareTier::Balanced, &s));
-    if !qualified_higher && outcome.lite.is_some_and(|sample| !lite_sustained(&sample)) {
+    if outcome.lite.is_some_and(|sample| !lite_sustained(&sample)) {
         return Ok(CalibrationOutcome::Incomplete(
             "Even the Lite baseline missed the 24 fps deadline; verify decoder, display and power conditions before recalibrating. Previous recommendation kept.".into(),
         ));
@@ -388,6 +384,11 @@ pub fn run_calibration(
                 cinema: chosen_tier,
                 shaders: fingerprint,
                 fast: fast.min(chosen_tier),
+                cinema_tight: chosen_tier == HardwareTier::Balanced
+                    && outcome
+                        .balanced
+                        .is_some_and(|sample| !balanced_headroom(&sample)),
+                fast_qualified: Some(outcome.fast_qualified),
                 width: u32::try_from(w).unwrap_or_default(),
                 height: u32::try_from(h).unwrap_or_default(),
                 api: gpu_api(TargetOs::current()).into(),
@@ -484,6 +485,7 @@ struct SessionOutcome {
     lite: Option<BenchmarkSample>,
     geometry: Option<(u64, u64)>,
     fast: Option<HardwareTier>,
+    fast_qualified: bool,
     window_mismatch: Option<(u64, u64)>,
     window_unstable: bool,
     shader_failed: bool,
@@ -701,6 +703,7 @@ local results = {}
 local frame_count = 0
 local last_frame = nil
 local baseline_drops = nil
+local baseline_decoder = nil
 local win_w = 0
 local win_h = 0
 local window_stable = 1
@@ -748,19 +751,23 @@ local start_tier
 local function finish_tier()
     local med = median(samples)
     local p95 = samples[math.ceil(#samples * 0.95)] or 0
-    local drops = mp.get_property_number("frame-drop-count", 0)
-    if baseline_drops then drops = math.max(0, drops - baseline_drops) end
-    local speed = fast and 2.5 or 1
-    local minimum_rate = 24 * speed * 0.9
-    if mp.get_time()-began > (last_sample-warmup)/minimum_rate
-        or math.abs(mp.get_property_number("speed",0)-speed)>0.001 then
-        drops = drops + 10
+    local drops = mp.get_property_number("frame-drop-count")
+    local decoder = mp.get_property_number("decoder-frame-drop-count")
+    if not drops or not decoder or not baseline_drops or not baseline_decoder
+        or drops < baseline_drops or decoder < baseline_decoder then
+        write_lines("invalid")
+        return
     end
-    results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f",
-        current.name, med, drops, #samples, win_w, win_h,
+    local speed = fast and 2.5 or 1
+    local minimum_rate = 24 * speed * 0.95
+    local actual_speed = mp.get_property_number("speed")
+    local paced = actual_speed and math.abs(actual_speed-speed)<=0.001
+        and mp.get_time()-began <= (last_sample-warmup)/minimum_rate
+    results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f %d %d",
+        current.name, med, drops-baseline_drops, #samples, win_w, win_h,
         mp.get_property("current-vo", ""), mp.get_property("gpu-api", ""), window_stable,
         mp.get_property_number("dwidth", 0), mp.get_property_number("dheight", 0),
-        max_passes, tier_error, p95)
+        max_passes, tier_error, p95, decoder-baseline_decoder, paced and 1 or 0)
     if current.name == "balanced" and high_tier
         and (heuristic_high or tier_error == 1 or (med > 0 and med < probe_max)) then
         table.insert(tiers, tier_idx + 1, high_tier)
@@ -787,6 +794,7 @@ start_tier = function()
     frame_count = 0
     last_frame = nil
     baseline_drops = nil
+    baseline_decoder = nil
     win_w = 0
     win_h = 0
     window_stable = 1
@@ -833,7 +841,12 @@ mp.add_periodic_timer(0.008, function()
     frame_count = frame_count + 1
     if frame_count == warmup then
         began = mp.get_time()
-        baseline_drops = mp.get_property_number("frame-drop-count", 0)
+        baseline_drops = mp.get_property_number("frame-drop-count")
+        baseline_decoder = mp.get_property_number("decoder-frame-drop-count")
+        if not baseline_drops or not baseline_decoder or baseline_drops < 0 or baseline_decoder < 0 then
+            write_lines("invalid")
+            return
+        end
         win_w, win_h = image_size()
         if win_w*10 <= source_width*13 or win_h*10 <= source_height*13 then
             write_lines(string.format("window %d %d %d", win_w, win_h, window_stable))
@@ -988,14 +1001,22 @@ fn parse_session(
         if runs.next().is_some() || fast.geometry != normal.geometry {
             return Err(BenchReject::Invalid);
         }
-        let fits = |s: BenchmarkSample| s.p95_ms < 14. && s.ms_per_frame < 11. && s.drops == 0;
-        normal.fast = Some(if fast.high.is_some_and(fits) {
+        let headroom =
+            |s: BenchmarkSample| s.p95_ms < 14. && s.ms_per_frame < 11. && healthy(&s, 0);
+        let balanced = |s: BenchmarkSample| headroom(s) || sustained_at(&s, 1000. / 60., 0);
+        let baseline = fast.lite.is_some_and(|s| sustained_at(&s, 1000. / 60., 0));
+        let tier = if !baseline {
+            HardwareTier::Lite
+        } else if fast.high.is_some_and(headroom) {
             HardwareTier::High
-        } else if fast.balanced.is_some_and(fits) {
+        } else if fast.balanced.is_some_and(balanced) {
             HardwareTier::Balanced
         } else {
             HardwareTier::Lite
-        });
+        };
+        let qualified = baseline;
+        normal.fast = Some(tier);
+        normal.fast_qualified = qualified;
     }
     Ok(normal)
 }
@@ -1027,7 +1048,7 @@ fn parse_run(
             };
             return Err(BenchReject::Window(width, height, stable));
         }
-        if !matches!(parts.len(), 13 | 14) {
+        if parts.len() != 16 {
             return Err(BenchReject::Invalid);
         }
         let rank = match parts[0] {
@@ -1044,10 +1065,13 @@ fn parse_run(
             saw_shader_tier = true;
         }
         let ms_per_frame = parts[1].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
-        let p95_ms = parts
-            .get(13)
-            .map_or(Ok(ms_per_frame), |v| v.parse::<f64>())
-            .map_err(|_| BenchReject::Invalid)?;
+        let p95_ms = parts[13].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
+        let decoder_drops = parts[14].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+        let paced = match parts[15] {
+            "0" => false,
+            "1" => true,
+            _ => return Err(BenchReject::Invalid),
+        };
         if !p95_ms.is_finite() || p95_ms < ms_per_frame {
             return Err(BenchReject::Invalid);
         }
@@ -1103,6 +1127,8 @@ fn parse_run(
             ms_per_frame,
             p95_ms,
             drops,
+            decoder_drops,
+            paced,
         };
         match rank {
             0 => outcome.balanced = Some(sample),
@@ -1132,10 +1158,32 @@ fn tier_limits(tier: HardwareTier) -> Option<(f64, f64)> {
     }
 }
 
+fn healthy(sample: &BenchmarkSample, max_drops: u64) -> bool {
+    sample.paced && sample.decoder_drops == 0 && sample.drops <= max_drops
+}
+
+fn sustained_at(sample: &BenchmarkSample, budget: f64, max_drops: u64) -> bool {
+    sample.ms_per_frame < budget && sample.p95_ms < budget && healthy(sample, max_drops)
+}
+
+fn balanced_headroom(sample: &BenchmarkSample) -> bool {
+    sample.ms_per_frame < BALANCED_MAX_MS
+        && sample.p95_ms < BALANCED_P95_MS
+        && healthy(sample, MAX_BENCH_DROPS)
+}
+
 fn tier_accepted(tier: HardwareTier, sample: &BenchmarkSample) -> bool {
-    tier_limits(tier).is_none_or(|(median, tail)| {
-        sample.ms_per_frame < median && sample.p95_ms < tail && sample.drops <= MAX_BENCH_DROPS
-    })
+    match tier {
+        HardwareTier::High => {
+            sample.ms_per_frame < HIGH_MAX_MS
+                && sample.p95_ms < HIGH_P95_MS
+                && healthy(sample, MAX_BENCH_DROPS)
+        }
+        HardwareTier::Balanced => {
+            balanced_headroom(sample) || sustained_at(sample, CINEMA_BUDGET_MS, 0)
+        }
+        HardwareTier::Lite | HardwareTier::Purist => lite_sustained(sample),
+    }
 }
 
 fn describe_sample(tier: HardwareTier, sample: &BenchmarkSample) -> String {
@@ -1143,6 +1191,16 @@ fn describe_sample(tier: HardwareTier, sample: &BenchmarkSample) -> String {
         "{:.1} ms median · {:.1} ms p95 · {} drops",
         sample.ms_per_frame, sample.p95_ms, sample.drops
     );
+    if sample.decoder_drops > 0 {
+        result.push_str(&format!(" · {} decoder drops", sample.decoder_drops));
+    }
+    if !sample.paced {
+        result.push_str(" · playback pacing failed");
+    }
+    if tier == HardwareTier::Balanced && tier_accepted(tier, sample) && !balanced_headroom(sample) {
+        result.push_str(" · qualifies at 24 fps (tight margin)");
+        return result;
+    }
     if let Some((median, tail)) = tier_limits(tier) {
         let mut reasons = Vec::new();
         if sample.ms_per_frame >= median {
@@ -1154,19 +1212,25 @@ fn describe_sample(tier: HardwareTier, sample: &BenchmarkSample) -> String {
         if sample.drops > MAX_BENCH_DROPS {
             reasons.push(format!("drops > {MAX_BENCH_DROPS}"));
         }
+        if sample.decoder_drops > 0 {
+            reasons.push("decoder drops".into());
+        }
+        if !sample.paced {
+            reasons.push("pacing failed".into());
+        }
         if reasons.is_empty() {
             result.push_str(" · qualifies at 24 fps");
         } else {
             result.push_str(&format!(" · rejected ({})", reasons.join(", ")));
         }
+    } else if !lite_sustained(sample) {
+        result.push_str(" · 24 fps deadline not met");
     }
     result
 }
 
 fn lite_sustained(sample: &BenchmarkSample) -> bool {
-    sample.ms_per_frame < CINEMA_BUDGET_MS
-        && sample.p95_ms < CINEMA_BUDGET_MS
-        && sample.drops <= MAX_BENCH_DROPS
+    sustained_at(sample, CINEMA_BUDGET_MS, MAX_BENCH_DROPS)
 }
 
 fn select_calibrated_tier(
@@ -1429,7 +1493,7 @@ mod tests {
             (1920, 1078, false),
         ] {
             let raw = format!(
-                "balanced 5 0 40 {w} {h} gpu-next vulkan 1 1280 720 9 0\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n"
+                "balanced 5 0 40 {w} {h} gpu-next vulkan 1 1280 720 9 0 5 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 3 0 1\n"
             );
             assert!(
                 matches!(parse_benchmark_result(&raw,"vulkan"),Err(BenchReject::Window(_,_,s)) if s==stable)
@@ -1441,7 +1505,7 @@ mod tests {
     fn slow_tail_blocks_promotion_even_if_median_is_fast() {
         for p95 in ["39", "NaN", "0", "12", "inf"] {
             let raw = format!(
-                "high 14 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 {p95}\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5\n"
+                "high 14 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 {p95} 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1\n"
             );
             let result = parse_benchmark_result(&raw, "vulkan");
             if p95 == "39" {
@@ -1458,7 +1522,7 @@ mod tests {
     #[test]
     fn parses_median_results_and_enforces_24fps_tier_thresholds() {
         let session = parse_benchmark_result(
-            "balanced 16.500000 1 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.000000 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
+            "balanced 16.500000 1 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 16.500000 0 1\nlite 4.000000 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.000000 0 1\n",
             "vulkan",
         )
         .unwrap();
@@ -1471,19 +1535,19 @@ mod tests {
 
         for raw in [
             "",
-            "balanced 0.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "balanced -5.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "balanced NaN 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
+            "balanced 0.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 0.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced -5.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 -5.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced NaN 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 NaN 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "balanced 12.0\n",
-            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\n",
-            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\nbalanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0\n",
-            "balanced 12.0 0 19 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "balanced 12.0 0 61 1920 1080 gpu-next vulkan 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "balanced 12.0 0 40 1920 1080 gpu vulkan 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "balanced 12.0 0 40 1920 1080 gpu-next opengl 1 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
-            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 640 360 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 640 360 3 0\n",
-            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 0 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
+            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\n",
+            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\nbalanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\n",
+            "balanced 12.0 0 19 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced 12.0 0 61 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced 12.0 0 40 1920 1080 gpu vulkan 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced 12.0 0 40 1920 1080 gpu-next opengl 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 640 360 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 640 360 3 0 4.0 0 1\n",
+            "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 0 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "invalid\n",
         ] {
             assert_eq!(
@@ -1501,7 +1565,7 @@ mod tests {
             Err(BenchReject::Window(800, 600, true))
         );
         let clamped = parse_benchmark_result(
-            "balanced 16.500000 1 40 1920 1009 gpu-next d3d11 1 1280 720 9 0\nlite 4.000000 0 40 1920 1009 gpu-next d3d11 1 1280 720 3 0\n",
+            "balanced 16.500000 1 40 1920 1009 gpu-next d3d11 1 1280 720 9 0 16.500000 0 1\nlite 4.000000 0 40 1920 1009 gpu-next d3d11 1 1280 720 3 0 4.000000 0 1\n",
             "d3d11",
         )
         .unwrap();
@@ -1509,21 +1573,21 @@ mod tests {
         assert!(clamped.lite.is_some());
         assert_eq!(
             parse_benchmark_result(
-                "balanced 12.0 0 40 1920 1080 gpu-next vulkan 0 1280 720 9 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
+                "balanced 12.0 0 40 1920 1080 gpu-next vulkan 0 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
                 "vulkan"
             ),
             Err(BenchReject::Window(1920, 1080, false))
         );
 
         let failed = parse_benchmark_result(
-            "balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
+            "balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1 4.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "vulkan",
         )
         .unwrap();
         assert!(failed.balanced.is_none());
         assert!(failed.shader_failed);
         let no_extra_passes = parse_benchmark_result(
-            "high 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0\n",
+            "high 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "vulkan",
         )
         .unwrap();
@@ -1534,26 +1598,36 @@ mod tests {
             ms_per_frame: 12.0,
             p95_ms: 12.0,
             drops: 0,
+            decoder_drops: 0,
+            paced: true,
         };
         let mid = BenchmarkSample {
             ms_per_frame: 30.0,
             p95_ms: 36.0,
             drops: 1,
+            decoder_drops: 0,
+            paced: true,
         };
         let drop_heavy = BenchmarkSample {
             ms_per_frame: 15.0,
             p95_ms: 15.0,
             drops: 4,
+            decoder_drops: 0,
+            paced: true,
         };
         let slow = BenchmarkSample {
             ms_per_frame: 40.0,
             p95_ms: 40.0,
             drops: 0,
+            decoder_drops: 0,
+            paced: true,
         };
         let lite = BenchmarkSample {
             ms_per_frame: 5.0,
             p95_ms: 5.0,
             drops: 0,
+            decoder_drops: 0,
+            paced: true,
         };
         assert_eq!(
             select_calibrated_tier(
@@ -1587,7 +1661,7 @@ mod tests {
                 false,
                 HardwareTier::Balanced
             ),
-            (HardwareTier::Lite, true)
+            (HardwareTier::Balanced, true)
         );
         assert_eq!(
             select_calibrated_tier(None, None, Some(&lite), true, HardwareTier::High),
@@ -1605,11 +1679,15 @@ mod tests {
                     ms_per_frame: 49.6,
                     p95_ms: 49.6,
                     drops: 2,
+                    decoder_drops: 0,
+                    paced: true,
                 }),
                 Some(&BenchmarkSample {
                     ms_per_frame: 3.6,
                     p95_ms: 3.6,
                     drops: 0,
+                    decoder_drops: 0,
+                    paced: true,
                 }),
                 "Intel Iris Xe",
                 None,
@@ -1646,6 +1724,8 @@ mod tests {
             ms_per_frame: 4.0,
             p95_ms: 4.0,
             drops: 0,
+            decoder_drops: 0,
+            paced: true,
         };
         assert_eq!(
             select_calibrated_tier(None, None, Some(&lite_only), false, HardwareTier::High),
@@ -1659,12 +1739,16 @@ mod tests {
             ms_per_frame: 40.0,
             p95_ms: 50.0,
             drops: 3,
+            decoder_drops: 0,
+            paced: true,
         };
         assert!(!lite_sustained(&missed_baseline));
         let slow_balanced = BenchmarkSample {
             ms_per_frame: 35.0,
             p95_ms: 35.0,
             drops: 5,
+            decoder_drops: 0,
+            paced: true,
         };
         assert_eq!(
             select_calibrated_tier(
@@ -1720,19 +1804,66 @@ mod rate_tests {
 
     #[test]
     fn compact_sessions_require_real_upscale_and_expected_source() {
-        let run = "balanced 5 0 40 1280 680 gpu-next vulkan 1 854 480 9 0 9\nlite 3 0 40 1280 680 gpu-next vulkan 1 854 480 3 0 4";
+        let run = "balanced 5 0 40 1280 680 gpu-next vulkan 1 854 480 9 0 9 0 1\nlite 3 0 40 1280 680 gpu-next vulkan 1 854 480 3 0 4 0 1";
         assert!(parse_session(run, "vulkan", COMPACT).is_ok());
         assert!(parse_session(run, "vulkan", NORMAL).is_err());
         assert!(parse_session(&run.replace("680", "620"), "vulkan", COMPACT).is_err());
     }
 
     #[test]
+    fn tight_balanced_requires_real_pacing_and_no_decoder_or_render_drops() {
+        let good = BenchmarkSample {
+            ms_per_frame: 40.0,
+            p95_ms: 40.5,
+            drops: 0,
+            decoder_drops: 0,
+            paced: true,
+        };
+        assert!(tier_accepted(HardwareTier::Balanced, &good));
+        assert!(!balanced_headroom(&good));
+        assert!(!tier_accepted(HardwareTier::High, &good));
+        for invalid in [
+            BenchmarkSample { drops: 1, ..good },
+            BenchmarkSample {
+                decoder_drops: 1,
+                ..good
+            },
+            BenchmarkSample {
+                paced: false,
+                ..good
+            },
+            BenchmarkSample {
+                p95_ms: 42.0,
+                ..good
+            },
+        ] {
+            assert!(!tier_accepted(HardwareTier::Balanced, &invalid));
+        }
+        assert!(describe_sample(HardwareTier::Balanced, &good).contains("tight margin"));
+    }
+
+    #[test]
     fn rates_are_independent_and_incomplete_runs_rejected() {
-        let run = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 9\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4";
+        let run = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 9 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
         let parse = |fast: &str| parse_benchmark_result(&format!("{run}\nfast\n{fast}"), "vulkan");
         assert_eq!(parse(run).unwrap().fast, Some(HardwareTier::Balanced));
+        assert!(parse(run).unwrap().fast_qualified);
+        let failed = parse(
+            &run.replace("9 0 9 0 1", "9 0 18 0 0")
+                .replace("3 0 4 0 1", "3 0 18 0 0"),
+        )
+        .unwrap();
+        assert_eq!(failed.fast, Some(HardwareTier::Lite));
+        assert!(!failed.fast_qualified);
+        assert!(
+            parse_benchmark_result(
+                "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 9",
+                "vulkan"
+            )
+            .is_err()
+        );
         assert_eq!(
-            parse(&run.replace("9 0 9", "9 0 15")).unwrap().fast,
+            parse(&run.replace("9 0 9", "9 0 18")).unwrap().fast,
             Some(HardwareTier::Lite)
         );
         assert!(parse("").is_err());
