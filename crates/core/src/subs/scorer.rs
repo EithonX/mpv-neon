@@ -15,6 +15,7 @@ pub struct AudioTrack {
     pub id: i64,
     pub lang: String,
     pub title: String,
+    pub commentary: bool,
     pub selected: bool,
 }
 
@@ -27,6 +28,7 @@ pub struct SubTrack {
     pub default: bool,
     pub forced: bool,
     pub hearing_impaired: bool,
+    pub commentary: bool,
     pub external: bool,
     pub sidecar_suffix: String,
     pub selected: bool,
@@ -437,6 +439,50 @@ fn is_known_text_codec(codec: &str) -> bool {
     )
 }
 
+#[derive(PartialEq, Eq)]
+enum CommentaryRole {
+    Generic,
+    Director,
+    Cast,
+    Staff,
+}
+
+fn commentary_role(title: &str) -> CommentaryRole {
+    if contains_phrase(title, "director") || contains_phrase(title, "directors") {
+        CommentaryRole::Director
+    } else if contains_phrase(title, "cast") {
+        CommentaryRole::Cast
+    } else if contains_phrase(title, "staff") || contains_phrase(title, "crew") {
+        CommentaryRole::Staff
+    } else {
+        CommentaryRole::Generic
+    }
+}
+
+fn commentary_signature(title: &str) -> String {
+    title
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(
+                *word,
+                "commentary"
+                    | "audio"
+                    | "subtitle"
+                    | "subtitles"
+                    | "caption"
+                    | "captions"
+                    | "closed"
+                    | "cc"
+                    | "sdh"
+                    | "transcript"
+                    | "track"
+                    | "s"
+            ) && infer_lang_from_title(&format!(" {word} ")).is_none()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn classify_audio(track: Option<&AudioTrack>) -> AudioClass {
     let Some(t) = track else {
         return AudioClass::Unknown;
@@ -450,9 +496,10 @@ pub fn classify_audio(track: Option<&AudioTrack>) -> AudioClass {
         "cast commentary",
         "staff commentary",
     ];
-    if commentary_phrases
-        .iter()
-        .any(|p| contains_phrase(&padded_title, p))
+    if t.commentary
+        || commentary_phrases
+            .iter()
+            .any(|p| contains_phrase(&padded_title, p))
     {
         return AudioClass::Commentary;
     }
@@ -491,16 +538,17 @@ pub fn extract_track_evidence(track: &SubTrack) -> TrackEvidence {
     let lang = LangTag::parse(&track.lang).or_else(|| infer_lang_from_title(&padded));
     let is_hindi_lang = lang.as_ref().is_some_and(|l| l.base == "hi");
 
-    let is_commentary = [
-        "commentary",
-        "director commentary",
-        "director s commentary",
-        "cast commentary",
-        "staff commentary",
-        "trivia",
-    ]
-    .iter()
-    .any(|p| contains_phrase(&padded, p));
+    let is_commentary = track.commentary
+        || [
+            "commentary",
+            "director commentary",
+            "director s commentary",
+            "cast commentary",
+            "staff commentary",
+            "trivia",
+        ]
+        .iter()
+        .any(|p| contains_phrase(&padded, p));
 
     let negated_signs = contains_phrase(&padded, "without signs")
         || contains_phrase(&padded, "no signs")
@@ -787,14 +835,6 @@ pub fn select_subtitles_with_options(
     }
 
     let audio_class = classify_audio(audio);
-    if audio_class == AudioClass::Commentary {
-        return SubSelection {
-            mode,
-            primary_sid: None,
-            secondary_sid: None,
-        };
-    }
-
     let audio_lang = audio_lang_tag(audio);
     let audio_variant = audio_variant_hint(audio);
     let first_pref = &preferred[0];
@@ -806,6 +846,50 @@ pub fn select_subtitles_with_options(
         .enumerate()
         .map(|(idx, t)| (idx, t, extract_track_evidence(t)))
         .collect();
+
+    if audio_class == AudioClass::Commentary {
+        let audio_title = audio.map_or(String::new(), |track| normalize_text(&track.title));
+        let role = commentary_role(&audio_title);
+        let signature = commentary_signature(&audio_title);
+        for pref in &preferred {
+            let candidates: Vec<_> = evaluated
+                .iter()
+                .filter(|(_, track, ev)| {
+                    let title = normalize_text(&track.title);
+                    ev.is_commentary
+                        && !contains_phrase(&title, "trivia")
+                        && commentary_role(&title) == role
+                        && commentary_signature(&title) == signature
+                        && ev.lang.as_ref().is_some_and(|lang| lang.matches(pref))
+                        && !ev.contradictory_forced_full
+                        && !matches!(ev.coverage, TrackCoverage::Signs | TrackCoverage::SongOnly)
+                })
+                .collect();
+            let exact: Vec<_> = candidates
+                .iter()
+                .filter(|(_, track, _)| {
+                    !audio_title.trim().is_empty() && normalize_text(&track.title) == audio_title
+                })
+                .collect();
+            let selected = match (exact.as_slice(), candidates.as_slice()) {
+                ([item], _) => Some(item.1.id),
+                ([], [item]) => Some(item.1.id),
+                _ => None,
+            };
+            if selected.is_some() || !candidates.is_empty() {
+                return SubSelection {
+                    mode,
+                    primary_sid: selected,
+                    secondary_sid: None,
+                };
+            }
+        }
+        return SubSelection {
+            mode,
+            primary_sid: None,
+            secondary_sid: None,
+        };
+    }
 
     if audio_matches_first_pref {
         let matching_lang: Vec<&Candidate<'_>> = evaluated
@@ -1025,7 +1109,8 @@ pub fn select_subtitles_with_options(
                     && ev.coverage != TrackCoverage::Signs
                     && ev.coverage != TrackCoverage::SongOnly
                     && ev.wording != TrackWording::Dubbed
-                    && !(ev.is_accessible && ev.wording != TrackWording::Translation)
+                    && !ev.contradictory_forced_full
+                    && (!ev.is_accessible || audio_lang.is_some() || options.prefer_accessibility)
             })
             .collect();
 
@@ -1077,9 +1162,15 @@ pub fn select_subtitles_with_options(
                     let exact_lang = ev.lang.as_ref().is_some_and(|l| l.exact_match(pref_lang));
                     let is_current = current_sid == Some(t.id);
                     (
-                        u8::from(learned_match),
                         u8::from(exact_lang),
+                        if options.prefer_accessibility {
+                            accessibility_rank(ev, options)
+                        } else {
+                            0
+                        },
+                        u8::from(learned_match),
                         u8::from(explicit_translation),
+                        u8::from(ev.coverage != TrackCoverage::Unknown),
                         u8::from(ev.coverage == TrackCoverage::Combined),
                         u8::from(ev.is_ass),
                         u8::from(ev.is_text_codec),
@@ -1132,6 +1223,7 @@ mod tests {
             id: 1,
             lang: lang.to_string(),
             title: title.to_string(),
+            commentary: false,
             selected: true,
         }
     }
@@ -1145,6 +1237,7 @@ mod tests {
             default: false,
             forced: false,
             hearing_impaired: false,
+            commentary: false,
             external: false,
             sidecar_suffix: String::new(),
             selected: false,
@@ -1312,6 +1405,90 @@ mod tests {
         );
         assert_eq!(sel.primary_sid, Some(2));
         assert_eq!(sel.secondary_sid, None);
+    }
+
+    #[test]
+    fn foreign_audio_accessible_translation_is_available_without_claiming_dub_match() {
+        let audio = audio("jpn", "Original");
+        let tracks = [
+            sub(1, "eng", "Signs & Songs", "ass"),
+            sub(2, "eng", "Full Dialogue", "ass"),
+            sub(3, "eng", "English SDH", "srt"),
+            sub(4, "spa", "Spanish SDH", "srt"),
+            sub(5, "eng", "English Dubtitles SDH", "srt"),
+        ];
+        let pick = |tracks: &[SubTrack], opts: &SelectionOptions| {
+            let selected = select_subtitles_with_options(
+                SubtitleMode::Dual,
+                Some(&audio),
+                tracks,
+                None,
+                None,
+                &SessionSubLearner::default(),
+                &["en".into()],
+                opts,
+            );
+            assert_eq!(selected.secondary_sid, None);
+            selected.primary_sid
+        };
+        let default = SelectionOptions::default();
+        let accessible = SelectionOptions {
+            prefer_accessibility: true,
+            ..default
+        };
+        assert_eq!(pick(&tracks, &default), Some(2));
+        assert_eq!(pick(&tracks, &accessible), Some(3));
+        assert_eq!(pick(&tracks[2..], &default), Some(3));
+        assert_eq!(pick(&tracks[3..], &accessible), None);
+        assert_eq!(pick(&tracks[4..], &default), None);
+    }
+
+    #[test]
+    fn commentary_uses_only_matching_commentary_track_and_never_guesses_between_transcripts() {
+        let cast = audio("jpn", "Cast Commentary");
+        let tracks = [
+            sub(1, "eng", "Full Dialogue", "ass"),
+            sub(2, "eng", "Director Commentary CC", "srt"),
+            sub(3, "eng", "Cast Commentary SDH", "srt"),
+            sub(4, "spa", "Cast Commentary", "srt"),
+            sub(5, "eng", "Cast Commentary CC", "srt"),
+        ];
+        let pick = |audio: &AudioTrack, tracks: &[SubTrack]| {
+            let selected = select_subtitles(
+                SubtitleMode::Dual,
+                Some(audio),
+                tracks,
+                None,
+                None,
+                &SessionSubLearner::default(),
+                &["en".into()],
+            );
+            assert_eq!(selected.secondary_sid, None);
+            selected.primary_sid
+        };
+        assert_eq!(pick(&cast, &tracks[..4]), Some(3));
+        assert_eq!(pick(&cast, &tracks[..2]), None);
+        assert_eq!(pick(&cast, &tracks), None);
+        assert_eq!(
+            pick(
+                &audio("jpn", "Director Commentary John"),
+                &[sub(7, "eng", "Director Commentary Jane SDH", "srt")]
+            ),
+            None
+        );
+        let flagged = AudioTrack {
+            commentary: true,
+            ..audio("jpn", "")
+        };
+        let generic = SubTrack {
+            commentary: true,
+            ..sub(6, "eng", "", "srt")
+        };
+        assert_eq!(
+            pick(&flagged, &[tracks[0].clone(), generic.clone()]),
+            Some(6)
+        );
+        assert_eq!(pick(&audio("jpn", "Original"), &[generic]), None);
     }
 
     #[test]

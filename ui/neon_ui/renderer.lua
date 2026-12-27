@@ -358,7 +358,7 @@ function M.render_panel(panel, accent_hex, marquee_offset)
     if panel.title then
         local count_txt = nil
         if #items > (panel.max_rows or 10) then
-            count_txt = string.format("%d/%d", panel.selected or 1, #items)
+            count_txt = panel.selected==0 and tostring(#items) or string.format("%d/%d", panel.selected or 1, #items)
         end
         local count_w = count_txt and (M.estimate_width(count_txt, font_value) + M.scaled(12, scale)) or 0
         local title_x = x + pad + M.scaled(8, scale)

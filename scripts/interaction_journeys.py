@@ -61,6 +61,96 @@ mp.add_periodic_timer(.025,function()
     end
 end)
 """
+FOCUS = r"""
+local function key(name) mp.commandv("keypress",name) end
+local function binding(name)
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find(name,1,true) then return true end
+    end
+    return false
+end
+local function unchanged()
+    return mp.get_property_number("playlist-pos")==0 and mp.get_property_bool("pause")
+        and mp.get_property_number("time-pos",999)<2
+end
+mp.add_periodic_timer(.025,function()
+    local age=mp.get_time()-start
+    if age>5 then fail("focus interaction timeout"); return end
+    local s=state()
+    if not s or s.generation==0 or mp.get_property_number("time-pos")==nil then return end
+    if step==1 and mp.get_property_bool("pause") then
+        next_step(); key("MBTN_LEFT")
+    elseif step==2 and age>.1 then
+        next_step(); key("SPACE")
+    elseif step==3 and age>.45 then
+        if mp.get_property_bool("pause") then fail("delayed click undid Space"); return end
+        mp.set_property_bool("pause",true)
+        next_step(); msg("neon-menu-open-standalone","root")
+    elseif step==4 and binding("neon-menu-esc") then
+        next_step(); key("PLAY"); key("FORWARD"); key("MBTN_FORWARD")
+    elseif step==5 and age>.3 then
+        if not unchanged() or not binding("neon-menu-esc") then fail("menu leaked transport"); return end
+        next_step(); key("q")
+    elseif step==6 and not binding("neon-menu-esc") then
+        next_step(); msg("neon-sub-search-toggle")
+    elseif step==7 and binding("neon-search-esc") then
+        next_step(); key("PLAYPAUSE"); key("FORWARD"); key("NEXT"); key("MBTN_FORWARD")
+    elseif step==8 and age>.3 then
+        if not unchanged() or not binding("neon-search-esc") then fail("search leaked transport"); return end
+        next_step(); key("ESC")
+    elseif step==9 and not binding("neon-search-esc") then
+        next_step(); msg("neon-menu-open-standalone","playback")
+    elseif step==10 and binding("neon-menu-esc") then
+        next_step(); key("g"); key("o"); key("ENTER")
+    elseif step==11 and binding("neon-input-guard-PLAY") then
+        next_step(); key("PLAYPAUSE"); key("MBTN_FORWARD")
+    elseif step==12 and age>.3 then
+        if not unchanged() or not binding("neon-input-guard-PLAY") then fail("native picker leaked transport"); return end
+        next_step(); key("ESC")
+    elseif step==13 and not binding("neon-input-guard-PLAY") then
+        next_step(); key("PLAY")
+    elseif step==14 and age>.2 then
+        if mp.get_property_bool("pause") then fail("transport guard remained after closing"); return end
+        ok()
+    end
+end)
+"""
+LOCK_TRANSITION = r"""
+local function binding(name)
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find(name,1,true) then return true end
+    end
+    return false
+end
+local function finish_file()
+    mp.commandv("seek","39.5","absolute+exact")
+    mp.set_property_bool("pause",false)
+end
+mp.add_periodic_timer(.05,function()
+    local age=mp.get_time()-start
+    if age>7 then fail("playlist lock transition timeout"); return end
+    local s=state()
+    if step==1 and s and s.generation>0 and mp.get_property_number("duration",0)>39 then
+        next_step(); msg("neon-lock-controls")
+    elseif step==2 and binding("neon-release-lock") then
+        next_step(); finish_file()
+    elseif step==3 and mp.get_property_number("playlist-pos")==1 and mp.get_property_number("time-pos") then
+        if not binding("neon-release-lock") then fail("lock released during playlist transition"); return end
+        mp.set_property_bool("pause",true)
+        next_step(); mp.commandv("keypress","SPACE")
+    elseif step==4 and age>.25 then
+        if not mp.get_property_bool("pause") or not binding("neon-release-lock") then
+            fail("second file controls unlocked"); return
+        end
+        next_step(); finish_file()
+    elseif step==5 and mp.get_property_bool("idle-active") then
+        next_step()
+    elseif step==6 and age>.2 then
+        if binding("neon-release-lock") or not binding("neon-hub-enter") then fail("idle did not release lock"); return end
+        ok()
+    end
+end)
+"""
 PREFS = r"""
 mp.add_periodic_timer(.025,function()
     if mp.get_time()-start>5 then fail("preferences not restored"); return end
@@ -234,6 +324,10 @@ def main():
         run("preferences_with_explicit_volume_cap", CAPPED_PREFS, fixture, extra_args=("--volume-max=100",))
         assert json.loads((cfg / "neon-state.json").read_text())["volume"] == 147.25
         run("idle_path_with_spaces", IDLE, private=True)
+        second = root / "Second episode.mkv"
+        shutil.copy2(fixture, second)
+        run("modal_transport_and_contested_click", FOCUS, fixture, second, private=True)
+        run("playlist_lock_transition_and_idle", LOCK_TRANSITION, fixture, second, private=True, extra_args=("--keep-open=no",))
         run("audio_profiles_and_external_filter_change", AUDIO, fixture, private=True)
         text += "[input]\npreset='potplayer'\n"
         (cfg / "target-settings.toml").write_text(text)

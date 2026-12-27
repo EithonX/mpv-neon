@@ -521,12 +521,7 @@ local function on_screen(p)
     return p.x >= 0 and p.y >= 0 and p.x + p.w <= osd_w and p.y + p.h <= osd_h
 end
 local function valid_selection(p)
-    if p.selected == 0 then
-        for _, it in ipairs(p.items) do
-            if it.kind ~= "separator" and not it.disabled then return false end
-        end
-        return true
-    end
+    if p.selected == 0 then return true end
     local it = p.items[p.selected]
     return it and it.kind ~= "separator" and not it.disabled
 end
@@ -541,7 +536,7 @@ for _, s in ipairs(sizes) do
         local p = top()
         check(("open %dx%d @%.2f,%.2f on-screen"):format(s[1],s[2],sp[1],sp[2]), p and on_screen(p),
             p and (p.x..","..p.y.." "..p.w.."x"..p.h))
-        check("selection valid", p and valid_selection(p))
+        check("selection valid", p and p.selected>0 and valid_selection(p))
         act(function() keys["neon-menu-down"]() keys["neon-menu-down"]() keys["neon-menu-right"]() end)
         for _, pp in ipairs(panels()) do
             check("cascade on-screen", on_screen(pp), pp.id.." "..pp.x..","..pp.y.." "..pp.w.."x"..pp.h.." osd "..osd_w.."x"..osd_h)
@@ -867,7 +862,30 @@ Pages.build_page=function() return {title="Stub",width=300,items={
     {label="Beta",action=function() ran.beta2=true end}}} end
 rendered={} observers["user-data/neon/state"]("x","{}") mock_json=nil
 check("rebuild keeps Beta selected", top().items[top().selected].label=="Beta", top().items[top().selected].label)
-close_all() Pages.build_page=orig_build
+close_all()
+do
+    local replaced,other=false,0
+    Pages.build_page=function()
+        return {title="Changing menu",width=300,items={
+            replaced and {key="new",label="Unrelated action",action=function() other=other+1 end}
+                or {key="old",label="Replace this row",keep_open=true,action=function() replaced=true end},
+            {key="stay",label="Stay",keep_open=true,action=function() end},
+        }}
+    end
+    local p=open_stub(200,200)
+    mouse_x,mouse_y=row_xy(p,1)
+    keys["neon-menu-click"]({event="down"})
+    check("disappearing clicked row clears focus",replaced and top().selected==0)
+    keys["neon-menu-click"]({event="up"})
+    keys["neon-menu-click"]({event="down"})
+    check("same-point double click cannot activate replacement",other==0)
+    keys["neon-menu-down"]()
+    check("explicit navigation restores a focus",top().selected==1)
+    keys["neon-menu-enter"]()
+    check("new action can be deliberately selected",other==1)
+    close_all()
+end
+Pages.build_page=orig_build
 mock_json={idle_hub=true,accent_color="not-a-color"}
 handlers["neon-menu-open-here"]() observers["user-data/neon/state"]("x","{}") mock_json=nil
 check("invalid accent menu renders", keys["neon-menu-esc"]~=nil)
@@ -1452,6 +1470,16 @@ do
     advance(1)
     check("hold escape releases guard", keys["neon-release-lock"]==nil)
     check("release notice duration", commands[#commands][1]=="osd" and commands[#commands][3]==0.85)
+    handlers["neon-lock-controls"]()
+    events["end-file"]({reason="eof"})
+    check("playlist transition does not release lock",keys["neon-release-lock"]~=nil)
+    events["start-file"]({playlist_entry_id=901})
+    check("next entry remains locked",keys["neon-release-lock"]~=nil)
+    idle=true
+    observers["idle-active"]("idle-active",true)
+    check("true idle releases lock",keys["neon-release-lock"]==nil)
+    idle=false
+    observers["idle-active"]("idle-active",false)
     local mp=package.loaded.mp
     local tick
     mp.add_periodic_timer=function(_, cb) tick=cb return {kill=function() tick=nil end} end
@@ -1638,6 +1666,27 @@ do
         check("loaded track outcome stays in slot",row("Added to subtitle tracks")~=nil)
     end
     Pages.cancel_find()
+    close_all()
+    row("Find subtitles").action()
+    picker.submit("Show | en")
+    ticket=commands[#commands-1][7]
+    finish(25,{"An actual online title"},{false})
+    catalog()
+    handlers["neon-menu-open-standalone"]("sub_secondary")
+    for _=1,#top().items do
+        local item=top().items[top().selected]
+        if item and item.label=="An actual online title" then break end
+        keys["neon-menu-down"]()
+    end
+    check("focus reaches the actual result",top().items[top().selected].label=="An actual online title")
+    keys["neon-menu-enter"]()
+    check("choice activates lookup",commands[#commands][4]=="pick")
+    check("disappearing result leaves no armed action",top().selected==0)
+    local n=#commands
+    keys["neon-menu-enter"]()
+    check("second Enter cannot cancel subtitle lookup or select another track",#commands==n)
+    close_all()
+    Pages.cancel_find()
     mock_json=nil
 end
 do
@@ -1699,6 +1748,20 @@ do
     end
     check("J17 separates capacity from observed",rows["Estimated capacity"]=="33.6 s" and rows.Playback=="11.0 s ahead")
     check("buffer bypass visible",rows["Disk buffer"]=="Bypassed")
+    props["user-data/neon/disk"]="{}"
+    mock_json={ahead=1048576,limit=32,prefetch_failure="limited",failed=false}
+    rows={}
+    for _,r in ipairs(Pages.build_page("buffer",{}).items) do
+        if r.label then rows[r.label]=r.value end
+    end
+    check("buffer speculative failure is not reported as active or interrupted",rows["Disk buffer"]=="Read-ahead paused · Rate limited" and rows["Ahead on disk"]=="1.0 / 32 MiB")
+    mock_json.failed,mock_json.reason=true,"denied"
+    rows={}
+    for _,r in ipairs(Pages.build_page("buffer",{}).items) do
+        if r.label then rows[r.label]=r.value end
+    end
+    check("buffer demanded failure displays terminal reason", rows["Disk buffer"]=="Interrupted · Access denied")
+    mock_json,props["user-data/neon/disk"]=nil,nil
 end
 do
     close_all()
@@ -1873,16 +1936,32 @@ do
     handlers["neon-primary-click"]()
     advance(.4)
     check("single click still pauses",#commands==1 and commands[1][1]=="cycle" and commands[1][2]=="pause")
+    local prior_pause=props.pause
+    props.pause=true
+    commands={}
+    handlers["neon-primary-click"]()
+    props.pause=false
+    observers.pause("pause",false)
+    advance(.4)
+    check("intervening pause change cancels delayed click",#commands==0)
+    props.pause=prior_pause
     handlers["neon-primary-click"]()
     observers.focused("focused",false)
     local n=#commands
     advance(.4)
     check("focus loss cancels deferred click",#commands==n)
     handlers["neon-menu-open-here"]()
+    for _,key in ipairs({"MBTN_BACK","MBTN_FORWARD","PLAY","PAUSE","PLAYPAUSE","PLAYONLY","PAUSEONLY","STOP","FORWARD","REWIND","NEXT","PREV"}) do
+        check("menu blocks transport "..key,keys["neon-menu-guard-"..key]~=nil)
+    end
     keys["neon-menu-typeahead"]({event="down",key_text="q"})
     check("q dismisses menu instead of quitting",not keys["neon-menu-esc"])
     handlers["neon-sub-search-toggle"]()
     check("search guards ordinary playback navigation",keys["neon-search-guard-LEFT"]~=nil)
+    for _,key in ipairs({"MBTN_BACK","MBTN_FORWARD","PLAY","PAUSE","PLAYPAUSE","PLAYONLY","PAUSEONLY","STOP","FORWARD","REWIND","NEXT","PREV"}) do
+        check("search blocks transport "..key,keys["neon-search-guard-"..key]~=nil)
+        check("menu removed guard "..key,keys["neon-menu-guard-"..key]==nil)
+    end
     keys["neon-search-esc"]({event="down"})
     check("search escape protected until release",keys["neon-esc-swallow"]~=nil)
     keys["neon-esc-swallow"]({event="up"})
@@ -1890,8 +1969,10 @@ do
     Pages.open_file()
     local pending=picker
     check("idle open uses a path input",pending and pending.prompt=="Open file")
+    check("native picker blocks media transport",keys["neon-input-guard-PLAY"] and keys["neon-input-guard-MBTN_FORWARD"])
     pending.submit('"/tmp/Film With Spaces.mkv"')
     check("path is loaded as one argument",commands[#commands][1]=="loadfile" and commands[#commands][2]=="/tmp/Film With Spaces.mkv")
+    check("native picker releases transport keys",not keys["neon-input-guard-PLAY"] and not keys["neon-input-guard-MBTN_FORWARD"])
     Pages.open_file()
     pending=picker
     handlers["neon-lock-controls"]()

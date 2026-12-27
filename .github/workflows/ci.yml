@@ -79,6 +79,7 @@ jobs:
         run: |
           python3 scripts/sync_upstream.py --check
           python3 scripts/sync_dispatch_test.py
+          python3 scripts/verify_pe_imports_test.py
           python3 scripts/hygiene_check.py
           python3 scripts/dependency_notices.py --check
           python3 scripts/locale_check.py
@@ -141,6 +142,7 @@ jobs:
     timeout-minutes: 30
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -155,11 +157,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --release -p neon-plugin
+      - run: cargo build --locked --release -p neon-cli -p neon-plugin
       - name: Verify PE exports
         shell: pwsh
         run: |
-          python scripts/verify_pe_exports.py target/release/neon.dll
+          python scripts/verify_pe_exports.py target/release/neon.dll target/release/neon.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos:

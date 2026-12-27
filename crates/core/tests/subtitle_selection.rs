@@ -83,6 +83,7 @@ fn run_case(case: &SelectionCase, tracks: &[SubTrack]) -> ExpectedSlots {
         id: case.audio.id,
         lang: case.audio.lang.clone(),
         title: case.audio.title.clone(),
+        commentary: false,
         selected: true,
     };
     let opts = SelectionOptions {
@@ -119,6 +120,7 @@ fn to_sub_tracks(case: &SelectionCase) -> Vec<SubTrack> {
             default: s.default,
             forced: s.forced,
             hearing_impaired: s.hearing_impaired,
+            commentary: false,
             external: s.external,
             sidecar_suffix: s.suffix.clone(),
             selected: false,

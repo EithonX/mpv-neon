@@ -77,7 +77,7 @@ local function eligible()
         or not mp.get_property("stream-open-filename",""):match("^neonbuf://")
         or opaque_route(path) or not path:match("^https?://[%w%.:%-_%[%]/~%%]+$") then return false end
     local disk = utils.parse_json(mp.get_property_native("user-data/neon/disk",""))
-    return type(disk) == "table" and disk.metered == false and not disk.slow and not disk.failed and not disk.retrying
+    return type(disk) == "table" and disk.metered == false and not disk.slow and not disk.failed and not disk.retrying and not disk.prefetch_failure
         and not disk.ram_only and disk.ahead and disk.ahead >= 1048576
 end
 

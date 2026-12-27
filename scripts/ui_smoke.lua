@@ -229,7 +229,10 @@ handlers["neon-menu-open-here"]()
 keys["neon-menu-enter"]()
 assert(rebuilt)
 keys["neon-menu-enter"]()
-assert(last[1] == "fallback")
+assert(last[1] ~= "fallback", "replaced row must not receive repeated Enter")
+keys["neon-menu-down"]()
+keys["neon-menu-enter"]()
+assert(last[1] == "fallback", "explicit navigation must rearm the replacement")
 Pages.build_page = orig_build
 
 handlers["neon-sub-search-toggle"]()

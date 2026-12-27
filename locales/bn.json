@@ -291,6 +291,7 @@
   "Quit": "প্রস্থান",
   "RAM only": "শুধু RAM",
   "Rate limited": "অনুরোধের সীমা শেষ",
+  "Read-ahead paused": "আগাম বাফারিং স্থগিত",
   "Rebuffer target": "বাফারের লক্ষ্য",
   "Recap": "পূর্বকথা",
   "Receiving": "আসছে",

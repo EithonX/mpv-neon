@@ -132,6 +132,7 @@ struct PluginRuntime {
     audio_reset_on_load: bool,
     explicit_audio: Option<String>,
     commandline_audio: Option<String>,
+    commandline_subtitles: [Option<String>; 2],
     explicit_subtitles: [Option<String>; 2],
     dual_available: bool,
     subs_ready_for_file: bool,
@@ -289,7 +290,8 @@ impl PluginRuntime {
             audio_observed: None,
             audio_reset_on_load: false,
             explicit_audio: None,
-            commandline_audio: Self::commandline_audio_option(mpv),
+            commandline_audio: Self::commandline_track_option(mpv, "aid"),
+            commandline_subtitles: SUB_SLOTS.map(|slot| Self::commandline_track_option(mpv, slot)),
             explicit_subtitles: [None, None],
             dual_available: false,
             subs_ready_for_file: false,
@@ -357,7 +359,7 @@ impl PluginRuntime {
         self.verified_sub_timing = [None; 2];
         if !transition.reload {
             if self.epochs.load == 0 && self.commandline_audio.is_none() {
-                self.commandline_audio = Self::commandline_audio_option(mpv);
+                self.commandline_audio = Self::commandline_track_option(mpv, "aid");
             }
             self.explicit_audio =
                 if mpv.get_property_flag("option-info/aid/set-locally") == Some(true) {
@@ -365,7 +367,21 @@ impl PluginRuntime {
                 } else {
                     self.commandline_audio.clone()
                 };
-            self.explicit_subtitles = SUB_SLOTS.map(|slot| Self::explicit_track_option(mpv, slot));
+            if self.epochs.load == 0 {
+                for (i, slot) in SUB_SLOTS.into_iter().enumerate() {
+                    if self.commandline_subtitles[i].is_none() {
+                        self.commandline_subtitles[i] = Self::commandline_track_option(mpv, slot);
+                    }
+                }
+            }
+            self.explicit_subtitles = std::array::from_fn(|i| {
+                let slot = SUB_SLOTS[i];
+                if mpv.get_property_flag(&format!("option-info/{slot}/set-locally")) == Some(true) {
+                    Self::explicit_track_option(mpv, slot)
+                } else {
+                    self.commandline_subtitles[i].clone()
+                }
+            });
         }
         self.gen_id = self.epochs.next_load();
         self.skip_request = None;
@@ -379,7 +395,7 @@ impl PluginRuntime {
         self.sub_audio = None;
         self.sub_inventory.clear();
         self.sub_learner = SessionSubLearner::default();
-        self.sub_pins = subs_ctrl::explicit_slots(mpv);
+        self.sub_pins = [false; 2];
         self.last_action_id = None;
         self.search.invalidate();
         self.pressure = quality_ctrl::PlaybackPressure::default();
@@ -498,6 +514,9 @@ impl PluginRuntime {
                 }
             }
         }
+        if !transition.reload {
+            self.reconcile_explicit_subtitles(mpv);
+        }
         if let Some(saved) = self.retry_selection.take()
             && let Some(restored) = saved.restore(mpv, &mut self.sub_pins)
         {
@@ -519,6 +538,9 @@ impl PluginRuntime {
                 },
                 self.sub_pins,
             );
+        }
+        if transition.reload {
+            self.reconcile_explicit_subtitles(mpv);
         }
         if mpv.get_property_flag("user-data/neon/retrying") == Some(true) {
             let _ = mpv.set_property_string("user-data/neon/retrying", "no");
@@ -1408,17 +1430,65 @@ impl PluginRuntime {
         }
     }
 
-    fn commandline_audio_option(mpv: &MpvHandle) -> Option<String> {
-        (mpv.get_property_flag("option-info/aid/set-from-commandline") == Some(true))
-            .then(|| mpv.get_property_string("options/aid"))
-            .flatten()
-            .filter(|value| value == "no" || value.parse::<i64>().is_ok_and(|id| id > 0))
+    fn fixed_track_option(value: &str) -> bool {
+        value == "no" || value.parse::<i64>().is_ok_and(|id| id > 0)
+    }
+
+    fn commandline_track_option(mpv: &MpvHandle, key: &str) -> Option<String> {
+        (mpv.get_property_flag(&format!("option-info/{key}/set-from-commandline")) == Some(true)
+            && mpv.get_property_flag(&format!("option-info/{key}/set-locally")) != Some(true))
+        .then(|| mpv.get_property_string(&format!("options/{key}")))
+        .flatten()
+        .filter(|value| Self::fixed_track_option(value))
     }
 
     fn explicit_track_option(mpv: &MpvHandle, key: &str) -> Option<String> {
         explicit_option(mpv, key)
             .then(|| mpv.get_property_string(&format!("options/{key}")))
             .flatten()
+            .filter(|value| Self::fixed_track_option(value))
+    }
+
+    fn reconcile_explicit_subtitles(&mut self, mpv: &MpvHandle) {
+        let (_, _, tracks) = subs_ctrl::parse_track_list(mpv);
+        for (i, slot) in SUB_SLOTS.into_iter().enumerate() {
+            if self.sub_pins[i] {
+                continue;
+            }
+            let Some(value) = self.explicit_subtitles[i].as_deref() else {
+                continue;
+            };
+            let target = value.parse::<i64>().ok();
+            let status = if target.is_some_and(|id| !tracks.iter().any(|track| track.id == id)) {
+                TrackStatus::Unavailable
+            } else if i == 1
+                && target.is_some()
+                && self.sub_pins[0]
+                && observed_slot(mpv, SUB_SLOTS[0]) == Some(target)
+            {
+                TrackStatus::Ambiguous
+            } else {
+                let other = SUB_SLOTS[1 - i];
+                let conflict = target.is_some() && observed_slot(mpv, other) == Some(target);
+                let released = !conflict
+                    || (!self.sub_pins[1 - i]
+                        && mpv.set_property_string(&format!("file-local-options/{other}"), "no")
+                            >= 0
+                        && observed_slot(mpv, other) == Some(None));
+                if released
+                    && (observed_slot(mpv, slot) == Some(target)
+                        || (mpv.set_property_string(&format!("file-local-options/{slot}"), value)
+                            >= 0
+                            && observed_slot(mpv, slot) == Some(target)))
+                {
+                    self.sub_pins[i] = true;
+                    TrackStatus::Explicit
+                } else {
+                    TrackStatus::Failed
+                }
+            };
+            self.continuity.set_sub_status(i, status);
+        }
     }
 
     fn set_audio_selection(mpv: &MpvHandle, target: Option<i64>) -> bool {
@@ -1558,7 +1628,6 @@ impl PluginRuntime {
             if self.explicit_subtitles[i].is_some()
                 && self.continuity.sub_status(i) != TrackStatus::Manual
             {
-                self.continuity.set_sub_status(i, TrackStatus::Explicit);
                 continue;
             }
             match self.continuity.sub_resolution(i, &tracks) {
@@ -1664,11 +1733,8 @@ impl PluginRuntime {
         for (i, slot) in SUB_SLOTS.into_iter().enumerate() {
             let fallback = if i == 0 { "auto" } else { "no" };
             let value = self.explicit_subtitles[i].as_deref().unwrap_or(fallback);
-            if mpv.set_property_string(slot, value) < 0 {
+            if self.explicit_subtitles[i].is_none() && mpv.set_property_string(slot, value) < 0 {
                 self.continuity.set_sub_status(i, TrackStatus::Failed);
-            } else if self.explicit_subtitles[i].is_some() {
-                self.sub_pins[i] = value != "auto";
-                self.continuity.set_sub_status(i, TrackStatus::Explicit);
             }
             let visibility = ["sub-visibility", "secondary-sub-visibility"][i];
             if !explicit_option(mpv, visibility) {
@@ -1678,6 +1744,7 @@ impl PluginRuntime {
                 }
             }
         }
+        self.reconcile_explicit_subtitles(mpv);
         self.sub_learner = SessionSubLearner::default();
         self.apply_smart_subtitles(mpv);
         self.publish_telemetry(mpv);

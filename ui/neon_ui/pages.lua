@@ -2596,7 +2596,10 @@ local function buffer_page(state)
         table.insert(page.items,4,row(T("Disk buffer"),mode=="bypass" and T("Bypassed") or T("RAM only")))
     end
     if disk then
-        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or disk.slow and T("Reduced") or T("Active")
+        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.prefetch_failure and T("Read-ahead paused") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or disk.slow and T("Reduced") or T("Active")
+        local reasons={denied=T("Access denied"),gone=T("File unavailable"),limited=T("Rate limited"),identity=T("File unavailable"),transport=T("Interrupted")}
+        local detail=reasons[disk.failed and disk.reason or disk.prefetch_failure]
+        if detail and detail~=status then status=status.." · "..detail end
         table.insert(page.items,4,row(T("Disk buffer"),status))
         if not disk.ram_only then table.insert(page.items,5,row(T("Ahead on disk"),string.format("%.1f / %d MiB",disk.ahead/1048576,disk.limit))) end
     end

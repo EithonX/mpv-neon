@@ -22,6 +22,7 @@ fn sub(
         default,
         forced,
         hearing_impaired,
+        commentary: false,
         external: false,
         sidecar_suffix: String::new(),
         selected: false,
@@ -38,6 +39,7 @@ fn eval(
         id: 1,
         lang: audio_lang.to_string(),
         title: String::new(),
+        commentary: false,
         selected: true,
     };
     let learner = SessionSubLearner::default();
@@ -138,7 +140,7 @@ fn select_subtitles_consistently_across_dub_and_translation_tracks() {
     );
     assert_eq!(s07, (Some(2), None));
 
-    // Japanese and no translation.
+    // Japanese speech, English CC is the only complete preferred-language track.
     let s08 = eval(
         SubtitleMode::Dual,
         "jpn",
@@ -148,7 +150,7 @@ fn select_subtitles_consistently_across_dub_and_translation_tracks() {
             sub(2, "English [CC]", "eng", "subrip", false, false, false),
         ],
     );
-    assert_eq!(s08, (None, None));
+    assert_eq!(s08, (Some(2), None));
 
     // Unflagged role from metadata 807097.
     let s24 = eval(

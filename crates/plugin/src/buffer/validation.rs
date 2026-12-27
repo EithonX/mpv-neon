@@ -5,7 +5,7 @@ pub struct Identity {
     pub size: u64,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Failure {
     Invalid,
     Transport,
@@ -16,12 +16,28 @@ pub enum Failure {
     Stopped,
 }
 
+impl Failure {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Invalid => "identity",
+            Self::Gone => "gone",
+            Self::Denied => "denied",
+            Self::Limited | Self::Busy(_) => "limited",
+            Self::Transport | Self::Stopped => "transport",
+        }
+    }
+
+    pub fn blocks_origin(self) -> bool {
+        matches!(self, Self::Denied | Self::Gone | Self::Limited)
+    }
+}
+
 pub fn failure(status: u16, retry: Option<&ureq::http::HeaderValue>) -> Failure {
     match status {
         401 | 403 => Failure::Denied,
         404 | 410 => Failure::Gone,
-        429 => Failure::Limited,
-        408 | 500 | 502 | 503 | 504 => match retry {
+        429 | 408 | 500 | 502 | 503 | 504 => match retry {
+            None if status == 429 => Failure::Limited,
             None => Failure::Transport,
             Some(v) => match v.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
                 Some(n @ 0..=5) => Failure::Busy(n),
@@ -129,17 +145,21 @@ mod tests {
     fn x17_x18_x25_bound_retries_and_reject_full_body_on_seek() {
         let delay = HeaderValue::from_static("3");
         assert_eq!(failure(503, Some(&delay)), Failure::Busy(3));
-        for status in [401, 403, 404, 410, 429, 200] {
+        assert_eq!(failure(429, Some(&delay)), Failure::Busy(3));
+        assert_eq!(failure(429, None), Failure::Limited);
+        for status in [401, 403, 404, 410, 200] {
             assert!(matches!(
                 failure(status, Some(&delay)),
                 Failure::Denied | Failure::Gone | Failure::Limited | Failure::Invalid
             ));
         }
         for text in ["6", "-1", "not-a-date"] {
-            assert_eq!(
-                failure(503, Some(&HeaderValue::from_str(text).unwrap())),
-                Failure::Limited
-            );
+            for status in [429, 503] {
+                assert_eq!(
+                    failure(status, Some(&HeaderValue::from_str(text).unwrap())),
+                    Failure::Limited
+                );
+            }
         }
     }
 }

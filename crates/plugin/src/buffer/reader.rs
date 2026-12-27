@@ -15,6 +15,8 @@ struct State {
     hot: Option<(u64, Vec<u8>)>,
     failed: bool,
     reason: Option<&'static str>,
+    prefetch_failure: Option<Failure>,
+    retry_at: Option<Instant>,
     retrying: bool,
     slow: bool,
     hits: u64,
@@ -56,7 +58,7 @@ impl State {
     }
     fn next(&self, size: u64) -> Option<u64> {
         let start = self.current();
-        let count = if self.disk.is_none() {
+        let count = if self.disk.is_none() || self.prefetch_failure.is_some() {
             0
         } else if self.slow {
             self.ahead.min(2)
@@ -65,6 +67,20 @@ impl State {
         };
         let end = (start + count as u64 + 1).min(size.div_ceil(BLOCK as u64));
         (start..end).find(|&i| !self.cached(i))
+    }
+    fn note_retry_after(&mut self, failure: Failure) {
+        if let Failure::Busy(seconds) = failure {
+            let at = Instant::now() + Duration::from_secs(seconds);
+            self.retry_at = Some(self.retry_at.map_or(at, |old| old.max(at)));
+        }
+    }
+    fn fail(&mut self, failure: Failure) {
+        self.failed = true;
+        self.reason = Some(failure.reason());
+        if failure == Failure::Invalid {
+            self.hot = None;
+            self.retire_disk();
+        }
     }
 }
 
@@ -99,6 +115,8 @@ impl Prepared {
             hot: None,
             failed: false,
             reason: None,
+            prefetch_failure: None,
+            retry_at: None,
             retrying: false,
             slow: false,
             hits: 0,
@@ -140,14 +158,32 @@ impl Shared {
     }
     fn pump(&self, mut origin: Origin) {
         while !self.stopped() {
-            let (index, blocks) = {
-                let Ok(s) = self.state.lock() else { break };
+            let (index, blocks, speculative) = {
+                let Ok(mut s) = self.state.lock() else { break };
                 let Some(index) = s.next(self.size) else {
                     let _idle = self.ready.wait_timeout(s, Duration::from_millis(250));
                     continue;
                 };
+                if let Some(failure) = s.prefetch_failure.filter(|f| f.blocks_origin()) {
+                    s.fail(failure);
+                    self.ready.notify_all();
+                    break;
+                }
+                if let Some(wait) = s
+                    .retry_at
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+                {
+                    s.retrying = true;
+                    let Ok((mut s, _)) = self.ready.wait_timeout(s, wait) else {
+                        return;
+                    };
+                    s.retrying = false;
+                    continue;
+                }
+                s.retry_at = None;
+                let speculative = index != s.current();
                 let remaining = (s.current() + s.ahead as u64 + 1).saturating_sub(index);
-                let blocks = if index == s.current() || s.slow {
+                let blocks = if !speculative || s.slow {
                     1
                 } else {
                     (index..index + remaining.min(4))
@@ -155,63 +191,61 @@ impl Shared {
                         .count()
                         .max(1)
                 };
-                (index, blocks)
+                (index, blocks, speculative)
             };
-            let mut blocks = blocks;
             let mut result = origin.read(index, blocks, &self.stop);
-            for delay in [300, 1200, 3000] {
-                let wait = match result {
-                    Err(Failure::Transport) => Duration::from_millis(delay),
-                    Err(Failure::Busy(seconds)) => {
-                        Duration::from_secs(seconds).max(Duration::from_millis(delay))
+            if !speculative {
+                for delay in [300, 1200, 3000] {
+                    let Err(failure @ (Failure::Transport | Failure::Busy(_))) = result else {
+                        break;
+                    };
+                    let Ok(mut state) = self.state.lock() else {
+                        return;
+                    };
+                    state.note_retry_after(failure);
+                    if self.stopped() || state.current() != index {
+                        break;
                     }
-                    _ => break,
-                };
-                let Ok(mut state) = self.state.lock() else {
-                    return;
-                };
-                state.retrying = true;
-                let Ok((mut state, _)) = self.ready.wait_timeout_while(state, wait, |s| {
-                    !self.stopped() && s.next(self.size) == Some(index)
-                }) else {
-                    return;
-                };
-                state.retrying = false;
-                if self.stopped() || state.next(self.size) != Some(index) {
-                    break;
+                    let wait = state
+                        .retry_at
+                        .and_then(|at| at.checked_duration_since(Instant::now()))
+                        .unwrap_or_default()
+                        .max(Duration::from_millis(delay));
+                    state.retrying = true;
+                    let Ok((mut state, _)) = self.ready.wait_timeout_while(state, wait, |s| {
+                        !self.stopped() && s.current() == index
+                    }) else {
+                        return;
+                    };
+                    state.retrying = false;
+                    if self.stopped() || state.current() != index {
+                        break;
+                    }
+                    state.retry_at = None;
+                    drop(state);
+                    result = origin.read(index, 1, &self.stop);
                 }
-                drop(state);
-                blocks = 1;
-                result = origin.read(index, blocks, &self.stop);
             }
             if self.stopped() {
                 break;
             }
             let Ok(mut s) = self.state.lock() else { break };
-            // An invalid range or changed validator invalidates the whole stream,
-            // including blocks cached before a seek replaced the request.
             if matches!(result, Err(Failure::Invalid)) {
-                s.failed = true;
-                s.reason = Some("identity");
-                s.hot = None;
-                s.retire_disk();
+                s.fail(Failure::Invalid);
                 self.ready.notify_all();
                 break;
             }
-            if s.next(self.size) != Some(index) {
-                continue;
-            }
             let data = match result {
-                Ok(data) => data,
+                Ok(data) if s.next(self.size) == Some(index) => data,
+                Ok(_) => continue,
                 Err(failure) => {
-                    s.failed = true;
-                    s.reason = Some(match failure {
-                        Failure::Invalid => "identity",
-                        Failure::Gone => "gone",
-                        Failure::Denied => "denied",
-                        Failure::Limited | Failure::Busy(_) => "limited",
-                        Failure::Transport | Failure::Stopped => "transport",
-                    });
+                    s.note_retry_after(failure);
+                    if speculative || s.current() != index {
+                        s.prefetch_failure = Some(failure);
+                        self.ready.notify_all();
+                        continue;
+                    }
+                    s.fail(failure);
                     self.ready.notify_all();
                     break;
                 }
@@ -333,7 +367,8 @@ impl Shared {
         Some(
             serde_json::json!({
                 "ahead":end-start, "limit":s.tags.len(), "hits":s.hits,
-                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "reason":s.reason, "retrying":s.retrying, "rate":s.rate
+                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "reason":s.reason, "retrying":s.retrying, "rate":s.rate,
+                "prefetch_failure":s.prefetch_failure.map(Failure::reason)
             })
             .to_string(),
         )
@@ -343,6 +378,225 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_speculative_error(status: u16, retry: &'static [&'static str], recover: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        fn request(server: &TcpListener, start: usize, blocks: usize) -> TcpStream {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut stream = loop {
+                match server.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("expected range request: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let end = start + blocks * BLOCK - 1;
+            let mut reader = BufReader::new(&mut stream);
+            let mut found = false;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                found |= line.eq_ignore_ascii_case(&format!("range: bytes={start}-{end}\r\n"));
+            }
+            assert!(found, "expected {start}-{end}");
+            drop(reader);
+            stream
+        }
+
+        fn data(mut stream: TcpStream, start: usize, byte: u8) {
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {BLOCK}\r\nETag: \"cut\"\r\nConnection: close\r\n\r\n", start + BLOCK - 1, 8 * BLOCK).unwrap();
+            stream.write_all(&vec![byte; BLOCK]).unwrap();
+        }
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/fixture.mkv", server.local_addr().unwrap());
+        let demand = Arc::new(AtomicBool::new(false));
+        let server_demand = demand.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let demand_offset = if retry == ["1"] { 2 * BLOCK } else { BLOCK };
+        let server_thread = std::thread::spawn(move || {
+            data(request(&server, 0, 1), 0, 7);
+            let mut stream = request(&server, BLOCK, 4);
+            write!(
+                stream,
+                "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n"
+            )
+            .unwrap();
+            for value in retry {
+                write!(stream, "Retry-After: {value}\r\n").unwrap();
+            }
+            let responded = Instant::now();
+            stream.write_all(b"\r\n").unwrap();
+            drop(stream);
+            if recover {
+                let response = request(&server, demand_offset, 1);
+                assert!(
+                    server_demand.load(Ordering::Acquire),
+                    "speculative request retried without demand"
+                );
+                if retry == ["1"] {
+                    assert!(
+                        responded.elapsed() >= Duration::from_secs(1),
+                        "Retry-After was bypassed"
+                    );
+                }
+                data(response, demand_offset, 9);
+            }
+            done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(
+                matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "unexpected additional origin request"
+            );
+        });
+
+        let mut origin = Origin::new(url);
+        let first = origin.read(0, 1, &AtomicBool::new(false)).unwrap();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                disk: Some(Storage::read_only_fixture()),
+                tags: vec![None; 8],
+                pos: 0,
+                ahead: 4,
+                hot: Some((0, first)),
+                failed: false,
+                reason: None,
+                prefetch_failure: None,
+                retry_at: None,
+                retrying: false,
+                slow: false,
+                hits: 0,
+                received: 0,
+                sampled: Instant::now(),
+                rate: None,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            size: 8 * BLOCK as u64,
+        });
+        let pump = shared.clone();
+        let worker = std::thread::spawn(move || pump.pump(origin));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            {
+                let state = shared.state.lock().unwrap();
+                if state.failed || state.prefetch_failure.is_some() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if status == 200 {
+            assert_eq!(shared.read(&mut [0; 8]), -1);
+            assert_eq!(shared.seek(0), -1);
+            let final_status: serde_json::Value =
+                serde_json::from_str(&shared.failure_status().unwrap()).unwrap();
+            assert_eq!(final_status["reason"], "identity");
+            shared.cancel();
+            done_tx.send(()).unwrap();
+            worker.join().unwrap();
+            server_thread.join().unwrap();
+            return;
+        }
+        // Allow enough time for an incorrectly scheduled 300 ms speculative retry.
+        std::thread::sleep(Duration::from_millis(350));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let raw = loop {
+            if let Some(raw) = shared.update(4, false) {
+                break raw;
+            }
+            assert!(Instant::now() < deadline, "status unavailable");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let status_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            !status_json["prefetch_failure"].is_null(),
+            "read-ahead failure not reported"
+        );
+        assert_eq!(
+            status_json["failed"], false,
+            "speculation terminated demanded playback"
+        );
+        assert!(shared.failure_status().is_none());
+        let mut cached = [0; 8];
+        assert_eq!(shared.read(&mut cached), 8);
+        assert_eq!(cached, [7; 8]);
+        demand.store(true, Ordering::Release);
+        assert_eq!(shared.seek(demand_offset as i64), demand_offset as i64);
+        let requested = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 8];
+            tx.send((requested.read(&mut buf), buf)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(8));
+        shared.cancel();
+        done_tx.send(()).unwrap();
+        worker.join().unwrap();
+        reader.join().unwrap();
+        server_thread.join().unwrap();
+        if recover {
+            assert_eq!(result.unwrap(), (8, [9; 8]));
+            assert!(shared.failure_status().is_none());
+        } else {
+            assert_eq!(result.unwrap().0, -1);
+            let final_status: serde_json::Value =
+                serde_json::from_str(&shared.failure_status().unwrap()).unwrap();
+            let expected = match status {
+                403 => "denied",
+                410 => "gone",
+                _ => "limited",
+            };
+            assert_eq!(final_status["reason"], expected);
+        }
+    }
+
+    #[test]
+    fn speculative_transport_failure_recovers_on_single_demand() {
+        check_speculative_error(503, &[], true);
+    }
+
+    #[test]
+    fn speculative_rate_limit_honors_short_retry_after_for_demand() {
+        check_speculative_error(429, &["1"], true);
+    }
+
+    #[test]
+    fn speculative_denial_gone_and_unbounded_rate_limit_wait_for_uncached_demand() {
+        let cases: &[(u16, &[&str])] = &[
+            (403, &[]),
+            (410, &[]),
+            (429, &[]),
+            (429, &["120"]),
+            (429, &["1", "120"]),
+        ];
+        for &(status, retry) in cases {
+            check_speculative_error(status, retry, false);
+        }
+    }
+
+    #[test]
+    fn speculative_identity_mismatch_quarantines_cached_data() {
+        check_speculative_error(200, &[], false);
+    }
 
     #[test]
     fn proven_identity_change_blocks_even_cached_data() {
@@ -354,6 +608,8 @@ mod tests {
             hot: Some((0, vec![7; BLOCK])),
             failed: true,
             reason: Some("identity"),
+            prefetch_failure: None,
+            retry_at: None,
             retrying: false,
             slow: false,
             hits: 0,
@@ -430,6 +686,8 @@ mod tests {
                 hot: Some((0, first)),
                 failed: false,
                 reason: None,
+                prefetch_failure: None,
+                retry_at: None,
                 retrying: false,
                 slow: false,
                 hits: 0,
@@ -472,6 +730,8 @@ mod tests {
             hot: Some((0, vec![7; BLOCK])),
             failed: false,
             reason: None,
+            prefetch_failure: None,
+            retry_at: None,
             retrying: false,
             slow: false,
             hits: 0,
@@ -504,6 +764,8 @@ mod tests {
                 hot: None,
                 failed: false,
                 reason: None,
+                prefetch_failure: None,
+                retry_at: None,
                 retrying: false,
                 slow: false,
                 hits: 0,
@@ -527,6 +789,8 @@ mod tests {
                 hot: None,
                 failed: false,
                 reason: None,
+                prefetch_failure: None,
+                retry_at: None,
                 retrying: false,
                 slow: false,
                 hits: 0,
@@ -562,6 +826,8 @@ mod tests {
             hot: Some((0, vec![0; 1])),
             failed: false,
             reason: None,
+            prefetch_failure: None,
+            retry_at: None,
             retrying: false,
             slow: true,
             hits: 0,

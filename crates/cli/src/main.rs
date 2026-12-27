@@ -512,6 +512,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(plan @ MutationPlan::Uninstall { .. }) = &mutation
+        && let Err(e) = plan.revalidate(&paths, explicit_dir)
+    {
+        ui::error_line(&e);
+        return ExitCode::FAILURE;
+    }
     let mut guard = match atomic::lock(&paths.root_dir) {
         Ok(file) => Some(file),
         Err(e) => {
@@ -1262,20 +1268,32 @@ fn foreign_mpv_install(paths: &InstallPaths, opts: &InstallOpts) -> bool {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return true,
         Err(_) => {}
     }
-    if paths.config_dir.join("mpv.conf").is_file()
-        || paths.config_dir.join("input.conf").is_file()
-        || paths.config_dir.join("neon.toml").is_file()
+    if paths.config_dir.join("mpv.conf").is_file() || paths.config_dir.join("input.conf").is_file()
     {
         return true;
     }
-    if cfg!(windows)
+    if std::fs::symlink_metadata(paths.neon_toml_path()).is_ok()
+        && settings::read(&paths.neon_toml_path())
+            .and_then(|raw| {
+                NeonConfig::from_install(&raw, &paths.config_dir).map_err(|e| e.to_string())
+            })
+            .is_err()
+    {
+        return true;
+    }
+    if !opts.offline
+        && atomic::known_managed_files(&paths.config_dir)
+            .iter()
+            .any(|file| !matches!(file.as_str(), "neon-calibration.json" | "neon-battery.json"))
+    {
+        return true;
+    }
+    cfg!(windows)
         && !opts.offline
         && !opts.skip_binaries
-        && paths.root_dir.join("mpv.exe").is_file()
-    {
-        return true;
-    }
-    false
+        && ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"]
+            .iter()
+            .any(|name| std::fs::symlink_metadata(paths.root_dir.join(name)).is_ok())
 }
 
 fn cmd_install_with_manifest(
@@ -2151,11 +2169,14 @@ fn remove_path(path: &Path, failures: &mut Vec<String>) {
             return;
         }
     };
-    let res = if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
+    if !meta.is_file() || atomic::regular_file_metadata(path).is_err() {
+        failures.push(format!(
+            "Refusing to remove a non-regular file: {}",
+            path.display()
+        ));
+        return;
+    }
+    let res = std::fs::remove_file(path);
     if let Err(e) = res
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -2178,8 +2199,14 @@ fn remove_prefixed_entries(dir: &Path, failures: &mut Vec<String>) {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(atomic::is_orphan_name);
-        if matched && !p.is_symlink() && p.is_dir() {
-            remove_path(&p, failures);
+        if matched {
+            remove_dir_if_empty(&p);
+            if p.is_dir() {
+                ui::phase_info(
+                    "Files",
+                    &format!("unverified directory kept: {}", p.display()),
+                );
+            }
         }
     }
 }
@@ -2257,8 +2284,7 @@ fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Res
 }
 
 fn remove_dir_if_empty(dir: &Path) {
-    if dir.is_dir()
-        && !dir.is_symlink()
+    if UninstallIdentity::capture(dir).is_ok()
         && std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
     {
         let _ = std::fs::remove_dir(dir);
@@ -2270,7 +2296,7 @@ fn uninstall_outro(purge_user: bool, root_dir: &Path, config_dir: &Path) -> Stri
         format!("Neon uninstalled from {}.", root_dir.display())
     } else if purge_user {
         format!(
-            "Neon managed and user files removed from {}; anything left there is not Neon-managed.",
+            "Neon uninstalled from {}; unverified or unrelated files were kept.",
             root_dir.display()
         )
     } else {
@@ -2300,7 +2326,9 @@ enum MutationPlan {
     Uninstall {
         purge: bool,
         receipt: Option<atomic::OwnershipReceipt>,
+        versions_digest: Option<String>,
         plan: UninstallPlan,
+        identity: (UninstallIdentity, UninstallIdentity),
         host: bool,
         path_manager: Option<atomic::PathManagerStatus>,
     },
@@ -2318,6 +2346,47 @@ enum MutationPlan {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct UninstallIdentity {
+    canonical: PathBuf,
+    #[cfg(unix)]
+    device_inode: (u64, u64),
+    #[cfg(windows)]
+    created: u64,
+}
+
+impl UninstallIdentity {
+    fn capture(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let redirected = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(unix)]
+        let redirected = meta.is_symlink();
+        if redirected || !meta.is_dir() {
+            return Err(format!(
+                "Refusing redirected or blocked install directory: {}",
+                path.display()
+            ));
+        }
+        Ok(Self {
+            canonical: path.canonicalize().map_err(|e| e.to_string())?,
+            #[cfg(unix)]
+            device_inode: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+            #[cfg(windows)]
+            created: {
+                use std::os::windows::fs::MetadataExt;
+                meta.creation_time()
+            },
+        })
+    }
+}
+
 fn uninstall_review(
     paths: &InstallPaths,
     purge: bool,
@@ -2329,7 +2398,16 @@ fn uninstall_review(
             paths.root_dir.display()
         ));
     }
+    let identity = (
+        UninstallIdentity::capture(&paths.root_dir)?,
+        UninstallIdentity::capture(&paths.config_dir)?,
+    );
     let receipt = atomic::load_ownership(&paths.config_dir)?;
+    let versions_path = paths.config_dir.join("installed-versions.json");
+    let versions_digest = atomic::regular_file_metadata(&versions_path)
+        .map_err(|e| e.to_string())?
+        .map(|_| provision::digest(&versions_path))
+        .transpose()?;
     let known = if receipt.is_none() {
         atomic::known_managed_files(&paths.config_dir)
     } else {
@@ -2342,6 +2420,10 @@ fn uninstall_review(
         None
     };
     let plan = uninstall_plan(paths, purge, receipt.as_ref(), &known, cfg!(windows));
+    atomic::validate_destination_ancestors(
+        &paths.root_dir,
+        &paths.root_dir.join("snapshots/entry"),
+    )?;
     for target in plan
         .managed
         .iter()
@@ -2354,7 +2436,9 @@ fn uninstall_review(
     Ok(MutationPlan::Uninstall {
         purge,
         receipt,
+        versions_digest,
         plan,
+        identity,
         host,
         path_manager,
     })
@@ -2369,13 +2453,17 @@ impl MutationPlan {
             Self::Uninstall {
                 purge,
                 receipt,
+                versions_digest,
                 plan,
+                identity,
                 host,
                 path_manager,
             } => {
                 let Self::Uninstall {
                     receipt: next_receipt,
+                    versions_digest: next_versions_digest,
                     plan: next_plan,
+                    identity: next_identity,
                     host: next_host,
                     path_manager: next_manager,
                     ..
@@ -2384,7 +2472,9 @@ impl MutationPlan {
                     unreachable!()
                 };
                 *receipt == next_receipt
+                    && *versions_digest == next_versions_digest
                     && *plan == next_plan
+                    && *identity == next_identity
                     && *host == next_host
                     && *path_manager == next_manager
             }
@@ -2479,17 +2569,17 @@ fn mutation_review(
             let plan = uninstall_review(paths, *purge_user, explicit_dir)?;
             let mut lines = vec![
                 format!("Target: {}", paths.root_dir.display()),
-                "Remove: Neon-managed components, installation records and snapshots".into(),
+                "Remove: managed components, installation records and verified snapshots".into(),
             ];
             if *purge_user {
                 lines.push(
                     "Remove permanently: preferences, overrides, viewing history and saved moments"
                         .into(),
                 );
-                lines.push("Keep: media files and unrelated data".into());
+                lines.push("Keep: media files and unverified or unrelated data".into());
             } else {
                 lines.push(
-                    "Keep: preferences, overrides, viewing history, saved moments and media files"
+                    "Keep: preferences, calibration, overrides, viewing history, saved moments, media files and unverified data"
                         .into(),
                 );
             }
@@ -2648,6 +2738,80 @@ fn mutation_review(
     }
 }
 
+fn purge_extra_user_files(paths: &InstallPaths) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&paths.config_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !atomic::regular_file_metadata(&path).is_ok_and(|meta| meta.is_some()) {
+                continue;
+            }
+            let saved = ["mpv.conf.saved-", "input.conf.saved-"]
+                .iter()
+                .any(|prefix| {
+                    name.strip_prefix(prefix).is_some_and(|hash| {
+                        hash.len() == 12
+                            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            && provision::digest(&path).is_ok_and(|actual| actual.starts_with(hash))
+                    })
+                });
+            let temp = [
+                "neon-state.json.",
+                "neon-history.jsonl.",
+                "neon-moments.json.",
+            ]
+            .iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(".tmp"))
+                    .is_some_and(|rest| {
+                        rest.split_once('.').is_some_and(|(pid, suffix)| {
+                            !pid.is_empty()
+                                && pid.bytes().all(|b| b.is_ascii_digit())
+                                && !suffix.is_empty()
+                                && if *prefix == "neon-moments.json." {
+                                    suffix.len() == 32
+                                        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                                } else {
+                                    suffix.bytes().all(|b| b.is_ascii_digit())
+                                }
+                        })
+                    })
+            });
+            let corrupt = name == "neon-state.json.corrupt"
+                || name
+                    .strip_prefix("neon-state.json.corrupt.")
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    });
+            if saved || temp || corrupt {
+                files.push(path);
+            }
+        }
+    }
+    let watch = paths.config_dir.join("watch_later");
+    if atomic::validate_destination_ancestors(&paths.root_dir, &watch.join("entry")).is_ok()
+        && let Ok(entries) = std::fs::read_dir(&watch)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+                && atomic::regular_file_metadata(&path).is_ok_and(|meta| meta.is_some())
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 fn uninstall_plan(
     paths: &InstallPaths,
     purge_user: bool,
@@ -2655,7 +2819,12 @@ fn uninstall_plan(
     known_managed: &[String],
     windows_binaries: bool,
 ) -> UninstallPlan {
-    let deferred_names = ["mpv.conf", "installed-versions.json"];
+    let deferred_names = [
+        "mpv.conf",
+        "installed-versions.json",
+        "neon-calibration.json",
+        "neon-battery.json",
+    ];
     let mut managed = Vec::new();
     if let Some(receipt) = receipt {
         for rel in &receipt.config_files {
@@ -2663,9 +2832,20 @@ fn uninstall_plan(
                 managed.push(paths.config_dir.join(rel));
             }
         }
+        let versions = provision::Versions::read_receipt(paths).ok().flatten();
         for rel in &receipt.runtime_files {
-            if atomic::is_safe_relative_path(rel) {
-                managed.push(paths.root_dir.join(rel));
+            if !atomic::is_safe_relative_path(rel) {
+                continue;
+            }
+            let path = paths.root_dir.join(rel);
+            if versions
+                .as_ref()
+                .and_then(|v| v.recorded_digest(rel))
+                .is_some_and(|hash| {
+                    provision::digest(&path).is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+                })
+            {
+                managed.push(path);
             }
         }
     } else {
@@ -2674,24 +2854,25 @@ fn uninstall_plan(
                 managed.push(paths.config_dir.join(rel));
             }
         }
-        managed.push(paths.config_dir.join("scripts/neon_ui"));
     }
-    for rel in ["cache/neon_cache", "cache/shaders"] {
-        managed.push(paths.config_dir.join(rel));
-    }
-    if windows_binaries {
-        for rel in [
-            "mpv.exe",
-            "ffmpeg.exe",
-            "yt-dlp.exe",
-            "deno.exe",
-            "neon-update.bat",
-            "neon-uninstall.bat",
+    if windows_binaries && receipt.is_some() {
+        for (rel, expected) in [
+            (
+                "neon-update.bat",
+                "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" update\r\npause\r\n",
+            ),
+            (
+                "neon-uninstall.bat",
+                "@echo off\r\ncd /d \"%TEMP%\"\r\n(\"%~dp0neon.exe\" --dir \"%~dp0.\" uninstall & exit /b)\r\n",
+            ),
         ] {
-            managed.push(paths.root_dir.join(rel));
+            let path = paths.root_dir.join(rel);
+            if atomic::read_regular_text(&path, 4096).is_ok_and(|text| text == expected) {
+                managed.push(path);
+            }
         }
     }
-    let user = if purge_user {
+    let mut user: Vec<PathBuf> = if purge_user {
         [
             "user.conf",
             "user-input.conf",
@@ -2702,7 +2883,10 @@ fn uninstall_plan(
             "neon-moments.json",
             "neon-moments.json.lock",
             "watch-history",
-            "watch_later",
+            "neon.previous.toml",
+            "neon.pre-migration.toml",
+            "neon-calibration.json",
+            "neon-battery.json",
         ]
         .iter()
         .map(|rel| paths.config_dir.join(rel))
@@ -2710,28 +2894,52 @@ fn uninstall_plan(
     } else {
         Vec::new()
     };
-    let internal = [
-        ".neon-tx.json",
-        "snapshots",
-        ".neon-release",
-        "install.log",
-        ".neon-check.json",
-    ]
-    .iter()
-    .map(|rel| paths.root_dir.join(rel))
-    .collect();
-    let mut deferred: Vec<PathBuf> = deferred_names
-        .iter()
-        .map(|rel| paths.config_dir.join(rel))
-        .collect();
+    if purge_user {
+        user.extend(purge_extra_user_files(paths));
+    }
+    let mut internal = vec![
+        paths.root_dir.join(".neon-tx.json"),
+        paths.root_dir.join(".neon-check.json"),
+    ];
+    let log = paths.root_dir.join("install.log");
+    if atomic::read_regular_text(&log, 1024 * 1024).is_ok_and(|text| {
+        text.starts_with("step: ") && text.lines().any(|line| line.starts_with("error: "))
+    }) {
+        internal.push(log);
+    }
+    let cache = paths.root_dir.join(".neon-release");
+    if provision::Versions::read_receipt(paths)
+        .ok()
+        .flatten()
+        .and_then(|versions| versions.source("neon").map(str::to_owned))
+        .is_some_and(|expected| {
+            provision::digest(&cache).is_ok_and(|actual| actual.eq_ignore_ascii_case(&expected))
+        })
+    {
+        internal.push(cache);
+    }
+    let mut deferred = vec![
+        paths.config_dir.join("mpv.conf"),
+        paths.config_dir.join("installed-versions.json"),
+    ];
     if purge_user {
         deferred.push(paths.config_dir.join("neon.toml"));
     }
     deferred.push(atomic::ownership_path(&paths.config_dir));
-    let prune_dirs = ["script-opts", "scripts", "shaders", "fonts", "cache"]
-        .iter()
-        .map(|sub| paths.config_dir.join(sub))
-        .collect();
+    let prune_dirs = [
+        "script-opts",
+        "scripts/neon_ui",
+        "scripts",
+        "shaders",
+        "fonts",
+        "cache/neon_cache",
+        "cache/shaders",
+        "cache",
+        "watch_later",
+    ]
+    .iter()
+    .map(|sub| paths.config_dir.join(sub))
+    .collect();
     UninstallPlan {
         managed,
         user,
@@ -2758,14 +2966,16 @@ fn run_uninstall(
         &paths.root_dir,
         &atomic::ownership_path(&paths.config_dir),
     )?;
+    UninstallIdentity::capture(&paths.root_dir)?;
+    UninstallIdentity::capture(&paths.config_dir)?;
     let receipt = atomic::load_ownership(&paths.config_dir)?;
-    #[cfg(target_os = "windows")]
-    let manager_digest = if touch_host_integration && receipt.is_some() {
-        provision::Versions::read_receipt(paths)?
-            .and_then(|versions| versions.recorded_digest("neon").map(str::to_owned))
-    } else {
-        None
-    };
+    let manager_digest =
+        if receipt.is_some() && paths.root_dir.join(atomic::manager_filename()).is_file() {
+            provision::Versions::read_receipt(paths)?
+                .and_then(|versions| versions.recorded_digest("neon").map(str::to_owned))
+        } else {
+            None
+        };
 
     let _shared_lock = if touch_host_integration
         && atomic::path_manager_status(&paths.root_dir, receipt.is_some())
@@ -2806,6 +3016,7 @@ fn run_uninstall(
         atomic::validate_destination_ancestors(&paths.root_dir, path).map_err(|e| {
             format!("{e}. Fix the directory and rerun uninstall; no files were removed")
         })?;
+        atomic::regular_file_metadata(path).map_err(|e| format!("{e}. No files were removed."))?;
     }
     if let Some(receipt) = &receipt {
         for path in receipt
@@ -2842,7 +3053,22 @@ fn run_uninstall(
             ));
         }
     }
+    atomic::validate_destination_ancestors(
+        &paths.root_dir,
+        &paths.root_dir.join("snapshots/entry"),
+    )?;
     let mut failures = Vec::new();
+    if let Some(receipt) = &receipt {
+        for rel in &receipt.runtime_files {
+            let path = paths.root_dir.join(rel);
+            if path.exists() && !plan.managed.contains(&path) {
+                ui::phase_info(
+                    "Runtime",
+                    &format!("unverified file kept: {}", path.display()),
+                );
+            }
+        }
+    }
     for path in &plan.managed {
         remove_path(path, &mut failures);
     }
@@ -2904,20 +3130,6 @@ fn run_uninstall(
         for path in &plan.user {
             remove_path(path, &mut failures);
         }
-        if let Ok(entries) = std::fs::read_dir(&paths.config_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let is_neon_tmp = p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                    name.ends_with(".tmp")
-                        && (name.starts_with("neon-state.json.")
-                            || name.starts_with("neon-history.jsonl.")
-                            || name.starts_with("neon-moments.json."))
-                });
-                if is_neon_tmp {
-                    remove_path(&p, &mut failures);
-                }
-            }
-        }
         if !failures.is_empty() {
             return Err(format!(
                 "Failed to remove some user files; installation marker kept, fix and rerun uninstall:\n  {}",
@@ -2928,6 +3140,9 @@ fn run_uninstall(
 
     for path in &plan.internal {
         remove_path(path, &mut failures);
+    }
+    if let Err(e) = atomic::remove_verified_snapshots(&paths.root_dir) {
+        failures.push(e);
     }
     remove_prefixed_entries(&paths.root_dir, &mut failures);
     if paths.config_dir != paths.root_dir {
@@ -2944,7 +3159,6 @@ fn run_uninstall(
         remove_path(path, &mut failures);
     }
     for dir in &plan.prune_dirs {
-        atomic::prune_empty_dirs(dir, dir);
         remove_dir_if_empty(dir);
     }
     if purge_user
@@ -2992,16 +3206,18 @@ fn run_uninstall(
     #[cfg(unix)]
     {
         let manager = paths.root_dir.join("neon");
-        if receipt.is_some() && manager.is_file() {
+        if manager_digest.as_deref().is_some_and(|hash| {
+            provision::digest(&manager).is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+        }) {
             remove_path(&manager, &mut failures);
             if !manager.exists() {
                 ui::phase_done("Binary", &format!("removed {}", manager.display()));
             }
-        } else if receipt.is_none() && manager.is_file() {
+        } else if manager.is_file() {
             ui::phase_info(
                 "Binary",
                 &format!(
-                    "manager binary kept at {} (no ownership receipt; remove it manually)",
+                    "manager binary kept at {} (not verified by installation receipt; remove it manually)",
                     manager.display()
                 ),
             );
@@ -3050,12 +3266,12 @@ fn run_uninstall(
                 );
             }
         }
-        #[cfg(target_os = "windows")]
-        if failures.is_empty()
-            && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref())?
-        {
-            ui::phase_done("Binary", "scheduled neon.exe and install directory cleanup");
-        }
+    }
+    #[cfg(target_os = "windows")]
+    if failures.is_empty()
+        && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref())?
+    {
+        ui::phase_done("Binary", "scheduled neon.exe and install directory cleanup");
     }
 
     if !failures.is_empty() {
@@ -3068,6 +3284,16 @@ fn run_uninstall(
         remove_dir_if_empty(&paths.root_dir);
     }
 
+    if ["cache/neon_cache", "cache/shaders", "watch_later"]
+        .iter()
+        .any(|rel| paths.config_dir.join(rel).is_dir())
+        || paths.root_dir.join("snapshots").is_dir()
+    {
+        ui::phase_info(
+            "Files",
+            "unverified cache or snapshot contents kept; inspect them before manual removal",
+        );
+    }
     ui::outro(&uninstall_outro(
         purge_user,
         &paths.root_dir,
@@ -3149,7 +3375,7 @@ echo neon-compiled-v1
         std::fs::write(config.join("input.conf"), "q quit").unwrap();
         std::fs::write(config.join("installed-versions.json"), "{}").unwrap();
         std::fs::write(root.join(".neon-release"), "archive").unwrap();
-        std::fs::write(root.join("install.log"), "log").unwrap();
+        std::fs::write(root.join("install.log"), "step: Install\nerror: fixture\n").unwrap();
         std::fs::write(config.join("neon.toml"), "schema_version = 1").unwrap();
         std::fs::write(config.join("user.conf"), "# user").unwrap();
         std::fs::write(config.join("user-input.conf"), "# input").unwrap();
@@ -3236,15 +3462,7 @@ echo neon-compiled-v1
             runtime_files: vec!["mpv".to_string(), "../escape".to_string()],
         };
         let plan = uninstall_plan(&paths, false, Some(&receipt), &[], false);
-        assert_eq!(
-            plan.managed,
-            vec![
-                paths.config_dir.join("input.conf"),
-                paths.root_dir.join("mpv"),
-                paths.config_dir.join("cache/neon_cache"),
-                paths.config_dir.join("cache/shaders"),
-            ]
-        );
+        assert_eq!(plan.managed, vec![paths.config_dir.join("input.conf")]);
         assert!(plan.user.is_empty());
         assert_eq!(
             plan.deferred,
@@ -3258,7 +3476,7 @@ echo neon-compiled-v1
             plan.internal.first(),
             Some(&paths.root_dir.join(".neon-tx.json"))
         );
-        assert_eq!(plan.prune_dirs.len(), 5);
+        assert_eq!(plan.prune_dirs.len(), 9);
     }
 
     #[test]
@@ -3268,12 +3486,18 @@ echo neon-compiled-v1
         let plan = uninstall_plan(&paths, true, None, &known, true);
         assert_eq!(plan.managed[0], paths.config_dir.join("input.conf"));
         assert!(
-            plan.managed
+            !plan
+                .managed
                 .contains(&paths.config_dir.join("scripts/neon_ui"))
         );
-        assert!(plan.managed.contains(&paths.root_dir.join("mpv.exe")));
-        assert_eq!(plan.user.len(), 10);
-        for rel in ["watch_later", "neon-moments.json", "neon-moments.json.lock"] {
+        assert!(!plan.managed.contains(&paths.root_dir.join("mpv.exe")));
+        assert_eq!(plan.user.len(), 13);
+        for rel in [
+            "neon.previous.toml",
+            "neon.pre-migration.toml",
+            "neon-moments.json",
+            "neon-moments.json.lock",
+        ] {
             assert!(
                 plan.user.contains(&paths.config_dir.join(rel)),
                 "missing {rel}"
@@ -3304,6 +3528,27 @@ echo neon-compiled-v1
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_review_rejects_retargeted_parent_link() {
+        let base =
+            std::env::temp_dir().join(format!("neon-uninstall-retarget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for name in ["first", "second"] {
+            let install = base.join(name).join("install");
+            seed_install(&install, &install);
+        }
+        let parent = base.join("target");
+        std::os::unix::fs::symlink(base.join("first"), &parent).unwrap();
+        let paths = InstallPaths::resolve(Some(&parent.join("install")));
+        let review = uninstall_review(&paths, false, true).unwrap();
+        std::fs::remove_file(&parent).unwrap();
+        std::os::unix::fs::symlink(base.join("second"), &parent).unwrap();
+        assert!(review.revalidate(&paths, true).is_err());
+        assert!(base.join("second/install/mpv.conf").is_file());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn uninstall_removes_managed_and_internal_files_but_keeps_user_overrides() {
         let base = std::env::temp_dir().join(format!("neon-uninstall-keep-{}", std::process::id()));
@@ -3311,27 +3556,36 @@ echo neon-compiled-v1
         let paths = InstallPaths::resolve(Some(&base));
         seed_install(&paths.root_dir, &paths.config_dir);
 
+        for file in [
+            paths.config_dir.join("cache/neon_cache/holiday.jpg"),
+            paths.root_dir.join("snapshots/snap-1/notes.txt"),
+            paths.root_dir.join(".neon-stage-123/user.txt"),
+            paths.config_dir.join("scripts/neon_ui/user.lua"),
+        ] {
+            std::fs::write(file, "personal").unwrap();
+        }
+        std::fs::write(paths.config_dir.join("neon-calibration.json"), r#""high""#).unwrap();
         let guard = atomic::lock(&paths.root_dir).unwrap();
         run_uninstall(&paths, false, Some(guard), false).unwrap();
 
         for removed in [
             paths.config_dir.join("mpv.conf"),
             paths.config_dir.join("input.conf"),
-            paths.config_dir.join("scripts/neon_ui"),
             paths.config_dir.join("script-opts"),
             paths.config_dir.join("fonts"),
             paths.config_dir.join("installed-versions.json"),
-            paths.config_dir.join("cache"),
-            paths.root_dir.join("snapshots"),
-            paths.root_dir.join(".neon-release"),
             paths.root_dir.join("install.log"),
-            paths.root_dir.join(".neon-stage-123"),
             paths.root_dir.join(".neon-swap-456"),
             paths.root_dir.join(".neon-manager"),
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
         }
         for kept in [
+            paths.config_dir.join("cache/neon_cache/holiday.jpg"),
+            paths.root_dir.join("snapshots/snap-1/notes.txt"),
+            paths.root_dir.join(".neon-stage-123/user.txt"),
+            paths.config_dir.join("scripts/neon_ui/user.lua"),
+            paths.config_dir.join("neon-calibration.json"),
             paths.config_dir.join("neon.toml"),
             paths.config_dir.join("user.conf"),
             paths.config_dir.join("user-input.conf"),
@@ -3346,6 +3600,21 @@ echo neon-compiled-v1
             assert!(kept.is_file(), "expected kept: {}", kept.display());
         }
 
+        let opts = InstallOpts {
+            tier: None,
+            preset: None,
+            channel: None,
+            bundle_dir: None,
+            offline: false,
+            skip_binaries: true,
+            skip_calibrate: true,
+            no_header: true,
+            setup: None,
+        };
+        assert!(
+            !foreign_mpv_install(&paths, &opts),
+            "retained preferences blocked reinstall"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3357,11 +3626,51 @@ echo neon-compiled-v1
         let paths = InstallPaths::resolve(Some(&base));
         seed_install(&paths.root_dir, &paths.config_dir);
         std::fs::create_dir_all(paths.config_dir.join("watch_later")).unwrap();
-        std::fs::write(paths.config_dir.join("watch_later/abc"), "start=10").unwrap();
-        std::fs::write(paths.config_dir.join("neon-state.json.123.tmp"), "{}").unwrap();
-        std::fs::write(paths.config_dir.join("neon-history.jsonl.456.tmp"), "{}").unwrap();
-        std::fs::write(paths.config_dir.join("neon-moments.json.789.tmp"), "{}").unwrap();
+        std::fs::write(
+            paths
+                .config_dir
+                .join("watch_later/0123456789abcdef0123456789abcdef"),
+            "start=10",
+        )
+        .unwrap();
+        std::fs::write(paths.config_dir.join("neon-state.json.123.456.tmp"), "{}").unwrap();
+        std::fs::write(
+            paths.config_dir.join("neon-history.jsonl.456.789.tmp"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            paths
+                .config_dir
+                .join("neon-moments.json.789.0123456789abcdef0123456789abcdef.tmp"),
+            "{}",
+        )
+        .unwrap();
 
+        for file in [
+            "neon.previous.toml",
+            "neon.pre-migration.toml",
+            "neon-calibration.json",
+            "neon-battery.json",
+            "neon-state.json.my-notes.tmp",
+            "neon-state.json.corrupt",
+            "neon-state.json.corrupt.1",
+        ] {
+            std::fs::write(paths.config_dir.join(file), "preferences").unwrap();
+        }
+        let saved = format!(
+            "mpv.conf.saved-{}",
+            &settings::content_sha256("saved preferences")[..12]
+        );
+        std::fs::write(paths.config_dir.join(&saved), "saved preferences").unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("neon-state.json.123.999.tmp")).unwrap();
+        std::fs::write(
+            paths
+                .config_dir
+                .join("neon-state.json.123.999.tmp/user.txt"),
+            "keep",
+        )
+        .unwrap();
         let guard = atomic::lock(&paths.root_dir).unwrap();
         run_uninstall(&paths, true, Some(guard), false).unwrap();
 
@@ -3369,10 +3678,15 @@ echo neon-compiled-v1
             paths.config_dir.join("mpv.conf"),
             paths.config_dir.join("scripts/neon_ui"),
             paths.config_dir.join("cache"),
-            paths.root_dir.join("snapshots"),
-            paths.root_dir.join(".neon-release"),
             paths.root_dir.join(".neon-manager"),
             paths.config_dir.join("neon.toml"),
+            paths.config_dir.join("neon.previous.toml"),
+            paths.config_dir.join("neon.pre-migration.toml"),
+            paths.config_dir.join("neon-calibration.json"),
+            paths.config_dir.join("neon-battery.json"),
+            paths.config_dir.join("neon-state.json.corrupt"),
+            paths.config_dir.join("neon-state.json.corrupt.1"),
+            paths.config_dir.join(&saved),
             paths.config_dir.join("user.conf"),
             paths.config_dir.join("user-input.conf"),
             paths.config_dir.join("neon-state.json"),
@@ -3381,12 +3695,26 @@ echo neon-compiled-v1
             paths.config_dir.join("neon-moments.json.lock"),
             paths.config_dir.join("watch-history"),
             paths.config_dir.join("watch_later"),
-            paths.config_dir.join("neon-state.json.123.tmp"),
-            paths.config_dir.join("neon-history.jsonl.456.tmp"),
-            paths.config_dir.join("neon-moments.json.789.tmp"),
+            paths.config_dir.join("neon-state.json.123.456.tmp"),
+            paths.config_dir.join("neon-history.jsonl.456.789.tmp"),
+            paths
+                .config_dir
+                .join("neon-moments.json.789.0123456789abcdef0123456789abcdef.tmp"),
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
         }
+        assert!(
+            paths
+                .config_dir
+                .join("neon-state.json.my-notes.tmp")
+                .is_file()
+        );
+        assert!(
+            paths
+                .config_dir
+                .join("neon-state.json.123.999.tmp/user.txt")
+                .is_file()
+        );
         assert!(paths.config_dir.join("scripts/user_custom.lua").is_file());
         assert!(paths.config_dir.join("shaders/user_custom.glsl").is_file());
 
@@ -3647,11 +3975,24 @@ echo neon-compiled-v1
             assert!(receipt.config_files.contains(&asset.dest));
         }
         assert!(cmd_install_with_manifest(&paths, &opts, &manifest).is_err());
+        std::fs::write(paths.config_dir.join("user.conf"), "keep-open=yes").unwrap();
+        let retained = settings::read(&paths.neon_toml_path()).unwrap();
         run_uninstall(&paths, false, None, false).unwrap();
         assert!(custom.is_file());
         for asset in manifest.assets_for_tier(HardwareTier::Lite) {
             assert!(!paths.config_dir.join(&asset.dest).exists());
         }
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "asset").unwrap();
+        std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+        std::fs::write(&font, font_fixture()).unwrap();
+        cmd_install_with_manifest(&paths, &opts, &manifest).unwrap();
+        assert_eq!(settings::read(&paths.neon_toml_path()).unwrap(), retained);
+        assert_eq!(
+            std::fs::read_to_string(paths.config_dir.join("user.conf")).unwrap(),
+            "keep-open=yes"
+        );
+        assert!(custom.is_file());
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -3832,12 +4173,17 @@ echo neon-compiled-v1
             r#"{"schema_version":1,"config_files":["mpv.conf","installed-versions.json"],"runtime_files":[]}"#,
         )
         .unwrap();
-        #[cfg(unix)]
-        std::fs::write(paths.root_dir.join("neon"), "manager").unwrap();
+        let manager = paths.root_dir.join(atomic::manager_filename());
+        std::fs::write(&manager, "manager").unwrap();
+        let digest = provision::digest(&manager).unwrap();
+        std::fs::write(
+            paths.config_dir.join("installed-versions.json"),
+            serde_json::json!({"files":{"neon":["fixture", digest]}}).to_string(),
+        )
+        .unwrap();
         let guard = atomic::lock(&paths.root_dir).unwrap();
         run_uninstall(&paths, false, Some(guard), false).unwrap();
-        #[cfg(unix)]
-        assert!(!paths.root_dir.join("neon").exists());
+        assert!(!manager.exists());
         assert!(
             uninstall_outro(false, &paths.root_dir, &paths.config_dir).contains("user files kept")
         );

@@ -239,6 +239,7 @@ fn parse_audio_candidates(value: &serde_json::Value) -> Option<Vec<AudioCandidat
                     id,
                     title: title.to_owned(),
                     lang: lang.to_owned(),
+                    commentary: item["commentary"].as_bool() == Some(true),
                     selected: false,
                 };
                 let normalized = normalize_text(title);

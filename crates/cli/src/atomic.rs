@@ -380,10 +380,9 @@ pub fn known_managed_files(config_dir: &Path) -> Vec<String> {
     {
         known.extend(manifest.assets.iter().map(|a| a.dest.clone()));
     }
-    let mut ui_files = Vec::new();
-    if collect_relative_files(config_dir, Path::new("scripts/neon_ui"), &mut ui_files).is_ok() {
-        known.extend(ui_files);
-    }
+    known.extend(essential_bundle_files(
+        crate::platform::InstallPaths::resolve(Some(config_dir)).plugin_filename,
+    ));
     known
         .into_iter()
         .filter(|rel| config_dir.join(rel).is_file())
@@ -1142,7 +1141,8 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String>
             if orphan
                 && !p.is_symlink()
                 && p.is_dir()
-                && let Err(e) = fs::remove_dir_all(&p)
+                && fs::read_dir(&p).is_ok_and(|mut entries| entries.next().is_none())
+                && let Err(e) = fs::remove_dir(&p)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 failures.push(format!("remove {}: {e}", p.display()));
@@ -1169,7 +1169,8 @@ pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String>
                     if incomplete
                         && !p.is_symlink()
                         && p.is_dir()
-                        && let Err(e) = fs::remove_dir_all(&p)
+                        && fs::read_dir(&p).is_ok_and(|mut entries| entries.next().is_none())
+                        && let Err(e) = fs::remove_dir(&p)
                         && e.kind() != io::ErrorKind::NotFound
                     {
                         failures.push(format!("remove {}: {e}", p.display()));
@@ -1917,6 +1918,7 @@ fn inventory_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
                 .collect::<Vec<_>>()
                 .join("/");
             if path.is_dir() {
+                validate_destination_ancestors(base, &path.join("entry"))?;
                 entries.push((rel, String::new()));
                 visit(base, &path, entries)?;
             } else if rel != "complete" {
@@ -1941,6 +1943,13 @@ fn verify_snapshot(dir: &Path) -> Result<(), String> {
 }
 
 fn verify_snapshot_from(dir: &Path, inventory_origin: &Path) -> Result<(), String> {
+    verified_snapshot_inventory(dir, inventory_origin).map(|_| ())
+}
+
+fn verified_snapshot_inventory(
+    dir: &Path,
+    inventory_origin: &Path,
+) -> Result<Vec<(String, String)>, String> {
     let raw = read_regular_text(&dir.join("complete"), 4_194_304)
         .map_err(|e| format!("read {}: {e}", dir.join("complete").display()))?;
     let stored: Vec<(String, String)> =
@@ -1979,7 +1988,7 @@ fn verify_snapshot_from(dir: &Path, inventory_origin: &Path) -> Result<(), Strin
     {
         versions.verify_snapshot(dir, plugin)?;
     }
-    Ok(())
+    Ok(normalized)
 }
 
 fn complete(path: &Path) -> bool {
@@ -1989,6 +1998,52 @@ fn complete(path: &Path) -> bool {
         && !path.is_symlink()
         && !path.join("complete").is_symlink()
         && path.join("complete").is_file()
+}
+
+fn remove_verified_snapshot(path: &Path) -> Result<(), String> {
+    let entries = verified_snapshot_inventory(path, path)?;
+    let mut directories = Vec::new();
+    for (rel, digest) in entries {
+        let file = path.join(rel);
+        if digest.is_empty() {
+            directories.push(file);
+            continue;
+        }
+        validate_destination_ancestors(path, &file)?;
+        if crate::provision::digest(&file)? != digest {
+            return Err(format!(
+                "Snapshot changed before removal: {}",
+                file.display()
+            ));
+        }
+        fs::remove_file(&file).map_err(|e| format!("remove {}: {e}", file.display()))?;
+    }
+    fs::remove_file(path.join("complete")).map_err(|e| e.to_string())?;
+    for dir in directories.into_iter().rev() {
+        if fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()) {
+            fs::remove_dir(&dir).map_err(|e| e.to_string())?;
+        }
+    }
+    if fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()) {
+        fs::remove_dir(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_verified_snapshots(root: &Path) -> Result<(), String> {
+    let directory = root.join("snapshots");
+    validate_destination_ancestors(root, &directory.join("entry"))?;
+    for path in list_snapshots(root) {
+        if validate_destination_ancestors(root, &path.join("entry")).is_ok()
+            && verify_snapshot(&path).is_ok()
+        {
+            remove_verified_snapshot(&path)?;
+        }
+    }
+    if fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
+        fs::remove_dir(directory).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn list_snapshots(root_dir: &Path) -> Vec<PathBuf> {
@@ -2124,7 +2179,7 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
         let path = entry
             .map_err(|e| format!("readdir {}: {e}", snaps_dir.display()))?
             .path();
-        if complete(&path) {
+        if complete(&path) && verify_snapshot(&path).is_ok() {
             dirs.push(path);
         } else if path
             .file_name()
@@ -2133,9 +2188,10 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
             && !path.is_symlink()
             && path.is_dir()
             && !protected.contains(&path)
+            && fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none())
         {
-            fs::remove_dir_all(&path)
-                .map_err(|e| format!("remove incomplete snapshot {}: {e}", path.display()))?;
+            fs::remove_dir(&path)
+                .map_err(|e| format!("remove empty snapshot {}: {e}", path.display()))?;
         }
     }
     dirs.sort();
@@ -2143,8 +2199,7 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
         let Some(oldest) = dirs.iter().find(|p| !protected.contains(p)).cloned() else {
             break;
         };
-        fs::remove_dir_all(&oldest)
-            .map_err(|e| format!("remove snapshot {}: {e}", oldest.display()))?;
+        remove_verified_snapshot(&oldest)?;
         dirs.retain(|p| p != &oldest);
     }
     Ok(())
@@ -2555,6 +2610,13 @@ mod tests {
         .unwrap();
         assert_eq!(chosen, good);
         assert_eq!(fs::read(cfg.join(&key)).unwrap(), plugin_bytes);
+        fs::write(bad.join("personal.txt"), "keep").unwrap();
+        remove_verified_snapshots(&base).unwrap();
+        assert!(!good.exists());
+        assert_eq!(
+            fs::read_to_string(bad.join("personal.txt")).unwrap(),
+            "keep"
+        );
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -3037,7 +3099,10 @@ mod tests {
         ] {
             fs::create_dir_all(dir).unwrap();
         }
+        fs::create_dir_all(base.join(".neon-stage-123-456")).unwrap();
+        fs::write(base.join(".neon-stage-123-456/personal.txt"), "keep").unwrap();
         cleanup_removable_swaps(&base, &cfg).unwrap();
+        assert!(base.join(".neon-stage-123-456/personal.txt").is_file());
         assert!(base.join(".neon-stage-important").is_dir());
         assert!(!base.join(".neon-stage-123456789-4242").exists());
         assert!(cfg.join(".neon-swap-keep").is_dir());

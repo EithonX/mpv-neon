@@ -631,6 +631,51 @@ mp.add_periodic_timer(.05,function()
 end)
 """
 
+FIXED_LAUNCH_TRACKS = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("explicit fixed launch tracks");return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local t=s.track_continuity
+    local g=tostring(s.generation)
+    local pos=mp.get_property_number("playlist-playing-pos")
+    if step==1 and pos==0 and mp.get_property_number("aid")==2 and mp.get_property_number("sid")==2
+        and mp.get_property("secondary-sid")=="no" and t.audio=="explicit"
+        and t.primary=="explicit" and t.secondary=="explicit" then
+        next_step(); msg("neon-select-audio","1",g)
+    elseif step==2 and t.audio=="manual" and mp.get_property_number("aid")==1 then
+        next_step(); msg("neon-select-sub","sid","1",g)
+    elseif step==3 and t.primary=="manual" and mp.get_property_number("sid")==1 then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==4 and pos==1 and mp.get_property_number("aid")==2 and mp.get_property_number("sid")==2
+        and mp.get_property("secondary-sid")=="no" and t.audio=="explicit"
+        and t.primary=="explicit" and t.secondary=="explicit" then ok() end
+end)
+"""
+LOCAL_LAUNCH_TRACKS = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("explicit per-file launch tracks");return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local t=s.track_continuity
+    local pos=mp.get_property_number("playlist-playing-pos")
+    if step==1 and pos==0 and mp.get_property_number("aid")==2 and mp.get_property_number("sid")==2
+        and mp.get_property("secondary-sid")=="no" and t.audio=="explicit"
+        and t.primary=="explicit" and t.secondary=="explicit" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==2 and pos==1 and mp.get_property_number("aid")==2 and selected(3,nil)
+        and t.audio=="automatic" and t.primary=="automatic" and t.secondary=="automatic" then ok() end
+end)
+"""
+CAPTION_POLICY = r"""
+local expected=tonumber(os.getenv("NEON_EXPECT_CAPTION"))
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("subtitle policy"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if selected(expected,nil) and s.track_continuity.primary=="automatic" then ok() end
+end)
+"""
 NATIVE_CONTINUITY = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("delegated native subtitle continuity"); return end
@@ -841,6 +886,42 @@ def main():
         continuity_settings = "[audio]\nalang=['ja']\n[subtitles]\ndefault_mode='dual'\n"
         run("semantic_series_continuity", TRACK_CONTINUITY,
             profile("continuity", continuity_settings), movie, *(str(p) for p in episodes))
+        run("auto_launch_options_allow_semantic_continuity", TRACK_CONTINUITY,
+            profile("continuity_explicit_auto", continuity_settings), movie,
+            "--aid=auto", "--sid=auto", "--secondary-sid=auto", *(str(p) for p in episodes))
+        run("fixed_launch_track_options_override_continuity", FIXED_LAUNCH_TRACKS,
+            profile("continuity_fixed_launch", continuity_settings), episodes[1],
+            "--aid=2", "--sid=2", "--secondary-sid=no", str(episodes[0]))
+        run("per_file_launch_track_options_do_not_escape", LOCAL_LAUNCH_TRACKS,
+            profile("continuity_local_launch", continuity_settings), episodes[1],
+            "--aid=auto", "--sid=auto", "--secondary-sid=auto",
+            "--{", "--aid=2", "--sid=2", "--secondary-sid=no", str(episodes[0]), "--}")
+        accessible_only = root / "accessible-only.mkv"
+        accessible_choice = root / "accessible-choice.mkv"
+        commentary_media = root / "commentary.mkv"
+        remux(accessible_only, [0], [2])
+        remux(accessible_choice, [0], [1, 2])
+        # Remux removes the dub wording to model generic translated CC/SDH.
+        for original, destination, index in ((accessible_only, root / "only-sdh.mkv", 0),
+                                              (accessible_choice, root / "choice-sdh.mkv", 1)):
+            subprocess.run(["ffmpeg","-v","error","-i",original,"-map","0","-c","copy",
+                            f"-metadata:s:s:{index}","title=English SDH", destination],check=True,timeout=10)
+        subprocess.run(["ffmpeg","-v","error","-i",clip,"-map","0:v","-map","0:a:0",
+                        "-map","0:s:1","-map","0:s:2","-c","copy",
+                        "-metadata:s:a:0","title=Cast Commentary","-disposition:a:0","comment",
+                        "-metadata:s:s:1","title=Cast Commentary CC","-disposition:s:1","comment",
+                        commentary_media],check=True,timeout=10)
+        os.environ["NEON_EXPECT_CAPTION"] = "1"
+        run("foreign_audio_sole_sdh_is_usable", CAPTION_POLICY,
+            profile("only_sdh", "[subtitles]\ndefault_mode='dual'\n"), root / "only-sdh.mkv")
+        os.environ["NEON_EXPECT_CAPTION"] = "1"
+        run("foreign_audio_prefers_dialogue_by_default", CAPTION_POLICY,
+            profile("default_sdh", "[subtitles]\ndefault_mode='dual'\n"), root / "choice-sdh.mkv")
+        os.environ["NEON_EXPECT_CAPTION"] = "2"
+        run("foreign_audio_explicit_accessibility_preference", CAPTION_POLICY,
+            profile("prefer_sdh", "[subtitles]\ndefault_mode='dual'\nprefer_accessibility=true\n"), root / "choice-sdh.mkv")
+        run("commentary_audio_uses_matching_commentary_caption", CAPTION_POLICY,
+            profile("commentary", "[subtitles]\ndefault_mode='dual'\n"), commentary_media)
         run("explicit_movie_playlist_scope", PLAYLIST_SCOPE,
             profile("movie_scope", continuity_settings), movie2, str(movie))
 

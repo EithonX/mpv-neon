@@ -248,7 +248,7 @@
   },
   {
     "id": "S08",
-    "story": "Japanese and no translation",
+    "story": "Japanese speech with English CC as the only complete preferred-language track",
     "mode": "dual",
     "audio": {
       "id": 1,
@@ -275,7 +275,7 @@
     ],
     "options": {},
     "expected": {
-      "primary": null,
+      "primary": 2,
       "secondary": null
     }
   },

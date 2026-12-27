@@ -74,7 +74,7 @@ local function mouse_moved_since_keyboard()
     return false
 end
 
-local pause_timer = nil
+local pause_timer, pause_at_click = nil, nil
 local pause_suppress_until = 0
 local rclick_timer = nil
 local rclick_suppress_until = 0
@@ -86,8 +86,13 @@ local function doubleclick_window()
     return math.max(0, math.min(2, ms / 1000))
 end
 
+local function cancel_pause()
+    if pause_timer then pause_timer:kill() end
+    pause_timer, pause_at_click = nil, nil
+end
+
 local function cancel_pointer()
-    if pause_timer then pause_timer:kill(); pause_timer=nil end
+    cancel_pause()
     if rclick_timer then rclick_timer:kill(); rclick_timer=nil end
     slider_drag = nil
 end
@@ -339,8 +344,6 @@ render_widgets = function()
     widget_ov:update()
 end
 
-Pages.on_input_change = render_widgets
-
 local function visible_start(last)
     for i = last or #panels, 2, -1 do
         if panels[i].stacked then return i end
@@ -393,14 +396,25 @@ local function render_menus()
     menu_ov:update()
 end
 
-local modal_passthrough = {"MBTN_LEFT_DBL", "MBTN_RIGHT_DBL", "MBTN_MID",
+local transport_keys = {"MBTN_BACK","MBTN_FORWARD","PLAY","PAUSE","PLAYPAUSE","PLAYONLY","PAUSEONLY",
+    "STOP","FORWARD","REWIND","NEXT","PREV","GO_BACK","GO_FORWARD"}
+local modal_blocked_keys = {"MBTN_LEFT_DBL", "MBTN_RIGHT_DBL", "MBTN_MID",
     "WHEEL_LEFT","WHEEL_RIGHT","Ctrl+LEFT","Ctrl+RIGHT","Shift+LEFT","Shift+RIGHT",
-    "Alt+LEFT","Alt+RIGHT","Shift+PGUP","Shift+PGDWN","Ctrl+Alt+UP","Ctrl+Alt+DOWN",
-    "Ctrl+Alt+LEFT","Ctrl+Alt+RIGHT","Ctrl+Alt+BS","Ctrl+z","Ctrl+i","Ctrl+l","Ctrl+Shift+c",
-    "Ctrl+Shift+r"}
+    "Shift+UP","Shift+DOWN","Shift+Ctrl+LEFT","Shift+Ctrl+RIGHT",
+    "Alt+LEFT","Alt+RIGHT","Shift+PGUP","Shift+PGDWN","Shift+HOME","Shift+END",
+    "Ctrl+Alt+UP","Ctrl+Alt+DOWN","Ctrl+Alt+LEFT","Ctrl+Alt+RIGHT","Ctrl+Alt+BS",
+    "Ctrl+z","Ctrl+i","Ctrl+l","Ctrl+Shift+c","Ctrl+Shift+r","Ctrl+r","Ctrl+v"}
+
+local function guard_transport(prefix, enabled)
+    for _,key in ipairs(transport_keys) do
+        if enabled then mp.add_forced_key_binding(key,prefix..key,function() end)
+        else mp.remove_key_binding(prefix..key) end
+    end
+end
 
 local function guard_modal(prefix, extras)
-    for _, key in ipairs(modal_passthrough) do
+    guard_transport(prefix,true)
+    for _, key in ipairs(modal_blocked_keys) do
         mp.add_forced_key_binding(key, prefix..key, function() end)
     end
     for _, key in ipairs(extras) do
@@ -408,12 +422,20 @@ local function guard_modal(prefix, extras)
     end
 end
 local function unguard_modal(prefix, extras)
-    for _, key in ipairs(modal_passthrough) do mp.remove_key_binding(prefix..key) end
+    guard_transport(prefix,false)
+    for _, key in ipairs(modal_blocked_keys) do mp.remove_key_binding(prefix..key) end
     for _, key in ipairs(extras) do mp.remove_key_binding(prefix..key) end
 end
 
+Pages.on_input_change = function()
+    local active = Pages.input_active()
+    if active then cancel_pointer() end
+    guard_transport("neon-input-guard-",active)
+    render_widgets()
+end
+
 local function remove_menu_keys()
-    unguard_modal("neon-menu-guard-", {"TAB","BS","Ctrl+ENTER","Shift+ENTER"})
+    unguard_modal("neon-menu-guard-", {"TAB","BS","Ctrl+ENTER","Shift+ENTER","Ctrl+MBTN_LEFT","Shift+MBTN_LEFT"})
     local names = {
         "neon-menu-up", "neon-menu-down", "neon-menu-left", "neon-menu-right",
         "neon-menu-enter", "neon-menu-kp-enter", "neon-menu-esc", "neon-menu-click",
@@ -673,7 +695,7 @@ local function rebuild_panels()
         local sel = nil
         if old_item and old_item.key then
             for j,it in ipairs(fresh.items) do
-                if it.key == old_item.key and not it.disabled then sel=j; break end
+                if same_row(old_item,it) then sel=j; break end
             end
         elseif old_item and old_item.label then
             local occurrence = 0
@@ -690,7 +712,6 @@ local function rebuild_panels()
                 if it.queue_id == old_item.queue_id and it.label == old_item.label and it.submenu == old_item.submenu
                     and it.kind == old_item.kind and not it.disabled then
                     seen = seen + 1
-                    sel = sel or j
                     if seen == occurrence then
                         sel = j
                         break
@@ -698,24 +719,22 @@ local function rebuild_panels()
                 end
             end
         end
-        sel = sel or math.max(1, math.min(old.selected, #fresh.items))
-        if not fresh.items[sel] or fresh.items[sel].kind == "separator" or fresh.items[sel].disabled then
-            sel = 0
-            for j = 1, #fresh.items do
-                if fresh.items[j].kind ~= "separator" and not fresh.items[j].disabled then
-                    sel = j
-                    break
-                end
+        fresh.selected = sel or 0
+        fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
+        ensure_scroll(fresh)
+        local hov = old.hovered
+        if hov and same_layout(old,fresh) and same_row(old.items[hov],fresh.items[hov]) then
+            fresh.hovered = hov
+        end
+        if old_item and not sel then
+            typeahead_buffer, typeahead_until = "", 0
+            marquee_offset = 0
+            note_keyboard_input()
+            local mx,my = mp.get_mouse_pos()
+            if R.point_in_rect(mx,my,old) or R.point_in_rect(mx,my,fresh) then
+                menu_entry_guard = {x=mx,y=my,until_time=mp.get_time()+doubleclick_window()}
             end
         end
-        fresh.selected = sel
-        fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
-        local hov = old.hovered and math.min(old.hovered, #fresh.items) or nil
-        if hov and (not fresh.items[hov] or fresh.items[hov].kind == "separator" or fresh.items[hov].disabled) then
-            hov = nil
-        end
-        fresh.hovered = hov
-        ensure_scroll(fresh)
         if slider_drag and slider_drag.panel==i
             and (not same_layout(old,fresh) or not same_row(slider_drag.item,fresh.items[slider_drag.row])) then
             slider_drag=nil
@@ -944,7 +963,7 @@ local function open_menu(page_id, at_mouse)
     menu_open = true
     marquee_offset = 0
     typeahead_buffer, typeahead_until = "", 0
-    guard_modal("neon-menu-guard-", {"TAB","BS","Ctrl+ENTER","Shift+ENTER"})
+    guard_modal("neon-menu-guard-", {"TAB","BS","Ctrl+ENTER","Shift+ENTER","Ctrl+MBTN_LEFT","Shift+MBTN_LEFT"})
 
     mp.add_forced_key_binding("UP", "neon-menu-up", function() step_selection(-1) end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-menu-down", function() step_selection(1) end, { repeatable = true })
@@ -1443,9 +1462,12 @@ mp.register_script_message("neon-primary-click", function(mode)
         return
     end
     local generation = ui_generation
+    pause_at_click = mp.get_property_bool("pause")
     pause_timer = mp.add_timeout(doubleclick_window(), function()
-        pause_timer = nil
-        if generation == ui_generation and not locked and not menu_open and not search_open then
+        local unchanged = mp.get_property_bool("pause") == pause_at_click
+        pause_timer, pause_at_click = nil, nil
+        if unchanged and generation == ui_generation and not locked and not menu_open and not search_open
+            and not Pages.input_active() then
             mp.commandv("cycle", "pause")
         end
     end)
@@ -1474,10 +1496,7 @@ end)
 
 mp.register_script_message("neon-primary-double", function()
     if locked or Pages.input_active() or mp.get_time()<pointer_suppress_until then return end
-    if pause_timer then
-        pause_timer:kill()
-        pause_timer = nil
-    end
+    cancel_pause()
     pause_suppress_until = mp.get_time() + doubleclick_window()
     if not menu_open and not search_open then
         mp.commandv("cycle", "fullscreen")
@@ -1617,6 +1636,9 @@ for _, prop in ipairs({
     "user-data/neon/lookup", "user-data/neon/skipdb-lookup",
 }) do
     mp.observe_property(prop, "native", function()
+        if prop=="pause" and pause_timer and mp.get_property_bool("pause")~=pause_at_click then
+            cancel_pause()
+        end
         observe_stop_after(prop)
         observe_playback_option(prop)
         if prop=="aid" or prop=="sid" or prop=="secondary-sid" or prop=="track-list" then Pages.track_changed() end
@@ -1636,11 +1658,6 @@ end
 
 Widgets.update_available = os.getenv("NEON_UPDATE_AVAILABLE") == "1" and os.getenv("NEON_PRIVATE") ~= "1"
 
-mp.observe_property("idle-active", "bool", function()
-    if menu_open then rebuild_panels(); render_menus() end
-    render_widgets()
-end)
-
 mp.observe_property("osd-dimensions", "native", function()
     if menu_open then
         rebuild_panels()
@@ -1659,10 +1676,8 @@ local function reset_file_ui()
     Pages.reset_queue()
     Pages.reset_output()
     end_compare()
-    if rclick_timer then rclick_timer:kill() end
-    if pause_timer then pause_timer:kill() end
     if skip_hide_timer then skip_hide_timer:kill() end
-    rclick_timer, pause_timer, skip_hide_timer = nil, nil, nil
+    skip_hide_timer = nil
     pause_suppress_until, rclick_suppress_until, pointer_suppress_until = 0, 0, 0
     Pages.reset_timing()
     skip_state, skip_rect, search_state = nil, nil, nil
@@ -1697,6 +1712,12 @@ local function release_lock()
     R.notice("Unlocked", 0.85)
 end
 
+mp.observe_property("idle-active", "bool", function(_, idle)
+    if idle then release_lock() end
+    if menu_open then rebuild_panels(); render_menus() end
+    render_widgets()
+end)
+
 mp.register_script_message("neon-lock-controls", function()
     if locked then return release_lock() end
     if mp.get_property_bool("idle-active") then return end
@@ -1708,8 +1729,7 @@ mp.register_script_message("neon-lock-controls", function()
     end_compare()
     locked = true
     ui_generation = ui_generation + 1
-    if rclick_timer then rclick_timer:kill() rclick_timer = nil end
-    if pause_timer then pause_timer:kill() pause_timer = nil end
+    cancel_pointer()
     render_widgets()
     old_visibility = mp.get_property_native("user-data/osc/visibility", "auto")
     if old_visibility ~= "auto" and old_visibility ~= "always" and old_visibility ~= "never" then old_visibility = "auto" end
@@ -2386,7 +2406,6 @@ mp.register_event("end-file", function(e)
     Pages.stop_after, Pages.held = nil, nil
     local s = stream
     if s and e and s.loading and not s.started and e.reason == "stop" then return end
-    release_lock()
     if s and e and (e.reason == "error" or e.reason == "eof")
         and s.pos and s.pos + 12 < s.duration and entry() == s.id then
         if s.listening then

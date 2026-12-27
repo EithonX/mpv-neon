@@ -375,17 +375,6 @@ impl RetrySelection {
     }
 }
 
-pub fn explicit_slots(mpv: &MpvHandle) -> [bool; 2] {
-    ["sid", "secondary-sid"].map(|key| {
-        ["set-from-commandline", "set-locally"]
-            .iter()
-            .any(|flag| mpv.get_property_flag(&format!("option-info/{key}/{flag}")) == Some(true))
-            && mpv
-                .get_property_string(&format!("options/{key}"))
-                .is_some_and(|v| v != "auto")
-    })
-}
-
 pub fn refresh_dual_available(
     mpv: &MpvHandle,
     learner: &SessionSubLearner,
@@ -576,6 +565,7 @@ pub fn parse_track_list(mpv: &MpvHandle) -> (Option<AudioTrack>, Vec<String>, Ve
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_owned(),
+                commentary: item["commentary"].as_bool() == Some(true),
                 selected: true,
             })
             .or(selected);
@@ -623,6 +613,7 @@ pub fn parse_track_list_value(
                     id,
                     lang,
                     title,
+                    commentary: item["commentary"].as_bool() == Some(true),
                     selected,
                 });
             }
@@ -655,6 +646,7 @@ pub fn parse_track_list_value(
                     .get("hearing-impaired")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
+                commentary: item["commentary"].as_bool() == Some(true),
                 external: item
                     .get("external")
                     .and_then(serde_json::Value::as_bool)

@@ -72,11 +72,14 @@ impl Origin {
             }
         };
         let mut response = request.call().map_err(|_| interrupted())?;
-        if response.status().as_u16() != 206 {
-            return Err(failure(
-                response.status().as_u16(),
-                response.headers().get("retry-after"),
-            ));
+        let status = response.status().as_u16();
+        if status != 206 {
+            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                && response.headers().get_all("retry-after").iter().count() > 1
+            {
+                return Err(Failure::Limited);
+            }
+            return Err(failure(status, response.headers().get("retry-after")));
         }
         let (id, len) = validate(
             response.headers(),

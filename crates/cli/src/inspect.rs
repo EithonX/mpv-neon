@@ -212,6 +212,7 @@ fn plan(
         id: s["index"].as_i64().unwrap_or_default(),
         lang: tag(s, "language"),
         title: tag(s, "title"),
+        commentary: disposition(s, "comment"),
         selected: true,
     });
     let tracks: Vec<SubTrack> = subs
@@ -224,6 +225,7 @@ fn plan(
             default: disposition(s, "default"),
             forced: disposition(s, "forced"),
             hearing_impaired: disposition(s, "hearing_impaired"),
+            commentary: disposition(s, "comment"),
             ..Default::default()
         })
         .collect();
@@ -361,7 +363,7 @@ fn mpv_metadata(value: &Value) -> Value {
             "bit_rate": if selected_video { value["bitrate"].clone() } else { Value::Null },
             "tags": { "language": track["lang"], "title": track["title"] },
             "disposition": { "default": flag("default"), "forced": flag("forced"),
-                "hearing_impaired": flag("hearing-impaired"), "attached_pic": flag("albumart") },
+                "hearing_impaired": flag("hearing-impaired"), "comment": flag("commentary"), "attached_pic": flag("albumart") },
         }))
     }).collect::<Vec<_>>();
     let chapters = value["chapters"]
@@ -438,7 +440,7 @@ fn probe_metadata(
     let result = crate::proc::run_output_timeout_limited(Command::new(probe).args([
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMAT_WHITELIST,
         "-probesize", "16000000", "-analyzeduration", "10000000",
-        "-show_entries", "format=duration,size:stream=index,codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,bit_rate:stream_tags=language,title:stream_disposition=default,forced,hearing_impaired,attached_pic:chapter_tags=title",
+        "-show_entries", "format=duration,size:stream=index,codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,bit_rate:stream_tags=language,title:stream_disposition=default,forced,hearing_impaired,comment,attached_pic:chapter_tags=title",
         "-of", "json", "-i",
     ]).arg(file), Duration::from_secs(20), 2 * 1024 * 1024);
     match result {
