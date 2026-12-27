@@ -580,10 +580,11 @@ pub fn cache(
         None => {
             let bytes = before.as_ref().map_or(0, |(size, _)| *size);
             let shader = cache_size(paths, &paths.config_dir.join("cache/shaders"));
+            let calibration = crate::calibration_cache::owned_size(paths);
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"release_bytes":bytes,"release_verified":verified,"shader_bytes":shader.as_ref().ok(),"shader_error":shader.err(),"active_stream_buffers":"not inspected or removed"})
+                    serde_json::json!({"release_bytes":bytes,"release_verified":verified,"shader_bytes":shader.as_ref().ok(),"shader_error":shader.err(),"calibration_shader_bytes":calibration.as_ref().ok(),"calibration_shader_error":calibration.err(),"active_stream_buffers":"not inspected or removed"})
                 );
             } else {
                 println!(
@@ -600,6 +601,11 @@ pub fn cache(
                 println!(
                     "Shader cache      {}",
                     shader.map_or_else(|e| format!("Not inspected: {e}"), provision::format_size)
+                );
+                println!(
+                    "Calibration cache {}",
+                    calibration
+                        .map_or_else(|e| format!("Not inspected: {e}"), provision::format_size)
                 );
                 println!("Stream buffers    Temporary; released by playback.");
                 if verified {

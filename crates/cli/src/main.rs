@@ -1,6 +1,7 @@
 mod approval;
 mod atomic;
 mod calibrate;
+mod calibration_cache;
 #[cfg(all(test, unix))]
 mod calibration_journeys;
 mod check;
@@ -3561,6 +3562,9 @@ fn uninstall_plan(
         paths.root_dir.join(".neon-tx.json"),
         paths.root_dir.join(".neon-check.json"),
     ];
+    if calibration_cache::owned_size(paths).is_ok_and(|size| size > 0) {
+        internal.push(paths.config_dir.join(calibration_cache::CACHE_PATH));
+    }
     let log = paths.root_dir.join("install.log");
     if atomic::read_regular_text(&log, 1024 * 1024).is_ok_and(|text| {
         text.starts_with("step: ") && text.lines().any(|line| line.starts_with("error: "))

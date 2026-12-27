@@ -258,6 +258,31 @@ pub fn run_calibration(
     let shader_cache_dir = temp_dir.join("shader-cache");
     std::fs::create_dir(&shader_cache_dir)
         .map_err(|e| format!("Cannot create benchmark cache: {e}"))?;
+    let fingerprint = Workload::fingerprint_for(&paths.config_dir, mode)
+        .ok_or("Cannot read benchmark shaders")?;
+    let persistent_cache = crate::calibration_cache::CalibrationCache::for_run(
+        paths,
+        hw,
+        mode,
+        depth,
+        &fingerprint,
+        deadline,
+    );
+    if let Some(cache) = persistent_cache.as_ref() {
+        match cache.restore(&shader_cache_dir) {
+            Ok(true) => ui::phase_info("Shader cache", "Restored matching calibration-only cache"),
+            Ok(false) => {}
+            Err(_) => {
+                std::fs::remove_dir_all(&shader_cache_dir)
+                    .and_then(|()| std::fs::create_dir(&shader_cache_dir))
+                    .map_err(|error| format!("Could not reset benchmark cache: {error}"))?;
+                ui::phase_warn(
+                    "Shader cache",
+                    "Cache unavailable; using an empty session cache",
+                );
+            }
+        }
+    }
     let sample_path = temp_dir.join("pattern.mkv");
     let primary_source = mode.source();
 
@@ -303,8 +328,6 @@ pub fn run_calibration(
 
     ui::status_live("Calibration", "measuring playback...");
     let power = crate::power_source::probe_power_source();
-    let fingerprint = neon_core::workload::Workload::fingerprint_for(&paths.config_dir, mode)
-        .ok_or("Cannot read benchmark shaders")?;
     let run = |source| {
         benchmark_mpv(
             &paths.mpv_bin,
@@ -508,6 +531,25 @@ pub fn run_calibration(
         ));
     }
 
+    if used_live_benchmark
+        && !outcome.cinema_inconclusive
+        && !outcome.fast_inconclusive
+        && !outcome.shader_failed
+        && let Some(cache) = persistent_cache
+        && cache.still_matches(paths, hw, mode, depth, &fingerprint, deadline)
+    {
+        // Persist only a completed comparison (including a genuine measured
+        // rejection), never a killed or cancelled process's partial cache.
+        match cache.save(&shader_cache_dir) {
+            Ok(true) => ui::phase_info("Shader cache", "Saved matching calibration-only cache"),
+            Ok(false) => {}
+            Err(_) => ui::phase_warn("Shader cache", "Could not safely save the cache"),
+        }
+    }
+
+    if CANCELLED.load(Ordering::Relaxed) {
+        return Ok(cancelled_outcome());
+    }
     Ok(CalibrationOutcome::Completed(CalibrationResult {
         battery: power == neon_core::governor::PowerSource::Battery,
         profile,

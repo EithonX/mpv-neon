@@ -248,7 +248,7 @@ For 10-bit SDR content add `--bit-depth 10` to a matching targeted command
 after the standard calibration. The benchmark uses an actual HEVC 10-bit
 sample; it cannot substitute an 8-bit measurement. Each targeted test runs a sequence of isolated fullscreen windows
 within a shared 60-second budget. Use a display appropriate for the requested
-geometry; these are not HDR shader benchmarks.
+geometry; these are not HDR shader benchmarks. The Windows D3D11 path can reuse a small calibration-only shader cache after a completed targeted enhanced-shader comparison. Cache identity includes the benchmark shader bytes, exact mpv binary and adjacent DLL contents, runtime version, renderer, workload, bit depth, GPU and driver. The cache is optional, checked and capped at 16 MiB; one matching snapshot is retained. Unknown devices or runtimes, incomplete comparisons and unsafe cache content cannot add new persisted cache data. This does not preload shaders from ordinary playback or prove a shader is fast just because it compiled. Cold compilation may still exceed the fixed time budget; a warm shader may still miss its frame deadline. The default chroma calibration does not run an expensive prewarm. The cache is listed separately by `neon cache` and a recognized snapshot is removed on uninstall.
 Esc cancels without replacing existing records. Normal and battery workload
 records are independent. The standard profile remains active for its workload;
 additional records apply only to their measured source, rendered image size,

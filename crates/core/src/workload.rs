@@ -58,6 +58,18 @@ impl WorkloadMode {
         matches!(self, Self::Standard | Self::StandardChroma)
     }
 
+    pub fn uses_expensive_shaders(self) -> bool {
+        matches!(
+            self,
+            Self::AnimeUpscale720p
+                | Self::AnimeUpscale1080p
+                | Self::SdAnimeUpscale
+                | Self::CinemaUpscale720p
+                | Self::CinemaUpscale1080p
+                | Self::Downscale4k
+        )
+    }
+
     pub fn source(self) -> [u64; 2] {
         match self {
             Self::Standard
@@ -637,13 +649,7 @@ impl Workload {
 
     pub fn permits_expensive_shaders(&self) -> bool {
         !self.invalid_base
-            && !matches!(
-                self.mode,
-                WorkloadMode::Standard
-                    | WorkloadMode::StandardChroma
-                    | WorkloadMode::ChromaUpscale720p
-                    | WorkloadMode::Native1080p
-            )
+            && self.mode.uses_expensive_shaders()
             && self.cinema > HardwareTier::Lite
             && self
                 .gpu
