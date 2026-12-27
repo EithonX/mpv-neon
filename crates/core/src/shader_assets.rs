@@ -68,6 +68,7 @@ mod tests {
         let pins = ShaderPins::embedded();
         for mode in [
             WorkloadMode::Standard,
+            WorkloadMode::StandardChroma,
             WorkloadMode::Native1080p,
             WorkloadMode::AnimeUpscale1080p,
             WorkloadMode::CinemaUpscale1080p,

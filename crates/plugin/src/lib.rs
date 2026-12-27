@@ -89,6 +89,7 @@ struct PluginRuntime {
     battery_workload: Option<neon_core::workload::Workload>,
     workload: Option<neon_core::workload::Workload>,
     workload_evidence: Option<WorkloadEvidence>,
+    calibration_device: Option<neon_core::workload::CalibrationDevice>,
     config_dir: Option<PathBuf>,
     settings_child: Option<std::process::Child>,
     volume_initialized: bool,
@@ -275,6 +276,10 @@ impl PluginRuntime {
             pending_ac: None,
             observed_power: initial_power,
             battery_workload: measurements.battery,
+            calibration_device: std::env::var("NEON_CALIBRATION_DEVICE")
+                .ok()
+                .filter(|s| s.len() <= 1024)
+                .and_then(|s| serde_json::from_str(&s).ok()),
             config_dir,
             settings_child: None,
             volume_initialized: false,
@@ -1088,7 +1093,13 @@ impl PluginRuntime {
                         let supported = plan
                             .shaders
                             .iter()
-                            .filter(|shader| record.qualified_shader(tier, shader))
+                            .filter(|shader| {
+                                record.qualified_automatic_shader(
+                                    tier,
+                                    shader,
+                                    self.calibration_device.as_ref(),
+                                )
+                            })
                             .count();
                         let complete = supported == desired(tier).shaders.len();
                         (tier <= neon_core::config::HardwareTier::Lite
@@ -1120,7 +1131,7 @@ impl PluginRuntime {
         } else {
             WorkloadEvidence::from_measurement(
                 selected.as_ref().map(|(_, tier, _, _)| *tier),
-                profile.is_some(),
+                profile.is_some() || auto,
                 dc,
                 !auto,
             )
@@ -1164,12 +1175,16 @@ impl PluginRuntime {
         } else {
             build(actual_tier)
         };
-        if profile.is_some() {
+        if auto {
             let before = plan.shaders.len();
             plan.shaders.retain(|asset| {
-                selected
-                    .as_ref()
-                    .is_some_and(|(record, _, _, _)| record.qualified_shader(actual_tier, asset))
+                selected.as_ref().is_some_and(|(record, _, _, _)| {
+                    record.qualified_automatic_shader(
+                        actual_tier,
+                        asset,
+                        self.calibration_device.as_ref(),
+                    )
+                })
             });
             if before != plan.shaders.len() {
                 plan.linear_downscaling = true;
@@ -5579,6 +5594,7 @@ mod tests {
             bit_depth: neon_core::workload::SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
+            invalid_base: false,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,
@@ -5589,7 +5605,7 @@ mod tests {
             api: "vulkan".into(),
             shaders: String::new(),
             gpu: Some("Fixture GPU".into()),
-            driver: None,
+            driver: Some("fixture-driver".into()),
         };
         let mut rt = PluginRuntime::new(mock.handle());
         rt.config_dir = Some(dir.clone());
@@ -5599,6 +5615,10 @@ mod tests {
         rt.governor = Governor::new(HardwareTier::High, true, true);
         rt.governor.on_power_update(PowerSource::Ac, false);
         rt.workload = Some(profile.clone());
+        rt.calibration_device = Some(neon_core::workload::CalibrationDevice {
+            gpu: "Fixture GPU".into(),
+            driver: "fixture-driver".into(),
+        });
         rt.battery_workload = Some(profile);
         rt.file_loaded_at = Some(Instant::now());
 
@@ -5634,15 +5654,12 @@ mod tests {
         );
         assert_eq!(
             rt.workload_evidence.unwrap().source,
-            WorkloadSource::Calibrated
+            WorkloadSource::MeasuredSubset
         );
         assert!(rt.quality_recovery_allowed());
         assert_eq!(
             rt.active_plan.as_ref().unwrap().shaders,
-            [
-                "~~/shaders/CfL_Prediction.glsl",
-                "~~/shaders/ArtCNN_C4F32.glsl",
-            ]
+            ["~~/shaders/CfL_Prediction.glsl"]
         );
 
         rt.handle_client_message(
@@ -6028,11 +6045,12 @@ mod tests {
             std::fs::write(dir.join("shaders").join(shader), b"fixture").unwrap();
         }
         let record = |mode: WorkloadMode, bit_depth: SampleDepth, cinema: HardwareTier| Workload {
-            matrix_version: u8::from(mode != WorkloadMode::Standard),
+            matrix_version: u8::from(!mode.is_base()),
             mode,
             bit_depth,
             additional: vec![],
             matrix_issue: None,
+            invalid_base: false,
             source: mode.source(),
             cinema,
             fast: Lite,
@@ -6042,10 +6060,16 @@ mod tests {
             height: 1080,
             api: "vulkan".into(),
             shaders: String::new(),
-            gpu: None,
-            driver: None,
+            gpu: Some("fixture".into()),
+            driver: Some("fixture-driver".into()),
         };
-        let mut base = record(WorkloadMode::Standard, SampleDepth::Eight, Balanced);
+        let mut base = record(WorkloadMode::StandardChroma, SampleDepth::Eight, Lite);
+        base.merge_measurement(record(
+            WorkloadMode::AnimeUpscale720p,
+            SampleDepth::Eight,
+            Balanced,
+        ))
+        .unwrap();
         base.merge_measurement(record(
             WorkloadMode::ChromaUpscale720p,
             SampleDepth::Eight,
@@ -6061,6 +6085,10 @@ mod tests {
         rt.governor.on_power_update(PowerSource::Ac, false);
         rt.file_loaded_at = Some(Instant::now());
         rt.workload = Some(base);
+        rt.calibration_device = Some(neon_core::workload::CalibrationDevice {
+            gpu: "fixture".into(),
+            driver: "fixture-driver".into(),
+        });
         rt.apply_quality_plan(mock.handle());
         assert_eq!(
             rt.governor.current_tier(),
@@ -6079,7 +6107,31 @@ mod tests {
             WorkloadSource::Calibrated
         );
 
-        rt.workload.as_mut().unwrap().cinema = Lite;
+        let device = rt.calibration_device.take();
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            ["~~/shaders/CfL_Prediction.glsl"]
+        );
+        rt.calibration_device = Some(neon_core::workload::CalibrationDevice {
+            gpu: "fixture".into(),
+            driver: "different-driver".into(),
+        });
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            ["~~/shaders/CfL_Prediction.glsl"]
+        );
+        rt.calibration_device = device;
+
+        rt.workload
+            .as_mut()
+            .unwrap()
+            .additional
+            .iter_mut()
+            .find(|r| r.mode == WorkloadMode::AnimeUpscale720p)
+            .unwrap()
+            .cinema = Lite;
         rt.apply_quality_plan(mock.handle());
         assert_eq!(rt.governor.current_tier(), High);
         assert_eq!(
@@ -6254,6 +6306,7 @@ mod tests {
             bit_depth: neon_core::workload::SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
+            invalid_base: false,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,

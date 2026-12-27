@@ -1182,6 +1182,7 @@ mod draft_tests {
             bit_depth: neon_core::workload::SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
+            invalid_base: false,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,

@@ -132,7 +132,7 @@ fi
         self.tool(
             "mpv",
             &format!(
-                "#!/bin/sh\ntouch '{}'\nfor arg do\n    case \"$arg\" in --script=*) script=${{arg#--script=}};; esac\ndone\nout=$(sed -n 's/^local out_path = \\[=\\[\\(.*\\)\\]=\\]$/\\1/p' \"$script\")\n{body}\n{filter}\n",
+                "#!/bin/sh\ntouch '{}'\nprintf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/args-log\"\nfor arg do\n    case \"$arg\" in --script=*) script=${{arg#--script=}};; esac\ndone\nout=$(sed -n 's/^local out_path = \\[=\\[\\(.*\\)\\]=\\]$/\\1/p' \"$script\")\n{body}\n{filter}\n",
                 self.0.join("mpv-called").display()
             ),
         );
@@ -467,76 +467,40 @@ fn schema_two_retains_independent_rates_across_apply_and_interrupted_retest() {
     fs::write(dir.join("fonts/test.ttf"), "changed").unwrap();
     assert!(neon_core::workload::Workload::load(&dir).is_some());
     fs::write(dir.join("shaders/ArtCNN_C4F16.glsl"), "changed").unwrap();
+    assert!(neon_core::workload::Workload::load(&dir).is_some());
+    fs::write(dir.join("shaders/CfL_Prediction_Lite.glsl"), "changed").unwrap();
     assert!(neon_core::workload::Workload::load(&dir).is_none());
 }
 
 #[test]
-fn compact_measured_when_normal_workload_misses_deadline() {
-    let f = Fixture::new("compact-after-normal");
-    f.shaders();
-    let dir = f.0.join("install");
-    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
-    let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
-    let compact = "balanced 22 0 40 1920 1080 gpu-next vulkan 1 854 480 9 0 27 0 1\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 854 480 12 0 55 0 0\nlite 3 0 40 1920 1080 gpu-next vulkan 1 854 480 3 0 4 0 1";
-    let chroma = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 12 0 1\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1280 720 6 0 55 0 0\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
-    f.mpv_result(&format!(
-        r#"if grep -Fq 'local workload_mode = [=[chroma]=]' "$script"; then
-printf '{chroma}\nfast\n{chroma}\n' > "$out"
-elif grep -q 'source_width,source_height=854,480' "$script"; then
-printf '{compact}\nfast\n{compact}\n' > "$out"
-else
-printf '{normal}\nfast\n{normal}\n' > "$out"
-fi"#
-    ));
-    let result = f.run("calibrate");
-    assert!(result.status.success(), "{result:?}");
+fn default_chroma_rejection_never_starts_neural_workloads() {
     use neon_core::{
         config::HardwareTier,
         workload::{Workload, WorkloadMode},
     };
+    let f = Fixture::new("default-safe");
+    f.shaders();
+    let dir = f.0.join("install");
+    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
+    let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
+    f.mpv_result(&format!(
+        "printf '{normal}\\nfast\\n{normal}\\n' > \"$out\""
+    ));
+    let result = f.run("calibrate");
+    assert!(result.status.success(), "{result:?}");
     let profile = Workload::load(&dir).unwrap();
-    assert_eq!(
-        profile.source,
-        [1280, 720],
-        "do not overwrite a real 720p measurement"
-    );
+    assert_eq!(profile.mode, WorkloadMode::StandardChroma);
+    assert_eq!(profile.source, [1280, 720]);
     assert_eq!(profile.cinema, HardwareTier::Lite);
-    assert_eq!(profile.fast, HardwareTier::Lite);
-    assert_eq!(
-        profile.limit([1280, 720], [1920, 1080], 24., "vulkan"),
-        Some(HardwareTier::Lite)
-    );
-    assert_eq!(profile.additional.len(), 2);
-    let compact = profile
-        .additional
-        .iter()
-        .find(|r| r.mode == WorkloadMode::SdAnimeUpscale)
-        .unwrap();
-    assert_eq!(compact.source, [854, 480]);
-    assert_eq!(compact.cinema, HardwareTier::Balanced);
-    assert_eq!(compact.fast, HardwareTier::Lite);
-    assert_eq!(
-        compact.limit([716, 428], [1806, 1080], 24., "vulkan"),
-        Some(HardwareTier::Balanced)
-    );
-    assert_eq!(
-        compact.limit([1280, 720], [1920, 1080], 24., "vulkan"),
-        None
-    );
-    let chroma = profile
-        .additional
-        .iter()
-        .find(|r| r.mode == WorkloadMode::ChromaUpscale720p)
-        .unwrap();
-    assert_eq!(chroma.source, [1280, 720]);
-    assert_eq!(chroma.cinema, HardwareTier::Balanced);
-    assert_eq!(chroma.fast, HardwareTier::Balanced);
-    assert_eq!(profile.maximum_tier(), HardwareTier::Balanced);
-    let output = String::from_utf8_lossy(&result.stderr);
+    assert!(profile.additional.is_empty());
+    let args = fs::read_to_string(f.0.join("bin/args-log")).unwrap();
     assert!(
-        output.contains("rejected") && output.contains("720p") && output.contains("SD anime"),
-        "{output}"
+        args.contains("CfL_Prediction_Lite.glsl")
+            && !args.contains("ArtCNN")
+            && !args.contains("FSRCNNX"),
+        "{args}"
     );
+    assert!(!profile.qualified_shader(HardwareTier::High, "ArtCNN_C4F32.glsl"));
 }
 
 #[test]
@@ -571,18 +535,18 @@ fi"#);
 }
 
 #[test]
-fn failed_optional_phases_do_not_create_measurements() {
+fn failed_optional_native_phase_does_not_create_measurements() {
     use neon_core::{
         config::HardwareTier,
         workload::{CALIBRATION_MATRIX, Workload},
     };
-    let f = Fixture::new("optional-failure");
+    let f = Fixture::new("optional-native-failure");
     f.shaders();
     let dir = f.0.join("install");
     fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
-    let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
+    let normal = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7 0 1\\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1280 720 10 0 55 0 0\\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
     f.mpv_result(&format!(
-        r#"if grep -Fq 'local workload_mode = [=[standard]=]' "$script"; then
+        r#"if grep -Fq 'local workload_mode = [=[standard-chroma]=]' "$script"; then
 printf '{normal}\nfast\n{normal}\n' > "$out"
 else
 printf 'invalid\n' > "$out"
@@ -591,61 +555,49 @@ fi"#
     let result = f.run("calibrate");
     assert!(result.status.success(), "{result:?}");
     let p = Workload::load(&dir).unwrap();
-    assert_eq!(p.source, [1280, 720]);
-    assert_eq!(p.cinema, HardwareTier::Lite);
+    assert_eq!(p.cinema, HardwareTier::Balanced);
     assert!(p.additional.is_empty());
     assert!(!dir.join(CALIBRATION_MATRIX).exists());
     let output = String::from_utf8_lossy(&result.stderr);
     assert!(
-        output.contains("Not measured")
-            && output.contains("chroma-upscale-720p")
-            && output.contains("sd-anime-upscale"),
+        output.contains("Not measured") && output.contains("native-1080p"),
         "{output}"
     );
 }
 
 #[test]
-fn optional_cancellation_keeps_previous_receipts_and_fresh_measures_win_on_retry() {
+fn optional_native_cancellation_preserves_receipts_and_fresh_measures_win_on_retry() {
     use neon_core::{
         config::HardwareTier,
         workload::{CALIBRATION_MATRIX, Workload, WorkloadMode},
     };
-    let f = Fixture::new("optional-cancel");
+    let f = Fixture::new("native-optional-cancel");
     f.shaders();
     let dir = f.0.join("install");
     let raw = "schema_version = 2\n";
     fs::write(dir.join("neon.toml"), raw).unwrap();
-    let prior = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 6 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
-    f.mpv_result(&format!("printf '{prior}\nfast\n{prior}\n' > \"$out\""));
-    assert!(f.run("calibrate").status.success());
-    let prior_chroma = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 6 0 1\nhigh 7 0 40 1920 1080 gpu-next vulkan 1 1280 720 6 0 8 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
-    f.mpv_result(&format!(
-        "printf '{prior_chroma}\nfast\n{prior_chroma}\n' > \"$out\""
-    ));
-    assert!(
-        f.command("calibrate")
-            .args(["--workload", "chroma-upscale-720p"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let old_base = fs::read(dir.join("neon-calibration.json")).unwrap();
-    let old_matrix = fs::read(dir.join(CALIBRATION_MATRIX)).unwrap();
-    let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
-    let chroma = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 12 0 1\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1280 720 6 0 55 0 0\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
-    let scenario = |chroma: &str, sd: &str| {
+    let normal = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 6 0 1\\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1280 720 10 0 55 0 0\\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
+    let native_high = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1920 1080 5 0 6 0 1\\nhigh 7 0 40 1920 1080 gpu-next vulkan 1 1920 1080 6 0 8 0 1\\nlite 3 0 40 1920 1080 gpu-next vulkan 1 1920 1080 3 0 4 0 1";
+    let native_balanced = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1920 1080 5 0 12 0 1\\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1920 1080 6 0 55 0 0\\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1920 1080 3 0 5 0 1";
+    let scenario = |native: &str| {
         format!(
-            r#"if grep -Fq 'local workload_mode = [=[chroma]=]' "$script"; then
-printf '{chroma}\nfast\n{chroma}\n' > "$out"
-elif grep -q 'source_width,source_height=854,480' "$script"; then
-printf '{sd}\n' > "$out"
-else
+            r#"if grep -Fq 'local workload_mode = [=[standard-chroma]=]' "$script"; then
 printf '{normal}\nfast\n{normal}\n' > "$out"
+else
+printf '{native}\nfast\n{native}\n' > "$out"
 fi"#
         )
     };
-    f.mpv_result(&scenario(chroma, "aborted"));
+    f.mpv_result(&scenario(native_high));
+    assert!(f.run("calibrate").status.success());
+    let old_base = fs::read(dir.join("neon-calibration.json")).unwrap();
+    let old_matrix = fs::read(dir.join(CALIBRATION_MATRIX)).unwrap();
+
+    f.mpv_result(&format!(
+        r#"if grep -Fq 'local workload_mode = [=[standard-chroma]=]' "$script"; then
+printf '{normal}\nfast\n{normal}\n' > "$out"
+else printf 'aborted\n' > "$out"; fi"#
+    ));
     let result = f.run("calibrate");
     assert_eq!(result.status.code(), Some(130));
     assert_eq!(
@@ -655,33 +607,21 @@ fi"#
     assert_eq!(fs::read(dir.join(CALIBRATION_MATRIX)).unwrap(), old_matrix);
     assert_eq!(f.config(), raw.as_bytes());
 
-    f.mpv_result(&scenario(chroma, "invalid"));
+    f.mpv_result(&scenario(native_balanced));
     let result = f.run("calibrate");
     assert!(result.status.success(), "{result:?}");
     let p = Workload::load(&dir).unwrap();
-    assert_eq!(p.cinema, HardwareTier::Lite);
     assert_eq!(p.additional.len(), 1);
-    assert_eq!(p.additional[0].mode, WorkloadMode::ChromaUpscale720p);
-    assert_eq!(
-        p.additional[0].cinema,
-        HardwareTier::Balanced,
-        "fresh measured cap must replace prior High"
-    );
-    assert_eq!(f.config(), raw.as_bytes());
-
-    let valid_matrix = fs::read(dir.join(CALIBRATION_MATRIX)).unwrap();
-    f.mpv_result(&scenario("invalid", "invalid"));
-    let result = f.run("calibrate");
-    assert!(result.status.success(), "{result:?}");
-    let output = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        output.contains("Not measured") && output.contains("Retained"),
-        "{output}"
-    );
-    assert_eq!(
-        fs::read(dir.join(CALIBRATION_MATRIX)).unwrap(),
-        valid_matrix
-    );
+    assert_eq!(p.additional[0].mode, WorkloadMode::Native1080p);
+    assert_eq!(p.additional[0].cinema, HardwareTier::Balanced);
+    let matrix = fs::read(dir.join(CALIBRATION_MATRIX)).unwrap();
+    f.mpv_result(&format!(
+        r#"if grep -Fq 'local workload_mode = [=[standard-chroma]=]' "$script"; then
+printf '{normal}\nfast\n{normal}\n' > "$out"
+else printf 'invalid\n' > "$out"; fi"#
+    ));
+    assert!(f.run("calibrate").status.success());
+    assert_eq!(fs::read(dir.join(CALIBRATION_MATRIX)).unwrap(), matrix);
 }
 
 #[test]
@@ -772,7 +712,11 @@ fn unverified_high_chain_cannot_be_reported_as_measured() {
     f.shaders();
     let dir = f.0.join("install");
     fs::write(dir.join("neon.toml"), "schema_version=2\n").unwrap();
-    fs::write(dir.join("shaders/ArtCNN_C4F32.glsl"), "//!HOOK MODIFIED\n").unwrap();
+    fs::write(
+        dir.join("shaders/CfL_Prediction.glsl"),
+        "//!HOOK MODIFIED\n",
+    )
+    .unwrap();
     let rows = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7 0 1\\nhigh 6 0 40 1920 1080 gpu-next vulkan 1 1280 720 12 0 8 0 1\\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
     f.mpv_result(&format!("printf '{rows}\\nfast\\n{rows}\\n' > \"$out\""));
     let result = f.run("calibrate");

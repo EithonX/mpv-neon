@@ -206,7 +206,7 @@ impl CalibrationBitDepth {
 impl CalibrationWorkload {
     pub fn mode(self) -> WorkloadMode {
         match self {
-            Self::Standard => WorkloadMode::Standard,
+            Self::Standard => WorkloadMode::StandardChroma,
             Self::Native1080p => WorkloadMode::Native1080p,
             Self::AnimeUpscale1080p => WorkloadMode::AnimeUpscale1080p,
             Self::CinemaUpscale1080p => WorkloadMode::CinemaUpscale1080p,
@@ -226,7 +226,7 @@ pub fn run_calibration(
     depth: SampleDepth,
     allow_supplemental: bool,
 ) -> Result<CalibrationOutcome, String> {
-    if mode == WorkloadMode::Standard && depth != SampleDepth::Eight {
+    if mode.is_base() && depth != SampleDepth::Eight {
         return Err(
             "Run standard 8-bit calibration first; select a targeted workload for 10-bit SDR."
                 .into(),
@@ -262,9 +262,9 @@ pub fn run_calibration(
     let primary_source = mode.source();
 
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
-    if mode == WorkloadMode::Standard {
+    if mode.is_base() {
         ui::subtitle(
-            "Adaptive GPU test · up to 60 seconds. Each tier and frame rate runs in a fresh test window.",
+            "Adaptive chroma test · up to 60 seconds. Each tier and frame rate runs in a fresh test window.",
         );
     } else {
         ui::subtitle(&format!(
@@ -323,7 +323,7 @@ pub fn run_calibration(
     };
     let mut source = primary_source;
     let mut result = run(source);
-    if mode == WorkloadMode::Standard
+    if mode.is_base()
         && let Err(BenchReject::Window(w, h, true)) = &result
         && *w > COMPACT[0] * 13 / 10
         && *h > COMPACT[1] * 13 / 10
@@ -359,7 +359,7 @@ pub fn run_calibration(
         Err(BenchReject::Incomplete(reason) | BenchReject::Insufficient(reason)) => {
             return Ok(CalibrationOutcome::Incomplete(reason));
         }
-        Err(BenchReject::Window(width, height, _)) if mode != WorkloadMode::Standard => {
+        Err(BenchReject::Window(width, height, _)) if !mode.is_base() => {
             return Ok(CalibrationOutcome::Incomplete(format!(
                 "Measured image {width}×{height} does not match {} workload. Use an appropriate display or run standard calibration.",
                 mode.label()
@@ -428,15 +428,18 @@ pub fn run_calibration(
         outcome.shader_failed,
     );
     let mut profile = workload_record(&outcome, mode, depth, source, &fingerprint, hw, chosen_tier);
-    if mode == WorkloadMode::Standard && used_live_benchmark {
+    if mode.is_base() && used_live_benchmark {
         if !allow_supplemental {
             ui::phase_info(
                 "Calibration",
                 "Legacy settings store only a tier. Review neon config migrate to save measured workload limits.",
             );
-        } else if chosen_tier == HardwareTier::Lite
+        } else if source == NORMAL
+            && chosen_tier > HardwareTier::Lite
             && !outcome.cinema_inconclusive
-            && source == NORMAL
+            && outcome.geometry.is_some_and(|(w, h)| {
+                WorkloadMode::Native1080p.geometry_matches([1920, 1080], [w, h])
+            })
             && let Some(base) = profile.as_mut()
         {
             let context = SupplementalBench {
@@ -448,20 +451,12 @@ pub fn run_calibration(
                 heuristic,
                 pins: &pins,
             };
-            for (candidate, sample, generate, command) in [
-                (
-                    WorkloadMode::ChromaUpscale720p,
-                    sample_path.clone(),
-                    false,
-                    "neon calibrate --workload chroma-upscale-720p",
-                ),
-                (
-                    WorkloadMode::SdAnimeUpscale,
-                    temp_dir.join("compact.mkv"),
-                    true,
-                    "neon calibrate --workload sd-anime-upscale",
-                ),
-            ] {
+            for (candidate, sample, generate, command) in [(
+                WorkloadMode::Native1080p,
+                temp_dir.join("native1080p.mkv"),
+                true,
+                "neon calibrate --workload native-1080p",
+            )] {
                 if CANCELLED.load(Ordering::Relaxed) {
                     return Ok(cancelled_outcome());
                 }
@@ -530,7 +525,8 @@ pub(crate) fn retain_verified_rates(
     cinema_inconclusive: bool,
     fast_inconclusive: bool,
 ) -> bool {
-    if fresh.mode != prior.mode
+    if prior.invalid_base
+        || fresh.mode != prior.mode
         || fresh.bit_depth != prior.bit_depth
         || fresh.source != prior.source
         || fresh.width != prior.width
@@ -574,11 +570,12 @@ fn workload_record(
 ) -> Option<Workload> {
     let ((w, h), fast) = outcome.geometry.zip(outcome.fast)?;
     Some(Workload {
-        matrix_version: u8::from(mode != WorkloadMode::Standard),
+        matrix_version: u8::from(!mode.is_base()),
         mode,
         bit_depth: depth,
         additional: Vec::new(),
         matrix_issue: None,
+        invalid_base: false,
         source,
         cinema: chosen_tier,
         shaders: fingerprint.to_owned(),
@@ -1051,6 +1048,7 @@ fn build_phase_lua(
         "local source_width,source_height={w},{h}\nlocal renderer_formats = {{ {formats} }}\nlocal sample_duration = {SAMPLE_DURATION_SECS}\nlocal workload_mode = {}\nlocal out_path = {}\nlocal warmup = {BENCH_WARMUP_FRAMES}\nlocal last_sample = {BENCH_LAST_SAMPLE_FRAME}\nlocal min_samples = {MIN_BENCH_SAMPLES}\nlocal reject_samples = {REJECT_SAMPLES}\nlocal reject_ms = {:.9}\nlocal phase_tier = {}\nlocal phase_fps = {fps}\nlocal phase_shaders = {}\n",
         lua_long_string(match mode {
             WorkloadMode::Standard => "standard",
+            WorkloadMode::StandardChroma => "standard-chroma",
             WorkloadMode::Native1080p => "native",
             WorkloadMode::AnimeUpscale1080p
             | WorkloadMode::AnimeUpscale720p
@@ -2107,6 +2105,7 @@ mod tests {
             bit_depth: SampleDepth::Eight,
             additional: vec![],
             matrix_issue: None,
+            invalid_base: false,
             source: NORMAL,
             cinema,
             fast,

@@ -1191,6 +1191,32 @@ fn cmd_open(
         &mut cmd,
         !private && !safe && std::env::var("NEON_OFFLINE").as_deref() != Ok("1"),
     );
+    cmd.env_remove("NEON_CALIBRATION_DEVICE");
+    if !safe {
+        let measurements = neon_core::workload::PowerCalibration::load(&paths.config_dir);
+        if measurements
+            .ac
+            .workload
+            .iter()
+            .chain(measurements.battery.iter())
+            .flat_map(neon_core::workload::Workload::measurements)
+            .any(neon_core::workload::Workload::permits_expensive_shaders)
+        {
+            let hardware = HardwareProfile::detect();
+            if hardware.display_gpu_known
+                && hardware.gpus.len() == 1
+                && let Some(driver) = hardware.gpu_driver
+            {
+                let device = neon_core::workload::CalibrationDevice {
+                    gpu: hardware.gpu_name,
+                    driver,
+                };
+                if let Ok(value) = serde_json::to_string(&device) {
+                    cmd.env("NEON_CALIBRATION_DEVICE", value);
+                }
+            }
+        }
+    }
     cmd.env_remove("NEON_HISTORY_RESUME");
     if let Some(entry) = history_resume {
         cmd.args(["--resume-playback=no", "--start=0"]);
@@ -1722,7 +1748,7 @@ fn cmd_install_with_manifest(
         match apply_calibration(
             paths,
             &hw,
-            neon_core::workload::WorkloadMode::Standard,
+            neon_core::workload::WorkloadMode::StandardChroma,
             neon_core::workload::SampleDepth::Eight,
         ) {
             Ok(CalibrationApply::Terminated) => {
@@ -2272,7 +2298,7 @@ fn apply_calibration(
     let schema = neon_core::config::sparse::SparseConfig::from_toml_str(&initial.0)
         .map_err(|e| e.to_string())?
         .schema_version;
-    let standard = mode == neon_core::workload::WorkloadMode::Standard;
+    let standard = mode.is_base();
     if standard && depth != neon_core::workload::SampleDepth::Eight {
         return Err("Run standard 8-bit calibration first; choose --workload anime-upscale-720p --bit-depth 10 or another matching targeted workload.".into());
     }
@@ -2386,7 +2412,16 @@ fn apply_calibration(
             let mut base = measurement;
             if let Some(previous) = previous {
                 let mut retained = 0;
-                for record in previous.additional {
+                let mut prior_records = previous.additional.clone();
+                if previous.mode == neon_core::workload::WorkloadMode::Standard
+                    && !previous.invalid_base
+                {
+                    let mut legacy = previous;
+                    legacy.matrix_version = 1;
+                    legacy.additional.clear();
+                    prior_records.push(legacy);
+                }
+                for record in prior_records {
                     if base.additional.iter().any(|fresh| {
                         fresh.mode == record.mode && fresh.bit_depth == record.bit_depth
                     }) {
