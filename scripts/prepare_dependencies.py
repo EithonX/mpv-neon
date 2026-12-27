@@ -1,6 +1,7 @@
 """Materialize the reviewed zbus backport without tracking upstream source."""
 import argparse
 import hashlib
+import http.client
 import io
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -10,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-from audit_dependencies import ROOT, UPSTREAM_SHA, VENDOR, VENDOR_SHA, vendor_digest
+from audit_dependencies import ROOT, UPSTREAM_SHA, VENDOR, VENDOR_SHA, require_directory, vendor_digest
 
 ARCHIVE_NAME = "zbus-5.19.0"
 URL = f"https://static.crates.io/crates/zbus/{ARCHIVE_NAME}.crate"
@@ -30,11 +31,17 @@ def download():
     for attempt in range(3):
         try:
             with opener.open(req, timeout=30) as response:
-                return response.read(MAX_ARCHIVE + 1)
+                declared = response.headers.get("Content-Length")
+                if declared is not None and (not declared.isdecimal() or int(declared) > MAX_ARCHIVE):
+                    raise ValueError("Invalid or oversized crate response")
+                data = response.read(MAX_ARCHIVE + 1)
+                if declared is not None and len(data) != int(declared):
+                    raise http.client.IncompleteRead(data, int(declared) - len(data))
+                return data
         except urllib.error.HTTPError as error:
             if error.code not in {429, 500, 502, 503, 504} or attempt == 2:
                 raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
             if attempt == 2:
                 raise
         time.sleep(2 ** attempt)
@@ -67,18 +74,23 @@ def unpack(data, work):
 
 
 def verify(path):
-    if vendor_digest(path) != VENDOR_SHA:
-        raise ValueError(f"Backport differs from reviewed source: {path}")
+    actual = vendor_digest(path)
+    if actual != VENDOR_SHA:
+        raise ValueError(f"Backport differs from reviewed source: {path} "
+                         f"(expected {VENDOR_SHA}, got {actual})")
 
 
 def prepare(root=ROOT, archive=None):
     target = root / VENDOR
-    if target.exists() or target.is_symlink():
+    target.parent.mkdir(exist_ok=True)
+    require_directory(target.parent)
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
         verify(target)
         return
-    target.parent.mkdir(exist_ok=True)
-    if target.parent.is_symlink():
-        raise ValueError("Linked dependency directory")
     if archive is None:
         data = download()
     else:
@@ -90,7 +102,7 @@ def prepare(root=ROOT, archive=None):
         extracted = work / ARCHIVE_NAME
         patch = root / "patches/zbus-5.19.0.patch"
         subprocess.run(
-            ["git", "-c", "core.autocrlf=false", "apply", "--no-index", "--binary",
+            ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--no-index", "--binary",
              "--whitespace=nowarn", f"--directory={extracted.relative_to(root).as_posix()}",
              str(patch)], cwd=root, check=True,
         )
@@ -109,7 +121,7 @@ def main():
     args = parser.parse_args()
     try:
         prepare(archive=args.archive)
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, http.client.HTTPException, tarfile.TarError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Dependency preparation failed: {error}") from error
     print("Reviewed zbus backport ready.")
 

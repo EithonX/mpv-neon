@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,16 +25,34 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def checked_stat(path):
+    info = path.lstat()
+    require(not stat.S_ISLNK(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+            f"Linked vendor path: {path}")
+    return info
+
+
+def require_directory(path):
+    require(stat.S_ISDIR(checked_stat(path).st_mode),
+            f"Not a regular vendor directory: {path}")
+
+
 def vendor_digest(root):
-    require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(),
-            "Missing or linked zbus vendor directory")
+    require_directory(root.parent)
+    require_directory(root)
     files = []
-    for path in sorted(root.rglob("*")):
-        require(not path.is_symlink(), f"Linked vendor path: {path}")
-        if path.is_dir():
-            continue
-        require(path.is_file(), f"Non-regular vendor path: {path}")
-        files.append((path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
+
+    def visit(directory):
+        for path in sorted(directory.iterdir(), key=lambda entry: entry.name):
+            info = checked_stat(path)
+            if stat.S_ISDIR(info.st_mode):
+                visit(path)
+            else:
+                require(stat.S_ISREG(info.st_mode), f"Non-regular vendor path: {path}")
+                files.append((path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
+
+    visit(root)
     return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
 
 

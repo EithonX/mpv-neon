@@ -181,6 +181,8 @@ jobs:
         with:
           toolchain: 1.101.0
           components: clippy
+      - name: Check dependency preparation on Windows
+        run: python -m unittest discover -s scripts -p test_prepare_dependencies.py
       - name: Prepare reviewed dependencies
         run: python scripts/prepare_dependencies.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2

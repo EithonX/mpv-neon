@@ -1,9 +1,11 @@
 import copy
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import stat
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import audit_dependencies as audit
@@ -88,6 +90,46 @@ class AuditGate(unittest.TestCase):
             (root / "linked").symlink_to(path)
             with self.assertRaises(ValueError):
                 audit.vendor_digest(root)
+
+    def test_vendor_digest_uses_case_sensitive_posix_component_order(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "vendor"
+            root.mkdir()
+            (root / "README").write_bytes(b"readme")
+            (root / "Cargo.toml").write_bytes(b"manifest")
+            (root / "alpha").mkdir()
+            (root / "alpha" / "source.rs").write_bytes(b"source")
+            (root / "alpha.txt").write_bytes(b"separate file")
+            names = ("Cargo.toml", "README", "alpha/source.rs", "alpha.txt")
+            files = [(name, hashlib.sha256((root / name).read_bytes()).hexdigest())
+                     for name in names]
+            expected = hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
+            self.assertEqual(audit.vendor_digest(root), expected)
+
+            def windows_less(left, right):
+                return PureWindowsPath(*left.parts) < PureWindowsPath(*right.parts)
+            with patch.object(type(root), "__lt__", windows_less):
+                self.assertEqual(audit.vendor_digest(root), expected)
+
+    def test_vendor_rejects_windows_reparse_points_before_traversal(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "vendor"
+            link = root / "junction"
+            link.mkdir(parents=True)
+            original = type(root).lstat
+
+            def reparse_stat(path, *args, **kwargs):
+                info = original(path, *args, **kwargs)
+                if path == link:
+                    return SimpleNamespace(st_mode=info.st_mode,
+                                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return info
+
+            with patch.object(type(root), "lstat", reparse_stat):
+                with self.assertRaisesRegex(ValueError, "Linked vendor path"):
+                    audit.vendor_digest(root)
+                with self.assertRaisesRegex(ValueError, "Linked vendor path"):
+                    audit.require_directory(link)
 
     def test_report_disposition(self):
         with patch.object(audit, "ADVISORY_SHA", self.review_sha):
