@@ -287,6 +287,16 @@ do
     check("timer has not paused early",not props.pause and row("playback","Sleep timer").value=="00:01")
     advance(1)
     check("timer pauses once and clears",props.pause and row("playback","Sleep timer").value=="Off")
+    local expired=0
+    Pages.on_sleep_expire=function() expired=expired+1 end
+    props.pause=false
+    idle=true
+    row("sleep_timer","Custom time…").action(); picker.submit("1")
+    advance(60)
+    check("idle timer expiry reaches pending recovery owner without forcing unrelated playback",expired==1 and not props.pause
+        and row("playback","Sleep timer").value=="Off")
+    Pages.on_sleep_expire=nil
+    idle=false
     props.pause=false
     row("sleep_timer","15 min").action()
     local cancel=row("sleep_timer","Cancel timer")

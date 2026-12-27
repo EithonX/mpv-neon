@@ -111,35 +111,47 @@ impl Anchor {
         })
     }
 
-    fn adjacent_to(&self, previous: &Self, mpv: &MpvHandle, scope: Scope) -> bool {
+    fn same_queue(&self, previous: &Self, mpv: &MpvHandle, scope: Scope) -> bool {
         if self.entry == previous.entry
             || (scope == Scope::Series && (self.series.is_none() || self.series != previous.series))
         {
             return false;
         }
-        [self.position.checked_sub(1), self.position.checked_add(1)]
-            .into_iter()
-            .flatten()
-            .filter(|p| *p >= 0)
-            .any(|p| {
-                mpv.get_property_i64(&format!("playlist/{p}/id")) == Some(previous.entry)
-                    && mpv
-                        .get_property_string(&format!("playlist/{p}/filename"))
-                        .as_deref()
-                        == Some(previous.filename.as_str())
+        // The old position is a fast path, not an identity. Reordering or
+        // jumping over episodes must not erase a choice in the same live queue.
+        if mpv.get_property_i64(&format!("playlist/{}/id", previous.position))
+            == Some(previous.entry)
+            && mpv
+                .get_property_string(&format!("playlist/{}/filename", previous.position))
+                .as_deref()
+                == Some(previous.filename.as_str())
+        {
+            return true;
+        }
+        mpv.get_property_json("playlist")
+            .as_ref()
+            .and_then(|list| list.as_array())
+            .is_some_and(|items| {
+                items.iter().any(|entry| {
+                    entry["id"].as_i64() == Some(previous.entry)
+                        && entry["filename"].as_str() == Some(previous.filename.as_str())
+                })
             })
     }
 
     fn verified_reload(&self, previous: &Self, mpv: &MpvHandle) -> bool {
         let marked = mpv
-            .get_property_string("user-data/neon/reload-entry")
+            .get_property_json("user-data/neon/reload-entry")
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
             .and_then(|s| s.parse::<i64>().ok())
             == Some(self.entry);
         let retry = crate::cache_ctrl::is_network_path(&self.path)
             && mpv.get_property_flag("user-data/neon/retrying") == Some(true)
             && !matches!(
-                mpv.get_property_string("user-data/neon/disk-identity")
-                    .as_deref(),
+                mpv.get_property_json("user-data/neon/disk-identity")
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str),
                 Some("changed" | "unverified")
             );
         (marked || retry)
@@ -472,17 +484,17 @@ impl Continuity {
             .as_ref()
             .zip(self.anchor.as_ref())
             .is_some_and(|(a, b)| a.verified_reload(b, mpv));
-        let adjacent = current
+        let same_queue = current
             .as_ref()
             .zip(self.anchor.as_ref())
-            .is_some_and(|(a, b)| a.adjacent_to(b, mpv, self.status.scope));
+            .is_some_and(|(a, b)| a.same_queue(b, mpv, self.status.scope));
         let reset_audio = self.audio.is_some() && !reload;
         let reset_subs = std::array::from_fn(|i| self.subtitles[i].is_some() && !reload);
-        if !adjacent && !reload {
+        if !same_queue && !reload {
             self.clear();
         }
         self.anchor = current;
-        self.active = adjacent || reload;
+        self.active = same_queue || reload;
         self.status.audio = Status::Automatic;
         self.status.primary = Status::Automatic;
         self.status.secondary = Status::Automatic;
@@ -787,12 +799,18 @@ mod tests {
         assert_eq!(c.sub_resolution(0, &[]), Some(Resolution::Selected(None)));
         load(&mut mock, "0", "Show.S01E01.mkv");
         c.begin(mock.handle());
+        assert_eq!(c.status.scope, Scope::Playlist);
+        assert_eq!(c.sub_resolution(0, &[]), Some(Resolution::Selected(None)));
+        mock.set_prop("playlist/0/id", "50");
+        mock.set_prop("playlist/0/filename", "Fresh.mkv");
+        mock.set_prop("path", "Fresh.mkv");
+        c.begin(mock.handle());
         assert_eq!(c.status.scope, Scope::Series);
         assert_eq!(c.sub_resolution(0, &[]), None);
     }
 
     #[test]
-    fn reordered_queue_matches_current_neighbors_by_entry_identity() {
+    fn reordered_queue_matches_entry_identity() {
         let mut mock = queue();
         let mut c = Continuity::default();
         c.begin(mock.handle());
@@ -804,9 +822,26 @@ mod tests {
         mock.set_prop("playlist/1/filename", "Show.S01E03.mkv");
         mock.set_prop("playlist/2/id", "10");
         mock.set_prop("playlist/2/filename", "Show.S01E01.mkv");
+        mock.set_prop("playlist", r#"[{"id":20,"filename":"Show.S01E02.mkv"},{"id":30,"filename":"Show.S01E03.mkv"},{"id":10,"filename":"Show.S01E01.mkv"}]"#);
         load(&mut mock, "1", "Show.S01E03.mkv");
         c.begin(mock.handle());
         assert_eq!(c.sub_resolution(1, &[]), Some(Resolution::Selected(None)));
+    }
+
+    #[test]
+    fn nonadjacent_episode_jump_retains_choices_only_in_the_same_live_queue() {
+        let mut mock = queue();
+        let mut c = Continuity::default();
+        c.begin(mock.handle());
+        c.record_sub(0, None, &[]);
+        load(&mut mock, "2", "Show.S01E03.mkv");
+        c.begin(mock.handle());
+        assert_eq!(c.sub_resolution(0, &[]), Some(Resolution::Selected(None)));
+        mock.set_prop("playlist/2/id", "50");
+        mock.set_prop("playlist/2/filename", "Show.S01E04.mkv");
+        mock.set_prop("path", "Show.S01E04.mkv");
+        c.begin(mock.handle());
+        assert_eq!(c.sub_resolution(0, &[]), None);
     }
 
     #[test]

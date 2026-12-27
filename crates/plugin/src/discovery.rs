@@ -4,10 +4,11 @@ use neon_core::subs::scorer::{SubTrack, TrackCoverage, TrackWording, extract_tra
 use neon_core::title::{clean_local_basename, title_from_url};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod provider;
@@ -322,7 +323,7 @@ pub enum Job {
     Public(Box<public::Task>),
     Subdl(Box<subdl::Task>),
     Local(PathBuf),
-    Episodes(PathBuf),
+    Episodes(Arc<EpisodeQueue>),
     Search(String, MatchContext),
     Download(u64, String, String),
 }
@@ -375,7 +376,7 @@ struct ChoiceDisplay {
 enum Action {
     Public(Box<public::Task>),
     Subdl(Box<subdl::Task>),
-    Append(Vec<PathBuf>),
+    Append(Vec<PathBuf>, Arc<EpisodeQueue>),
     Download(u64, String, String),
 }
 impl Action {
@@ -385,7 +386,7 @@ impl Action {
             || matches!(self, Self::Subdl(task) if matches!(task.as_ref(), subdl::Task::Fetch { .. }))
     }
     fn is_commit(&self) -> bool {
-        self.is_download() || matches!(self, Self::Append(_))
+        self.is_download() || matches!(self, Self::Append(..))
     }
 }
 
@@ -407,7 +408,83 @@ fn episode(path: &Path) -> Option<(String, Option<u32>, u32)> {
     let e = parse_anime_episode(path.file_name()?.to_str()?)?;
     Some((e.title.to_lowercase(), e.season, e.episode))
 }
-fn following(path: &Path) -> Result<Vec<Choice>> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct EpisodeQueue {
+    entries: Vec<(i64, String)>,
+    base: PathBuf,
+    queued: BTreeSet<u32>,
+}
+
+fn playlist_entries(mpv: &MpvHandle) -> Result<Vec<(i64, String)>> {
+    let value = mpv
+        .get_property_json("playlist")
+        .ok_or("Playlist unavailable")?;
+    let entries = value
+        .as_array()
+        .filter(|items| !items.is_empty() && items.len() <= 2000)
+        .ok_or("Playlist unavailable")?;
+    entries
+        .iter()
+        .map(|item| {
+            let id = item["id"]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or("Playlist unavailable")?;
+            let name = item["filename"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Playlist unavailable")?;
+            Ok((id, name.to_owned()))
+        })
+        .collect()
+}
+
+impl EpisodeQueue {
+    fn capture(mpv: &MpvHandle) -> Result<Self> {
+        let entries = playlist_entries(mpv)?;
+        if mpv.get_property_i64("playlist-playing-pos") != Some(entries.len() as i64 - 1) {
+            return Err("Playlist changed · Reopen More episodes");
+        }
+        let path = mpv
+            .get_property_string("path")
+            .and_then(|p| crate::history::local_path(&p))
+            .map(PathBuf::from)
+            .ok_or("Folder unavailable")?;
+        let tail = crate::history::local_path(&entries.last().ok_or("Playlist unavailable")?.1)
+            .map(PathBuf::from)
+            .ok_or("Playlist unavailable")?;
+        if !same_file_path(&path, &tail) {
+            return Err("Playlist changed · Reopen More episodes");
+        }
+        let (title, season, _) = episode(&path).ok_or("Episode not recognized")?;
+        let dir = path.parent().ok_or("Folder unavailable")?;
+        let queued = entries
+            .iter()
+            .filter_map(|(_, name)| {
+                let file = PathBuf::from(crate::history::local_path(name)?);
+                let (t, s, n) = episode(&file)?;
+                (t == title && s == season && same_file_path(file.parent()?, dir)).then_some(n)
+            })
+            .collect();
+        Ok(Self {
+            entries,
+            base: path,
+            queued,
+        })
+    }
+
+    #[cfg(test)]
+    fn fixture(base: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Vec::new(),
+            base,
+            queued: BTreeSet::new(),
+        })
+    }
+}
+
+fn following(queue: Arc<EpisodeQueue>) -> Result<Vec<Choice>> {
+    let path = &queue.base;
     let (title, season, current) = episode(path).ok_or("Episode not recognized")?;
     let dir = path.parent().ok_or("Folder unavailable")?;
     let mut found = BTreeMap::<u32, Vec<PathBuf>>::new();
@@ -427,6 +504,7 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
             && name == title
             && season == s
             && n > current
+            && !queue.queued.contains(&n)
         {
             found.entry(n).or_default().push(p)
         }
@@ -445,7 +523,7 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
             );
             choices.push(Choice {
                 label,
-                action: Action::Append(vec![p]),
+                action: Action::Append(vec![p], queue.clone()),
                 display: None,
             });
             if choices.len() == 50 {
@@ -461,7 +539,7 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
             0,
             Choice {
                 label: format!("Queue next {} episodes", run.len()),
-                action: Action::Append(run),
+                action: Action::Append(run, queue),
                 display: None,
             },
         )
@@ -471,9 +549,12 @@ fn following(path: &Path) -> Result<Vec<Choice>> {
     }
     Ok(choices)
 }
-fn append_episodes(mpv: &MpvHandle, paths: &[PathBuf]) -> Result<()> {
-    if mpv.get_property_i64("playlist-count") != Some(1) {
-        return Err("Playlist changed");
+fn append_episodes(mpv: &MpvHandle, queue: &EpisodeQueue, paths: &[PathBuf]) -> Result<()> {
+    if EpisodeQueue::capture(mpv).as_ref() != Ok(queue) {
+        return Err("Playlist changed · Reopen More episodes");
+    }
+    if queue.entries.len() + paths.len() > 2000 {
+        return Err("Playlist too large to extend");
     }
     let paths = paths
         .iter()
@@ -484,14 +565,26 @@ fn append_episodes(mpv: &MpvHandle, paths: &[PathBuf]) -> Result<()> {
             path.to_str().ok_or("Invalid filename")
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut expected = queue.entries.clone();
     for (i, path) in paths.iter().enumerate() {
+        let error = if i == 0 {
+            "Could not append episode"
+        } else {
+            "Only some episodes appended · Check playlist"
+        };
         if mpv.command(&["loadfile", path, "append"]) < 0 {
-            return Err(if i == 0 {
-                "Could not append episode"
-            } else {
-                "Only some episodes appended · Check playlist"
-            });
+            return Err(error);
         }
+        let observed = playlist_entries(mpv).map_err(|_| error)?;
+        if observed.len() != expected.len() + 1
+            || observed[..expected.len()] != expected
+            || !observed
+                .last()
+                .is_some_and(|(_, name)| same_file_path(Path::new(name), Path::new(path)))
+        {
+            return Err("Playlist changed · Check playlist");
+        }
+        expected = observed;
     }
     Ok(())
 }
@@ -500,7 +593,7 @@ pub fn run(job: Job) -> Result<Answer> {
     match job {
         Job::Public(task) => public::run(*task),
         Job::Subdl(task) => subdl::run(*task),
-        Job::Episodes(path) => following(&path).map(Answer::Choices),
+        Job::Episodes(queue) => following(queue).map(Answer::Choices),
         Job::Search(query, release) => provider::search(&query, &release).map(Answer::Choices),
         Job::Download(id, title, lang) => provider::download(id, title, lang).map(Answer::Subtitle),
         Job::Local(path) => {
@@ -590,9 +683,10 @@ impl Finder {
         }
     }
 
-    pub fn reset(&mut self, mpv: &MpvHandle) {
+    pub fn reset(&mut self, mpv: &MpvHandle, retained: &[PathBuf]) {
         self.cancel();
-        self.files.clear();
+        self.files
+            .retain(|file| retained.iter().any(|path| same_file_path(path, &file.path)));
         for key in ["user-data/neon/catalog", "user-data/neon/finder"] {
             publish(mpv, key, &json!({}))
         }
@@ -818,13 +912,13 @@ impl Finder {
                 }
                 self.cancel();
                 match action {
-                    Action::Append(paths) => {
+                    Action::Append(paths, queue) => {
                         let generation = args
                             .get(1)
                             .and_then(|s| s.parse::<u64>().ok())
                             .ok_or("Invalid generation")?;
                         let choice_request = value.parse::<u64>().map_err(|_| "Invalid request")?;
-                        let result = append_episodes(mpv, &paths);
+                        let result = append_episodes(mpv, &queue, &paths);
                         let outcome = match result {
                             Ok(()) => json!({"status":"queued","count":paths.len()}),
                             Err(error) => json!({"status":"failed","error":error}),
@@ -856,11 +950,9 @@ impl Finder {
                     }
                 }
             }
-            Some("episodes")
-                if !path.contains("://") && mpv.get_property_i64("playlist-count") == Some(1) =>
-            {
+            Some("episodes") if !path.contains("://") => {
                 self.online_job = false;
-                Job::Episodes(std::path::absolute(path).map_err(|_| "Folder unavailable")?)
+                Job::Episodes(Arc::new(EpisodeQueue::capture(mpv)?))
             }
             Some(kind @ ("local" | "search" | "gest" | "stremio" | "subdl")) => {
                 self.cancel();
@@ -962,7 +1054,7 @@ impl Finder {
     ) {
         let episodes = choices
             .first()
-            .is_some_and(|c| matches!(c.action, Action::Append(_)));
+            .is_some_and(|c| matches!(c.action, Action::Append(..)));
         let labels: Vec<_> = choices.iter().map(|c| &c.label).collect();
         let commits: Vec<_> = choices.iter().map(|c| c.action.is_commit()).collect();
         let display: Vec<_> = choices.iter().map(|c| &c.display).collect();
@@ -1015,7 +1107,7 @@ impl Finder {
             Answer::Choices(choices) => {
                 let episodes = choices
                     .first()
-                    .is_some_and(|c| matches!(c.action, Action::Append(_)));
+                    .is_some_and(|c| matches!(c.action, Action::Append(..)));
                 if !episodes && self.selection != selection(mpv) {
                     self.publish_outcome(
                         mpv,
@@ -1154,6 +1246,31 @@ mod tests {
         );
         finder.files.clear();
         assert!(user.path.exists());
+    }
+
+    #[test]
+    fn ending_a_file_retains_only_selected_retry_subtitles_until_next_inventory() {
+        let mut finder = Finder::default();
+        for text in ["Retained", "Unselected"] {
+            finder.files.push(
+                provider::store(
+                    &format!("1\n00:00:00,000 --> 00:00:01,000\n{text}"),
+                    String::new(),
+                    "en".into(),
+                )
+                .unwrap(),
+            );
+        }
+        let retained = finder.files[0].path.clone();
+        let unselected = finder.files[1].path.clone();
+        let mock = crate::mpv_abi::test_support::MockMpv::new(&[]);
+        finder.reset(mock.handle(), std::slice::from_ref(&retained));
+        assert!(retained.is_file());
+        assert!(!unselected.exists());
+        assert_eq!(finder.files.len(), 1);
+        finder.reconcile_inventory(&json!([])).unwrap();
+        assert!(!retained.exists());
+        assert!(finder.files.is_empty());
     }
 
     #[test]
@@ -1312,7 +1429,7 @@ mod tests {
         ] {
             fs::write(folder.join(name), []).unwrap()
         }
-        let result = following(&folder.join("Frieren - 01.mkv"));
+        let result = following(EpisodeQueue::fixture(folder.join("Frieren - 01.mkv")));
         fs::remove_dir_all(folder).unwrap();
         let choices = result.unwrap();
         assert_eq!(choices.len(), 6);
@@ -1444,7 +1561,7 @@ mod tests {
         ] {
             fs::write(folder.join(name), []).unwrap();
         }
-        let choices = following(&folder.join("Show - 01.mkv")).unwrap();
+        let choices = following(EpisodeQueue::fixture(folder.join("Show - 01.mkv"))).unwrap();
         fs::remove_dir_all(&folder).unwrap();
         let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
         let idx_2 = labels

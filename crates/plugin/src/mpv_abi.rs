@@ -983,7 +983,13 @@ pub(crate) mod test_support {
         };
         host.props
             .get(key)
-            .and_then(|v| CString::new(v.as_str()).ok())
+            .and_then(|value| {
+                if key.starts_with("user-data/") {
+                    CString::new(serde_json::to_string(value).ok()?).ok()
+                } else {
+                    CString::new(value.as_str()).ok()
+                }
+            })
             .map_or(core::ptr::null_mut(), CString::into_raw)
     }
 
@@ -1064,6 +1070,68 @@ pub(crate) mod test_support {
         ) -> c_int {
             0
         }
+        fn mock_node(value: serde_json::Value) -> MpvNode {
+            use serde_json::Value;
+            let (format, u) = match value {
+                Value::Null => (MPV_FORMAT_NONE, MpvNodeUnion { int64: 0 }),
+                Value::Bool(value) => (
+                    MPV_FORMAT_FLAG,
+                    MpvNodeUnion {
+                        flag: i32::from(value),
+                    },
+                ),
+                Value::Number(value) => {
+                    if let Some(n) = value.as_i64() {
+                        (MPV_FORMAT_INT64, MpvNodeUnion { int64: n })
+                    } else {
+                        (
+                            MPV_FORMAT_DOUBLE,
+                            MpvNodeUnion {
+                                double: value.as_f64().unwrap(),
+                            },
+                        )
+                    }
+                }
+                Value::String(value) => (
+                    MPV_FORMAT_STRING,
+                    MpvNodeUnion {
+                        string: CString::new(value).unwrap().into_raw(),
+                    },
+                ),
+                Value::Array(items) => {
+                    let num = items.len() as c_int;
+                    let values = Box::into_raw(
+                        items
+                            .into_iter()
+                            .map(mock_node)
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
+                    )
+                    .cast::<MpvNode>();
+                    let list = Box::into_raw(Box::new(MpvNodeList {
+                        num,
+                        values,
+                        keys: core::ptr::null_mut(),
+                    }));
+                    (MPV_FORMAT_NODE_ARRAY, MpvNodeUnion { list })
+                }
+                Value::Object(items) => {
+                    let num = items.len() as c_int;
+                    let (keys, values): (Vec<_>, Vec<_>) = items
+                        .into_iter()
+                        .map(|(key, value)| {
+                            (CString::new(key).unwrap().into_raw(), mock_node(value))
+                        })
+                        .unzip();
+                    let keys = Box::into_raw(keys.into_boxed_slice()).cast::<*mut c_char>();
+                    let values = Box::into_raw(values.into_boxed_slice()).cast::<MpvNode>();
+                    let list = Box::into_raw(Box::new(MpvNodeList { num, values, keys }));
+                    (MPV_FORMAT_NODE_MAP, MpvNodeUnion { list })
+                }
+            };
+            MpvNode { format, u }
+        }
+
         unsafe extern "C" fn get_property(
             raw: *mut c_void,
             name: *const c_char,
@@ -1099,6 +1167,15 @@ pub(crate) mod test_support {
                     };
                     unsafe { out.cast::<c_int>().write(value) };
                 }
+                MPV_FORMAT_NODE => {
+                    let value = if key.to_bytes().starts_with(b"user-data/") {
+                        serde_json::Value::String(value.clone())
+                    } else {
+                        serde_json::from_str(value)
+                            .unwrap_or_else(|_| serde_json::Value::String(value.clone()))
+                    };
+                    unsafe { out.cast::<MpvNode>().write(mock_node(value)) };
+                }
                 _ => return -1,
             }
             0
@@ -1117,7 +1194,32 @@ pub(crate) mod test_support {
                 drop(unsafe { CString::from_raw(ptr.cast::<c_char>()) });
             }
         }
-        unsafe extern "C" fn free_node(_: *mut MpvNode) {}
+        unsafe extern "C" fn free_node(node: *mut MpvNode) {
+            // SAFETY: only test-owned nodes constructed by mock_node reach this callback.
+            unsafe {
+                match (*node).format {
+                    MPV_FORMAT_STRING => drop(CString::from_raw((*node).u.string)),
+                    MPV_FORMAT_NODE_ARRAY | MPV_FORMAT_NODE_MAP => {
+                        let list = Box::from_raw((*node).u.list);
+                        let len = list.num as usize;
+                        let mut values =
+                            Box::from_raw(core::ptr::slice_from_raw_parts_mut(list.values, len));
+                        for value in &mut values {
+                            free_node(value);
+                        }
+                        if !list.keys.is_null() {
+                            let keys =
+                                Box::from_raw(core::ptr::slice_from_raw_parts_mut(list.keys, len));
+                            for key in keys.iter() {
+                                drop(CString::from_raw(*key));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                (*node).format = MPV_FORMAT_NONE;
+            }
+        }
 
         MpvApi {
             client_api_version: version,
@@ -1139,6 +1241,29 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{MockHost, mock_api};
     use super::*;
+
+    #[test]
+    fn mock_exposes_native_nodes_and_json_encoded_user_data_strings() {
+        let mock = test_support::MockMpv::new(&[
+            ("user-data/neon/reload-entry", "10"),
+            ("track-list", r#"[{"id":1,"type":"sub","selected":true}]"#),
+        ]);
+        assert_eq!(
+            mock.handle()
+                .get_property_string("user-data/neon/reload-entry")
+                .as_deref(),
+            Some("\"10\"")
+        );
+        assert_eq!(
+            mock.handle()
+                .get_property_json("user-data/neon/reload-entry"),
+            Some(serde_json::json!("10"))
+        );
+        assert_eq!(
+            mock.handle().get_property_json("track-list"),
+            Some(serde_json::json!([{"id":1,"type":"sub","selected":true}]))
+        );
+    }
 
     #[test]
     fn abi_struct_layouts_match_mpv_client_h_64bit() {

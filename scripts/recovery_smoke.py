@@ -15,6 +15,8 @@ local mp = require "mp"
 local loaded, checkpoint, resumed = 0, 0, false
 local searched, finishing = false, false
 local queued = os.getenv("NEON_TEST_QUEUE") == "1"
+local stop_after = os.getenv("NEON_TEST_STOP_AFTER") == "1"
+local waiting_for_stop=false
 local entry
 local initial_selected = false
 local manual = os.getenv("NEON_TEST_MANUAL") == "1"
@@ -88,6 +90,16 @@ mp.register_event("file-loaded",function()
     print("LOAD",loaded,mp.get_property("seekable"),mp.get_property("duration"))
 end)
 mp.add_periodic_timer(0.2,function()
+    if waiting_for_stop then
+        if loaded~=2 then
+            print("Stop-after advanced to next item after reconnect")
+            mp.commandv("quit","8")
+        elseif mp.get_property_bool("eof-reached") and mp.get_property_bool("pause") then
+            print("STOP_AFTER_RECOVERED")
+            mp.commandv("quit")
+        end
+        return
+    end
     if finishing then return end
     local pos=mp.get_property_number("time-pos",0)
     if loaded==1 and not initial_selected then
@@ -95,6 +107,7 @@ mp.add_periodic_timer(0.2,function()
         local state=raw and require("mp.utils").parse_json(raw)
         if mp.get_property_number("sid")~=2 or not state or state.subtitles.scope~="file" then return end
         initial_selected=true
+        if stop_after then mp.commandv("script-message","neon-stop-after") end
         mp.set_property_bool("pause",false)
     end
     if loaded==1 and pos>0 then checkpoint=pos end
@@ -122,7 +135,15 @@ mp.add_periodic_timer(0.2,function()
             return
         end
         if queued then
-            finishing=true
+            if stop_after then
+                if mp.get_property("keep-open")~="always" or mp.get_property("keep-open-pause")~="yes" then
+                    print("Stop-after option ownership lost during reconnect")
+                    return mp.commandv("quit","8")
+                end
+                waiting_for_stop=true
+            else
+                finishing=true
+            end
             return mp.commandv("seek","28","absolute+exact")
         end
         if manual then
@@ -138,6 +159,70 @@ mp.add_periodic_timer(0.2,function()
     end
 end)
 mp.add_timeout(23,function() mp.commandv("quit", "1") end)
+"""
+
+
+SLEEP_RECOVERY_PROBE = """
+local mp=require "mp"
+local loaded,phase,armed,at=0,"waiting",nil,nil
+local function key(k) mp.commandv("keypress",k) end
+local function menu_bound()
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find("neon-menu-enter",1,true) then return true end
+    end
+    return false
+end
+local function fail(msg)
+    print("SLEEP_RECOVERY_FAIL",msg,phase,loaded,mp.get_property("pause"),mp.get_property("time-pos"))
+    mp.commandv("quit","9")
+end
+mp.register_event("file-loaded",function()
+    loaded=loaded+1
+    if loaded==1 then
+        mp.commandv("script-message","neon-menu-open-standalone","sleep_timer")
+        phase="menu"
+    elseif loaded==2 then
+        phase="resumed"
+    else fail("advanced to another item") end
+end)
+local function type_minutes()
+    local strokes={"END","Ctrl+u","1","ENTER"}
+    local function send(i)
+        if not mp.get_property_bool("user-data/mpv/console/open") then return fail("console closed before timer entry") end
+        key(strokes[i])
+        if i<#strokes then mp.add_timeout(.08,function() send(i+1) end)
+        else phase="waiting_for_entry" end
+    end
+    phase="typing";send(1)
+end
+local started=mp.get_time()
+local timer
+timer=mp.add_periodic_timer(.1,function()
+    if mp.get_time()-started>82 then timer:kill();fail("timeout");return end
+    if phase=="menu" and menu_bound() then
+        key("END");key("ENTER");phase="input"
+    elseif phase=="input" and mp.get_property_bool("user-data/mpv/console/open") then
+        type_minutes()
+    elseif phase=="waiting_for_entry" and not mp.get_property_bool("user-data/mpv/console/open") then
+        armed=mp.get_time()
+        mp.set_property_bool("pause",false)
+        phase="interruption"
+    elseif phase=="interruption" and mp.get_time()-armed>=62 then
+        if loaded~=1 then timer:kill();fail("retried before sleep expired");return end
+        phase="retry"
+        mp.commandv("script-message","neon-retry")
+    elseif phase=="resumed" and not mp.get_property_bool("seeking") and mp.get_property_number("time-pos",0)>1 then
+        if not mp.get_property_bool("pause") or mp.get_property_number("playlist-playing-pos")~=1 then
+            timer:kill();fail("sleep timer did not keep reconnect paused");return
+        end
+        at=mp.get_property_number("time-pos");phase="confirm";armed=mp.get_time()
+    elseif phase=="confirm" and mp.get_time()-armed>=1 then
+        if not mp.get_property_bool("pause") or math.abs(mp.get_property_number("time-pos",0)-at)>.1 then
+            timer:kill();fail("playback moved after sleep expiry");return
+        end
+        timer:kill();print("SLEEP_RECOVERY_OK");mp.commandv("quit")
+    end
+end)
 """
 
 
@@ -261,7 +346,7 @@ def main():
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}/stream.mkv?sig=fixture"
-                for queued, denied in ((True, True), (True, False), (False, False)):
+                for queued, denied, stop_after in ((True,True,False),(True,False,False),(False,False,False),(True,False,True)):
                     starts.clear()
                     files = ["--playlist-start=1", clip, url, clip] if queued else [url]
                     run = subprocess.run([
@@ -271,10 +356,12 @@ def main():
                         *files,
                     ], env={**os.environ, "NEON_PRIVATE": "1", "NEON_TEST_QUEUE": str(int(queued)),
                             "NEON_TEST_DENIED": str(int(denied)),
-                            "NEON_TEST_MANUAL": str(int(not queued))},
+                            "NEON_TEST_MANUAL": str(int(not queued)), "NEON_TEST_STOP_AFTER":str(int(stop_after))},
                         timeout=30, capture_output=True, text=True)
                     output = run.stdout + run.stderr
                     marker = "QUEUE_RECOVERED" if queued else "MANUAL_RETRY_RECOVERED"
+                    if stop_after:
+                        marker = "STOP_AFTER_RECOVERED"
                     if denied:
                         marker = "DENIED_HELD"
                         if len(starts) != 2:
@@ -282,6 +369,20 @@ def main():
                     if run.returncode or marker not in output or any(m in output for m in BAD_OUTPUT_MARKERS):
                         raise RuntimeError(output[-3000:])
                     print(marker)
+                queued, denied = True, True
+                starts.clear()
+                sleep_helper=root/"sleep_recovery.lua"
+                sleep_helper.write_text(SLEEP_RECOVERY_PROBE, encoding="utf-8")
+                run=subprocess.run([
+                    "mpv",f"--config-dir={cfg}",f"--script={sleep_helper}","--vo=null","--ao=null",
+                    "--hwdec=no","--ytdl=no","--pause","--stream-lavf-o=reconnect=0","--cache-pause=no",
+                    "--term-status-msg=","--playlist-start=1",clip,url,clip,
+                ], env={**os.environ,"NEON_PRIVATE":"1","NEON_LANGUAGE":"en"},
+                    timeout=90,capture_output=True,text=True)
+                output=run.stdout+run.stderr
+                if run.returncode or "SLEEP_RECOVERY_OK" not in output or any(m in output for m in BAD_OUTPUT_MARKERS):
+                    raise RuntimeError(output[-3000:])
+                print("Sleep timer expired during interrupted playback; manual reconnect remained paused")
             finally:
                 server.shutdown()
         if (cfg / "neon-history.jsonl").exists() or (cfg / "neon-state.json").exists():

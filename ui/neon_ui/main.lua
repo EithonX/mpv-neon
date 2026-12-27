@@ -10,11 +10,12 @@ local menu_ov = mp.create_osd_overlay("ass-events")
 local widget_ov = mp.create_osd_overlay("ass-events")
 
 local telemetry = nil
-local function apply_restored_timing(item,current)
-    if current~=item.delay and (not mp.set_property_number("file-local-options/"..item.prop,item.delay)
-        or math.abs(mp.get_property_number(item.prop,math.huge)-item.delay)>.001) then
-        R.notice(T("Timing not applied"),1.8)
-    end
+local function apply_restored_timing(slot,item,current)
+    if current==item.delay then return true end
+    local id=mp.get_property_number(slot,0)
+    if id>0 then return Pages.adjust_delay(slot,id,item.delay) end
+    return mp.set_property_number("file-local-options/"..item.prop,item.delay)
+        and math.abs(mp.get_property_number(item.prop,math.huge)-item.delay)<.001
 end
 
 local restore_pending_sub_timing = function() end
@@ -1906,27 +1907,33 @@ local function interrupted(s,manual)
 end
 
 local function track_signature(track)
-    if not track or track.external then return nil end
+    if not track then return nil end
     local title, lang, codec = track.title or "", track.lang or "", track.codec or ""
     if #title>1024 or #lang>64 or #codec>64 then return nil end
-    return {id=track.id, title=title, lang=lang, codec=codec}
+    local path=track.external and track["external-filename"] or nil
+    if track.external and (type(path)~="string" or path=="" or #path>16384 or path:find("://",1,true)) then return nil end
+    if path and not path:match("^[/\\]") and not path:match("^%a:[/\\]") then
+        local cwd=mp.get_property("working-directory")
+        if not cwd or not utils.join_path then return nil end
+        path=utils.join_path(cwd,path)
+    end
+    return {id=track.id, title=title, lang=lang, codec=codec, path=path}
 end
 
 local function capture_audio(s)
     local aid=mp.get_property("aid")
-    if aid~=s.aid then
-        s.aid, s.audio = aid, nil
-        if tonumber(aid) then
-            for _,t in ipairs(mp.get_property_native("track-list") or {}) do
-                if t.type=="audio" and t.id==tonumber(aid) then
-                    s.audio=track_signature(t)
-                    break
-                end
+    s.aid, s.audio = aid, nil
+    if tonumber(aid) then
+        for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+            if t.type=="audio" and t.id==tonumber(aid) and not t.external then
+                s.audio=track_signature(t)
+                break
             end
         end
     end
     s.audio_delay=mp.get_property_number("audio-delay")
     s.sub_timing={}
+    s.sub_speed=mp.get_property_number("sub-speed")
     for _,slot in ipairs({"sid","secondary-sid"}) do
         local sid=mp.get_property_number(slot)
         local prop=slot=="sid" and "sub-delay" or "secondary-sub-delay"
@@ -1949,20 +1956,24 @@ end
 local function restore_audio(s)
     if s.size<=0 then return end
     if s.aid=="no" then
-        mp.set_property("file-local-options/aid","no")
+        if mp.get_property("aid")~="no" and (not mp.set_property("file-local-options/aid","no")
+            or mp.get_property("aid")~="no") then R.notice(T("Audio selection not applied"),1.8) end
     elseif s.audio then
         for _,t in ipairs(mp.get_property_native("track-list") or {}) do
             if t.type=="audio" and t.id==s.audio.id then
                 local key=track_signature(t)
                 if key and key.lang==s.audio.lang and key.title==s.audio.title and key.codec==s.audio.codec then
-                    if mp.get_property_number("aid")~=key.id then mp.set_property_number("file-local-options/aid",key.id) end
-                    if s.audio_delay then mp.set_property_number("file-local-options/audio-delay",s.audio_delay) end
+                    if mp.get_property_number("aid")~=key.id and (not mp.set_property_number("file-local-options/aid",key.id)
+                        or mp.get_property_number("aid")~=key.id) then
+                        R.notice(T("Audio selection not applied"),1.8); return
+                    end
+                    if s.audio_delay and not Pages.adjust_audio_delay(s.audio_delay,true) then R.notice(T("Timing not applied"),1.8) end
+                    return
                 end
-                break
             end
         end
+        R.notice(T("Audio selection not applied"),1.8)
     end
-
 end
 
 local pending_timing
@@ -1984,29 +1995,48 @@ restore_pending_sub_timing = function()
     end
     if saved.generation and (not telemetry or not telemetry.generation or telemetry.generation<=saved.generation) then return end
     if saved.aid and saved.aid~=mp.get_property("aid") then return end
-    for slot, item in pairs(pending.items) do
+    for slot,item in pairs(pending.items) do
         local current=mp.get_property_number(item.prop)
+        local matched=false
         if current~=item.before then
+            pending.block_speed=true
             pending.items[slot]=nil
         elseif item.off then
-            if mp.get_property_number(slot,0)==0 then
-                apply_restored_timing(item,current)
-                pending.items[slot]=nil
-            end
-        elseif item.key and mp.get_property_number(slot)==item.key.id then
+            matched=mp.get_property_number(slot,0)==0
+        elseif item.key then
+            local id=mp.get_property_number(slot)
             for _,track in ipairs(mp.get_property_native("track-list") or {}) do
-                if track.type=="sub" and track.id==item.key.id then
+                if track.type=="sub" and track.id==id then
                     local key=track_signature(track)
-                    if key and key.lang==item.key.lang and key.title==item.key.title and key.codec==item.key.codec then
-                        apply_restored_timing(item,current)
-                        pending.items[slot]=nil
+                    if key and key.codec==item.key.codec then
+                        if item.key.path then
+                            local continuity=telemetry and telemetry.track_continuity
+                            local field=slot=="sid" and "primary" or "secondary"
+                            matched=key.path==item.key.path and continuity and continuity[field]=="manual"
+                        else
+                            matched=not key.path and key.id==item.key.id and key.lang==item.key.lang and key.title==item.key.title
+                        end
                     end
                     break
                 end
             end
         end
+        if matched then
+            if not apply_restored_timing(slot,item,current) then
+                pending.block_speed=true
+                R.notice(T("Timing not applied"),1.8)
+            end
+            pending.items[slot]=nil
+        end
     end
-    if not next(pending.items) then cancel_pending_sub_timing() end
+    if not next(pending.items) then
+        if not pending.block_speed and type(saved.sub_speed)=="number"
+            and mp.get_property_number("sub-speed")==pending.before_speed and saved.sub_speed~=pending.before_speed
+            and not Pages.restore_sub_speed(saved.sub_speed) then
+            R.notice(T("Timing not applied"),1.8)
+        end
+        cancel_pending_sub_timing()
+    end
 end
 
 local function queue_sub_timing(saved)
@@ -2019,15 +2049,30 @@ local function queue_sub_timing(saved)
         end
     end
     if not next(items) then return end
-    pending_timing={saved=saved,items=items}
-    timing_timer=mp.add_timeout(2,cancel_pending_sub_timing)
+    pending_timing={saved=saved,items=items,before_speed=mp.get_property_number("sub-speed"),
+        block_speed=not items.sid or not items["secondary-sid"]}
+    timing_timer=mp.add_timeout(2,function()
+        local pending=pending_timing
+        if pending then
+            local missing=type(saved.sub_speed)=="number" and saved.sub_speed~=pending.before_speed
+            for _,item in pairs(pending.items) do missing=missing or item.delay~=item.before end
+            if missing then R.notice(T("Timing not applied"),1.8) end
+        end
+        cancel_pending_sub_timing()
+    end)
     restore_pending_sub_timing()
 end
 
 local reload
+Pages.on_sleep_expire=function()
+    if reload then reload.paused=true end
+    if stream then stream.paused=true end
+end
+
 local function stop_after(enable)
     local id = entry()
     local current = Pages.stop_after
+    if stream and stream.id==id then stream.stop=false end
     local restored=true
     if current then
         Pages.stop_after = nil
@@ -2070,6 +2115,7 @@ local function stop_after(enable)
         end
     end
     request.committing=false
+    if stream and stream.id==id then stream.stop=true end
     return true
 end
 
@@ -2309,9 +2355,14 @@ mp.register_event("file-loaded", function()
         s.resume, s.restarted = s.pos, false
         restore_audio(s)
         queue_sub_timing(s)
-        mp.commandv("seek", tostring(s.pos), "absolute+exact")
+        if s.stop then stop_after(true) end
         mp.set_property_number("speed", s.speed)
-        mp.set_property_bool("pause", s.paused)
+        if mp.commandv("seek", tostring(s.pos), "absolute+exact") then
+            mp.set_property_bool("pause", s.paused)
+        else
+            mp.set_property_bool("pause", true)
+            R.notice(T("Resume unavailable"),2)
+        end
     else
         clear_stream()
         stream = {id=id, path=mp.get_property("path"), duration=duration, size=size, attempt=0}

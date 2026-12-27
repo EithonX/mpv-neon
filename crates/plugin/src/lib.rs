@@ -126,6 +126,7 @@ struct PluginRuntime {
     audio_observed: Option<Option<i64>>,
     audio_reset_on_load: bool,
     explicit_audio: Option<String>,
+    commandline_audio: Option<String>,
     explicit_subtitles: [Option<String>; 2],
     dual_available: bool,
     subs_ready_for_file: bool,
@@ -276,6 +277,7 @@ impl PluginRuntime {
             audio_observed: None,
             audio_reset_on_load: false,
             explicit_audio: None,
+            commandline_audio: Self::commandline_audio_option(mpv),
             explicit_subtitles: [None, None],
             dual_available: false,
             subs_ready_for_file: false,
@@ -339,7 +341,15 @@ impl PluginRuntime {
         self.subs_ready_for_file = false;
         let transition = self.continuity.begin(mpv);
         if !transition.reload {
-            self.explicit_audio = Self::explicit_track_option(mpv, "aid");
+            if self.epochs.load == 0 && self.commandline_audio.is_none() {
+                self.commandline_audio = Self::commandline_audio_option(mpv);
+            }
+            self.explicit_audio =
+                if mpv.get_property_flag("option-info/aid/set-locally") == Some(true) {
+                    Self::explicit_track_option(mpv, "aid")
+                } else {
+                    self.commandline_audio.clone()
+                };
             self.explicit_subtitles = SUB_SLOTS.map(|slot| Self::explicit_track_option(mpv, slot));
         }
         self.gen_id = self.epochs.next_load();
@@ -473,9 +483,26 @@ impl PluginRuntime {
             }
         }
         if let Some(saved) = self.retry_selection.take()
-            && saved.restore(mpv, &mut self.sub_pins)
+            && let Some(restored) = saved.restore(mpv, &mut self.sub_pins)
         {
-            self.retry_selection = Some(saved);
+            let tracks = subs_ctrl::parse_track_list(mpv).2;
+            for (slot, restored) in restored.into_iter().enumerate() {
+                if restored {
+                    self.continuity.record_sub(
+                        slot,
+                        mpv.get_property_i64(SUB_SLOTS[slot]),
+                        &tracks,
+                    );
+                }
+            }
+            self.retry_selection = subs_ctrl::RetrySelection::snapshot(
+                mpv,
+                subs_ctrl::SubtitleWrite {
+                    ids: SUB_SLOTS.map(|slot| mpv.get_property_i64(slot)),
+                    failed: false,
+                },
+                self.sub_pins,
+            );
         }
         if mpv.get_property_flag("user-data/neon/retrying") == Some(true) {
             let _ = mpv.set_property_string("user-data/neon/retrying", "no");
@@ -650,7 +677,11 @@ impl PluginRuntime {
 
     fn on_end_file(&mut self, mpv: &MpvHandle) {
         self.pending_history_resume = None;
-        self.finder.reset(mpv);
+        let retained = self
+            .retry_selection
+            .as_ref()
+            .map_or_else(Vec::new, |saved| saved.retained_paths(mpv));
+        self.finder.reset(mpv, &retained);
         self.persist_current_history(mpv);
         self.history.finish();
         mpv.restore_initial_properties(&[
@@ -976,9 +1007,10 @@ impl PluginRuntime {
             String::new()
         };
         if mpv
-            .get_property_string("user-data/neon/skipdb-lookup")
-            .as_deref()
-            != Some(&skipdb_capability)
+            .get_property_json("user-data/neon/skipdb-lookup")
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            != Some(skipdb_capability.as_str())
         {
             let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", &skipdb_capability);
         }
@@ -987,7 +1019,12 @@ impl PluginRuntime {
         } else {
             String::new()
         };
-        if mpv.get_property_string("user-data/neon/lookup").as_deref() != Some(&capability) {
+        if mpv
+            .get_property_json("user-data/neon/lookup")
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            != Some(capability.as_str())
+        {
             let _ = mpv.set_property_string("user-data/neon/lookup", &capability);
         }
         if !available || self.skip_lookup_started {
@@ -1266,6 +1303,10 @@ impl PluginRuntime {
                 }
                 self.retry_selection =
                     subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
+                // Reconcile this verified selection with the inventory that
+                // already includes the new track, before a delayed notification.
+                (self.sub_audio, self.sub_inventory) = Self::subtitle_snapshot(mpv);
+                self.refresh_dual_available(mpv);
                 if slot == 0
                     && id > 0
                     && self.cfg.subtitles.smart_subs
@@ -1286,6 +1327,13 @@ impl PluginRuntime {
         }
     }
 
+    fn commandline_audio_option(mpv: &MpvHandle) -> Option<String> {
+        (mpv.get_property_flag("option-info/aid/set-from-commandline") == Some(true))
+            .then(|| mpv.get_property_string("options/aid"))
+            .flatten()
+            .filter(|value| value == "no" || value.parse::<i64>().is_ok_and(|id| id > 0))
+    }
+
     fn explicit_track_option(mpv: &MpvHandle, key: &str) -> Option<String> {
         explicit_option(mpv, key)
             .then(|| mpv.get_property_string(&format!("options/{key}")))
@@ -1300,7 +1348,7 @@ impl PluginRuntime {
 
     fn reset_audio_selection(mpv: &MpvHandle) -> bool {
         mpv.get_property_string("options/aid").as_deref() == Some("auto")
-            || (mpv.set_property_string("aid", "auto") >= 0
+            || (mpv.set_property_string("file-local-options/aid", "auto") >= 0
                 && mpv.get_property_string("options/aid").as_deref() == Some("auto"))
     }
 
@@ -1311,8 +1359,27 @@ impl PluginRuntime {
 
     fn reconcile_audio(&mut self, mpv: &MpvHandle, reset: bool) {
         let tracks = audio_candidates(mpv);
-        if self.explicit_audio.is_some() && self.continuity.status.audio != TrackStatus::Manual {
-            self.continuity.status.audio = TrackStatus::Explicit;
+        if let Some(value) = self.explicit_audio.as_deref()
+            && self.continuity.status.audio != TrackStatus::Manual
+        {
+            let target = if value == "no" {
+                Some(None)
+            } else {
+                value.parse::<i64>().ok().filter(|id| *id > 0).map(Some)
+            };
+            self.continuity.status.audio = match target {
+                None => TrackStatus::Explicit,
+                Some(id) if observed_slot(mpv, "aid") == Some(id) => TrackStatus::Explicit,
+                Some(Some(id))
+                    if !tracks
+                        .as_ref()
+                        .is_some_and(|items| items.iter().any(|track| track.id() == id)) =>
+                {
+                    TrackStatus::Unavailable
+                }
+                Some(id) if Self::set_audio_selection(mpv, id) => TrackStatus::Explicit,
+                _ => TrackStatus::Failed,
+            };
         } else if let Some(resolution) = tracks
             .as_ref()
             .and_then(|tracks| self.continuity.audio_resolution(tracks))
@@ -3521,6 +3588,39 @@ mod tests {
         assert_eq!(mock.prop("sid").as_deref(), Some("1"));
         assert!(rt.sub_pins[0]);
         assert!(!rt.sub_pins[1]);
+    }
+
+    #[test]
+    fn late_inventory_notification_cannot_unpin_a_confirmed_new_subtitle() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "1"),
+            ("secondary-sid", "no"),
+            ("sub-visibility", "yes"),
+            ("secondary-sub-visibility", "no"),
+        ]);
+        mock.set_track_list(&[(1, "sub", "eng", "Full Dialogue", true, false, false)]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.subs_ready_for_file = true;
+        rt.sub_mode = SubtitleMode::Primary;
+        (rt.sub_audio, rt.sub_inventory) = PluginRuntime::subtitle_snapshot(mock.handle());
+        rt.sub_write = Some(subs_ctrl::SubtitleWrite {
+            ids: [Some(1), None],
+            failed: false,
+        });
+        mock.set_track_list(&[
+            (1, "sub", "eng", "Full Dialogue", true, false, false),
+            (2, "sub", "eng", "English CC", false, false, false),
+        ]);
+        rt.apply_sub_selection(mock.handle(), 1, 2);
+        assert!(rt.sub_pins[1]);
+        assert_eq!(mock.prop("secondary-sid").as_deref(), Some("2"));
+        rt.on_sub_inventory_change(mock.handle());
+        assert!(
+            rt.sub_pins[1],
+            "late track inventory erased a verified manual selection"
+        );
+        assert_eq!(mock.prop("secondary-sid").as_deref(), Some("2"));
     }
 
     #[test]

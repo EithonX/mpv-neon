@@ -594,7 +594,7 @@ local function build_playlist(state)
         else undo=nil end
     end
     local data = catalog(state)
-    if #pl == 1 and has_input and data and data.episodes then
+    if #pl > 0 and pos == #pl-1 and has_input and data and data.episodes then
         items[#items + 1] = {
             label = T("More episodes"), value = T("In folder"),
             action = function() discover(data.generation, "episodes") end,
@@ -1157,6 +1157,7 @@ end
 local timing = {}
 
 local anchors, correction, owned_speed = {}, nil, false
+local restored_speed
 
 local function timing_context()
     local path=mp.get_property("path","")
@@ -1201,6 +1202,12 @@ end
 
 function M.track_changed()
     local context=timing_context()
+    if restored_speed and (restored_speed.context~=context
+        or restored_speed.primary~=timing_track("sid") or restored_speed.secondary~=timing_track("secondary-sid")) then
+        if restored_speed.context==context and mp.get_property_number("sub-speed")==restored_speed.applied
+            and not local_timing_value("sub-speed",restored_speed.before) then R.notice(T("Timing not applied"),1.8) end
+        restored_speed=nil
+    end
     for slot, change in pairs(timing) do
         if change.context~=context or timing_track(slot)~=change.track then
             timing[slot] = nil
@@ -1298,6 +1305,15 @@ end
 
 function M.reset_timing()
     anchors,correction,timing,owned_speed={},nil,{},false
+    restored_speed=nil
+end
+
+function M.restore_sub_speed(value)
+    local before=mp.get_property_number("sub-speed")
+    if type(before)~="number" or not local_timing_value("sub-speed",value) then return false end
+    restored_speed={context=timing_context(),primary=timing_track("sid"),secondary=timing_track("secondary-sid"),
+        before=before,applied=mp.get_property_number("sub-speed")}
+    return true
 end
 
 function M.adjust_delay(slot, id, seconds)
@@ -2198,6 +2214,7 @@ local function set_sleep(minutes)
     timer.timeout=mp.add_timeout(minutes*60,function()
         if sleep_timer~=timer then return end
         clear_sleep()
+        if M.on_sleep_expire then M.on_sleep_expire() end
         if not mp.get_property_bool("idle-active") then
             mp.set_property_bool("pause",true)
             if mp.get_property_bool("pause") then R.notice(T("Sleep timer · Paused"),1.8)

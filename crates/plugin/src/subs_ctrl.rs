@@ -5,29 +5,136 @@ use neon_core::subs::scorer::{
 
 use crate::mpv_abi::MpvHandle;
 
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(PartialEq, Eq)]
+struct ExternalKey {
+    path: PathBuf,
+    load_path: PathBuf,
+    digest: [u8; 32],
+}
+
+impl ExternalKey {
+    fn digest(path: &Path) -> Option<[u8; 32]> {
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let file = crate::state_io::open_read(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        if size == 0 || size > LIMIT {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 == size).then(|| Sha256::digest(&bytes).into())
+    }
+
+    fn local_path(mpv: &MpvHandle, id: i64) -> Option<PathBuf> {
+        let list = mpv.get_property_json("track-list")?;
+        let item = list.as_array()?.iter().find(|item| {
+            item["type"].as_str() == Some("sub")
+                && item["id"].as_i64() == Some(id)
+                && item["external"].as_bool() == Some(true)
+        })?;
+        let raw = item["external-filename"].as_str()?;
+        let path = PathBuf::from(crate::history::local_path(raw)?);
+        path.extension()?.to_str().filter(|ext| {
+            ["srt", "ass", "ssa", "vtt"]
+                .iter()
+                .any(|v| ext.eq_ignore_ascii_case(v))
+        })?;
+        Some(path)
+    }
+
+    fn path(mpv: &MpvHandle, id: i64) -> Option<PathBuf> {
+        std::fs::canonicalize(Self::local_path(mpv, id)?).ok()
+    }
+
+    fn capture(mpv: &MpvHandle, id: i64) -> Option<Self> {
+        let load_path = Self::local_path(mpv, id)?;
+        let path = std::fs::canonicalize(&load_path).ok()?;
+        let digest = Self::digest(&path)?;
+        Some(Self {
+            path,
+            load_path,
+            digest,
+        })
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct TrackKey {
     id: i64,
     lang: String,
     title: String,
     codec: String,
+    external: Option<ExternalKey>,
 }
 
 impl TrackKey {
-    fn from_track(track: &SubTrack) -> Option<Self> {
-        if track.external
-            || track.title.len() > 1024
-            || track.lang.len() > 64
-            || track.codec.len() > 64
-        {
+    fn from_track(mpv: &MpvHandle, track: &SubTrack) -> Option<Self> {
+        if track.title.len() > 1024 || track.lang.len() > 64 || track.codec.len() > 64 {
             return None;
         }
+        let external = if track.external {
+            Some(ExternalKey::capture(mpv, track.id)?)
+        } else {
+            None
+        };
         Some(Self {
             id: track.id,
             lang: track.lang.clone(),
             title: track.title.clone(),
             codec: track.codec.clone(),
+            external,
         })
+    }
+
+    fn resolve(&self, mpv: &MpvHandle) -> Option<i64> {
+        let Some(external) = &self.external else {
+            return parse_track_list(mpv)
+                .2
+                .iter()
+                .find(|track| {
+                    !track.external
+                        && track.id == self.id
+                        && track.lang == self.lang
+                        && track.title == self.title
+                        && track.codec == self.codec
+                })
+                .map(|t| t.id);
+        };
+        if ExternalKey::digest(&external.path) != Some(external.digest) {
+            return None;
+        }
+        let matching = || {
+            parse_track_list(mpv)
+                .2
+                .into_iter()
+                .filter(|t| {
+                    t.external
+                        && t.codec == self.codec
+                        && ExternalKey::path(mpv, t.id).as_ref() == Some(&external.path)
+                })
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        match matching().as_slice() {
+            [id] => return Some(*id),
+            [] => {}
+            _ => return None,
+        }
+        if std::fs::canonicalize(&external.load_path).ok().as_ref() != Some(&external.path) {
+            return None;
+        }
+        let path = external.load_path.to_str()?;
+        if mpv.command(&["sub-add", path, "auto", &self.title, &self.lang]) < 0 {
+            return None;
+        }
+        match matching().as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        }
     }
 }
 
@@ -39,6 +146,7 @@ pub struct RetrySelection {
     duration: f64,
     keys: [Option<TrackKey>; 2],
     pins: [bool; 2],
+    unavailable: [bool; 2],
     visible: [Option<bool>; 2],
 }
 
@@ -62,15 +170,17 @@ impl RetrySelection {
                     lang: "spa".into(),
                     title: "Spanish dialogue".into(),
                     codec: "subrip".into(),
+                    external: None,
                 }),
                 None,
             ],
             pins: [true, false],
+            unavailable: [false; 2],
             visible: [Some(true), Some(false)],
         }
     }
 
-    pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, mut pins: [bool; 2]) -> Option<Self> {
+    pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, pins: [bool; 2]) -> Option<Self> {
         if write.failed
             || !pins.contains(&true)
             || write.ids
@@ -84,6 +194,7 @@ impl RetrySelection {
         let path = mpv.get_property_string("path").filter(|p| !p.is_empty())?;
         let tracks = parse_track_list(mpv).2;
         let mut keys = [None, None];
+        let mut unavailable = [false; 2];
         for (i, id) in write.ids.into_iter().enumerate() {
             if pins[i]
                 && let Some(id) = id
@@ -91,15 +202,12 @@ impl RetrySelection {
                 keys[i] = tracks
                     .iter()
                     .find(|s| s.id == id)
-                    .and_then(TrackKey::from_track);
+                    .and_then(|track| TrackKey::from_track(mpv, track));
                 if keys[i].is_none() {
-                    // Never turn an unverified external or removed track into a pinned Off.
-                    pins[i] = false;
+                    // Do not reinterpret an unverified selected track as Off.
+                    unavailable[i] = true;
                 }
             }
-        }
-        if !pins.contains(&true) {
-            return None;
         }
         Some(Self {
             entry: current_entry(mpv)?,
@@ -111,21 +219,34 @@ impl RetrySelection {
                 .filter(|d| d.is_finite() && *d > 0.)?,
             keys,
             pins,
+            unavailable,
             visible: ["sub-visibility", "secondary-sub-visibility"]
                 .map(|p| mpv.get_property_flag(p)),
         })
     }
 
-    pub fn restore(&self, mpv: &MpvHandle, pins: &mut [bool; 2]) -> bool {
-        let retrying = mpv.get_property_flag("user-data/neon/retrying") == Some(true)
-            && crate::cache_ctrl::is_network_path(&self.path);
-        let reloading = mpv
-            .get_property_json("user-data/neon/reload-entry")
+    fn reload_requested(&self, mpv: &MpvHandle) -> bool {
+        mpv.get_property_json("user-data/neon/reload-entry")
             .as_ref()
             .and_then(serde_json::Value::as_str)
             .and_then(|entry| entry.parse::<i64>().ok())
-            == Some(self.entry);
-        if !(retrying || reloading)
+            == Some(self.entry)
+    }
+
+    pub fn retained_paths(&self, mpv: &MpvHandle) -> Vec<PathBuf> {
+        if !(self.reload_requested(mpv) || crate::cache_ctrl::is_network_path(&self.path)) {
+            return Vec::new();
+        }
+        self.keys
+            .iter()
+            .filter_map(|key| Some(key.as_ref()?.external.as_ref()?.path.clone()))
+            .collect()
+    }
+
+    pub fn restore(&self, mpv: &MpvHandle, pins: &mut [bool; 2]) -> Option<[bool; 2]> {
+        let retrying = mpv.get_property_flag("user-data/neon/retrying") == Some(true)
+            && crate::cache_ctrl::is_network_path(&self.path);
+        if !(retrying || self.reload_requested(mpv))
             || mpv.get_property_string("path").as_deref() != Some(self.path.as_str())
             || mpv.get_property_i64("current-edition") != self.edition
             || (retrying
@@ -141,58 +262,85 @@ impl RetrySelection {
                 .get_property_f64("duration")
                 .is_some_and(|d| (d - self.duration).abs() < 1.)
         {
-            return false;
+            return None;
         }
-        let tracks = parse_track_list(mpv).2;
-        let mut ids = [
-            mpv.get_property_i64("sid"),
-            mpv.get_property_i64("secondary-sid"),
-        ];
+        let slots = ["sid", "secondary-sid"];
+        let visibility = ["sub-visibility", "secondary-sub-visibility"];
+        let mut wanted = [None; 2];
+        let mut unavailable = false;
         for i in 0..2 {
-            if !self.pins[i] {
+            if !self.pins[i] || pins[i] {
                 continue;
             }
-            let id = self.keys[i].as_ref().map(|k| k.id);
-            if let Some(key) = &self.keys[i]
-                && !tracks
-                    .iter()
-                    .any(|s| s.id == key.id && TrackKey::from_track(s).as_ref() == Some(key))
-            {
-                return false;
+            if self.unavailable[i] {
+                unavailable = true;
+                continue;
             }
-            if pins[i] && id != ids[i] {
-                return false;
-            }
-            if id.is_some() && ids[1 - i] == id && !self.pins[1 - i] {
-                if pins[1 - i] {
-                    return false;
+            wanted[i] = match &self.keys[i] {
+                None => Some(None),
+                Some(key) => key.resolve(mpv).map(Some),
+            };
+            unavailable |= wanted[i].is_none();
+        }
+        if wanted[0].is_some_and(|id| id.is_some()) && wanted[0] == wanted[1] {
+            wanted = [None; 2];
+            unavailable = true;
+        }
+        let observed = slots.map(|slot| mpv.get_property_i64(slot));
+        let mut ids = observed;
+        let mut keep = [true; 2];
+        for i in 0..2 {
+            if let Some(id) = wanted[i] {
+                if id.is_some() && pins[1 - i] && observed[1 - i] == id {
+                    wanted[i] = None;
+                    unavailable = true;
+                    continue;
                 }
-                ids[1 - i] = None;
+                if id.is_some() && observed[1 - i] == id && wanted[1 - i].is_none() {
+                    ids[1 - i] = None;
+                    keep[1 - i] = false;
+                }
+                ids[i] = id;
+                keep[i] = false;
             }
-            ids[i] = id;
         }
-        let keep = std::array::from_fn(|i| {
-            pins[i] || !self.pins[i] && ids[i] == mpv.get_property_i64(["sid", "secondary-sid"][i])
-        });
-        if write_slots(mpv, ids, keep).failed {
-            return false;
-        }
-        for (i, prop) in ["sub-visibility", "secondary-sub-visibility"]
-            .into_iter()
-            .enumerate()
-        {
-            if self.pins[i]
-                && !pins[i]
-                && let Some(visible) = self.visible[i]
-                && !["set-from-commandline", "set-locally"].iter().any(|flag| {
-                    mpv.get_property_flag(&format!("option-info/{prop}/{flag}")) == Some(true)
-                })
-            {
-                let _ = mpv.set_property_string(prop, if visible { "yes" } else { "no" });
+        let mut restored = [false; 2];
+        if wanted.iter().any(Option::is_some) {
+            let write = write_slots(mpv, ids, keep);
+            for i in 0..2 {
+                let Some(id) = wanted[i] else {
+                    continue;
+                };
+                let actual = mpv.get_property_string(slots[i]);
+                let matches = match id {
+                    Some(id) => actual.as_ref().and_then(|v| v.parse::<i64>().ok()) == Some(id),
+                    None => actual.as_deref() == Some("no"),
+                };
+                let mut verified = !write.failed && matches;
+                if verified
+                    && let Some(visible) = self.visible[i]
+                    && !["set-from-commandline", "set-locally"].iter().any(|flag| {
+                        mpv.get_property_flag(&format!("option-info/{}/{flag}", visibility[i]))
+                            == Some(true)
+                    })
+                {
+                    verified = mpv
+                        .set_property_string(visibility[i], if visible { "yes" } else { "no" })
+                        >= 0
+                        && mpv.get_property_flag(visibility[i]) == Some(visible);
+                }
+                if verified {
+                    pins[i] = true;
+                    restored[i] = true;
+                } else {
+                    unavailable = true;
+                }
             }
-            pins[i] |= self.pins[i];
         }
-        true
+        if unavailable {
+            mpv.show_text("Some saved subtitles could not be restored", 2400);
+        }
+        Some(restored)
     }
 }
 

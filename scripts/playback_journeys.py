@@ -124,6 +124,80 @@ mp.add_periodic_timer(.05,function()
     elseif step==6 and s.generation>generation and selected(2,nil) then ok() end
 end)
 """
+EXTERNAL_RELOAD = r"""
+local generation, original_path
+local function external_id()
+    for _,track in ipairs(mp.get_property_native("track-list",{})) do
+        if track.type=="sub" and track.external and track["external-filename"]==original_path then
+            return track.id
+        end
+    end
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("external subtitle lost on reload"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected(2,nil) then
+        generation=s.generation
+        original_path=os.getenv("NEON_LATE")
+        assert(mp.commandv("sub-add",original_path,"auto","Selected external dialogue","eng"))
+        next_step()
+    elseif step==2 and external_id() then
+        msg("neon-select-sub","sid",tostring(external_id()),tostring(s.generation))
+        next_step()
+    elseif step==3 and external_id()==mp.get_property_number("sid") and s.subtitles.scope=="file" then
+        msg("neon-track-scope","playlist",tostring(s.generation))
+        assert(mp.set_property_number("file-local-options/sub-delay",.35))
+        assert(mp.set_property_number("file-local-options/sub-speed",1.025))
+        mp.commandv("seek","18","absolute+exact")
+        next_step()
+    elseif step==4 and math.abs(mp.get_property_number("time-pos",0)-18)<.1 and not mp.get_property_bool("seeking") then
+        msg("neon-reload-current"); next_step()
+    elseif step==5 and s.generation>generation and math.abs(mp.get_property_number("time-pos",0)-18)<.1
+        and not mp.get_property_bool("seeking") and external_id() and external_id()==mp.get_property_number("sid")
+        and math.abs(mp.get_property_number("sub-delay",0)-.35)<.001
+        and math.abs(mp.get_property_number("sub-speed",0)-1.025)<.001
+        and s.track_continuity.scope=="playlist" then
+        generation=s.generation
+        mp.commandv("loadfile",os.getenv("NEON_NEXT"),"replace"); next_step()
+    elseif step==6 and s.generation>generation and selected(2,nil) and not external_id()
+        and math.abs(mp.get_property_number("sub-delay",0))<.001 and mp.get_property_number("sub-speed")==1
+        and s.track_continuity.scope=="series" and mp.get_property_number("aid")==1 then
+        ok()
+    end
+end)
+"""
+EXTERNAL_CHANGED = r"""
+local generation
+local path=os.getenv("NEON_CHANGED_SUB")
+local function external_id()
+    for _,track in ipairs(mp.get_property_native("track-list",{})) do
+        if track.type=="sub" and track.external and track["external-filename"]==path then return track.id end
+    end
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("changed subtitle must not be reattached"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected(2,nil) then
+        generation=s.generation
+        assert(mp.commandv("sub-add",path,"auto","External fixture","eng"))
+        next_step()
+    elseif step==2 and external_id() then
+        msg("neon-select-sub","sid",tostring(external_id()),tostring(s.generation));next_step()
+    elseif step==3 and external_id()==mp.get_property_number("sid") and s.subtitles.scope=="file" then
+        local f=assert(io.open(path,"w"))
+        f:write("1\n00:00:00,000 --> 00:00:03,000\nChanged caption\n");f:close()
+        mp.commandv("seek","18","absolute+exact");next_step()
+    elseif step==4 and math.abs(mp.get_property_number("time-pos",0)-18)<.1 and not mp.get_property_bool("seeking") then
+        msg("neon-reload-current");next_step()
+    elseif step==5 and s.generation>generation and math.abs(mp.get_property_number("time-pos",0)-18)<.1
+        and not mp.get_property_bool("seeking") then
+        if external_id() then fail("changed external subtitle was reattached");return end
+        if selected(2,nil) then ok() end
+    end
+end)
+"""
 LOCK = r"""
 local held_at
 mp.add_periodic_timer(.05,function()
@@ -407,10 +481,10 @@ mp.add_periodic_timer(.05,function()
     elseif step==3 and t.primary=="manual" then
         next_step(); msg("neon-select-sub","secondary-sid","3",g)
     elseif step==4 and at(0,2,2,3) and t.secondary=="manual" then
-        next_step(); mp.commandv("playlist-next","force")
-    elseif step==5 and at(1,1,3,1) and t.audio=="carried"
+        next_step(); mp.commandv("playlist-play-index","3")
+    elseif step==5 and at(3,1,3,1) and t.audio=="carried"
         and t.primary=="carried" and t.secondary=="carried" then
-        next_step(); mp.commandv("playlist-prev","force")
+        next_step(); mp.commandv("playlist-play-index","0")
     elseif step==6 and at(0,2,2,3) and t.audio=="carried" then
         next_step(); mp.commandv("playlist-next","force")
     elseif step==7 and at(1,1,3,1) and t.audio=="carried" then
@@ -565,6 +639,13 @@ def main():
             "--aid=1", "--slang=en")
         run("reload_preserves_embedded_selection_visibility_and_timing", RELOAD,
             profile("reload", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", ui=True)
+        run("reload_preserves_external_selection_and_rate", EXTERNAL_RELOAD,
+            profile("external_reload", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", "--sid=2", ui=True)
+        changed_sub=root/"changed.srt"
+        shutil.copyfile(dialogue,changed_sub)
+        os.environ["NEON_CHANGED_SUB"]=str(changed_sub)
+        run("reload_rejects_replaced_external_subtitle", EXTERNAL_CHANGED,
+            profile("external_changed", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", ui=True)
         run("lock_real_input", LOCK, profile("lock", ""), clip, "--aid=1", ui=True)
         episodes = [root / f"Show.S01E{n:02d}.mkv" for n in range(1, 5)]
         movie, movie2 = root / "Movie.mkv", root / "Another Movie.mkv"
