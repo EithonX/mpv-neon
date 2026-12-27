@@ -97,6 +97,9 @@ local phase_shaders=%s
     if scenario=="duplicate" then events["playback-restart"]() end
     if scenario=="shader-error" then
         events["log-message"]({level="error",prefix="vo/gpu-next/libplacebo",text="Failed executing hook"})
+    elseif scenario=="warning" then
+        events["log-message"]({level="warn",prefix="vo/gpu-next/libplacebo",text="Spent 42851.0 ms translating HLSL to DXBC"})
+        events["log-message"]({level="warn",prefix="vo/gpu-next/libplacebo",text="Shader compilation failed"})
     end
     if scenario=="cold" then
         now=12; timer()
@@ -134,6 +137,7 @@ local phase_shaders=%s
         if not quit then events["end-file"]({reason="eof"}) end
     end
     local f=assert(io.open(result,"r")); local data=f:read("*a"); f:close(); os.remove(result); os.remove(result..".progress")
+    os.remove(result..".diagnostic")
     assert(quit, "phase did not terminate")
     return data
 end
@@ -167,6 +171,7 @@ for _,scenario in ipairs({"rewind","seek","restart"}) do assert(run(scenario)=="
 for _,scenario in ipairs({"eof","stalled","too-sparse","missing-passes"}) do assert(run(scenario):find("unmeasured",1,true),scenario) end
 assert(run("uncleared","lite",24):find("configuration differs",1,true))
 assert(run("shader-error"):find("renderer reported a shader error during startup",1,true))
+assert(fields(run("warning"))[4]=="60", "ordinary diagnostics must not reject valid rendered samples")
 assert(fields(run("cold","balanced",24))[4]=="60", "18s cold shader startup lost render observations")
 assert(tonumber(fields(run("late-first-tick","balanced",24))[4])>=40, "late initial advancing tick deadlocked")
 assert(fields(run("resize"))[9]=="0")

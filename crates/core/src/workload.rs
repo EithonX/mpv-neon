@@ -297,6 +297,28 @@ pub struct CalibrationDevice {
     pub driver: String,
 }
 
+/// Outcome of the latest comparison, separate from the retained qualified cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeVerdict {
+    #[default]
+    Unmeasured,
+    Qualified,
+    Rejected,
+    BudgetExpired,
+    StartupTimeout,
+    PlaybackTimeout,
+    ShaderUnconfirmed,
+    Inconclusive,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeEvidence {
+    pub cinema: [ProbeVerdict; 3],
+    pub fast: [ProbeVerdict; 3],
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
@@ -312,6 +334,8 @@ pub struct Workload {
     pub matrix_issue: Option<String>,
     #[serde(skip)]
     pub invalid_base: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_attempt: Option<ProbeEvidence>,
     #[serde(default = "standard_source")]
     pub source: [u64; 2],
     pub cinema: HardwareTier,
@@ -483,8 +507,37 @@ impl Workload {
     }
 
     pub fn summary(&self) -> String {
+        let latest = self
+            .latest_attempt
+            .as_ref()
+            .map_or(String::new(), |attempt| {
+                let row = |verdicts: &[ProbeVerdict; 3]| {
+                    verdicts
+                        .iter()
+                        .map(|v| match v {
+                            ProbeVerdict::Unmeasured => "not tested",
+                            ProbeVerdict::Qualified => "qualified",
+                            ProbeVerdict::Rejected => "rejected",
+                            ProbeVerdict::BudgetExpired => "budget expired",
+                            ProbeVerdict::StartupTimeout => "startup timeout",
+                            ProbeVerdict::PlaybackTimeout => "playback timeout",
+                            ProbeVerdict::ShaderUnconfirmed => "shader unconfirmed",
+                            ProbeVerdict::Inconclusive => "inconclusive",
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                };
+                format!(
+                    " · latest Lite/Balanced/High: 24 fps {}; 60 fps {}",
+                    row(&attempt.cinema),
+                    row(&attempt.fast)
+                )
+            });
+        if self.invalid_base {
+            return format!("{} · stale base measurement (not used)", self.mode.label());
+        }
         format!(
-            "{} · {} · {}×{} → {}×{} · 24 fps {} · 60 fps {}{}",
+            "{} · {} · {}×{} → {}×{} · 24 fps {} · 60 fps {}{}{}",
             self.mode.label(),
             self.bit_depth.label(),
             self.source[0],
@@ -497,7 +550,8 @@ impl Workload {
                 " (not qualified)"
             } else {
                 ""
-            }
+            },
+            latest,
         )
     }
 
@@ -682,6 +736,7 @@ mod tests {
             additional: vec![],
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: [1280, 720],
             cinema: Lite,
             fast: Lite,
@@ -895,6 +950,7 @@ mod tests {
             additional: Vec::new(),
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: mode.source(),
             cinema: High,
             fast: Balanced,
@@ -981,6 +1037,7 @@ mod tests {
             additional: Vec::new(),
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: [1280, 720],
             cinema: High,
             fast: Balanced,
@@ -1019,6 +1076,7 @@ mod tests {
             additional: Vec::new(),
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: [1280, 720],
             cinema: Balanced,
             fast: Lite,
@@ -1055,6 +1113,7 @@ mod tests {
             additional: Vec::new(),
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: [1280, 720],
             cinema: High,
             fast: Balanced,

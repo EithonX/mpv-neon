@@ -1183,6 +1183,7 @@ mod draft_tests {
             additional: Vec::new(),
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: [1280, 720],
             cinema: HardwareTier::High,
             fast: HardwareTier::Balanced,

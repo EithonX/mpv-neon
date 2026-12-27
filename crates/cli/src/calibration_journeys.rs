@@ -501,6 +501,10 @@ fn default_chroma_rejection_never_starts_neural_workloads() {
         "{args}"
     );
     assert!(!profile.qualified_shader(HardwareTier::High, "ArtCNN_C4F32.glsl"));
+    let attempt = profile.latest_attempt.unwrap();
+    use neon_core::workload::ProbeVerdict::*;
+    assert_eq!(attempt.cinema, [Qualified, Rejected, Unmeasured]);
+    assert_eq!(attempt.fast, [Qualified, Unmeasured, Unmeasured]);
 }
 
 #[test]
@@ -521,6 +525,10 @@ fi"#);
     assert_eq!(profile.cinema, neon_core::config::HardwareTier::Lite);
     assert_eq!(profile.fast, neon_core::config::HardwareTier::Lite);
     assert_eq!(profile.fast_qualified, Some(true));
+    let attempt = profile.latest_attempt.unwrap();
+    use neon_core::workload::ProbeVerdict::*;
+    assert_eq!(attempt.cinema, [Qualified, ShaderUnconfirmed, Unmeasured]);
+    assert_eq!(attempt.fast, [Qualified, Unmeasured, Unmeasured]);
     let out = format!(
         "{}{}",
         String::from_utf8_lossy(&result.stdout),

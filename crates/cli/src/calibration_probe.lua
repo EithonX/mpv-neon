@@ -169,18 +169,41 @@ mp.register_event("end-file", function(event)
     end
 end)
 
-mp.enable_messages("error")
+-- Keep only bounded compiler milestones; ordinary warnings never reject a tier.
+-- Warning level deliberately avoids debug logging overhead during measurement.
+local diagnostic_count = 0
+local function diagnostic(line)
+    if diagnostic_count >= 16 then return end
+    diagnostic_count = diagnostic_count + 1
+    local f = io.open(out_path .. ".diagnostic", "a")
+    if f then
+        f:write(line .. "\n")
+        f:close()
+    end
+end
+
+mp.enable_messages("warn")
 mp.register_event("log-message", function(event)
+    local text = string.lower(event.text or "")
+    local prefix = string.lower(event.prefix or "")
+    if not prefix:find("gpu", 1, true) and not prefix:find("libplacebo", 1, true) then return end
+    if #current.shaders == 0 then return end
+    local ms = text:match("spent%s+(%d+%.?%d*)%s*ms%s+translating hlsl to dxbc")
+    if ms and #ms < 16 then
+        diagnostic("HLSL to DXBC compilation: " .. ms .. " ms (renderer log)")
+    end
     if event.level ~= "error" and event.level ~= "fatal" then return end
-    local text = string.lower((event.prefix or "") .. " " .. (event.text or ""))
-    if string.find(text, "shader", 1, true)
-        or string.find(text, "glsl", 1, true)
-        or string.find(text, "libplacebo", 1, true)
-        or string.find(text, "hook", 1, true) then
-        if #current.shaders > 0 then
-            shader_log_error = true
-            tier_error = 1
-        end
+    local fatal = text:find("failed executing hook", 1, true)
+        or text:find("shader compilation failed", 1, true)
+        or text:find("failed to compile shader", 1, true)
+        or text:find("error compiling shader", 1, true)
+        or text:find("d3dcompile", 1, true)
+        or text:find("#extension directive", 1, true)
+        or text:find("shader compile error", 1, true)
+    if fatal then
+        diagnostic("Renderer reported a shader compilation or execution failure")
+        shader_log_error = true
+        tier_error = 1
     end
 end)
 

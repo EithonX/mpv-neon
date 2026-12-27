@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use neon_core::config::{HardwareTier, TargetOs};
-use neon_core::workload::{SampleDepth, Workload, WorkloadMode};
+use neon_core::workload::{ProbeEvidence, ProbeVerdict, SampleDepth, Workload, WorkloadMode};
 
 use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
@@ -576,6 +576,7 @@ fn workload_record(
         additional: Vec::new(),
         matrix_issue: None,
         invalid_base: false,
+        latest_attempt: Some(outcome.evidence.clone()),
         source,
         cinema: chosen_tier,
         shaders: fingerprint.to_owned(),
@@ -839,6 +840,7 @@ struct SessionOutcome {
     note: Option<String>,
     cinema_inconclusive: bool,
     fast_inconclusive: bool,
+    evidence: ProbeEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1485,6 +1487,70 @@ fn measure_session(
     mut measure: impl FnMut(HardwareTier, u64) -> Result<PhaseRow, BenchReject>,
     high_available: bool,
 ) -> Result<SessionOutcome, BenchReject> {
+    let mut evidence = ProbeEvidence::default();
+    let mut base_passes = [None, None];
+    let mut outcome = measure_session_inner(
+        |tier, fps| {
+            let result = measure(tier, fps);
+            let cadence = usize::from(fps == 60);
+            let slot = match tier {
+                HardwareTier::Lite | HardwareTier::Purist => 0,
+                HardwareTier::Balanced => 1,
+                HardwareTier::High => 2,
+            };
+            let verdict = match &result {
+                Ok(row) => {
+                    if slot == 0 {
+                        base_passes[cadence] = Some(row.pass_count);
+                    }
+                    if row.shader_error
+                        || slot != 0 && base_passes[cadence].is_none_or(|n| row.pass_count <= n)
+                    {
+                        ProbeVerdict::ShaderUnconfirmed
+                    } else if if fps == 24 {
+                        tier_accepted(tier, &row.sample)
+                    } else {
+                        fast_accepted(tier, &row.sample)
+                    } {
+                        ProbeVerdict::Qualified
+                    } else {
+                        ProbeVerdict::Rejected
+                    }
+                }
+                Err(BenchReject::Insufficient(reason))
+                    if reason.contains("timed out")
+                        && (reason.starts_with("starting mpv")
+                            || reason.starts_with("opening sample")
+                            || reason.starts_with("waiting for")) =>
+                {
+                    ProbeVerdict::StartupTimeout
+                }
+                Err(BenchReject::Insufficient(reason)) if reason.contains("timed out") => {
+                    ProbeVerdict::PlaybackTimeout
+                }
+                Err(BenchReject::Insufficient(reason)) if reason.contains("shader") => {
+                    ProbeVerdict::ShaderUnconfirmed
+                }
+                Err(BenchReject::TimedOut) => ProbeVerdict::BudgetExpired,
+                Err(_) => ProbeVerdict::Inconclusive,
+            };
+            if cadence == 0 {
+                evidence.cinema[slot] = verdict;
+            } else {
+                evidence.fast[slot] = verdict;
+            }
+            result
+        },
+        high_available,
+    )?;
+    outcome.evidence = evidence;
+    Ok(outcome)
+}
+
+fn measure_session_inner(
+    mut measure: impl FnMut(HardwareTier, u64) -> Result<PhaseRow, BenchReject>,
+    high_available: bool,
+) -> Result<SessionOutcome, BenchReject> {
     let baseline = measure(HardwareTier::Lite, 24)?;
     if baseline.tier != HardwareTier::Lite || baseline.shader_error {
         return Err(BenchReject::Invalid);
@@ -1835,7 +1901,10 @@ fn benchmark_phase(
     let mut progress_path = result_path.as_os_str().to_os_string();
     progress_path.push(".progress");
     let progress_path = PathBuf::from(progress_path);
-    for path in [result_path, &progress_path] {
+    let mut diagnostic_path = result_path.as_os_str().to_os_string();
+    diagnostic_path.push(".diagnostic");
+    let diagnostic_path = PathBuf::from(diagnostic_path);
+    for path in [result_path, &progress_path, &diagnostic_path] {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1879,7 +1948,15 @@ fn benchmark_phase(
     }
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
-    let child_outcome = benchmark_child(&mut cmd, &progress_path, tier, fps, deadline)?;
+    let child_outcome = benchmark_child(&mut cmd, &progress_path, tier, fps, deadline);
+    // Never use log output as timing qualification. The bounded messages explain
+    // a stall or startup cost without allowing arbitrary renderer warnings to fail it.
+    if let Ok(diagnostics) = crate::atomic::read_regular_text(&diagnostic_path, 4096) {
+        for line in diagnostics.lines().take(16) {
+            ui::phase_info("Renderer", line);
+        }
+    }
+    let child_outcome = child_outcome?;
     if CANCELLED.load(Ordering::Relaxed) {
         return Err(BenchReject::Aborted);
     }
@@ -1969,6 +2046,22 @@ mod tests {
         assert!(outcome.fast_qualified);
         assert!(!outcome.cinema_inconclusive);
         assert_eq!(
+            outcome.evidence.cinema,
+            [
+                ProbeVerdict::Qualified,
+                ProbeVerdict::Rejected,
+                ProbeVerdict::Unmeasured
+            ]
+        );
+        assert_eq!(
+            outcome.evidence.fast,
+            [
+                ProbeVerdict::Qualified,
+                ProbeVerdict::Unmeasured,
+                ProbeVerdict::Unmeasured
+            ]
+        );
+        assert_eq!(
             select_calibrated_tier(
                 outcome.high.as_ref(),
                 outcome.balanced.as_ref(),
@@ -2047,6 +2140,44 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_playback_timeouts_are_distinct_from_measured_rejection() {
+        let outcome = measure_session(
+            |tier, fps| {
+                if tier == HardwareTier::Balanced {
+                    Err(BenchReject::Insufficient(
+                        "waiting for first rendered frame / shaders timed out after 30s".into(),
+                    ))
+                } else if fps == 60 {
+                    Err(BenchReject::Insufficient(
+                        "measuring rendered frames timed out after 12s".into(),
+                    ))
+                } else {
+                    Ok(measured_row(tier, 5., 40))
+                }
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.evidence.cinema,
+            [
+                ProbeVerdict::Qualified,
+                ProbeVerdict::StartupTimeout,
+                ProbeVerdict::Unmeasured
+            ]
+        );
+        assert_eq!(
+            outcome.evidence.fast,
+            [
+                ProbeVerdict::PlaybackTimeout,
+                ProbeVerdict::Unmeasured,
+                ProbeVerdict::Unmeasured
+            ]
+        );
+        assert!(outcome.cinema_inconclusive && outcome.fast_inconclusive);
+    }
+
+    #[test]
     fn healthy_tiers_qualify_independently_and_cancellation_is_fatal() {
         let mut calls = Vec::new();
         let outcome = measure_session(
@@ -2106,6 +2237,7 @@ mod tests {
             additional: vec![],
             matrix_issue: None,
             invalid_base: false,
+            latest_attempt: None,
             source: NORMAL,
             cinema,
             fast,
@@ -2536,7 +2668,7 @@ mod tests {
             lua.contains("phase_shaders = { [=[/tmp/a:b/CfL.glsl]=], [=[/tmp/a;b/ArtCNN.glsl]=] }")
         );
         assert!(!lua.contains("set_property_native(\"glsl-shaders\""));
-        assert!(lua.contains("enable_messages(\"error\")"));
+        assert!(lua.contains("enable_messages(\"warn\")"));
         assert!(lua.contains("add_periodic_timer(0.008"));
         assert!(lua.contains("frame == last_frame"));
         assert!(!lua.contains("mp.commandv(\"seek\""));
