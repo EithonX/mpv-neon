@@ -7,8 +7,12 @@ local function run(scenario, tier, fps)
     local result = os.tmpname()
     local events, keys, timer = {}, {}, nil
     local now, pts, drops, speed = 0, 0, 0, fps/24
-    local shaders, linear, quit = {}, true, false
+    local shaders = tier=="lite" and {} or scenario=="chroma" and {"cfl"} or {"cfl","art"}
+    if scenario=="uncleared" then shaders={"unexpected"} end
+    local linear, quit, paused = true, false, true
     local sampled = 0
+    local offset = scenario=="cold" and 18 or 0
+    local ready_at = scenario=="cold" and 18 or 0
     local env = setmetatable({}, { __index = _G })
     local cost = scenario=="slow" and 53 or scenario=="tight" and 40 or tier=="lite" and 4 or 12
     env.mp = {
@@ -42,9 +46,15 @@ local function run(scenario, tier, fps)
                 return { w = scenario=="resize" and sampled>20 and 1800 or 1920, h = 1080, ml = 0, mr = 0, mt = 0, mb = 0 }
             elseif name == "linear-downscaling" then return linear
             elseif name == "glsl-shaders" then return shaders
+            elseif name == "pause" then return paused
             elseif name == "vo-passes" then
-                sampled = sampled + 1
-                if scenario=="missing-passes" then return nil end
+                if now < ready_at or scenario=="missing-passes" then return nil end
+                if not paused then sampled = sampled + 1 end
+                if paused and scenario=="cold" then
+                    return {fresh={{last=0,desc="base"},
+                        {last=0,desc="ArtCNN C4F16 (Depth-To-Space)"},
+                        {last=0,desc="Chroma From Luma Prediction (Upscaling Chroma)"}}}
+                end
                 if #shaders==0 then return {fresh={{last=cost*1000000,desc="base"}}} end
                 if #shaders==1 then return {fresh={{last=(cost-1)*1000000,desc="base"},{last=1000000,desc="Chroma From Luma Prediction (Upscaling Chroma)"}}} end
                 return {fresh={
@@ -56,15 +66,12 @@ local function run(scenario, tier, fps)
             return default
         end,
         set_property_native = function(name, value)
-            if name == "glsl-shaders" then shaders = value
-            elseif name == "linear-downscaling" then linear = value
-            else error(name) end
+            if name == "pause" then paused = value
+            else error("unexpected renderer mutation: " .. name) end
         end,
         commandv = function(name, ...)
             assert(name ~= "seek", "isolated phase must never seek")
-            if name == "change-list" then
-                shaders = scenario=="uncleared" and {"unexpected"} or {}
-            elseif name == "quit" then quit = true
+            if name == "quit" then quit = true
             else error(name) end
             return true
         end,
@@ -88,17 +95,33 @@ local phase_shaders=%s
     assert(sampled == 0, "sampled before playback-restart")
     events["playback-restart"]()
     if scenario=="duplicate" then events["playback-restart"]() end
-    if scenario=="cancelled" then keys["neon-cal-abort"]()
+    if scenario=="shader-error" then
+        events["log-message"]({level="error",prefix="vo/gpu-next/libplacebo",text="Failed executing hook"})
+    end
+    if scenario=="cold" then
+        now=12; timer()
+        assert(paused and not quit and sampled==0, "cold shader startup consumed playback or sampling")
+        now=18; timer()
+    else
+        timer()
+    end
+    if scenario=="missing-passes" then
+        assert(paused and not quit, "unverified first frame started playback")
+        events["end-file"]({reason="eof"})
+    elseif scenario=="uncleared" or scenario=="shader-error" then
+        assert(quit and paused, "invalid shader chain not rejected before playback")
+    elseif scenario=="cancelled" then keys["neon-cal-abort"]()
     elseif scenario=="eof" then events["end-file"]({reason="eof"})
-    elseif scenario=="stalled" then now=9; timer()
+    elseif scenario=="stalled" then pts=0.1; now=0.1; timer(); now=9; timer()
     elseif scenario=="seek" then events["seek"]()
     elseif scenario=="restart" then pts=0.1; timer(); events["playback-restart"]()
     elseif scenario=="rewind" then pts=0.1; timer(); pts=0; timer()
     else
-        for frame=0,143 do
+        assert(not paused, "verified renderer failed to start playback")
+        for frame=scenario=="late-first-tick" and 32 or 0,143 do
             if quit then break end
             pts=math.floor(frame*1000/24+0.5)/1000
-            now=frame*(scenario=="slow" and 0.06 or 1/(24*speed))
+            now=offset+frame*(scenario=="slow" and 0.06 or 1/(24*speed))
             if scenario=="slow" then drops=math.max(0,frame-40) end
             if scenario=="sparse" then
                 if frame%2==0 then timer() end
@@ -110,7 +133,7 @@ local phase_shaders=%s
         end
         if not quit then events["end-file"]({reason="eof"}) end
     end
-    local f=assert(io.open(result,"r")); local data=f:read("*a"); f:close(); os.remove(result)
+    local f=assert(io.open(result,"r")); local data=f:read("*a"); f:close(); os.remove(result); os.remove(result..".progress")
     assert(quit, "phase did not terminate")
     return data
 end
@@ -142,6 +165,9 @@ assert(run("chroma"):find("balanced 12.000000 0 60",1,true))
 assert(run("ten"):find("balanced 12.000000",1,true))
 for _,scenario in ipairs({"rewind","seek","restart"}) do assert(run(scenario)=="discontinuity\n",scenario) end
 for _,scenario in ipairs({"eof","stalled","too-sparse","missing-passes"}) do assert(run(scenario):find("unmeasured",1,true),scenario) end
-assert(fields(run("uncleared","lite",24))[13]=="1")
+assert(run("uncleared","lite",24):find("configuration differs",1,true))
+assert(run("shader-error"):find("renderer reported a shader error during startup",1,true))
+assert(fields(run("cold","balanced",24))[4]=="60", "18s cold shader startup lost render observations")
+assert(tonumber(fields(run("late-first-tick","balanced",24))[4])>=40, "late initial advancing tick deadlocked")
 assert(fields(run("resize"))[9]=="0")
 print("Isolated calibration phase, evidence and pacing smoke passed")

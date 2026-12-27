@@ -540,6 +540,37 @@ fi"#
 }
 
 #[test]
+fn uncertain_shader_startup_is_reported_as_partial_not_measured_failure() {
+    let f = Fixture::new("uncertain-shader-startup");
+    f.shaders();
+    let dir = f.0.join("install");
+    fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
+    f.mpv_result(r#"
+if grep -Fq 'local phase_tier = [=[balanced]=]' "$script"; then
+    printf 'unmeasured renderer reported a shader error during startup\n' > "$out"
+else
+    printf 'lite 4 0 60 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1\nfast\nlite 4 0 60 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1\n' > "$out"
+fi"#);
+    let result = f.run("calibrate");
+    assert!(result.status.success(), "{result:?}");
+    let profile = neon_core::workload::Workload::load(&dir).unwrap();
+    assert_eq!(profile.cinema, neon_core::config::HardwareTier::Lite);
+    assert_eq!(profile.fast, neon_core::config::HardwareTier::Lite);
+    assert_eq!(profile.fast_qualified, Some(true));
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        out.contains("Partial calibration applied")
+            && out.contains("renderer reported a shader error during startup")
+            && out.contains("unmeasured upper tiers have not been rejected"),
+        "{out}"
+    );
+}
+
+#[test]
 fn failed_optional_phases_do_not_create_measurements() {
     use neon_core::{
         config::HardwareTier,

@@ -31,6 +31,8 @@ jobs:
         run: cargo build --locked --workspace
       - name: E2e smoke
         run: python3 scripts/e2e_smoke.py
+      - name: Calibration paused-start playback
+        run: python3 scripts/calibration_probe_e2e.py
       - name: Restore pinned fixture cache
         id: e2e_fixture_cache
         continue-on-error: true

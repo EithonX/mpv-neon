@@ -2238,6 +2238,7 @@ fn cmd_rollback(paths: &InstallPaths, snapshot: Option<&str>) -> Result<(), Stri
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CalibrationApply {
     Applied,
+    AppliedPartial,
     Cancelled,
     TimedOut,
     Incomplete,
@@ -2365,6 +2366,21 @@ fn apply_calibration(
             );
         }
     }
+    let partial = result.cinema_inconclusive || result.fast_inconclusive;
+    if partial {
+        let rates = match (result.cinema_inconclusive, result.fast_inconclusive) {
+            (true, true) => "24 and 60 fps",
+            (true, false) => "24 fps",
+            (false, true) => "60 fps",
+            (false, false) => unreachable!(),
+        };
+        ui::phase_warn(
+            "Partial comparison",
+            &format!(
+                "{rates}: unmeasured upper tiers have not been rejected. Saving only verified evidence and conservative caps."
+            ),
+        );
+    }
     if let Some(measurement) = result.profile.take() {
         if standard {
             let mut base = measurement;
@@ -2459,7 +2475,11 @@ fn apply_calibration(
                 ),
             );
         }
-        return Ok(CalibrationApply::Applied);
+        return Ok(if partial {
+            CalibrationApply::AppliedPartial
+        } else {
+            CalibrationApply::Applied
+        });
     }
     let prev_tier = cfg.hardware.calibrated_tier;
     cfg.hardware.calibrated_tier = result.profile.as_ref().map_or(
@@ -2498,7 +2518,11 @@ fn apply_calibration(
             result.summary_detail
         ),
     };
-    ui::phase_done("Calibration", &summary);
+    if partial {
+        ui::phase_info("Calibration", &summary);
+    } else {
+        ui::phase_done("Calibration", &summary);
+    }
 
     if result.chosen_tier != prev_tier
         && let Ok(manifest) = Manifest::from_json_str(EMBEDDED_MANIFEST)
@@ -2521,7 +2545,11 @@ fn apply_calibration(
             );
         }
     }
-    Ok(CalibrationApply::Applied)
+    Ok(if partial {
+        CalibrationApply::AppliedPartial
+    } else {
+        CalibrationApply::Applied
+    })
 }
 
 fn cmd_calibrate(
@@ -2535,6 +2563,10 @@ fn cmd_calibrate(
     match apply_calibration(paths, &hw, mode, depth)? {
         CalibrationApply::Applied => {
             ui::outro("Calibration applied.");
+            Ok(ExitCode::SUCCESS)
+        }
+        CalibrationApply::AppliedPartial => {
+            ui::outro("Partial calibration applied. Unmeasured tiers remain unknown.");
             Ok(ExitCode::SUCCESS)
         }
         CalibrationApply::Cancelled => {

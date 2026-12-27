@@ -19,7 +19,9 @@ const MIN_BENCH_SAMPLES: u64 = 40;
 const MAX_BENCH_SAMPLES: u64 = BENCH_LAST_SAMPLE_FRAME - BENCH_WARMUP_FRAMES;
 const REJECT_SAMPLES: u64 = 12;
 const REJECT_MARGIN: f64 = 1.15;
-const PHASE_TIMEOUT: Duration = Duration::from_secs(12);
+const PHASE_STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
+const CINEMA_SHADER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const PHASE_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(12);
 const NORMAL: [u64; 2] = [SOURCE_WIDTH, SOURCE_HEIGHT];
 const COMPACT: [u64; 2] = [854, 480];
 const SOURCE_WIDTH: u64 = 1280;
@@ -1104,7 +1106,7 @@ fn build_mpv_benchmark_args(
         OsString::from("--hidpi-window-scale=no"),
         OsString::from("--window-scale=1.0"),
         OsString::from("--geometry=1920x1080"),
-        OsString::from("--pause=no"),
+        OsString::from("--pause=yes"),
         OsString::from("--input-default-bindings=no"),
         OsString::from("--terminal=no"),
         OsString::from("--title=Neon GPU Calibration"),
@@ -1627,20 +1629,12 @@ fn benchmark_mpv(
 ) -> Result<SessionOutcome, BenchReject> {
     let lite = Some(Vec::new());
     let finish = deadline.checked_sub(FINISH_RESERVE).unwrap_or(deadline);
-    let mut first = true;
     measure_session(
         |tier, fps| {
             if CANCELLED.load(Ordering::Relaxed) {
                 return Err(BenchReject::Aborted);
             }
-            let now = Instant::now();
-            let end = if first && finish <= now {
-                deadline.min(now + PHASE_TIMEOUT)
-            } else {
-                finish.min(now + PHASE_TIMEOUT)
-            };
-            first = false;
-            if end <= now {
+            if finish <= Instant::now() {
                 return Err(BenchReject::TimedOut);
             }
             let shaders = match tier {
@@ -1654,7 +1648,7 @@ fn benchmark_mpv(
             }
             ui::status_live(
                 "Calibration",
-                &format!("measuring {} · {fps} fps...", tier.as_str()),
+                &format!("starting {} · {fps} fps...", tier.as_str()),
             );
             let row = benchmark_phase(
                 mpv_bin,
@@ -1666,7 +1660,7 @@ fn benchmark_mpv(
                 shader_cache_dir,
                 script_path,
                 result_path,
-                end,
+                finish,
                 source,
                 mode,
                 depth,
@@ -1695,6 +1689,135 @@ fn benchmark_mpv(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhaseProgress {
+    Process,
+    Loading,
+    Renderer,
+    StartingPlayback,
+    Warming,
+    Sampling,
+}
+
+impl PhaseProgress {
+    fn read(path: &Path) -> Option<Self> {
+        match std::fs::read_to_string(path).ok()?.trim() {
+            "loading" => Some(Self::Loading),
+            "renderer" => Some(Self::Renderer),
+            "starting-playback" => Some(Self::StartingPlayback),
+            "warming" => Some(Self::Warming),
+            "sampling" => Some(Self::Sampling),
+            _ => None,
+        }
+    }
+
+    fn playback_started(self) -> bool {
+        matches!(self, Self::Warming | Self::Sampling)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Process => "starting mpv",
+            Self::Loading => "opening sample",
+            Self::Renderer => "waiting for first rendered frame / shaders",
+            Self::StartingPlayback => "waiting for prepared playback to advance",
+            Self::Warming => "warming up playback",
+            Self::Sampling => "measuring rendered frames",
+        }
+    }
+}
+
+fn phase_startup_timeout(tier: HardwareTier, fps: u64) -> Duration {
+    // Budget cold shader compilation separately, prioritizing the cinema tier
+    // to be tested first. Later phases reuse the session's shader cache.
+    if fps == 24 && tier != HardwareTier::Lite {
+        CINEMA_SHADER_STARTUP_TIMEOUT
+    } else {
+        PHASE_STARTUP_TIMEOUT
+    }
+}
+
+fn benchmark_child(
+    cmd: &mut Command,
+    progress_path: &Path,
+    tier: HardwareTier,
+    fps: u64,
+    deadline: Instant,
+) -> Result<ChildOutcome, BenchReject> {
+    if CANCELLED.load(Ordering::Relaxed) {
+        return Err(BenchReject::Aborted);
+    }
+    let started = Instant::now();
+    if started >= deadline {
+        return Err(BenchReject::TimedOut);
+    }
+    let startup_limit = started + phase_startup_timeout(tier, fps);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = crate::proc::BoundedChild::spawn(cmd).map_err(|_| BenchReject::StartFailed)?;
+    let mut progress = PhaseProgress::Process;
+    let mut playback_started = None;
+    loop {
+        if CANCELLED.load(Ordering::Relaxed) {
+            return Err(BenchReject::Aborted);
+        }
+        // Check process exit before the clock: a completed successful sample
+        // should not be lost merely because the polling tick crossed a limit.
+        match child.exited() {
+            Ok(true) => {
+                return Ok(if child.finish().is_ok_and(|status| status.success()) {
+                    ChildOutcome::Success
+                } else {
+                    ChildOutcome::Failed
+                });
+            }
+            Ok(false) => {}
+            Err(_) => return Ok(ChildOutcome::Failed),
+        }
+        let now = Instant::now();
+        if let Some(next) = PhaseProgress::read(progress_path)
+            && next != progress
+        {
+            if next.playback_started() && playback_started.is_none() {
+                playback_started = Some(now);
+                let startup = now.saturating_duration_since(started);
+                if startup >= Duration::from_secs(2) {
+                    ui::phase_info(
+                        "Renderer ready",
+                        &format!(
+                            "{} · {fps} fps · {:.1}s startup (excluded from render timings)",
+                            tier.as_str(),
+                            startup.as_secs_f64()
+                        ),
+                    );
+                }
+            }
+            progress = next;
+            ui::status_live(
+                "Calibration",
+                &format!("{} · {fps} fps · {}...", tier.as_str(), progress.label()),
+            );
+        }
+        let stage_limit =
+            playback_started.map_or(startup_limit, |time| time + PHASE_PLAYBACK_TIMEOUT);
+        if now >= deadline || now >= stage_limit {
+            let elapsed = now.saturating_duration_since(playback_started.unwrap_or(started));
+            return Err(BenchReject::Insufficient(format!(
+                "{} timed out after {:.1}s{}",
+                progress.label(),
+                elapsed.as_secs_f64(),
+                if now >= deadline {
+                    " (overall time budget)"
+                } else {
+                    ""
+                }
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn benchmark_phase(
     mpv_bin: &Path,
@@ -1711,13 +1834,18 @@ fn benchmark_phase(
     mode: WorkloadMode,
     depth: SampleDepth,
 ) -> Result<PhaseRow, BenchReject> {
-    match std::fs::remove_file(result_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            return Err(BenchReject::Incomplete(
-                "benchmark result file could not be cleared".to_string(),
-            ));
+    let mut progress_path = result_path.as_os_str().to_os_string();
+    progress_path.push(".progress");
+    let progress_path = PathBuf::from(progress_path);
+    for path in [result_path, &progress_path] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(BenchReject::Incomplete(
+                    "benchmark result or progress file could not be cleared".to_string(),
+                ));
+            }
         }
     }
     std::fs::write(
@@ -1733,12 +1861,27 @@ fn benchmark_phase(
             .ok_or(BenchReject::Invalid)?;
         *fullscreen = "--fullscreen=yes".into();
     }
+    // A fresh process receives its exact chain before opening the video. Inserting
+    // one literal path at a time avoids platform-specific list delimiters in filenames.
+    for shader in shaders.as_ref().ok_or(BenchReject::Invalid)? {
+        args.insert(
+            args.len() - 1,
+            OsString::from(format!("--glsl-shaders-append={shader}")),
+        );
+    }
+    if mode == WorkloadMode::Downscale4k && tier == HardwareTier::High {
+        let linear = args
+            .iter_mut()
+            .find(|arg| *arg == "--linear-downscaling=yes")
+            .ok_or(BenchReject::Invalid)?;
+        *linear = "--linear-downscaling=no".into();
+    }
     if fps == 60 {
         args.insert(args.len() - 1, OsString::from("--speed=2.5"));
     }
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
-    let child_outcome = bounded_child(&mut cmd, deadline, &CANCELLED);
+    let child_outcome = benchmark_child(&mut cmd, &progress_path, tier, fps, deadline)?;
     if CANCELLED.load(Ordering::Relaxed) {
         return Err(BenchReject::Aborted);
     }
@@ -1989,6 +2132,68 @@ mod tests {
     }
 
     #[test]
+    fn cinema_shaders_receive_separate_startup_budget_before_playback() {
+        assert_eq!(
+            phase_startup_timeout(HardwareTier::Balanced, 24),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            phase_startup_timeout(HardwareTier::High, 24),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            phase_startup_timeout(HardwareTier::Lite, 24),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            phase_startup_timeout(HardwareTier::Balanced, 60),
+            Duration::from_secs(12)
+        );
+        assert!(PhaseProgress::Warming.playback_started());
+        assert!(PhaseProgress::Sampling.playback_started());
+        assert!(!PhaseProgress::Renderer.playback_started());
+        assert!(!PhaseProgress::StartingPlayback.playback_started());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stuck_phase_reports_latest_stage_and_obeys_outer_budget() {
+        let dir = create_calibration_dir().unwrap();
+        let _cleanup = crate::Cleanup(dir.clone());
+        let marker = dir.join("progress");
+        for (stage, expected) in [
+            ("renderer", "waiting for first rendered frame / shaders"),
+            (
+                "starting-playback",
+                "waiting for prepared playback to advance",
+            ),
+            ("sampling", "measuring rendered frames"),
+        ] {
+            let start = Instant::now();
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"printf '%s\n' "$1" > "$2"; exec sleep 30"#,
+                "sh",
+                stage,
+            ])
+            .arg(&marker);
+            let result = benchmark_child(
+                &mut cmd,
+                &marker,
+                HardwareTier::Balanced,
+                24,
+                start + Duration::from_millis(200),
+            );
+            assert!(
+                matches!(result, Err(BenchReject::Insufficient(reason)) if reason.contains(expected) && reason.contains("overall time budget"))
+            );
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+
+    #[test]
     fn optional_measurement_deadline_reserves_time_and_never_extends_total_budget() {
         let now = Instant::now();
         assert!(supplement_deadline(now, now + Duration::from_secs(17)).is_none());
@@ -2070,9 +2275,9 @@ mod tests {
                 WorkloadMode::ChromaUpscale720p,
                 &sample,
                 false,
-                start + Duration::from_millis(500)
+                start + Duration::from_millis(1500)
             ),
-            Err(BenchReject::TimedOut)
+            Err(BenchReject::Insufficient(reason)) if reason.contains("starting mpv timed out") && reason.contains("overall time budget")
         ));
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(
@@ -2251,7 +2456,7 @@ mod tests {
             "--osc=no",
             "--force-window=yes",
             "--window-scale=1.0",
-            "--pause=no",
+            "--pause=yes",
             "--input-default-bindings=no",
             "--terminal=no",
             "--focus-on=never",
@@ -2331,7 +2536,7 @@ mod tests {
         assert!(
             lua.contains("phase_shaders = { [=[/tmp/a:b/CfL.glsl]=], [=[/tmp/a;b/ArtCNN.glsl]=] }")
         );
-        assert!(lua.contains("set_property_native(\"glsl-shaders\""));
+        assert!(!lua.contains("set_property_native(\"glsl-shaders\""));
         assert!(lua.contains("enable_messages(\"error\")"));
         assert!(lua.contains("add_periodic_timer(0.008"));
         assert!(lua.contains("frame == last_frame"));

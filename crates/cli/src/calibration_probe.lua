@@ -3,6 +3,9 @@ local current = { name = phase_tier, label = phase_tier, shaders = phase_shaders
 local began = 0
 local began_pts = nil
 local awaiting_restart = false
+local playing = false
+local advanced = false
+local origin = 0
 local samples = {}
 local results = {}
 local phase_progress = 0
@@ -15,6 +18,7 @@ local win_w = 0
 local win_h = 0
 local window_stable = 1
 local tier_error = 0
+local shader_log_error = false
 local max_passes = 0
 local function image_size()
     local d = mp.get_property_native("osd-dimensions")
@@ -26,9 +30,20 @@ local started = false
 local overlay = mp.create_osd_overlay("ass-events")
 
 local function show_overlay(label)
-    overlay.data = "{\\an5\\fs36\\bord2}Neon calibration: " .. label .. "\\N{\\fs24}GPU benchmark running. Esc cancels."
+    overlay.data = "{\\an5\\fs36\\bord2}Neon calibration: " .. label .. "\\N{\\fs24}Esc cancels."
     overlay:update()
 end
+
+-- A separate progress marker is informational only. The manager never parses
+-- it as a measurement; a killed/partial phase cannot qualify a tier.
+local function progress(stage)
+    local f = io.open(out_path .. ".progress", "w")
+    if f then
+        f:write(stage .. "\n")
+        f:close()
+    end
+end
+progress("loading")
 
 local function write_lines(extra)
     if done then return end
@@ -89,27 +104,49 @@ local function finish_tier(end_pts, observed_wall)
 end
 
 local function start_phase()
-    phase_progress = mp.get_time()
     awaiting_restart = true
-    show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps"))
+    progress("renderer")
+    show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps") .. " · preparing renderer")
     local linear = not (workload_mode=="downscale" and current.name=="high")
-    mp.set_property_native("linear-downscaling", linear)
     if mp.get_property_native("linear-downscaling") ~= linear then tier_error = 1 end
-    if #current.shaders == 0 then
-        local cleared = mp.commandv("change-list", "glsl-shaders", "clr", "")
-        local loaded = mp.get_property_native("glsl-shaders")
-        if not cleared or type(loaded) ~= "table" or #loaded ~= 0 then tier_error = 1 end
+    local loaded = mp.get_property_native("glsl-shaders", {})
+    if type(loaded) ~= "table" or #loaded ~= #current.shaders then
+        tier_error = 1
     else
-        mp.set_property_native("glsl-shaders", current.shaders)
-        local loaded = mp.get_property_native("glsl-shaders", {})
-        if type(loaded) ~= "table" or #loaded ~= #current.shaders then
-            tier_error = 1
-        else
-            for i, path in ipairs(current.shaders) do
-                if path ~= loaded[i] then tier_error = 1 end
-            end
+        for i, path in ipairs(current.shaders) do
+            if path ~= loaded[i] then tier_error = 1 end
         end
     end
+    -- The chain was installed before file loading, not swapped on an active VO.
+    -- Keep the sample paused while the renderer compiles the first frame.
+    if shader_log_error then
+        write_lines("unmeasured renderer reported a shader error during startup")
+    elseif tier_error ~= 0 then
+        write_lines("unmeasured benchmark shader or scaler configuration differs")
+    end
+end
+
+local function chain_present(passes)
+    local luma, chroma, aggregation, subpixel, ssim_final, ssim_mean = false, false, false, false, false, false
+    local model = current.name == "high" and "C4F32" or "C4F16"
+    for _, pass in ipairs(passes) do
+        local desc = type(pass.desc) == "string" and pass.desc or ""
+        luma = luma or desc:find("ArtCNN " .. model .. " (Depth-To-Space)", 1, true)
+        chroma = chroma or desc:find("Chroma From Luma Prediction (Upscaling Chroma)", 1, true)
+        aggregation = aggregation or desc:find("aggregation", 1, true)
+        subpixel = subpixel or desc:find("sub-pixel convolution 1", 1, true)
+        ssim_final = ssim_final or desc:find("SSimDownscaler final pass", 1, true)
+        ssim_mean = ssim_mean or desc:find("SSimDownscaler mean & R", 1, true)
+    end
+    if #current.shaders == 0 then return true end
+    if workload_mode=="standard" or workload_mode=="anime" then
+        return chroma and luma
+    elseif workload_mode=="cinema" and current.name=="high" then
+        return chroma and aggregation and subpixel
+    elseif workload_mode=="downscale" and current.name=="high" then
+        return chroma and ssim_final and ssim_mean
+    end
+    return chroma
 end
 
 mp.register_event("seek", function()
@@ -118,7 +155,7 @@ end)
 mp.register_event("playback-restart", function()
     if done or not started then return end
     if not awaiting_restart then
-        if last_frame == nil then return end
+        if not advanced then return end
         write_lines("discontinuity")
         return
     end
@@ -140,15 +177,18 @@ mp.register_event("log-message", function(event)
         or string.find(text, "glsl", 1, true)
         or string.find(text, "libplacebo", 1, true)
         or string.find(text, "hook", 1, true) then
-        if #current.shaders > 0 then tier_error = 1 end
+        if #current.shaders > 0 then
+            shader_log_error = true
+            tier_error = 1
+        end
     end
 end)
 
 mp.add_periodic_timer(0.008, function()
     if done or not started then return end
     local observed_wall = mp.get_time()
-    if observed_wall - phase_progress > 8 then
-        write_lines("unmeasured playback stalled")
+    if not advanced and shader_log_error then
+        write_lines("unmeasured renderer reported a shader error during startup")
         return
     end
     if awaiting_restart then return end
@@ -156,12 +196,42 @@ mp.add_periodic_timer(0.008, function()
     if not pts or pts < 0 or pts ~= pts then return end
     -- The generated sample is constant-rate 24 fps, with millisecond timestamps.
     local frame = math.floor(pts*24 + 0.5)
+    if not playing then
+        local vp = mp.get_property_native("vo-passes")
+        -- Timers can be zero for the first render. Names, not timings, are
+        -- enough to observe that the requested chain has rendered a frame.
+        if not vp or not vp.fresh or #vp.fresh == 0 or not chain_present(vp.fresh) then return end
+        if mp.get_property_native("pause") ~= true or frame >= warmup then
+            write_lines("unmeasured renderer was not ready on the paused opening frame")
+            return
+        end
+        origin = frame
+        last_frame = frame
+        playing = true
+        phase_progress = observed_wall
+        progress("starting-playback")
+        mp.set_property_native("pause", false)
+        if mp.get_property_native("pause") ~= false then
+            write_lines("unmeasured could not start playback of the prepared sample")
+        end
+        return
+    end
+    -- Startup has its own manager-controlled deadline. Only apply the
+    -- playback stall clock after advancing beyond the paused opening frame.
+    if advanced and observed_wall - phase_progress > 8 then
+        write_lines("unmeasured playback stalled after renderer startup")
+        return
+    end
     if frame == last_frame then return end
     if last_frame and frame < last_frame then
         write_lines("discontinuity")
         return
     end
-    if not last_frame and frame >= warmup then return end
+    if not advanced then
+        advanced = true
+        progress("warming")
+        show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps") .. " · measuring")
+    end
     last_frame = frame
     phase_progress = observed_wall
     local end_frame = math.floor(sample_duration*24) - 12
@@ -169,9 +239,10 @@ mp.add_periodic_timer(0.008, function()
         write_lines("unmeasured insufficient rendered observations")
         return
     end
-    if not began_pts and frame >= warmup - 1 then
+    if not began_pts and frame-origin >= warmup - 1 then
         began = observed_wall
         began_pts = pts
+        progress("sampling")
         baseline_drops = mp.get_property_number("frame-drop-count")
         baseline_decoder = mp.get_property_number("decoder-frame-drop-count")
         if not baseline_drops or not baseline_decoder or baseline_drops < 0 or baseline_decoder < 0 then
@@ -198,13 +269,13 @@ mp.add_periodic_timer(0.008, function()
         end
     end
     if not began_pts or pts <= began_pts then return end
-    if frame >= last_sample and #samples >= min_samples then
+    if frame-origin >= last_sample and #samples >= min_samples then
         local w,h = image_size()
         if w ~= win_w or h ~= win_h then window_stable = 0 end
         finish_tier(pts, observed_wall)
         return
     end
-    if frame >= warmup and #samples < last_sample - warmup then
+    if frame-origin >= warmup and #samples < last_sample - warmup then
         local w,h = image_size()
         if w ~= win_w or h ~= win_h then
             window_stable = 0
@@ -213,28 +284,11 @@ mp.add_periodic_timer(0.008, function()
         if vp and vp.fresh and #vp.fresh > 0 then
             if max_passes == 0 or #vp.fresh < max_passes then max_passes = #vp.fresh end
             local total_ns = 0
-            local luma, chroma, aggregation, subpixel, ssim_final, ssim_mean = false, false, false, false, false, false
-            local model = current.name == "high" and "C4F32" or "C4F16"
             for _, pass in ipairs(vp.fresh) do
                 if type(pass.last) ~= "number" or pass.last <= 0 then return end
                 total_ns = total_ns + pass.last
-                local desc = type(pass.desc) == "string" and pass.desc or ""
-                luma = luma or desc:find("ArtCNN " .. model .. " (Depth-To-Space)", 1, true)
-                chroma = chroma or desc:find("Chroma From Luma Prediction (Upscaling Chroma)", 1, true)
-                aggregation = aggregation or desc:find("aggregation", 1, true)
-                subpixel = subpixel or desc:find("sub-pixel convolution 1", 1, true)
-                ssim_final = ssim_final or desc:find("SSimDownscaler final pass", 1, true)
-                ssim_mean = ssim_mean or desc:find("SSimDownscaler mean & R", 1, true)
             end
-            local chain_seen = chroma
-            if workload_mode=="standard" or workload_mode=="anime" then
-                chain_seen = chain_seen and luma
-            elseif workload_mode=="cinema" and current.name=="high" then
-                chain_seen = chain_seen and aggregation and subpixel
-            elseif workload_mode=="downscale" and current.name=="high" then
-                chain_seen = chain_seen and ssim_final and ssim_mean
-            end
-            if #current.shaders > 0 and not chain_seen then tier_error = 1 end
+            if not chain_present(vp.fresh) then tier_error = 1 end
             if total_ns > 0 then
                 local ms = total_ns / 1e6
                 samples[#samples + 1] = ms
