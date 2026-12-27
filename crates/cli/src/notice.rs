@@ -55,7 +55,7 @@ pub fn probe(paths: &InstallPaths) -> Result<bool, String> {
         return Ok(false);
     }
     let cfg = load_existing_config(paths)?;
-    let versions = provision::Versions::load(paths, false);
+    let versions = provision::Versions::load(paths, false)?;
     let Some(installed) = versions.source("neon").filter(|s| valid_hash(s)) else {
         return Ok(false);
     };
@@ -91,7 +91,7 @@ pub fn probe(paths: &InstallPaths) -> Result<bool, String> {
     let _lock = atomic::lock(&paths.root_dir)?;
     if file.is_symlink()
         || atomic::has_transaction_journal(&paths.root_dir)
-        || provision::Versions::load(paths, false).source("neon") != Some(installed)
+        || provision::Versions::load(paths, false)?.source("neon") != Some(installed)
         || load_existing_config(paths)?.updates.channel != channel
     {
         return Ok(false);
@@ -100,18 +100,21 @@ pub fn probe(paths: &InstallPaths) -> Result<bool, String> {
     Ok(entry.available())
 }
 
-pub fn cached(paths: &InstallPaths) -> Option<bool> {
-    let versions = provision::Versions::load(paths, false);
+pub fn cached(paths: &InstallPaths) -> Result<Option<bool>, String> {
+    let versions = provision::Versions::load(paths, false)?;
     let Some(installed) = versions.source("neon").filter(|s| valid_hash(s)) else {
-        return Some(false);
+        return Ok(Some(false));
     };
-    let channel = load_existing_config(paths).ok()?.updates.channel;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let raw = settings::read(&paths.root_dir.join(".neon-check.json")).ok()?;
-    let previous = serde_json::from_str::<Cache>(&raw).ok()?;
-    previous
-        .fresh(channel, installed, now)
-        .then(|| previous.available())
+    let channel = load_existing_config(paths)?.updates.channel;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    Ok(settings::read(&paths.root_dir.join(".neon-check.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Cache>(&raw).ok())
+        .filter(|previous| previous.fresh(channel, installed, now))
+        .map(|previous| previous.available()))
 }
 
 pub fn schedule(paths: &InstallPaths) {

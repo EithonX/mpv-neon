@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -27,32 +28,180 @@ DATA = ["manifest.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"] + sorted(
 )
 
 
+def executable_region(regions, address, size=1):
+    return any(lo <= address and address + size <= hi for lo, hi in regions)
+
+
+def check_elf(data, library):
+    if len(data) < 64:
+        raise ValueError("Truncated ELF header")
+    kind, _, version, entry, phoff, _, _, ehsize, phentsize, phnum, *_ = struct.unpack_from(
+        "<HHIQQQIHHHHHH", data, 16
+    )
+    if kind not in ((3,) if library else (2, 3)) or version != 1 or data[6] != 1:
+        raise ValueError("Wrong ELF executable type or version")
+    if ehsize != 64 or phentsize != 56 or not 1 <= phnum <= 1024 or phoff < ehsize or phoff + phnum * phentsize > len(data):
+        raise ValueError("Invalid ELF program header table")
+    executable = []
+    dynamic = False
+    for i in range(phnum):
+        kind, flags, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phentsize
+        )
+        if offset + filesz > len(data):
+            raise ValueError("ELF segment exceeds binary")
+        if kind == 1:
+            if filesz > memsz or flags & 3 == 3:
+                raise ValueError("Invalid or writable executable ELF load segment")
+            if flags & 1 and filesz:
+                executable.append((vaddr, vaddr + filesz))
+        elif kind == 2 and filesz >= 16:
+            dynamic = True
+    if not executable or (library and not dynamic) or (not library and not executable_region(executable, entry)):
+        raise ValueError("ELF binary lacks executable code or required entry/dynamic segment")
+
+
+def check_pe(data, library):
+    pe = int.from_bytes(data[60:64], "little")
+    if not 64 <= pe <= len(data) - 26 or data[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("Missing PE header")
+    coff = pe + 4
+    sections = struct.unpack_from("<H", data, coff + 2)[0]
+    opt_size, flags = struct.unpack_from("<HH", data, coff + 16)
+    opt = coff + 20
+    if not flags & 0x0002 or bool(flags & 0x2000) != library or opt_size < 112 or data[opt:opt + 2] != b"\x0b\x02":
+        raise ValueError("Wrong PE executable type")
+    table = opt + opt_size
+    if not 1 <= sections <= 96 or table + sections * 40 > len(data):
+        raise ValueError("Invalid PE section table")
+    entry = struct.unpack_from("<I", data, opt + 16)[0]
+    executable = []
+    for i in range(sections):
+        section = table + i * 40
+        _, rva, raw_size, raw_offset = struct.unpack_from("<IIII", data, section + 8)
+        characteristics = struct.unpack_from("<I", data, section + 36)[0]
+        if raw_size and raw_offset + raw_size > len(data):
+            raise ValueError("PE section exceeds binary")
+        if characteristics & 0x20000000:
+            if characteristics & 0x80000000:
+                raise ValueError("Writable executable PE section")
+            if raw_size:
+                executable.append((rva, rva + raw_size))
+    if not executable or (not library or entry) and not executable_region(executable, entry):
+        raise ValueError("PE binary lacks executable code or entry")
+    return coff
+
+
+MACOS_DEPLOYMENT = 11 << 16
+MACOS_PLUGIN_EXPORTS = {
+    "_mpv_open_cplugin",
+    "_pfn_mpv_hook_add",
+    "_pfn_mpv_hook_continue",
+    "_pfn_mpv_stream_cb_add_ro",
+}
+
+
+def check_macho(data, library):
+
+    if len(data) < 32:
+        raise ValueError("Truncated Mach-O header")
+    kind, ncmds, sizeofcmds = struct.unpack_from("<III", data, 12)
+    if kind != (6 if library else 2) or not 1 <= ncmds <= 4096 or 32 + sizeofcmds > len(data):
+        raise ValueError("Wrong Mach-O type or load command table")
+    pos = 32
+    end = 32 + sizeofcmds
+    executable = []
+    entry = None
+    dylib = False
+    minimum = None
+    imports = []
+    loader = False
+
+    def command_string(offset, command_size, minimum_size):
+        if command_size < minimum_size:
+            raise ValueError("Truncated Mach-O path command")
+        string_offset = struct.unpack_from("<I", data, offset + 8)[0]
+        if not minimum_size <= string_offset < command_size:
+            raise ValueError("Invalid Mach-O path offset")
+        start = offset + string_offset
+        end = data.index(b"\0", start, offset + command_size)
+        return data[start:end].decode("utf-8")
+
+    for _ in range(ncmds):
+        if pos + 8 > end:
+            raise ValueError("Truncated Mach-O load command")
+        cmd, size = struct.unpack_from("<II", data, pos)
+        if size < 8 or size % 8 or pos + size > end:
+            raise ValueError("Invalid Mach-O load command size")
+        if cmd == 0x19:
+            if size < 72:
+                raise ValueError("Truncated Mach-O segment")
+            _, vm_size, file_off, file_size, _, initial, nsects, _ = struct.unpack_from("<QQQQIIII", data, pos + 24)
+            if size != 72 + nsects * 80 or file_off + file_size > len(data) or file_size > vm_size or initial & 6 == 6:
+                raise ValueError("Invalid or writable executable Mach-O segment")
+            if initial & 4 and file_size:
+                executable.append((file_off, file_off + file_size))
+        elif cmd == 0x80000028:
+            if size != 24:
+                raise ValueError("Invalid Mach-O entry command")
+            entry = struct.unpack_from("<Q", data, pos + 8)[0]
+        elif cmd == 0xD:
+            command_string(pos, size, 24)
+            dylib = True
+        elif cmd == 0x32:
+            if size < 24 or minimum is not None:
+                raise ValueError("Invalid or duplicate Mach-O build version")
+            platform, minos, sdk, tools = struct.unpack_from("<IIII", data, pos + 8)
+            if platform != 1 or size != 24 + tools * 8 or not 0 < minos <= sdk:
+                raise ValueError("Invalid macOS deployment metadata")
+            minimum = minos
+        elif cmd == 0x24:
+            if size != 16 or minimum is not None:
+                raise ValueError("Invalid or duplicate Mach-O minimum version")
+            minimum, sdk = struct.unpack_from("<II", data, pos + 8)
+            if not 0 < minimum <= sdk:
+                raise ValueError("Invalid macOS deployment metadata")
+        elif cmd in (0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023, 0x8000001C):
+            if cmd == 0x8000001C:
+                raise ValueError("Unexpected Mach-O runtime search path")
+            path = command_string(pos, size, 24)
+            if not (
+                path.startswith(("/usr/lib/", "/System/Library/Frameworks/"))
+                and all(part not in ("", ".", "..") for part in path.split("/")[1:])
+            ):
+                raise ValueError(f"Non-system Mach-O dylib dependency: {path}")
+            imports.append(path)
+        elif cmd == 0xE:
+            if command_string(pos, size, 12) != "/usr/lib/dyld":
+                raise ValueError("Unexpected Mach-O dynamic linker")
+            loader = True
+        pos += size
+    if pos != end or not executable or (library and not dylib) or (not library and (entry is None or not executable_region(executable, entry) or not loader)):
+        raise ValueError("Mach-O binary lacks executable code or required entry/dylib command")
+    if minimum is None or not imports:
+        raise ValueError("Mach-O lacks macOS deployment version or system dylib imports")
+    return minimum, imports
+
+
 def check_binary(data, magic, machine, library):
     if not data.startswith(magic) or len(data) < 4096:
         raise ValueError("Missing native header")
     if magic == b"MZ":
-        off = int.from_bytes(data[60:64], "little")
-        if not 64 <= off <= len(data) - 26 or data[off:off+4] != b"PE\0\0":
-            raise ValueError("Missing PE header")
-        off += 4
-        flags = int.from_bytes(data[off+18:off+20], "little")
-        if not flags & 0x0002 or bool(flags & 0x2000) != library or data[off+20:off+22] != b"\x0b\x02":
-            raise ValueError("Wrong PE executable type")
+        off = check_pe(data, library)
     elif magic.startswith(b"\x7f"):
         off = 18
-        kind = int.from_bytes(data[16:18], "little")
-        if kind not in ((3,) if library else (2, 3)):
-            raise ValueError("Wrong ELF executable type")
+        check_elf(data, library)
     else:
         off = 4
-        kind = int.from_bytes(data[12:16], "little")
-        if kind != (6 if library else 2):
-            raise ValueError("Wrong Mach-O executable type")
-    if data[off:off+len(machine)] != machine:
+        minimum, _ = check_macho(data, library)
+        if minimum != MACOS_DEPLOYMENT:
+            raise ValueError(f"Mach-O deployment target is {minimum >> 16}.{(minimum >> 8) & 255}.{minimum & 255}; expected 11.0.0")
+    if data[off:off + len(machine)] != machine:
         raise ValueError("Wrong architecture")
 
-
-def verify(path):
+def verify(path, expected_build=None):
+    if expected_build is None:
+        expected_build = os.environ.get("NEON_BUILD_VERSION")
     manager, plugin, magic, machine = TARGETS[path.name]
     required = set(DATA + [manager, plugin])
 
@@ -61,15 +210,20 @@ def verify(path):
         if name not in required or not 0 < size <= 128 * 1024 * 1024:
             raise ValueError(f"Unexpected, duplicate or oversized member: {name}")
         required.remove(name)
+        expected_mode = 0o644 if name in DATA or path.suffix == ".zip" else 0o755
+        if stat.S_IMODE(mode) != expected_mode:
+            raise ValueError(f"Unexpected member permissions: {name}")
         if name in DATA:
             if stream.read() != (ROOT / name).read_bytes():
                 raise ValueError(f"Source mismatch: {name}")
         else:
-            if name == "neon" and not mode & 0o111:
-                raise ValueError("Manager lacks execute permission")
-            check_binary(stream.read(65536), magic, machine, name == plugin)
-            while stream.read(65536):
-                pass
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError(f"Truncated binary: {name}")
+            check_binary(data, magic, machine, name == plugin)
+            if name == manager and expected_build is not None:
+                if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)? \([0-9a-f]{40}\)", expected_build) or expected_build.encode("ascii") not in data:
+                    raise ValueError("Manager build identity does not match release tag and commit")
 
     dirs = set()
     if path.suffix == ".zip":
@@ -77,7 +231,7 @@ def verify(path):
             for item in archive.infolist():
                 mode = item.external_attr >> 16
                 if item.is_dir() and item.filename in ("ui/", "ui/neon_ui/"):
-                    if item.filename in dirs or item.file_size or stat.S_IFMT(mode) not in (0, stat.S_IFDIR):
+                    if item.filename in dirs or item.file_size or stat.S_IFMT(mode) != stat.S_IFDIR or stat.S_IMODE(mode) != 0o755:
                         raise ValueError(f"Invalid directory: {item.filename}")
                     dirs.add(item.filename)
                     continue
@@ -90,7 +244,7 @@ def verify(path):
             for item in archive:
                 name = item.name.removeprefix("./")
                 if item.isdir() and name in (".", "ui", "ui/neon_ui"):
-                    if name in dirs or item.size:
+                    if name in dirs or item.size or stat.S_IMODE(item.mode) != 0o755:
                         raise ValueError(f"Invalid directory: {name}")
                     dirs.add(name)
                     continue
@@ -120,6 +274,43 @@ def verify_linux_abi(binaries):
         info = subprocess.check_output(["readelf", "--version-info", str(binaries / name)], text=True)
         version = glibc_requirement(info)
         print(f"{name}: glibc {'.'.join(map(str, version))}")
+
+
+def verify_macos_symbols(output):
+    exports = {}
+    for line in output.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]+) \(([^,]+),([^,]+)\) external (\S+)", line.strip())
+        if not match:
+            continue
+        address, segment, section, name = match.groups()
+        if name not in MACOS_PLUGIN_EXPORTS:
+            continue
+        if name in exports:
+            raise ValueError(f"Duplicate macOS plugin export {name}")
+        address = int(address, 16)
+        if name == "_mpv_open_cplugin":
+            valid = address != 0 and segment == "__TEXT" and section == "__text"
+        else:
+            valid = address != 0 and address % 8 == 0 and segment in ("__DATA", "__DATA_DIRTY")
+        if not valid:
+            raise ValueError(f"Invalid macOS plugin export {name}")
+        exports[name] = address
+    missing = MACOS_PLUGIN_EXPORTS - exports.keys()
+    if missing:
+        raise ValueError(f"Missing macOS plugin exports: {sorted(missing)}")
+
+
+def verify_macos_abi(binaries):
+    for name in ("neon", "libneon.dylib"):
+        data = (binaries / name).read_bytes()
+        machine = data[4:8]
+        if machine not in (b"\x07\x00\x00\x01", b"\x0c\x00\x00\x01"):
+            raise ValueError("Unexpected macOS architecture")
+        check_binary(data, b"\xcf\xfa\xed\xfe", machine, name != "neon")
+        print(f"{name}: macOS 11.0 deployment, system-only imports")
+    symbols = subprocess.check_output(["nm", "-gmU", str(binaries / "libneon.dylib")], text=True)
+    verify_macos_symbols(symbols)
+    print("Verified macOS cplugin entry and writable pointer exports")
 
 
 def package(path, binaries):
@@ -183,7 +374,8 @@ VERSION = r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})"
 TAG = re.compile(r"v" + VERSION + r"(?:-beta\.([1-9][0-9]{0,8}))?")
 
 
-def plan_tag(version, tags, releases, channel, requested, head):
+def plan_tag(version, tags, releases, channel, requested, head, tag_commits=None):
+    tag_commits = tag_commits or {}
     if not re.fullmatch(VERSION, version) or channel not in ("beta", "stable"):
         raise ValueError("Invalid workspace version or release channel")
     base = "v" + version
@@ -207,6 +399,14 @@ def plan_tag(version, tags, releases, channel, requested, head):
             if draft.get("draft") is True and draft.get("target_commitish") == head:
                 requested = draft_tag
             else:
+                if any(
+                    name.startswith(base + "-beta.")
+                    and TAG.fullmatch(name)
+                    and release.get("draft") is False
+                    and tag_commits.get(name, release.get("target_commitish")) == head
+                    for name, release in known.items()
+                ):
+                    raise ValueError("This commit already has a published beta. Specify a new exact beta tag only for an intentional rebuild.")
                 requested = f"{base}-beta.{latest + 1}"
     else:
         requested = requested or base
@@ -234,31 +434,101 @@ def self_test():
                 binary = bytearray(4096)
                 binary[:len(magic)] = magic
                 if magic == b"MZ":
-                    binary[60] = 128
+                    struct.pack_into("<I", binary, 60, 128)
                     binary[128:132] = b"PE\0\0"
                     offset = 132
-                    binary[offset+18:offset+20] = (0x2002 if library else 0x0002).to_bytes(2, "little")
-                    binary[offset+20:offset+22] = b"\x0b\x02"
+                    struct.pack_into("<H", binary, offset + 2, 1)
+                    struct.pack_into("<HH", binary, offset + 16, 240, 0x2002 if library else 0x0002)
+                    opt = offset + 20
+                    struct.pack_into("<H", binary, opt, 0x20B)
+                    struct.pack_into("<I", binary, opt + 16, 0x1000)
+                    sec = opt + 240
+                    struct.pack_into("<IIII", binary, sec + 8, 512, 0x1000, 512, 1024)
+                    struct.pack_into("<I", binary, sec + 36, 0x60000020)
+                    binary[1024] = 0xC3
                 elif magic.startswith(b"\x7f"):
                     offset = 18
-                    binary[16:18] = (3 if library else 2).to_bytes(2, "little")
+                    binary[6] = 1
+                    struct.pack_into("<HHIQQQIHHHHHH", binary, 16, 3 if library else 2,
+                                     0, 1, 0x400200, 64, 0, 0, 64, 56, 2 if library else 1, 0, 0, 0)
+                    struct.pack_into("<IIQQQQQQ", binary, 64, 1, 5, 0, 0x400000,
+                                     0x400000, 4096, 4096, 4096)
+                    if library:
+                        struct.pack_into("<IIQQQQQQ", binary, 120, 2, 4, 1024, 0x400400,
+                                         0x400400, 16, 16, 8)
+                    binary[512] = 0xC3
                 else:
                     offset = 4
-                    binary[12:16] = (6 if library else 2).to_bytes(4, "little")
+
+                    def path_command(cmd, name, header_size=24):
+                        name = name.encode() + b"\0"
+                        size = (header_size + len(name) + 7) // 8 * 8
+                        result = bytearray(size)
+                        struct.pack_into("<III", result, 0, cmd, size, header_size)
+                        result[header_size:header_size + len(name)] = name
+                        return result
+
+                    commands = [
+                        struct.pack("<II16sQQQQIIII", 0x19, 72, b"__TEXT", 0x100000000,
+                                    4096, 0, 4096, 5, 5, 0, 0),
+                        struct.pack("<IIIIII", 0x32, 24, 1, MACOS_DEPLOYMENT, 26 << 16, 0),
+                        path_command(0xC, "/usr/lib/libSystem.B.dylib"),
+                    ]
+                    if library:
+                        commands.append(path_command(0xD, "@rpath/libneon.dylib"))
+                    else:
+                        commands.extend([
+                            struct.pack("<IIQQ", 0x80000028, 24, 1024, 0),
+                            path_command(0xE, "/usr/lib/dyld", 12),
+                        ])
+                    commands_data = b"".join(commands)
+                    struct.pack_into("<III", binary, 12, 6 if library else 2, len(commands), len(commands_data))
+                    binary[32:32 + len(commands_data)] = commands_data
+                    binary[1024] = 0xC3
                 binary[offset:offset+len(machine)] = machine
                 return binary, offset
 
             executable, offset = fixture_binary(False)
             library, _ = fixture_binary(True)
+            if magic == b"\xcf\xfa\xed\xfe":
+                for wrong in ("deployment", "non-system import"):
+                    bad = bytearray(library)
+                    if wrong == "deployment":
+                        struct.pack_into("<I", bad, 32 + 72 + 12, 15 << 16)
+                    else:
+                        start = bad.index(b"/usr/lib/libSystem.B.dylib")
+                        bad[start:start + len(b"/usr/lib/libSystem.B.dylib")] = b"/opt/local/libSystem.dylib" + b"\0"
+                    try:
+                        check_binary(bad, magic, machine, True)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(f"Accepted wrong Mach-O {wrong}")
             entries = {k: (ROOT / k).read_bytes() for k in DATA}
             entries.update({manager: executable, plugin: library})
-            for failure in ("", "machine", "type", "missing", "content", "path", "special"):
+            for failure in ("", "machine", "type", "missing", "content", "path", "special", "mode-data", "mode-binary", "header-only", "truncated"):
                 files = dict(entries)
                 if failure == "machine":
                     files[plugin] = bytearray(library)
                     files[plugin][offset] ^= 1
                 if failure == "type":
                     files[plugin] = executable
+                if failure == "header-only":
+                    header = bytearray(4096)
+                    header[:len(magic)] = magic
+                    header[offset:offset + len(machine)] = machine
+                    if magic == b"MZ":
+                        struct.pack_into("<I", header, 60, 128)
+                        header[128:132] = b"PE\0\0"
+                        struct.pack_into("<H", header, offset + 18, 0x2002)
+                        struct.pack_into("<H", header, offset + 20, 0x20B)
+                    elif magic.startswith(b"\x7f"):
+                        struct.pack_into("<H", header, 16, 3)
+                    else:
+                        struct.pack_into("<I", header, 12, 6)
+                    files[plugin] = header
+                if failure == "truncated":
+                    files[plugin] = library[:2048]
                 if failure == "missing":
                     del files["ui/neon_ui/neon_i18n.lua"]
                 if failure == "content":
@@ -268,18 +538,24 @@ def self_test():
                 if name.endswith(".zip"):
                     with zipfile.ZipFile(path, "w") as archive:
                         for key, value in files.items():
-                            if failure == "special" and key == plugin:
-                                info = zipfile.ZipInfo(key)
-                                info.create_system = 3
-                                info.external_attr = (stat.S_IFIFO | 0o644) << 16
-                                archive.writestr(info, value)
-                            else:
-                                archive.writestr(key, value)
+                            info = zipfile.ZipInfo(key)
+                            info.create_system = 3
+                            mode = 0o777 if failure == "mode-data" and key == "manifest.json" else 0o644
+                            if failure == "mode-binary" and key == manager:
+                                mode = 0o755
+                            kind = stat.S_IFIFO if failure == "special" and key == plugin else stat.S_IFREG
+                            info.external_attr = (kind | mode) << 16
+                            archive.writestr(info, value)
                 else:
                     with tarfile.open(path, "w:gz") as archive:
                         for key, value in files.items():
                             item = tarfile.TarInfo("./" + key)
-                            item.size, item.mode = len(value), 0o755
+                            item.size = len(value)
+                            item.mode = 0o755 if key in (manager, plugin) else 0o644
+                            if failure == "mode-data" and key == "manifest.json":
+                                item.mode = 0o777
+                            if failure == "mode-binary" and key == manager:
+                                item.mode = 0o644
                             if failure == "special" and key == plugin:
                                 item.type = tarfile.FIFOTYPE
                                 item.size = 0
@@ -297,6 +573,16 @@ def self_test():
             (binaries / manager).write_bytes(executable)
             (binaries / plugin).write_bytes(library)
             package(path, binaries)
+            try:
+                verify(path, "v0.1.0-beta.11 (" + "a" * 40 + ")")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Accepted package without expected build identity")
+            identity = "v0.1.0-beta.11 (" + "a" * 40 + ")"
+            (binaries / manager).write_bytes(executable + identity.encode("ascii"))
+            package(path, binaries)
+            verify(path, identity)
             first = file_digest(path)
             os.utime(binaries / manager, (1730000000, 1730000000))
             package(path, binaries)
@@ -344,6 +630,30 @@ def self_test():
             pass
         else:
             raise AssertionError(f"Accepted invalid release plan: {requested}")
+    same_commit = [{"tag_name": "v0.1.0-beta.10", "draft": False, "target_commitish": "main"}]
+    commits = {"v0.1.0-beta.10": head}
+    try:
+        plan_tag("0.1.0", list(commits), same_commit, "beta", "", head, commits)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Automatically planned a duplicate beta for the same commit")
+    assert plan_tag("0.1.0", list(commits), same_commit, "beta", "v0.1.0-beta.11", head, commits) == "v0.1.0-beta.11"
+    assert plan_tag("0.1.0", list(commits), same_commit, "stable", "", head, commits) == "v0.1.0"
+    symbols = "0000000000001000 (__TEXT,__text) external _mpv_open_cplugin\n" + "\n".join(
+        f"{0x2000 + 8 * i:016x} (__DATA,__common) external {name}"
+        for i, name in enumerate(sorted(MACOS_PLUGIN_EXPORTS - {"_mpv_open_cplugin"}))
+    )
+    verify_macos_symbols(symbols)
+    for wrong in (symbols.replace("0000000000001000", "0000000000000000"),
+                  symbols.replace("(__DATA,__common)", "(__TEXT,__text)"),
+                  symbols.replace("_pfn_mpv_hook_add", "_missing_hook")):
+        try:
+            verify_macos_symbols(wrong)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted invalid macOS export")
     assert glibc_requirement("GLIBC_2.2.5 GLIBC_2.9 GLIBC_2.39") == (2, 39, 0)
     for info in ("GLIBC_2.40", "GLIBC_2.39.1", "GLIBC_PRIVATE GLIBC_2.39", ""):
         try:
@@ -362,9 +672,19 @@ if __name__ == "__main__":
         version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         tags = subprocess.check_output(["git", "tag", "--list"], text=True).splitlines()
-        print(plan_tag(version, tags, json.load(sys.stdin), sys.argv[2], sys.argv[3], head))
+        releases = json.load(sys.stdin)
+        tag_commits = {
+            release["tag_name"]: subprocess.check_output(
+                ["git", "rev-parse", f"refs/tags/{release['tag_name']}^{{commit}}"], text=True
+            ).strip()
+            for release in releases
+            if release.get("tag_name") in tags and TAG.fullmatch(release["tag_name"])
+        }
+        print(plan_tag(version, tags, releases, sys.argv[2], sys.argv[3], head, tag_commits))
     elif len(sys.argv) == 3 and sys.argv[1] == "--linux-abi":
         verify_linux_abi(Path(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--macos-abi":
+        verify_macos_abi(Path(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "--package":
         package(Path(sys.argv[2]), Path(sys.argv[3]))
     elif len(sys.argv) == 6 and sys.argv[1] == "--uploaded":

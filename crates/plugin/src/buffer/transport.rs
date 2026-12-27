@@ -27,6 +27,9 @@ impl Origin {
             identity: None,
         }
     }
+    pub fn shutdown_handle(&self) -> ureq::Agent {
+        self.agent.clone()
+    }
     pub fn size(&self) -> u64 {
         self.identity.as_ref().map_or(0, |id| id.size)
     }

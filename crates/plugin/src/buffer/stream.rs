@@ -140,5 +140,5 @@ unsafe extern "C" fn cancel(ptr: Ptr) {
     unsafe { (&*ptr.cast::<Shared>()).cancel() }
 }
 unsafe extern "C" fn close(ptr: Ptr) {
-    unsafe { Arc::from_raw(ptr.cast::<Shared>()).cancel() }
+    unsafe { Arc::from_raw(ptr.cast::<Shared>()).stop_and_join() }
 }

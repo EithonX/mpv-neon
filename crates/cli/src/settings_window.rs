@@ -986,7 +986,7 @@ impl App {
         ui.collapsing("Build information", |ui| {
             let info = format!(
                 "Manager {}\nmpv {}\n{} / {}\nRelease: {}\nChannel: {}\nManaged files: {}\nBuild receipt: {}",
-                env!("CARGO_PKG_VERSION"),
+                crate::BUILD_TAG,
                 self.player.as_deref().unwrap_or("not detected"),
                 std::env::consts::OS,
                 std::env::consts::ARCH,

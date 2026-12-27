@@ -13,6 +13,7 @@ use std::sync::{
     mpsc,
 };
 use std::time::{Duration, Instant};
+use transport::Origin;
 
 const STATUS: &str = "user-data/neon/disk";
 fn nonce() -> Result<u128, getrandom::Error> {
@@ -76,6 +77,37 @@ struct Pending {
     started: Instant,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<Option<Prepared>>,
+    agent: ureq::Agent,
+    worker: std::thread::JoinHandle<()>,
+}
+impl Pending {
+    fn start(
+        hook: u64,
+        origin: Origin,
+        prepare: impl FnOnce(Origin, &AtomicBool) -> Option<Prepared> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let agent = origin.shutdown_handle();
+        let worker = std::thread::Builder::new()
+            .name("neon-first-range".into())
+            .spawn(move || {
+                let _ = tx.send(prepare(origin, &flag));
+            })?;
+        Ok(Self {
+            hook,
+            started: Instant::now(),
+            stop,
+            rx,
+            agent,
+            worker,
+        })
+    }
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.agent.clone().shutdown();
+    }
 }
 pub struct Reader {
     api: stream::Registration,
@@ -128,25 +160,13 @@ impl Reader {
             return self.api.resume(id);
         };
         let _ = mpv.set_property_string("user-data/neon/disk-mode", "checking");
-        let (tx, rx) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        if std::thread::Builder::new()
-            .name("neon-first-range".into())
-            .spawn(move || {
-                let _ = tx.send(Prepared::prepare(url, &flag));
-            })
-            .is_err()
-        {
-            let _ = mpv.set_property_string("user-data/neon/disk-mode", "fallback");
-            return self.api.resume(id);
+        match Pending::start(id, Origin::new(url), Prepared::prepare) {
+            Ok(pending) => self.pending = Some(pending),
+            Err(_) => {
+                let _ = mpv.set_property_string("user-data/neon/disk-mode", "fallback");
+                self.api.resume(id);
+            }
         }
-        self.pending = Some(Pending {
-            hook: id,
-            started: Instant::now(),
-            stop,
-            rx,
-        });
     }
     pub fn tick(&mut self, mpv: &MpvHandle) {
         if let Some(p) = self.pending.take() {
@@ -173,8 +193,9 @@ impl Reader {
                         }
                     }
                 }
-                _ => p.stop.store(true, Ordering::Release),
+                _ => p.cancel(),
             }
+            let _ = p.worker.join();
             let _ = mpv.set_property_string(
                 "user-data/neon/disk-mode",
                 if self.active.is_some() {
@@ -240,11 +261,13 @@ impl Reader {
     }
     pub fn reset(&mut self) {
         if let Some(p) = self.pending.take() {
-            p.stop.store(true, Ordering::Release);
+            p.cancel();
+            let _ = p.worker.join();
+            drop(p.rx);
             self.api.resume(p.hook);
         }
         if let Some(s) = self.active.take() {
-            s.cancel()
+            s.stop_and_join()
         }
         self.api.clear();
         self.last = None;
@@ -265,6 +288,102 @@ fn target(size: u64, duration: f64, speed: f64, ram_sec: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_first_and_active_ranges_join_and_release_lease_for_next_media() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let dir = storage::fixture_dir();
+        let make_storage = || storage::Storage::open_at(&dir, storage::fixture_space).unwrap();
+        for phase in [0, 1] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = Origin::new(format!(
+                "http://{}/fixture.mkv",
+                server.local_addr().unwrap()
+            ));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                for block in 0..=phase {
+                    let (mut stream, _) = server.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut found = false;
+                    loop {
+                        let mut line = String::new();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        found |= line.eq_ignore_ascii_case(&format!(
+                            "Range: bytes={}-{}\r\n",
+                            block * storage::BLOCK,
+                            (block + 1) * storage::BLOCK - 1
+                        ));
+                    }
+                    assert!(found);
+                    drop(reader);
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"stable\"\r\nConnection: close\r\n\r\n", storage::BLOCK, block*storage::BLOCK, (block+1)*storage::BLOCK-1, 3*storage::BLOCK).unwrap();
+                    if block != phase {
+                        stream.write_all(&vec![7; storage::BLOCK]).unwrap();
+                    } else {
+                        stream.write_all(&[9]).unwrap();
+                        ready_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(Duration::from_secs(6));
+                    }
+                }
+            });
+            let disk = make_storage();
+            let pending = Pending::start(1, origin, move |origin, flag| {
+                Prepared::prepare_with_storage(origin, flag, disk)
+            })
+            .unwrap();
+            if phase == 0 {
+                ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                assert!(storage::Storage::open_at(&dir, storage::fixture_space).is_err());
+                let start = Instant::now();
+                pending.cancel();
+                pending.worker.join().unwrap();
+                assert!(pending.rx.try_recv().unwrap().is_none());
+                drop(pending.rx);
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "first range join took {:?}",
+                    start.elapsed()
+                );
+                drop(make_storage());
+            } else {
+                let prepared = pending
+                    .rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                pending.worker.join().unwrap();
+                let shared = prepared.start().unwrap();
+                assert_eq!(shared.seek(storage::BLOCK as i64), storage::BLOCK as i64);
+                ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                let start = Instant::now();
+                // Keep a stream-cookie equivalent alive: the next media must still acquire the lease.
+                let cookie = shared.clone();
+                shared.stop_and_join();
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "active range join took {:?}",
+                    start.elapsed()
+                );
+                drop(make_storage());
+                assert_eq!(cookie.read(&mut [0; 16]), -1);
+                cookie.stop_and_join();
+            }
+            release_tx.send(()).unwrap();
+            server.join().unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn direct_files_only() {
         assert!(eligible("https://cdn.example/movie.MKV"));

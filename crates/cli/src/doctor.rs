@@ -77,7 +77,7 @@ impl DoctorReport {
                 serde_json::json!({"component":component,"status":check.status})
             })
             .collect();
-        serde_json::json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"target":crate::provision::current_release_target().0,"avx2":self.hardware.avx2,"ram_gib":self.hardware.ram_mib.map(|m|m.div_ceil(1024)),"checks":checks})
+        serde_json::json!({"schema":1,"version":crate::BUILD_TAG,"target":crate::provision::current_release_target().0,"avx2":self.hardware.avx2,"ram_gib":self.hardware.ram_mib.map(|m|m.div_ceil(1024)),"checks":checks})
     }
 
     pub fn has_failures(&self) -> bool {

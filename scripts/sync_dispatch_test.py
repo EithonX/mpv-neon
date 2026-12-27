@@ -4,7 +4,7 @@ import hashlib
 import unittest
 
 from dispatch_upstream_sync import DispatchError, REF, dispatch_command, verified_head
-from sync_upstream import SyncError, substitute_version
+from sync_upstream import GitHubRedirect, SyncError, asset_url_matches, pin_is_valid, substitute_version, transition_requires_review
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -49,6 +49,35 @@ class DispatchGuardTest(unittest.TestCase):
             substitute_version("https://github.com/example/project/releases/download/v1.6.20/file.zip", "v1.6.2", "v2")
         with self.assertRaises(SyncError):
             substitute_version("https://github.com/example/project/releases/download/v1/file.zip", "v1", "../bad")
+
+    def test_runtime_pins_require_exact_github_repo_and_version(self):
+        pin = {"version": "v1.2.3", "url": "https://github.com/owner/repo/releases/download/v1.2.3/tool.exe", "sha256": "a" * 64}
+        self.assertTrue(pin_is_valid(pin, "owner/repo"))
+        self.assertFalse(pin_is_valid(pin, "owner/foreign"))
+        for url in (
+            "https://evil.example/owner/repo/releases/download/v1.2.3/tool.exe",
+            "https://github.com/owner/repo/releases/download/v1.2.30/tool.exe",
+            "https://github.com/owner/repo/releases/download/v1.2.3/tool.exe?x=1",
+            "https://github.com/owner/repo/releases/download/v1.2.3/../tool.exe",
+        ):
+            self.assertFalse(pin_is_valid(dict(pin, url=url)), url)
+        with self.assertRaises(SyncError):
+            GitHubRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example/tool.exe")
+
+    def test_assets_match_declared_repository_and_ref(self):
+        asset = {"repo": "owner/project", "version": "v1.2.3", "url": "https://raw.githubusercontent.com/owner/project/v1.2.3/script.lua"}
+        self.assertTrue(asset_url_matches(asset))
+        self.assertFalse(asset_url_matches(dict(asset, url="https://raw.githubusercontent.com/owner/foreign/v1.2.3/script.lua")))
+        self.assertFalse(asset_url_matches(dict(asset, url="https://raw.githubusercontent.com/owner/project/v1.2.30/script.lua")))
+
+    def test_downgrades_and_unknown_versions_fail_closed(self):
+        for old, new in (("v1.10", "v1.9"), ("2026-12-26-abcd", "2026-12-25-abcd"), ("release-a", "release-b")):
+            with self.assertRaises(SyncError):
+                transition_requires_review(old, new)
+        self.assertTrue(transition_requires_review("v0.3.3", "v0.4.0"))
+        self.assertTrue(transition_requires_review("v1.2.3", "v2.0.0"))
+        self.assertTrue(transition_requires_review("2026-12-26-abcd", "2026-12-26-bbbb"))
+        self.assertFalse(transition_requires_review("v1.2.3", "v1.2.4"))
 
     def test_verified_candidate(self):
         self.assertEqual(verified_head(api_fixture(), BASE, DIGEST), HEAD)

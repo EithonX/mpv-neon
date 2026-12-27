@@ -678,7 +678,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                     "/t",
                     "REG_SZ",
                     "/d",
-                    env!("CARGO_PKG_VERSION"),
+                    crate::BUILD_TAG,
                 ],
             ),
         );

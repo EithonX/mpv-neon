@@ -368,21 +368,21 @@ fn request_error(error: &ureq::Error) -> &'static str {
     }
 }
 
-fn fetch(url: &str) -> Result<String> {
-    let response = provider::agent()?
+fn fetch(agent: &ureq::Agent, url: &str) -> Result<String> {
+    let response = agent
         .get(url)
         .header("User-Agent", provider::AGENT)
         .call()
         .map_err(|e| request_error(&e))?;
     provider::body(response)
 }
-pub(super) fn run(task: Task) -> Result<Answer> {
+pub(super) fn run(task: Task, agent: &ureq::Agent) -> Result<Answer> {
     match task {
         Task::Titles(q) => {
-            q.titles(&serde_json::from_str(&fetch(&q.titles_url())?).map_err(|_| BAD)?)
+            q.titles(&serde_json::from_str(&fetch(agent, &q.titles_url())?).map_err(|_| BAD)?)
         }
         Task::Tracks(q, id) => {
-            q.tracks(&serde_json::from_str(&fetch(&q.tracks_url(&id)?)?).map_err(|_| BAD)?)
+            q.tracks(&serde_json::from_str(&fetch(agent, &q.tracks_url(&id)?)?).map_err(|_| BAD)?)
         }
         Task::Fetch {
             source,
@@ -390,7 +390,7 @@ pub(super) fn run(task: Task) -> Result<Answer> {
             title,
             lang,
         } => {
-            let mut file: File = provider::store(&fetch(&url)?, title, lang)?;
+            let mut file: File = provider::store(&fetch(agent, &url)?, title, lang)?;
             file.source = source.name();
             Ok(Answer::Subtitle(file))
         }
@@ -452,11 +452,11 @@ mod tests {
     }
     fn live_listing(source: Source, term: &str) {
         let query = start(source, term, Default::default()).unwrap();
-        let mut shows = rows(run(query).expect("title list"));
+        let mut shows = rows(run(query, &provider::agent().unwrap()).expect("title list"));
         let Action::Public(task) = shows.remove(0).action else {
             panic!()
         };
-        let tracks = rows(run(*task).expect("subtitle list"));
+        let tracks = rows(run(*task, &provider::agent().unwrap()).expect("subtitle list"));
         assert!(!tracks.is_empty());
         eprintln!("{} · {term} · {} tracks", source.name(), tracks.len());
     }

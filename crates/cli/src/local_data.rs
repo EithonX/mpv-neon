@@ -614,7 +614,8 @@ mod tests {
         for data in [vec![b'x'; 4 * 1024 * 1024 + 1], vec![0xff, 0xfe]] {
             std::fs::write(&history_file, &data).unwrap();
             assert!(history_raw(&paths).is_err());
-            assert!(clear_history(&paths, true).is_ok());
+            let cleared = clear_history(&paths, true);
+            assert!(cleared.is_ok(), "{cleared:?}");
             assert!(!history_file.exists());
             assert_eq!(std::fs::read_to_string(&personal).unwrap(), "keep-open=yes");
         }

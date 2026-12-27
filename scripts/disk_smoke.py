@@ -63,6 +63,34 @@ mp.add_periodic_timer(0.1,function()
 end)
 mp.add_timeout(9,function() mp.commandv("quit","2") end)
 """
+LIFECYCLE_DRIVER = """
+local mp=require "mp"
+local mode=os.getenv("TEST_STALL_MODE")
+local started=false
+mp.register_event("file-loaded",function()
+    if mp.get_property("path","")==os.getenv("TEST_NEXT_URL") then
+        assert(started)
+        assert(mp.get_property("stream-open-filename",""):find("neonbuf://",1,true))
+        print("BUFFER_NEXT_ACTIVE")
+        mp.commandv("quit")
+    end
+end)
+mp.add_periodic_timer(0.025,function()
+    if started then return end
+    local file=io.open(os.getenv("TEST_STALL_FILE"),"r")
+    if not file then return end
+    file:close()
+    started=true
+    print("BUFFER_STALL_OBSERVED")
+    if mode=="active-switch" then
+        mp.commandv("loadfile",os.getenv("TEST_NEXT_URL"),"replace")
+    else
+        mp.commandv("quit")
+    end
+end)
+mp.add_timeout(12,function() mp.commandv("quit","2") end)
+"""
+
 MIB = 1 << 20
 
 
@@ -179,6 +207,104 @@ def exercise(root, plugin, clip, mode):
     print(clip.suffix, mode, "passed", len(seen), flush=True)
 
 
+def exercise_lifecycle(root, plugin, clip, mode):
+    data = clip.read_bytes()
+    assert len(data) > MIB, "Lifecycle fixture must extend beyond the first range"
+    seen = []
+    stalled_at = []
+    release = threading.Event()
+    marker = root / "range-stalled"
+    marker.unlink(missing_ok=True)
+    driver = root / "lifecycle.lua"
+    driver.write_text(LIFECYCLE_DRIVER, encoding="utf8")
+
+    class Origin(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(3)
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+            start = int(match[1]) if match else 0
+            stop = min(int(match[2]) + 1 if match and match[2] else len(data), len(data))
+            seen.append((self.path, start, stop, self.headers.get("If-Range"), bool(match and match[2])))
+            self.send_response(206 if match else 200)
+            if match:
+                self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{len(data)}")
+            self.send_header("Content-Length", str(stop - start))
+            self.send_header("ETag", '"fixture"')
+            self.end_headers()
+            try:
+                if self.path == "/a.mkv" and (
+                    start == 0 if mode == "first-quit" else start > 0
+                ):
+                    self.wfile.write(data[start:start + 1])
+                    self.wfile.flush()
+                    stalled_at.append(time.monotonic())
+                    marker.touch()
+                    release.wait(8)
+                else:
+                    self.wfile.write(data[start:stop])
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        server.daemon_threads = False
+        serving = threading.Thread(target=server.serve_forever)
+        serving.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            result = subprocess.run(
+                [
+                    "mpv", f"--config-dir={root}", f"--script={plugin}",
+                    f"--script={driver}", "--vo=null", "--ao=null", "--hwdec=no",
+                    "--ytdl=no", "--idle=yes", "--term-status-msg=", base + "/a.mkv",
+                ],
+                env=dict(
+                    os.environ,
+                    TMPDIR=str(root),
+                    NEON_DISK_BUFFER="1", NEON_PRIVATE="0", NEON_METERED="0",
+                    NEON_OFFLINE="0", TEST_STALL_MODE=mode,
+                    TEST_STALL_FILE=str(marker), TEST_NEXT_URL=base + "/b.mkv",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=14,
+            )
+            completed_at = time.monotonic()
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{mode}: {seen[:10]} {error.stdout!r} {error.stderr!r}") from error
+        finally:
+            release.set()
+            server.shutdown()
+            serving.join()
+            marker.unlink(missing_ok=True)
+
+    output = result.stdout + result.stderr
+    if (
+        result.returncode
+        or "BUFFER_STALL_OBSERVED" not in output
+        or not stalled_at
+        or any(m in output for m in BAD_OUTPUT_MARKERS)
+    ):
+        raise RuntimeError(f"{mode}: {seen[:10]} {output[-1800:]}")
+    assert seen[0] == ("/a.mkv", 0, MIB, None, True), seen
+    elapsed = completed_at - stalled_at[0]
+    # mpv can defer shutdown until its initial on-load hook returns.
+    limit = 6.5 if mode == "first-quit" else 2.5
+    assert elapsed < limit, (mode, elapsed, seen, output[-1800:])
+    if mode == "active-switch":
+        assert "BUFFER_NEXT_ACTIVE" in output, output
+        next_requests = [request for request in seen if request[0] == "/b.mkv"]
+        assert next_requests and next_requests[0] == ("/b.mkv", 0, MIB, None, True), seen
+    else:
+        assert not any(request[0] == "/b.mkv" for request in seen), seen
+    print(mode, "passed", f"{elapsed:.3f}s", flush=True)
+
+
 def main():
     _, plugin = locate_binaries()
     with tempfile.TemporaryDirectory() as d:
@@ -218,6 +344,18 @@ def main():
             "headers",
         ):
             exercise(root, plugin, clip, mode)
+        lifecycle_clip = root / "lifecycle.mkv"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "testsrc2=size=640x360:rate=24:duration=25", "-c:v",
+                "libx264", "-preset", "ultrafast", "-g", "24", lifecycle_clip,
+            ],
+            check=True,
+            timeout=25,
+        )
+        for mode in ("first-quit", "active-switch", "active-quit"):
+            exercise_lifecycle(root, plugin, lifecycle_clip, mode)
         if os.name == "posix":
             import fcntl
 

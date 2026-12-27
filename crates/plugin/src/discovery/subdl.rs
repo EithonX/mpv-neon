@@ -364,7 +364,7 @@ fn network_error(error: &ureq::Error) -> &'static str {
     }
 }
 
-fn fetch(url: &str, download: bool) -> Result<Vec<u8>> {
+fn fetch(agent: &ureq::Agent, url: &str, download: bool) -> Result<Vec<u8>> {
     if download {
         let path = url.strip_prefix(DOWNLOAD).ok_or(BAD)?;
         let (parent, file) = path
@@ -379,7 +379,6 @@ fn fetch(url: &str, download: bool) -> Result<Vec<u8>> {
         return Err(BAD);
     }
     let key = key()?;
-    let agent = provider::agent()?;
     let request = agent.get(url).header("User-Agent", provider::AGENT);
     let mut response = if download {
         request.header("X-API-Key", key).call()
@@ -400,8 +399,8 @@ fn fetch(url: &str, download: bool) -> Result<Vec<u8>> {
         .map_err(|error| network_error(&error))
 }
 
-fn json(url: &str) -> Result<Value> {
-    serde_json::from_slice(&fetch(url, false)?).map_err(|_| BAD)
+fn json(agent: &ureq::Agent, url: &str) -> Result<Value> {
+    serde_json::from_slice(&fetch(agent, url, false)?).map_err(|_| BAD)
 }
 
 fn timestamp(value: &str) -> Option<u32> {
@@ -483,17 +482,19 @@ fn store(bytes: &[u8], size: usize, title: String, lang: String) -> Result<File>
     Ok(file)
 }
 
-pub(super) fn run(task: Task) -> Result<Answer> {
+pub(super) fn run(task: Task, agent: &ureq::Agent) -> Result<Answer> {
     match task {
-        Task::Titles(search) => search.titles(&json(&search.titles_url())?),
-        Task::Tracks(search, title) => search.tracks(&title, &json(&search.tracks_url(&title))?),
+        Task::Titles(search) => search.titles(&json(agent, &search.titles_url())?),
+        Task::Tracks(search, title) => {
+            search.tracks(&title, &json(agent, &search.tracks_url(&title))?)
+        }
         Task::Fetch {
             url,
             size,
             title,
             lang,
         } => Ok(Answer::Subtitle(store(
-            &fetch(&url, true)?,
+            &fetch(agent, &url, true)?,
             size,
             title,
             lang,

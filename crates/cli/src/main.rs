@@ -31,10 +31,26 @@ use crate::hardware::HardwareProfile;
 use crate::platform::InstallPaths;
 use crate::provision::EMBEDDED_MANIFEST;
 
+const BUILD_TAG: &str = match (
+    option_env!("NEON_BUILD_TAG"),
+    option_env!("NEON_BUILD_VERSION"),
+) {
+    (Some(tag), Some(_)) => tag,
+    _ => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+const BUILD_VERSION: &str = match (
+    option_env!("NEON_BUILD_TAG"),
+    option_env!("NEON_BUILD_VERSION"),
+) {
+    (Some(_), Some(version)) => version,
+    _ => BUILD_TAG,
+};
+
 #[derive(Parser)]
 #[command(
     name = "neon",
-    version,
+    version = BUILD_TAG,
+    long_version = BUILD_VERSION,
     about = "mpv, configured properly and kept intact.",
     help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
     disable_help_subcommand = true
@@ -299,10 +315,14 @@ fn main() -> ExitCode {
     }
 
     if matches!(cli.command, Commands::ProbeUpdate) {
-        if notice::probe(&paths) == Ok(true) {
-            println!("neon-update-available")
-        }
-        return ExitCode::SUCCESS;
+        return match notice::probe(&paths) {
+            Ok(true) => {
+                println!("neon-update-available");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => ExitCode::SUCCESS,
+            Err(error) => ui::command_error(&error),
+        };
     }
     if let Commands::Doctor {
         markdown,
@@ -1053,7 +1073,13 @@ fn cmd_open(
         && notice::enabled()
         && atomic::has_install_marker(&paths.root_dir, &paths.config_dir);
     let state = if notify {
-        notice::cached(paths)
+        match notice::cached(paths) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Update notice unavailable: {error}");
+                Some(false)
+            }
+        }
     } else {
         Some(false)
     };
@@ -1352,7 +1378,7 @@ fn cmd_install_with_manifest(
     ui::bootstrap_summaries();
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
-    let mut versions = provision::Versions::load(paths, false);
+    let mut versions = provision::Versions::load(paths, false)?;
     let current_manager = std::env::current_exe().map_err(|e| format!("locate installer: {e}"))?;
     if let Some(bundle) = &opts.bundle_dir {
         let bundled_manager = bundle.join(atomic::manager_filename());
@@ -1689,6 +1715,7 @@ fn cmd_update_reviewed(
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let mut cfg =
         NeonConfig::from_install(&original, &paths.config_dir).map_err(|e| e.to_string())?;
+    provision::Versions::load(paths, false)?;
     if offline && !install_files_complete(paths) {
         return Err(
             "Offline update needs a complete Neon installation; run neon install or neon update online first"
@@ -1726,7 +1753,7 @@ fn cmd_update_reviewed(
     } else {
         let release = provision::resolve_release(cfg.updates.channel)?;
         ui::clear_live();
-        let previous = provision::Versions::load(paths, false);
+        let previous = provision::Versions::load(paths, false)?;
         if update_requires_consent(
             &previous,
             &release,
@@ -1743,7 +1770,7 @@ fn cmd_update_reviewed(
         && !repair
         && channel.is_none()
     {
-        let versions = provision::Versions::load(paths, false);
+        let versions = provision::Versions::load(paths, false)?;
         if versions.source("neon") == Some(release.expected_hash.as_str())
             && install_files_complete(paths)
             && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
@@ -1770,7 +1797,7 @@ fn cmd_update_reviewed(
                 .map_err(|e| format!("mkdir {}: {e}", staging.join(dir).display()))?;
         }
         let release = staging.join("bundle");
-        let mut versions = provision::Versions::load(paths, force);
+        let mut versions = provision::Versions::load(paths, force)?;
         let rel = provision::fetch_and_stage_neon_release(
             resolved.as_ref().expect("resolved when online"),
             &release,
@@ -2509,7 +2536,7 @@ impl MutationPlan {
                             && candidate.file_name().and_then(|n| n.to_str()) == Some(name)
                     })
                     && provision::digest(&chosen.join("complete"))? == *inventory
-                    && provision::Versions::load(paths, false) == *versions
+                    && provision::Versions::load(paths, false)? == *versions
             }
             Self::Update {
                 settings: original,
@@ -2519,7 +2546,7 @@ impl MutationPlan {
             } => {
                 settings::read(&paths.neon_toml_path())? == *original
                     && launch::UpdateInputs::capture(&paths.config_dir)? == *inputs
-                    && provision::Versions::load(paths, false) == *versions
+                    && provision::Versions::load(paths, false)? == *versions
             }
         };
         if same {
@@ -2622,7 +2649,7 @@ fn mutation_review(
                 .and_then(|n| n.to_str())
                 .ok_or("Invalid snapshot name")?
                 .to_owned();
-            let versions = provision::Versions::load(paths, false);
+            let versions = provision::Versions::load(paths, false)?;
             let target_versions =
                 provision::Versions::read_receipt_at(&chosen.join("installed-versions.json"))?;
             let lines = vec![
@@ -2706,7 +2733,7 @@ fn mutation_review(
             let original = settings::read(&paths.neon_toml_path())?;
             let cfg = load_existing_config(paths)?;
             let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
-            let versions = provision::Versions::load(paths, false);
+            let versions = provision::Versions::load(paths, false)?;
             let target_channel = selected_channel(*channel, cfg.updates.channel);
             let release = provision::resolve_release(target_channel);
             ui::clear_live();
@@ -4356,7 +4383,7 @@ echo neon-compiled-v1
         )
         .unwrap();
         let manifest = Manifest::from_json_str(provision::EMBEDDED_MANIFEST).unwrap();
-        let versions = provision::Versions::load(&paths, false);
+        let versions = provision::Versions::load(&paths, false).unwrap();
         assert!(versions.mismatched(&paths).is_empty());
         assert!(!versions.intact(&paths, &manifest, HardwareTier::Lite));
         assert!(
@@ -4366,7 +4393,9 @@ echo neon-compiled-v1
         );
         std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "corrupt").unwrap();
         assert_eq!(
-            provision::Versions::load(&paths, false).mismatched(&paths),
+            provision::Versions::load(&paths, false)
+                .unwrap()
+                .mismatched(&paths),
             vec!["shaders/CfL.glsl"]
         );
         std::fs::write(paths.config_dir.join("shaders/CfL.glsl"), "good").unwrap();
@@ -4424,7 +4453,7 @@ echo neon-compiled-v1
         let _ = std::fs::remove_dir_all(&base);
         let paths = InstallPaths::resolve(Some(&base));
         std::fs::create_dir_all(&paths.config_dir).unwrap();
-        let versions = provision::Versions::load(&paths, false);
+        let versions = provision::Versions::load(&paths, false).unwrap();
         assert!(versions.source("neon").is_none());
         let manifest = Manifest::from_json_str(provision::EMBEDDED_MANIFEST).unwrap();
         assert!(!versions.intact(&paths, &manifest, HardwareTier::Lite));

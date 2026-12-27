@@ -589,13 +589,25 @@ fn append_episodes(mpv: &MpvHandle, queue: &EpisodeQueue, paths: &[PathBuf]) -> 
     Ok(())
 }
 
-pub fn run(job: Job) -> Result<Answer> {
+pub fn run(
+    job: Job,
+    cancelled: &dyn Fn() -> bool,
+    register: &dyn Fn(ureq::Agent) -> Result<ureq::Agent>,
+) -> Result<Answer> {
+    if cancelled() {
+        return Err("Discovery cancelled");
+    }
+    let agent = || register(provider::agent()?);
     match job {
-        Job::Public(task) => public::run(*task),
-        Job::Subdl(task) => subdl::run(*task),
+        Job::Public(task) => public::run(*task, &agent()?),
+        Job::Subdl(task) => subdl::run(*task, &agent()?),
         Job::Episodes(queue) => following(queue).map(Answer::Choices),
-        Job::Search(query, release) => provider::search(&query, &release).map(Answer::Choices),
-        Job::Download(id, title, lang) => provider::download(id, title, lang).map(Answer::Subtitle),
+        Job::Search(query, release) => {
+            provider::search(&query, &release, &agent()?).map(Answer::Choices)
+        }
+        Job::Download(id, title, lang) => {
+            provider::download(id, title, lang, cancelled, &agent()?).map(Answer::Subtitle)
+        }
         Job::Local(path) => {
             if !valid_subtitle(&path) {
                 return Err("Choose a local SRT, ASS, SSA or VTT file");
@@ -677,9 +689,12 @@ impl Finder {
         }
     }
 
-    pub fn cancel_ui(&mut self, ticket: &str) {
+    pub fn cancel_ui(&mut self, ticket: &str) -> bool {
         if self.ui_ticket.as_deref() == Some(ticket) {
             self.cancel();
+            true
+        } else {
+            false
         }
     }
 
@@ -1286,7 +1301,10 @@ mod tests {
         fs::write(&path, own).unwrap();
         drop(downloaded);
         assert_eq!(fs::read_to_string(&path).unwrap(), own);
-        let Answer::Subtitle(local) = run(Job::Local(path.clone())).unwrap() else {
+        let Answer::Subtitle(local) = run(Job::Local(path.clone()), &|| false, &|_| {
+            panic!("local job must not register HTTP")
+        })
+        .unwrap() else {
             panic!()
         };
         drop(local);
@@ -1356,7 +1374,12 @@ mod tests {
             "/dev/null",
             "/tmp/video.mkv",
         ] {
-            assert!(run(Job::Local(PathBuf::from(value))).is_err());
+            assert!(
+                run(Job::Local(PathBuf::from(value)), &|| false, &|_| panic!(
+                    "local job must not register HTTP"
+                ))
+                .is_err()
+            );
         }
     }
 

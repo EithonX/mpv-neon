@@ -48,8 +48,9 @@ jobs:
           commit-message: "chore: sync upstream manifest assets"
           title: "chore: sync upstream manifest assets"
           body: |
-            Automated upstream check for pinned shaders, scripts, and fonts in `manifest.json`.
-            Major version bumps are labeled `breaking-manual-review` and require manual review.
+            Automated candidate update for pinned upstream assets in `manifest.json`.
+            Review the source release and payload before merging: matching upstream hashes do not establish upstream trust.
+            Major, pre-1.0 minor, or ambiguous same-order version changes are labeled `breaking-manual-review`. Downgrades and changed digests at the same runtime version fail the sync.
           labels: ${{ steps.sync.outputs.breaking == 'true' && 'dependencies,breaking-manual-review' || 'dependencies' }}
       - name: Explain pull request failure
         if: ${{ failure() && steps.pr.outcome == 'failure' }}

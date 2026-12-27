@@ -48,6 +48,7 @@ pub struct Storage {
     file: File,
     _lease: File,
     dir: PathBuf,
+    space: fn(&Path) -> io::Result<usize>,
     pub slots: usize,
 }
 
@@ -59,11 +60,14 @@ impl Storage {
             _lease: file.try_clone().unwrap(),
             file,
             dir: std::env::temp_dir(),
+            space,
             slots: 4,
         }
     }
     pub fn open() -> io::Result<Self> {
-        let dir = std::env::temp_dir();
+        Self::open_at(&std::env::temp_dir(), space)
+    }
+    pub(super) fn open_at(dir: &Path, space: fn(&Path) -> io::Result<usize>) -> io::Result<Self> {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
         #[cfg(unix)]
@@ -89,6 +93,8 @@ impl Storage {
             use std::os::windows::fs::OpenOptionsExt;
             opts.share_mode(0);
         }
+        #[cfg(windows)]
+        let dir = dir.to_path_buf();
         let lease = opts.create(true).open(dir.join("neon-buffer-v1.lock"))?;
         if !lease.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -118,11 +124,12 @@ impl Storage {
             file,
             _lease: lease,
             dir,
+            space,
             slots,
         })
     }
     pub fn put(&mut self, index: u64, data: &[u8]) -> io::Result<()> {
-        if index.is_multiple_of(8) && space(&self.dir)? < 4 {
+        if index.is_multiple_of(8) && (self.space)(&self.dir)? < 4 {
             return Err(io::ErrorKind::StorageFull.into());
         }
         self.file
@@ -134,6 +141,19 @@ impl Storage {
             .seek(SeekFrom::Start(index % self.slots as u64 * MIB))?;
         self.file.read_exact(data)
     }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_dir() -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("neon-buffer-test-{:032x}", super::nonce().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+pub(super) fn fixture_space(_: &Path) -> io::Result<usize> {
+    Ok(32)
 }
 
 #[cfg(test)]
@@ -149,11 +169,11 @@ mod tests {
 
     #[test]
     fn x28_second_storage_lease_is_rejected_and_release_recovers() {
-        let Ok(first) = Storage::open() else {
-            return;
-        };
-        assert!(Storage::open().is_err());
+        let dir = fixture_dir();
+        let first = Storage::open_at(&dir, fixture_space).unwrap();
+        assert!(Storage::open_at(&dir, fixture_space).is_err());
         drop(first);
-        assert!(Storage::open().is_ok());
+        assert!(Storage::open_at(&dir, fixture_space).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

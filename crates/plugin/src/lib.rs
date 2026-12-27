@@ -384,6 +384,7 @@ impl PluginRuntime {
             });
         }
         self.gen_id = self.epochs.next_load();
+        self.worker.advance_load(self.gen_id);
         self.skip_request = None;
         self.skip_lookup_started = false;
         self.aniskip_status = None;
@@ -398,6 +399,7 @@ impl PluginRuntime {
         self.sub_pins = [false; 2];
         self.last_action_id = None;
         self.search.invalidate();
+        self.worker.cancel_subtitle_search();
         self.pressure = quality_ctrl::PlaybackPressure::default();
         self.pressure_label = "Settling";
         let _ = mpv.set_property_string("user-data/neon/pressure", self.pressure_label);
@@ -574,6 +576,7 @@ impl PluginRuntime {
     fn on_sid_change(&mut self, mpv: &MpvHandle) {
         if self.search.slot() == "sid" && !self.search.current(mpv.get_property_i64("sid")) {
             self.search.invalidate();
+            self.worker.cancel_subtitle_search();
         }
         self.on_sub_slot_change(mpv);
     }
@@ -769,6 +772,7 @@ impl PluginRuntime {
         self.file_loaded_at = None;
         let _ = mpv.set_property_string("user-data/neon/resume", "");
         self.gen_id = self.epochs.next_load();
+        self.worker.advance_load(self.gen_id);
         self.moments.clear(mpv, self.gen_id);
         self.skip_request = None;
         self.skip_lookup_started = false;
@@ -787,6 +791,7 @@ impl PluginRuntime {
         self.verified_sub_timing = [None; 2];
         self.last_action_id = None;
         self.search.invalidate();
+        self.worker.cancel_subtitle_search();
         self.comparison = None;
         let _ = mpv.set_property_string("user-data/neon/search_results", "");
         self.played = None;
@@ -2120,8 +2125,10 @@ impl PluginRuntime {
                 self.select_sub(mpv, slot, id);
             }
             "neon-find-cancel" => {
-                if let Some(ticket) = args.get(1) {
-                    self.finder.cancel_ui(ticket);
+                if let Some(ticket) = args.get(1)
+                    && self.finder.cancel_ui(ticket)
+                {
+                    self.worker.cancel_discovery();
                 }
             }
             "neon-find"
@@ -2452,6 +2459,7 @@ impl PluginRuntime {
             );
         }
         self.search.invalidate();
+        self.worker.cancel_subtitle_search();
     }
 
     fn handle_sub_search(
@@ -2628,6 +2636,7 @@ impl PluginRuntime {
                             .as_ref(),
                     ) {
                         self.search.invalidate();
+                        self.worker.cancel_subtitle_search();
                         publish(
                             mpv,
                             "user-data/neon/search_results",
@@ -2741,6 +2750,7 @@ impl PluginRuntime {
         }
         self.service_comparison(mpv);
         if self.finder.expire_visible(mpv, self.gen_id, Instant::now()) {
+            self.worker.cancel_discovery();
             mpv.show_text("Discovery timed out: try again", 1800);
         }
         if self
@@ -2749,6 +2759,7 @@ impl PluginRuntime {
             .is_some_and(|request| request.started.elapsed() >= Duration::from_secs(45))
             && let Some(request) = self.skip_request.take()
         {
+            self.worker.cancel_skip_lookup();
             match request.provider {
                 SkipProvider::AniSkip => {
                     self.set_aniskip_status(mpv, "AniSkip lookup timed out", request.manual)
@@ -3313,6 +3324,19 @@ fn load_config_dir(dir: &Path) -> Result<NeonConfig, String> {
     NeonConfig::from_install(&text, dir).map_err(|e| e.to_string())
 }
 
+#[cfg(unix)]
+struct PlayerSession(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for PlayerSession {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(not(unix))]
+struct PlayerSession;
+
 enum StartupError {
     Config(String),
     #[cfg(unix)]
@@ -3341,7 +3365,7 @@ impl StartupError {
 
 fn startup_config(
     mpv: &MpvHandle,
-) -> Result<(PathBuf, NeonConfig, Option<std::fs::File>), StartupError> {
+) -> Result<(PathBuf, NeonConfig, Option<PlayerSession>), StartupError> {
     let dir = mpv
         .expand_path("~~/")
         .filter(|s| !s.is_empty())
@@ -3361,7 +3385,7 @@ fn startup_config(
         })?;
         file.try_lock_shared()
             .map_err(|e| StartupError::Session(format!("Cannot take player session lock: {e}")))?;
-        Some(file)
+        Some(PlayerSession(file))
     };
     #[cfg(not(unix))]
     let session = None;
@@ -3576,6 +3600,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                         && !rt.search.current(mpv.get_property_i64("secondary-sid"))
                     {
                         rt.search.invalidate();
+                        rt.worker.cancel_subtitle_search();
                     }
                     rt.on_sub_slot_change(&mpv);
                 }
@@ -3631,6 +3656,8 @@ fn run_plugin(handle: *mut c_void) -> i32 {
 
     rt.persist_current_history(&mpv);
     rt.prefs.flush_now();
+    rt.worker.begin_shutdown();
+    drop(reader);
     drop(rt.worker);
     if wait_failed { -1 } else { 0 }
 }

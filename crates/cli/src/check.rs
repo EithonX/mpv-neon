@@ -185,7 +185,7 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         } else {
             State::LocalAttention
         },
-        manager_version: env!("CARGO_PKG_VERSION"),
+        manager_version: crate::BUILD_TAG,
         channel,
         installed: versions.release_tag().map(str::to_owned),
         available: None,

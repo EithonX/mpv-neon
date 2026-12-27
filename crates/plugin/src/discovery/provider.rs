@@ -191,12 +191,16 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
     }
     Ok(rows.into_iter().take(40).map(|r| r.1).collect())
 }
-pub(super) fn search(text: &str, release: &super::MatchContext) -> Result<Vec<Choice>> {
+pub(super) fn search(
+    text: &str,
+    release: &super::MatchContext,
+    agent: &ureq::Agent,
+) -> Result<Vec<Choice>> {
     let q = query(text)?;
     if q.episode.is_none() && super::has_episode_marker(&q.title) {
         return Err("Ambiguous episode · Enter one title and episode");
     }
-    let response = agent()?
+    let response = agent
         .get(&q.url)
         .header("Api-Key", key()?)
         .header("User-Agent", AGENT)
@@ -277,8 +281,13 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
         lang,
     })
 }
-pub(super) fn download(id: u64, title: String, lang: String) -> Result<File> {
-    let agent = agent()?;
+pub(super) fn download(
+    id: u64,
+    title: String,
+    lang: String,
+    cancelled: &dyn Fn() -> bool,
+    agent: &ureq::Agent,
+) -> Result<File> {
     let mut request = agent
         .post(format!("{API}/download"))
         .header("Api-Key", key()?)
@@ -289,6 +298,9 @@ pub(super) fn download(id: u64, title: String, lang: String) -> Result<File> {
     {
         request = request.header("Authorization", format!("Bearer {token}"))
     }
+    if cancelled() {
+        return Err("Discovery cancelled");
+    }
     let response = request
         .send(
             json!({"file_id":id,"sub_format":"srt"})
@@ -298,12 +310,22 @@ pub(super) fn download(id: u64, title: String, lang: String) -> Result<File> {
         .map_err(|e| error(&e))?;
     let result: Value = serde_json::from_str(&body(response)?).map_err(|_| BAD)?;
     let url = result["link"].as_str().filter(|s| allowed(s)).ok_or(BAD)?;
+    if cancelled() {
+        return Err("Discovery cancelled");
+    }
     let response = agent
         .get(url)
         .header("User-Agent", AGENT)
         .call()
         .map_err(|e| error(&e))?;
-    store(&body(response)?, title, lang)
+    if cancelled() {
+        return Err("Discovery cancelled");
+    }
+    let payload = body(response)?;
+    if cancelled() {
+        return Err("Discovery cancelled");
+    }
+    store(&payload, title, lang)
 }
 
 #[cfg(test)]

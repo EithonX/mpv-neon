@@ -1037,7 +1037,7 @@ fn recover_journal(
 pub fn verify_unlocked_for_uninstall(
     root: &Path,
     config: &Path,
-) -> Result<Option<fs::File>, String> {
+) -> Result<Option<ManagerLock>, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1065,7 +1065,7 @@ pub fn verify_unlocked_for_uninstall(
     lock_closed_player(config, "uninstalling")
 }
 
-pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<fs::File>, String> {
+pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<ManagerLock>, String> {
     #[cfg(unix)]
     {
         let directory = fs::File::open(config)
@@ -1073,7 +1073,7 @@ pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<fs::File
         directory
             .try_lock()
             .map_err(|e| format!("Close all Neon player windows before {action}: {e}"))?;
-        Ok(Some(directory))
+        Ok(Some(ManagerLock(directory)))
     }
     #[cfg(windows)]
     {

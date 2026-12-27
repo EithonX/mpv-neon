@@ -175,6 +175,13 @@ def main():
         assert denied.returncode != 0 and archive.exists()
         subprocess.run([BIN, "--dir", root, "cache", "clear", "--yes"], check=True, capture_output=True)
         assert not archive.exists() and receipt.exists()
+        # A corrupt ownership receipt is not a blank install, even with force.
+        receipt.write_text("{corrupt", encoding="utf-8")
+        for update in (["update", "--yes"], ["update", "--force", "--yes"], ["update", "--offline", "--yes"]):
+            result = subprocess.run([BIN, "--dir", root, *update], capture_output=True, timeout=5)
+            assert result.returncode != 0 and b"Cannot read installed versions receipt" in result.stdout + result.stderr, result
+            assert receipt.read_text() == "{corrupt"
+
     print("CLI journeys passed")
 
 

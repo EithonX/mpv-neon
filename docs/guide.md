@@ -203,6 +203,8 @@ For regression testing, `python3 scripts/disk_smoke.py` exercises the shipping r
 
 Run `python3 scripts/signal_smoke.py` for tagged SDR, PQ and HLG playback with stereo, 5.1 and 7.1 PCM. Run `python3 scripts/recovery_smoke.py` for a seven-second stall, a truncated response, a failed reconnect in a queue and normal advance after recovery. Both use null outputs. Physical display and audio-device checks remain separate.
 
+When the file changes, Neon discards requests for the previous file and stops its obsolete subtitle extraction. Starting a newer subtitle or marker lookup supersedes the previous request; explicit clip exports remain independent of the playlist. FFmpeg operations stop on exit. An HTTP request already in progress may still need to reach its transport timeout; Neon checks cancellation before starting subsequent HTTP steps.
+
 ### Editing the playlist
 
 Click the ellipsis, right-click a row or press Right to open its actions. Choose **Play next**, move the item to the end or remove it. The current item offers a confirmation to clear up to 200 upcoming entries. **Undo playlist edit** reverses the last change while the same item is playing and the list still matches. Restoring removed files brings back their paths. Per-entry playback options may be lost.

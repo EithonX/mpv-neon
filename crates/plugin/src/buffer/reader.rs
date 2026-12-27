@@ -88,6 +88,8 @@ pub struct Shared {
     state: Mutex<State>,
     ready: Condvar,
     stop: AtomicBool,
+    agent: Option<ureq::Agent>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub size: u64,
 }
 pub struct Prepared {
@@ -96,9 +98,14 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub fn prepare(url: String, stop: &AtomicBool) -> Option<Self> {
-        let mut disk = Storage::open().ok()?;
-        let mut origin = Origin::new(url);
+    pub fn prepare(origin: Origin, stop: &AtomicBool) -> Option<Self> {
+        Self::prepare_with_storage(origin, stop, Storage::open().ok()?)
+    }
+    pub(super) fn prepare_with_storage(
+        mut origin: Origin,
+        stop: &AtomicBool,
+        mut disk: Storage,
+    ) -> Option<Self> {
         let first = origin.read(0, 1, stop).ok()?;
         let size = origin.size();
         if size <= BLOCK as u64 || stop.load(Ordering::Acquire) {
@@ -128,6 +135,8 @@ impl Prepared {
             state: Mutex::new(state),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            agent: Some(origin.shutdown_handle()),
+            worker: Mutex::new(None),
             size,
         });
         Some(Self { shared, origin })
@@ -137,21 +146,56 @@ impl Prepared {
     }
     pub fn start(self) -> Option<Arc<Shared>> {
         let shared = self.shared.clone();
-        std::thread::Builder::new()
-            .name("neon-range".into())
-            .spawn(move || {
-                self.shared.pump(self.origin);
-                self.shared.ready.notify_all();
-            })
-            .ok()?;
+        {
+            let mut worker = shared.worker.lock().ok()?;
+            if shared.stopped() {
+                return None;
+            }
+            *worker = Some(
+                std::thread::Builder::new()
+                    .name("neon-range".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.shared.pump(self.origin)
+                        }));
+                        if result.is_err()
+                            && let Ok(mut state) = self.shared.state.lock()
+                        {
+                            state.fail(Failure::Transport);
+                        }
+                        self.shared.ready.notify_all();
+                    })
+                    .ok()?,
+            );
+        }
         Some(shared)
     }
 }
 
 impl Shared {
     pub fn cancel(&self) {
-        self.stop.store(true, Ordering::Release);
+        if !self.stop.swap(true, Ordering::AcqRel)
+            && let Some(agent) = &self.agent
+        {
+            agent.clone().shutdown();
+        }
         self.ready.notify_all();
+    }
+    pub fn stop_and_join(&self) {
+        self.cancel();
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retire_disk();
+        state.hot = None;
     }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -490,6 +534,8 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            agent: None,
+            worker: Mutex::new(None),
             size: 8 * BLOCK as u64,
         });
         let pump = shared.clone();
@@ -621,6 +667,8 @@ mod tests {
             state: Mutex::new(state),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            agent: None,
+            worker: Mutex::new(None),
             size: 3 * BLOCK as u64,
         };
         let mut out = [0; 8];
@@ -697,6 +745,8 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            agent: None,
+            worker: Mutex::new(None),
             size: 3 * BLOCK as u64,
         });
         let pump = shared.clone();
@@ -775,6 +825,8 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            agent: None,
+            worker: Mutex::new(None),
             size: 10,
         });
         let mut buf = [0u8; 8];
@@ -800,6 +852,8 @@ mod tests {
             }),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            agent: None,
+            worker: Mutex::new(None),
             size: 10 * BLOCK as u64,
         });
         assert_eq!(blocked.seek((2 * BLOCK) as i64), (2 * BLOCK) as i64);

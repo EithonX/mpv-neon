@@ -91,37 +91,44 @@ pub fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 fn archive_entry_key(path: &Path) -> String {
-    let key = path.to_string_lossy().replace('\\', "/");
-    #[cfg(target_os = "windows")]
-    {
-        key.to_ascii_lowercase()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        key
-    }
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
 }
 
 #[derive(Default)]
 struct ArchiveEntryTracker {
     files: HashSet<String>,
     dirs: HashSet<String>,
+    spellings: BTreeMap<String, String>,
 }
 
 impl ArchiveEntryTracker {
-    fn record(&mut self, key: String, is_dir: bool) -> bool {
-        if is_dir {
-            if self.files.contains(&key) {
+    fn record(&mut self, path: &Path, is_dir: bool) -> bool {
+        let mut prefix = PathBuf::new();
+        let count = path.components().count();
+        for (index, component) in path.components().enumerate() {
+            prefix.push(component.as_os_str());
+            let key = archive_entry_key(&prefix);
+            let spelling = prefix.to_string_lossy().replace('\\', "/");
+            if self
+                .spellings
+                .get(&key)
+                .is_some_and(|previous| previous != &spelling)
+            {
                 return true;
             }
-            self.dirs.insert(key);
-            false
-        } else if self.dirs.contains(&key) || self.files.contains(&key) {
-            true
-        } else {
-            self.files.insert(key);
-            false
+            self.spellings.insert(key.clone(), spelling);
+            if index + 1 < count || is_dir {
+                if self.files.contains(&key) {
+                    return true;
+                }
+                self.dirs.insert(key);
+            } else if self.dirs.contains(&key) || !self.files.insert(key) {
+                return true;
+            }
         }
+        false
     }
 }
 
@@ -145,16 +152,22 @@ pub fn extract_zip_safe(
             |_| "<invalid utf-8>".to_string(),
             std::borrow::Cow::into_owned,
         );
-        let Some(enclosed) = entry.enclosed_name() else {
+        if entry.enclosed_name().is_none() {
             return Err(format!("Unsafe zip path rejected: {entry_name}"));
-        };
+        }
+        let enclosed = validate_relative_path(&entry_name)?;
         if entry.is_symlink() {
             return Err(format!("Symlink rejected in zip: {entry_name}"));
         }
-        if tracker.record(archive_entry_key(&enclosed), entry.is_dir()) {
+        if tracker.record(&enclosed, entry.is_dir()) {
             return Err(format!("Duplicate zip entry rejected: {entry_name}"));
         }
         let out_path = dest_dir.join(enclosed);
+        if entry.is_dir() {
+            crate::atomic::validate_destination_ancestors(dest_dir, &out_path.join("entry"))?;
+        } else {
+            crate::atomic::validate_destination_ancestors(dest_dir, &out_path)?;
+        }
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| format!("mkdir: {e}"))?;
             continue;
@@ -162,7 +175,8 @@ pub fn extract_zip_safe(
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
         }
-        let mut out = File::create(&out_path).map_err(|e| format!("create file: {e}"))?;
+        let mut out = File::create_new(&out_path)
+            .map_err(|e| format!("create archive file without replacement: {e}"))?;
         total_written = copy_with_limit(&mut entry, &mut out, total_written, max_bytes)?;
     }
     Ok(total_written)
@@ -179,6 +193,19 @@ pub fn extract_zip_member_safe(
     if archive.has_duplicate_names() {
         return Err(format!("Duplicate zip entry rejected: {member_path}"));
     }
+    let wanted = archive_entry_key(&validate_relative_path(member_path)?);
+    let mut matches = 0;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| format!("read zip: {e}"))?;
+        if let Some(path) = entry.enclosed_name()
+            && archive_entry_key(&path) == wanted
+        {
+            matches += 1;
+        }
+    }
+    if matches > 1 {
+        return Err(format!("Duplicate zip entry rejected: {member_path}"));
+    }
     let mut entry = archive
         .by_name(member_path)
         .map_err(|e| format!("zip member '{member_path}' missing: {e}"))?;
@@ -188,7 +215,8 @@ pub fn extract_zip_member_safe(
     if let Some(parent) = dest_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    let mut out = File::create(dest_file).map_err(|e| format!("create file: {e}"))?;
+    let mut out = File::create_new(dest_file)
+        .map_err(|e| format!("create archive member without replacement: {e}"))?;
     copy_with_limit(&mut entry, &mut out, 0, max_bytes)
 }
 
@@ -220,12 +248,19 @@ pub fn extract_7z_safe(
                     format!("Symlink/reparse point rejected in 7z: {}", entry.name()),
                 )));
             }
-            if tracker.record(archive_entry_key(&rel), entry.is_directory()) {
+            if tracker.record(&rel, entry.is_directory()) {
                 return Err(sevenz_rust2::Error::Other(std::borrow::Cow::Owned(
                     format!("Duplicate 7z entry rejected: {}", entry.name()),
                 )));
             }
             let out_path = dest_dir.join(rel);
+            let check = if entry.is_directory() {
+                out_path.join("entry")
+            } else {
+                out_path.clone()
+            };
+            crate::atomic::validate_destination_ancestors(dest_dir, &check)
+                .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
             if entry.is_directory() {
                 std::fs::create_dir_all(&out_path).map_err(|e| {
                     sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string()))
@@ -237,7 +272,7 @@ pub fn extract_7z_safe(
                     sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string()))
                 })?;
             }
-            let mut out = File::create(&out_path)
+            let mut out = File::create_new(&out_path)
                 .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e.to_string())))?;
             total_written = copy_with_limit(reader, &mut out, total_written, max_bytes)
                 .map_err(|e| sevenz_rust2::Error::Other(std::borrow::Cow::Owned(e)))?;
@@ -469,6 +504,26 @@ pub fn digest(path: &Path) -> Result<String, String> {
     }
 }
 
+fn installation_identity(
+    build_tag: &str,
+    bundle_digest: Option<&str>,
+    bundle_tag: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    match (bundle_digest, bundle_tag) {
+        (None, None) => Ok((build_tag.to_owned(), None)),
+        (Some(digest), Some(tag))
+            if digest.len() == 64
+                && digest.bytes().all(|c| c.is_ascii_hexdigit())
+                && valid_release_tag(tag)
+                && valid_release_tag(build_tag)
+                && tag == build_tag =>
+        {
+            Ok((digest.to_ascii_lowercase(), Some(tag.to_owned())))
+        }
+        _ => Err("Installer bundle identity does not match this manager build. Download a verified Neon release again.".into()),
+    }
+}
+
 impl Versions {
     pub fn read_receipt(paths: &InstallPaths) -> Result<Option<Self>, String> {
         let path = paths.config_dir.join("installed-versions.json");
@@ -514,27 +569,33 @@ impl Versions {
         Ok(Some(state))
     }
 
-    pub fn load(paths: &InstallPaths, force: bool) -> Self {
-        let mut state = Self::read_receipt(paths).ok().flatten().unwrap_or_default();
+    pub fn load(paths: &InstallPaths, force: bool) -> Result<Self, String> {
+        let mut state = match Self::read_receipt(paths).map_err(|error| {
+            format!("Cannot read installed versions receipt: {error}. Run neon doctor; restore the receipt before changing the installation.")
+        })? {
+            Some(state) => state,
+            None if crate::atomic::has_install_marker(&paths.root_dir, &paths.config_dir) => {
+                return Err("Installed versions receipt is missing. Run neon doctor before changing the installation.".into());
+            }
+            None => Self::default(),
+        };
         state.force = force;
-        state
+        Ok(state)
     }
 
     pub fn record_install(&mut self, exe: &Path) -> Result<(), String> {
-        let source = std::env::var("NEON_BUNDLE_SHA256")
-            .ok()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map_or_else(
-                || env!("CARGO_PKG_VERSION").into(),
-                |s| s.to_ascii_lowercase(),
-            );
-        self.release_tag = (source.len() == 64)
-            .then(|| {
-                std::env::var("NEON_BUNDLE_TAG")
-                    .ok()
-                    .filter(|tag| valid_release_tag(tag))
-            })
-            .flatten();
+        let receipt_value = |name| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err("Installer bundle identity contains invalid text.".to_owned())
+            }
+        };
+        let digest = receipt_value("NEON_BUNDLE_SHA256")?;
+        let tag = receipt_value("NEON_BUNDLE_TAG")?;
+        let (source, release_tag) =
+            installation_identity(crate::BUILD_TAG, digest.as_deref(), tag.as_deref())?;
+        self.release_tag = release_tag;
         self.record("neon", source, exe)
     }
 
@@ -1281,6 +1342,7 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
     let mut input = flate2::read::GzDecoder::new(bytes).take(DEFAULT_MAX_EXTRACT_BYTES);
     let mut header = [0; 512];
     let mut pax_path: Option<String> = None;
+    let mut tracker = ArchiveEntryTracker::default();
     for _ in 0..1024 {
         input.read_exact(&mut header)?;
         if header == [0; 512] {
@@ -1322,7 +1384,11 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
             _ => return Err(invalid()),
         }
         let path = validate_relative_path(&full_name).map_err(|_| invalid())?;
+        if tracker.record(&path, false) {
+            return Err(invalid());
+        }
         let out = dest.join(path);
+        crate::atomic::validate_destination_ancestors(dest, &out).map_err(|_| invalid())?;
         std::fs::create_dir_all(out.parent().ok_or_else(invalid)?)?;
         let mut file = File::create_new(out)?;
         if io::copy(&mut input.by_ref().take(size), &mut file)? != size {
@@ -1372,6 +1438,96 @@ pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn corrupt_install_receipt_is_never_an_empty_install_even_with_force() {
+        let base = std::env::temp_dir().join(format!("neon-versions-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        assert!(
+            Versions::load(&paths, false)
+                .unwrap()
+                .source("neon")
+                .is_none()
+        );
+        let receipt = paths.config_dir.join("installed-versions.json");
+        std::fs::write(&receipt, "{corrupt").unwrap();
+        for force in [false, true] {
+            let err = Versions::load(&paths, force)
+                .err()
+                .expect("corrupt receipt accepted");
+            assert!(
+                err.contains("Cannot read installed versions receipt"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "{corrupt");
+        }
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::write(crate::atomic::ownership_path(&paths.config_dir), "{}").unwrap();
+        assert!(
+            Versions::load(&paths, false)
+                .err()
+                .expect("missing managed receipt accepted")
+                .contains("receipt is missing")
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn portable_archive_rejects_ascii_case_collisions_and_preexisting_files() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("neon-archive-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("case.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        for (name, data) in [("neon", b"first"), ("NEON", b"other")] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+        let extracted = base.join("out");
+        assert!(
+            extract_zip_safe(&archive, &extracted, 1024)
+                .unwrap_err()
+                .contains("Duplicate zip entry")
+        );
+        assert_eq!(std::fs::read(extracted.join("neon")).unwrap(), b"first");
+        std::fs::remove_dir_all(&extracted).unwrap();
+        std::fs::create_dir(&extracted).unwrap();
+        std::fs::write(extracted.join("neon"), "user file").unwrap();
+        assert!(extract_zip_safe(&archive, &extracted, 1024).is_err());
+        assert_eq!(
+            std::fs::read_to_string(extracted.join("neon")).unwrap(),
+            "user file"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn installer_identity_cannot_claim_another_tag_or_a_development_build() {
+        let tag = "v0.1.0-beta.99";
+        let digest = "A".repeat(64);
+        assert_eq!(
+            installation_identity(tag, Some(&digest), Some(tag)).unwrap(),
+            (digest.to_lowercase(), Some(tag.to_owned()))
+        );
+        assert_eq!(
+            installation_identity("0.1.0-dev", None, None).unwrap(),
+            ("0.1.0-dev".into(), None)
+        );
+        assert_eq!(
+            installation_identity(tag, None, None).unwrap(),
+            (tag.into(), None)
+        );
+        assert!(installation_identity(tag, Some(&digest), Some("v0.1.0-beta.98")).is_err());
+        assert!(installation_identity("0.1.0-dev", Some(&digest), Some(tag)).is_err());
+        assert!(installation_identity(tag, Some(&digest), None).is_err());
+        assert!(installation_identity(tag, None, Some(tag)).is_err());
+        assert!(installation_identity(tag, Some("invalid"), Some(tag)).is_err());
+    }
+
     use super::*;
     use zip::write::SimpleFileOptions;
 
@@ -1550,12 +1706,15 @@ mod tests {
             std::fs::write(&dup_zip, bytes).unwrap();
         }
         let mut tracker = ArchiveEntryTracker::default();
-        assert!(!tracker.record("dir".to_string(), true));
-        assert!(!tracker.record("dir".to_string(), true));
-        assert!(tracker.record("dir".to_string(), false));
-        assert!(!tracker.record("file".to_string(), false));
-        assert!(tracker.record("file".to_string(), false));
-        assert!(tracker.record("file".to_string(), true));
+        assert!(!tracker.record(Path::new("dir"), true));
+        assert!(!tracker.record(Path::new("dir"), true));
+        assert!(tracker.record(Path::new("dir"), false));
+        assert!(!tracker.record(Path::new("file"), false));
+        assert!(tracker.record(Path::new("file"), false));
+        assert!(tracker.record(Path::new("file"), true));
+        assert!(!tracker.record(Path::new("Folder/first"), false));
+        assert!(tracker.record(Path::new("folder/other"), false));
+        assert!(tracker.record(Path::new("file/child"), false));
         let dup_err = extract_zip_safe(&dup_zip, &base.join("out3"), 1024).unwrap_err();
         assert!(dup_err.contains("Duplicate zip entry"), "{dup_err}");
         let dup_bytes = std::fs::read(&dup_zip).unwrap();
