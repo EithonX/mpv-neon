@@ -1080,7 +1080,7 @@ impl App {
                         humanize(record.cinema.as_str()),
                         humanize(record.fast.as_str()),
                         if record.fast_qualified == Some(false) {
-                            " (deadline missed)"
+                            " (not qualified)"
                         } else {
                             ""
                         }

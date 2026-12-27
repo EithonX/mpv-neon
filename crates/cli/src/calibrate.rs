@@ -17,6 +17,9 @@ const BENCH_WARMUP_FRAMES: u64 = 30;
 const BENCH_LAST_SAMPLE_FRAME: u64 = 90;
 const MIN_BENCH_SAMPLES: u64 = 40;
 const MAX_BENCH_SAMPLES: u64 = BENCH_LAST_SAMPLE_FRAME - BENCH_WARMUP_FRAMES;
+const REJECT_SAMPLES: u64 = 12;
+const REJECT_MARGIN: f64 = 1.15;
+const PHASE_TIMEOUT: Duration = Duration::from_secs(12);
 const NORMAL: [u64; 2] = [SOURCE_WIDTH, SOURCE_HEIGHT];
 const COMPACT: [u64; 2] = [854, 480];
 const SOURCE_WIDTH: u64 = 1280;
@@ -28,7 +31,6 @@ const HIGH_MAX_MS: f64 = CINEMA_BUDGET_MS * 0.70;
 const BALANCED_MAX_MS: f64 = CINEMA_BUDGET_MS * 0.75;
 const HIGH_P95_MS: f64 = CINEMA_BUDGET_MS * 0.82;
 const BALANCED_P95_MS: f64 = CINEMA_BUDGET_MS * 0.90;
-const HIGH_PROBE_MAX_MS: f64 = CINEMA_BUDGET_MS * 0.55;
 const MAX_BENCH_DROPS: u64 = 1;
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(60);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -146,6 +148,8 @@ pub struct CalibrationResult {
     pub chosen_tier: HardwareTier,
     pub used_live_benchmark: bool,
     pub summary_detail: String,
+    pub cinema_inconclusive: bool,
+    pub fast_inconclusive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,7 +262,7 @@ pub fn run_calibration(
     let ffmpeg_bin = resolve_tool(&paths.root_dir, "ffmpeg");
     if mode == WorkloadMode::Standard {
         ui::subtitle(
-            "GPU test · up to 60 seconds. Additional windows may measure lighter workloads if needed.",
+            "Adaptive GPU test · up to 60 seconds. Each tier and frame rate runs in a fresh test window.",
         );
     } else {
         ui::subtitle(&format!(
@@ -268,7 +272,7 @@ pub fn run_calibration(
         ));
     }
     ui::subtitle(
-        "Click the test window, then press Esc to cancel, or press Ctrl+C here. Closing the window also cancels and leaves settings unchanged.",
+        "Esc in any test window, closing it, or Ctrl+C here cancels all measurements. Existing settings stay unchanged.",
     );
     ui::status_live("Calibration", "generating sample...");
     let sample_deadline = deadline.min(Instant::now() + SAMPLE_TIMEOUT);
@@ -306,7 +310,6 @@ pub fn run_calibration(
             TargetOs::current(),
             &balanced_shaders,
             &high_shaders,
-            heuristic == HardwareTier::High,
             &shader_cache_dir,
             &temp_dir.join("bench-session.lua"),
             &temp_dir.join("cal-session.txt"),
@@ -346,8 +349,12 @@ pub fn run_calibration(
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(BenchReject::Aborted) => return Ok(cancelled_outcome()),
-        Err(BenchReject::TimedOut) => return Ok(CalibrationOutcome::TimedOut),
-        Err(BenchReject::Incomplete(reason)) => {
+        Err(BenchReject::TimedOut) => {
+            return Ok(CalibrationOutcome::Incomplete(
+                "Lite · 24 fps test exceeded its time budget; no baseline was measured".into(),
+            ));
+        }
+        Err(BenchReject::Incomplete(reason) | BenchReject::Insufficient(reason)) => {
             return Ok(CalibrationOutcome::Incomplete(reason));
         }
         Err(BenchReject::Window(width, height, _)) if mode != WorkloadMode::Standard => {
@@ -392,31 +399,21 @@ pub fn run_calibration(
         ));
     }
     ui::clear_live();
-    for (tier, sample) in [
-        (HardwareTier::Balanced, outcome.balanced),
-        (HardwareTier::High, outcome.high),
-        (HardwareTier::Lite, outcome.lite),
-    ] {
-        if let Some(sample) = sample {
-            ui::phase_info(
-                tier.as_str(),
-                &format!(
-                    "{} · {}",
-                    describe_sample(tier, &sample),
-                    ui::frame_budget(sample.p95_ms, CINEMA_BUDGET_MS)
-                ),
-            );
-        }
-    }
-    ui::clear_live();
 
-    let (chosen_tier, used_live_benchmark) = select_calibrated_tier(
+    let (mut chosen_tier, mut used_live_benchmark) = select_calibrated_tier(
         outcome.high.as_ref(),
         outcome.balanced.as_ref(),
         outcome.lite.as_ref(),
         outcome.shader_failed,
         heuristic,
     );
+    if !used_live_benchmark
+        && outcome.cinema_inconclusive
+        && outcome.lite.is_some_and(|s| lite_sustained(&s))
+    {
+        chosen_tier = HardwareTier::Lite;
+        used_live_benchmark = true;
+    }
     let summary_detail = format_summary_detail(
         used_live_benchmark,
         outcome.high.as_ref(),
@@ -436,6 +433,7 @@ pub fn run_calibration(
                 "Legacy settings store only a tier. Review neon config migrate to save measured workload limits.",
             );
         } else if chosen_tier == HardwareTier::Lite
+            && !outcome.cinema_inconclusive
             && source == NORMAL
             && let Some(base) = profile.as_mut()
         {
@@ -505,9 +503,6 @@ pub fn run_calibration(
     if CANCELLED.load(Ordering::Relaxed) {
         return Ok(cancelled_outcome());
     }
-    if Instant::now() >= deadline {
-        return Ok(CalibrationOutcome::TimedOut);
-    }
     if crate::power_source::probe_power_source() != power
         || Workload::fingerprint_for(&paths.config_dir, mode).as_ref() != Some(&fingerprint)
     {
@@ -522,7 +517,48 @@ pub fn run_calibration(
         chosen_tier,
         used_live_benchmark,
         summary_detail,
+        cinema_inconclusive: outcome.cinema_inconclusive,
+        fast_inconclusive: outcome.fast_inconclusive,
     }))
+}
+
+pub(crate) fn retain_verified_rates(
+    fresh: &mut Workload,
+    prior: &Workload,
+    cinema_inconclusive: bool,
+    fast_inconclusive: bool,
+) -> bool {
+    if fresh.mode != prior.mode
+        || fresh.bit_depth != prior.bit_depth
+        || fresh.source != prior.source
+        || fresh.width != prior.width
+        || fresh.height != prior.height
+        || fresh.api != prior.api
+        || fresh.gpu != prior.gpu
+        || fresh.driver != prior.driver
+        || fresh.gpu.as_deref().is_none_or(|gpu| {
+            gpu.trim().is_empty() || gpu.to_ascii_lowercase().starts_with("unknown")
+        })
+        || fresh.shaders != prior.shaders
+    {
+        return false;
+    }
+    let mut retained = false;
+    if cinema_inconclusive && prior.cinema > fresh.cinema {
+        fresh.cinema = prior.cinema;
+        fresh.cinema_tight = prior.cinema_tight;
+        retained = true;
+    }
+    if fast_inconclusive
+        && prior.fast_qualified == Some(true)
+        && prior.fast <= fresh.cinema
+        && (prior.fast > fresh.fast || fresh.fast_qualified != Some(true))
+    {
+        fresh.fast = prior.fast;
+        fresh.fast_qualified = Some(true);
+        retained = true;
+    }
+    retained
 }
 
 fn workload_record(
@@ -569,7 +605,7 @@ fn supplement_failure(reason: &BenchReject) -> String {
         BenchReject::TimedOut => "time budget expired".into(),
         BenchReject::Window(w, h, _) => format!("image {w}×{h} did not match this workload"),
         BenchReject::StartFailed => "mpv could not start".into(),
-        BenchReject::Incomplete(reason) => reason.clone(),
+        BenchReject::Incomplete(reason) | BenchReject::Insufficient(reason) => reason.clone(),
         BenchReject::Invalid => "benchmark data invalid".into(),
         BenchReject::Aborted => "cancelled".into(),
     }
@@ -641,7 +677,6 @@ impl SupplementalBench<'_> {
             TargetOs::current(),
             &balanced,
             &high,
-            self.heuristic == HardwareTier::High,
             self.shader_cache_dir,
             &self.temp_dir.join("bench-session.lua"),
             &self.temp_dir.join("cal-session.txt"),
@@ -656,6 +691,13 @@ impl SupplementalBench<'_> {
         if Workload::fingerprint_for(&self.paths.config_dir, mode).as_ref() != Some(&fingerprint) {
             return Err(BenchReject::Incomplete(
                 "shaders changed during measurement".into(),
+            ));
+        }
+        if outcome.cinema_inconclusive || outcome.fast_inconclusive {
+            return Err(BenchReject::Insufficient(
+                outcome
+                    .note
+                    .unwrap_or_else(|| "workload comparison incomplete".into()),
             ));
         }
         if outcome.lite.is_none_or(|sample| !lite_sustained(&sample)) {
@@ -796,6 +838,8 @@ struct SessionOutcome {
     window_unstable: bool,
     shader_failed: bool,
     note: Option<String>,
+    cinema_inconclusive: bool,
+    fast_inconclusive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -806,6 +850,7 @@ enum BenchReject {
     Aborted,
     TimedOut,
     Incomplete(String),
+    Insufficient(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -984,30 +1029,12 @@ fn lua_shader_list(shaders: &Option<Vec<String>>) -> String {
     }
 }
 
-#[cfg(test)]
-fn build_bench_lua(
+#[allow(clippy::too_many_arguments)]
+fn build_phase_lua(
     result_path: &Path,
-    balanced_shaders: &Option<Vec<String>>,
-    high_shaders: &Option<Vec<String>>,
-    heuristic_high: bool,
-    source: [u64; 2],
-) -> String {
-    build_bench_lua_for(
-        result_path,
-        balanced_shaders,
-        high_shaders,
-        heuristic_high,
-        source,
-        WorkloadMode::Standard,
-        SampleDepth::Eight,
-    )
-}
-
-fn build_bench_lua_for(
-    result_path: &Path,
-    balanced_shaders: &Option<Vec<String>>,
-    high_shaders: &Option<Vec<String>>,
-    heuristic_high: bool,
+    tier: HardwareTier,
+    shaders: &Option<Vec<String>>,
+    fps: u64,
     [w, h]: [u64; 2],
     mode: WorkloadMode,
     depth: SampleDepth,
@@ -1019,7 +1046,7 @@ fn build_bench_lua_for(
         .collect::<Vec<_>>()
         .join(", ");
     let header = format!(
-        "local source_width,source_height={w},{h}\nlocal renderer_formats = {{ {formats} }}\nlocal sample_duration = {SAMPLE_DURATION_SECS}\nlocal workload_mode = {}\nlocal out_path = {}\nlocal warmup = {}\nlocal last_sample = {}\nlocal probe_max = {}\nlocal heuristic_high = {}\nlocal balanced_shaders = {}\nlocal high_shaders = {}\n",
+        "local source_width,source_height={w},{h}\nlocal renderer_formats = {{ {formats} }}\nlocal sample_duration = {SAMPLE_DURATION_SECS}\nlocal workload_mode = {}\nlocal out_path = {}\nlocal warmup = {BENCH_WARMUP_FRAMES}\nlocal last_sample = {BENCH_LAST_SAMPLE_FRAME}\nlocal min_samples = {MIN_BENCH_SAMPLES}\nlocal reject_samples = {REJECT_SAMPLES}\nlocal reject_ms = {:.9}\nlocal phase_tier = {}\nlocal phase_fps = {fps}\nlocal phase_shaders = {}\n",
         lua_long_string(match mode {
             WorkloadMode::Standard => "standard",
             WorkloadMode::Native1080p => "native",
@@ -1031,12 +1058,9 @@ fn build_bench_lua_for(
             WorkloadMode::Downscale4k => "downscale",
         }),
         lua_long_string(&result_path.to_string_lossy()),
-        BENCH_WARMUP_FRAMES,
-        BENCH_LAST_SAMPLE_FRAME,
-        HIGH_PROBE_MAX_MS,
-        heuristic_high,
-        lua_shader_list(balanced_shaders),
-        lua_shader_list(high_shaders),
+        1000. / fps as f64 * REJECT_MARGIN,
+        lua_long_string(tier.as_str()),
+        lua_shader_list(shaders),
     );
     header + include_str!("calibration_probe.lua")
 }
@@ -1114,6 +1138,7 @@ fn parse_session(
 ) -> Result<SessionOutcome, BenchReject> {
     parse_session_for(raw, expected_api, source, WorkloadMode::Standard)
 }
+#[cfg(test)]
 fn parse_session_for(
     raw: &str,
     expected_api: &str,
@@ -1121,176 +1146,194 @@ fn parse_session_for(
     mode: WorkloadMode,
 ) -> Result<SessionOutcome, BenchReject> {
     let normalized = raw.replace("\r\n", "\n");
-    let mut runs = normalized.split("\nfast\n");
-    let mut normal = parse_run(runs.next().unwrap_or_default(), expected_api, source, mode)?;
-    if let Some(raw_fast) = runs.next() {
-        let fast = parse_run(raw_fast, expected_api, source, mode)?;
-        if fast.shader_failed && fast.balanced.is_none() && fast.high.is_none() {
-            return Err(BenchReject::Incomplete(
-                "60 fps shader passes could not be confirmed".into(),
-            ));
+    let mut fps = 24;
+    let mut rows = Vec::new();
+    for line in normalized
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if line == "fast" {
+            if fps == 60 {
+                return Err(BenchReject::Invalid);
+            }
+            fps = 60;
+            continue;
         }
-        if runs.next().is_some() || fast.geometry != normal.geometry {
+        let parts: Vec<_> = line.split_whitespace().collect();
+        let expanded = if parts.len() == 16 {
+            format!("{line} {}", parts[1])
+        } else {
+            line.to_string()
+        };
+        let row = parse_phase_row(&expanded, expected_api, source, mode, fps)?;
+        if rows
+            .iter()
+            .any(|(rate, prior): &(u64, PhaseRow)| *rate == fps && prior.tier == row.tier)
+        {
             return Err(BenchReject::Invalid);
         }
-        let headroom =
-            |s: BenchmarkSample| s.p95_ms < 14. && s.ms_per_frame < 11. && healthy(&s, 0);
-        let balanced = |s: BenchmarkSample| headroom(s) || sustained_at(&s, 1000. / 60., 0);
-        let baseline = fast.lite.is_some_and(|s| sustained_at(&s, 1000. / 60., 0));
-        let tier = if !baseline {
-            HardwareTier::Lite
-        } else if fast.high.is_some_and(headroom) && fast.balanced.is_some_and(balanced) {
-            HardwareTier::High
-        } else if fast.balanced.is_some_and(balanced) {
-            HardwareTier::Balanced
-        } else {
-            HardwareTier::Lite
-        };
-        let qualified = baseline;
-        normal.fast = Some(tier);
-        normal.fast_qualified = qualified;
+        rows.push((fps, row));
     }
-    Ok(normal)
+    let high_available = rows
+        .iter()
+        .any(|(fps, row)| *fps == 24 && row.tier == HardwareTier::High);
+    measure_session(
+        |tier, fps| {
+            rows.iter()
+                .find(|(rate, row)| *rate == fps && row.tier == tier)
+                .map(|(_, row)| *row)
+                .ok_or_else(|| {
+                    if fps == 60 {
+                        BenchReject::Insufficient("fixture phase missing".into())
+                    } else {
+                        BenchReject::Invalid
+                    }
+                })
+        },
+        high_available,
+    )
 }
-fn parse_run(
+#[derive(Debug, Clone, Copy)]
+struct PhaseRow {
+    tier: HardwareTier,
+    sample: BenchmarkSample,
+    geometry: (u64, u64),
+    pass_count: u64,
+    shader_error: bool,
+    observations: u64,
+    min_ms: f64,
+}
+
+fn parse_phase_row(
     raw: &str,
     expected_api: &str,
     source: [u64; 2],
     mode: WorkloadMode,
-) -> Result<SessionOutcome, BenchReject> {
-    let mut outcome = SessionOutcome::default();
-    let mut passes: [Option<u64>; 3] = [None, None, None];
-    let mut last_rank: Option<usize> = None;
-    let mut saw_shader_tier = false;
-    let mut geometry = None;
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line == "aborted" {
-            return Err(BenchReject::Aborted);
-        }
-        if line == "discontinuity" {
-            return Err(BenchReject::Incomplete(
-                "Benchmark playback restarted or ended before a tier completed".into(),
-            ));
-        }
-        if line == "format" {
-            return Err(BenchReject::Incomplete(
-                "Renderer pixel format or SDR color does not match the selected workload".into(),
-            ));
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.first() == Some(&"window") {
-            if parts.len() != 4 {
-                return Err(BenchReject::Invalid);
-            }
-            let width = parts[1].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-            let height = parts[2].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-            let stable = match parts[3] {
-                "0" => false,
-                "1" => true,
-                _ => return Err(BenchReject::Invalid),
-            };
-            return Err(BenchReject::Window(width, height, stable));
-        }
-        if parts.len() != 16 {
+    fps: u64,
+) -> Result<PhaseRow, BenchReject> {
+    let line = raw.trim();
+    if line.contains('\n') || line.contains('\r') {
+        return Err(BenchReject::Invalid);
+    }
+    if line == "aborted" {
+        return Err(BenchReject::Aborted);
+    }
+    if line == "discontinuity" {
+        return Err(BenchReject::Incomplete(
+            "Unexpected playback restart or seek".into(),
+        ));
+    }
+    if line == "format" {
+        return Err(BenchReject::Incomplete(
+            "Renderer pixel format or SDR color does not match the workload".into(),
+        ));
+    }
+    if let Some(reason) = line.strip_prefix("unmeasured ") {
+        return Err(BenchReject::Insufficient(reason.into()));
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.first() == Some(&"window") {
+        if parts.len() != 4 {
             return Err(BenchReject::Invalid);
         }
-        let rank = match parts[0] {
-            "balanced" => 0,
-            "high" => 1,
-            "lite" => 2,
-            _ => return Err(BenchReject::Invalid),
-        };
-        if last_rank.is_some_and(|last| rank <= last) {
-            return Err(BenchReject::Invalid);
-        }
-        last_rank = Some(rank);
-        if rank < 2 {
-            saw_shader_tier = true;
-        }
-        let ms_per_frame = parts[1].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
-        let p95_ms = parts[13].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
-        let decoder_drops = parts[14].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let paced = match parts[15] {
+        let width = parts[1].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+        let height = parts[2].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+        let stable = match parts[3] {
             "0" => false,
             "1" => true,
             _ => return Err(BenchReject::Invalid),
         };
-        if !p95_ms.is_finite() || p95_ms < ms_per_frame {
-            return Err(BenchReject::Invalid);
-        }
-        let drops = parts[2].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let samples = parts[3].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let width = parts[4].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let height = parts[5].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let stable = match parts[8] {
-            "0" => false,
-            "1" => true,
-            _ => return Err(BenchReject::Invalid),
-        };
-        if width > 32768 || height > 32768 {
-            return Err(BenchReject::Invalid);
-        }
-        if !mode.geometry_matches(source, [width, height]) || !stable {
-            return Err(BenchReject::Window(width, height, stable));
-        }
-        if geometry
-            .replace((width, height))
-            .is_some_and(|prior| prior != (width, height))
-        {
-            return Err(BenchReject::Window(width, height, false));
-        }
-        let source_width = parts[9].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let source_height = parts[10].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let pass_count = parts[11].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
-        let shader_error = match parts[12] {
-            "0" => false,
-            "1" => true,
-            _ => return Err(BenchReject::Invalid),
-        };
-        if !(MIN_BENCH_SAMPLES..=MAX_BENCH_SAMPLES).contains(&samples)
-            || !ms_per_frame.is_finite()
-            || ms_per_frame <= 0.0
-            || parts[6] != "gpu-next"
-            || parts[7] != expected_api
-            || source_width != source[0]
-            || source_height != source[1]
-            || pass_count == 0
-        {
-            return Err(BenchReject::Invalid);
-        }
-        if rank == 2 && shader_error {
-            return Err(BenchReject::Invalid);
-        }
-        passes[rank] = Some(pass_count);
-        if shader_error {
-            outcome.shader_failed = true;
-            continue;
-        }
-        let sample = BenchmarkSample {
+        return Err(BenchReject::Window(width, height, stable));
+    }
+    if parts.len() != 17 || !matches!(fps, 24 | 60) {
+        return Err(BenchReject::Invalid);
+    }
+    let tier = match parts[0] {
+        "balanced" => HardwareTier::Balanced,
+        "high" => HardwareTier::High,
+        "lite" => HardwareTier::Lite,
+        _ => return Err(BenchReject::Invalid),
+    };
+    let rank = match tier {
+        HardwareTier::Balanced => 0,
+        HardwareTier::High => 1,
+        _ => 2,
+    };
+    let ms_per_frame = parts[1].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
+    let p95_ms = parts[13].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
+    let decoder_drops = parts[14].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let paced = match parts[15] {
+        "0" => false,
+        "1" => true,
+        _ => return Err(BenchReject::Invalid),
+    };
+    if !p95_ms.is_finite() || p95_ms < ms_per_frame {
+        return Err(BenchReject::Invalid);
+    }
+    let drops = parts[2].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let samples = parts[3].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let width = parts[4].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let height = parts[5].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let stable = match parts[8] {
+        "0" => false,
+        "1" => true,
+        _ => return Err(BenchReject::Invalid),
+    };
+    if width > 32768 || height > 32768 {
+        return Err(BenchReject::Invalid);
+    }
+    if !mode.geometry_matches(source, [width, height]) || !stable {
+        return Err(BenchReject::Window(width, height, stable));
+    }
+    let source_width = parts[9].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let source_height = parts[10].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let pass_count = parts[11].parse::<u64>().map_err(|_| BenchReject::Invalid)?;
+    let shader_error = match parts[12] {
+        "0" => false,
+        "1" => true,
+        _ => return Err(BenchReject::Invalid),
+    };
+    let min_ms = parts[16].parse::<f64>().map_err(|_| BenchReject::Invalid)?;
+    if !min_ms.is_finite() || min_ms <= 0. || min_ms > ms_per_frame {
+        return Err(BenchReject::Invalid);
+    }
+    if samples < MIN_BENCH_SAMPLES
+        && (samples < REJECT_SAMPLES
+            || min_ms < 1000. / fps as f64 * REJECT_MARGIN - 0.000001
+            || shader_error)
+    {
+        return Err(BenchReject::Invalid);
+    }
+    if samples > MAX_BENCH_SAMPLES
+        || !ms_per_frame.is_finite()
+        || ms_per_frame <= 0.0
+        || parts[6] != "gpu-next"
+        || parts[7] != expected_api
+        || source_width != source[0]
+        || source_height != source[1]
+        || pass_count == 0
+    {
+        return Err(BenchReject::Invalid);
+    }
+    if rank == 2 && shader_error {
+        return Err(BenchReject::Invalid);
+    }
+    Ok(PhaseRow {
+        tier,
+        sample: BenchmarkSample {
             ms_per_frame,
             p95_ms,
             drops,
             decoder_drops,
             paced,
-        };
-        match rank {
-            0 => outcome.balanced = Some(sample),
-            1 => outcome.high = Some(sample),
-            _ => outcome.lite = Some(sample),
-        }
-    }
-    if outcome.lite.is_none() || !saw_shader_tier {
-        return Err(BenchReject::Invalid);
-    }
-    let lite_passes = passes[2].unwrap_or(0);
-    for (rank, slot) in [(0, &mut outcome.balanced), (1, &mut outcome.high)] {
-        if slot.is_some() && passes[rank].is_some_and(|count| count <= lite_passes) {
-            *slot = None;
-            outcome.shader_failed = true;
-        }
-    }
-    outcome.geometry = geometry;
-    Ok(outcome)
+        },
+        geometry: (width, height),
+        pass_count,
+        shader_error,
+        observations: samples,
+        min_ms,
+    })
 }
 
 fn tier_limits(tier: HardwareTier) -> Option<(f64, f64)> {
@@ -1395,6 +1438,178 @@ fn select_calibrated_tier(
     (heuristic, false)
 }
 
+fn same_geometry(row: &PhaseRow, geometry: (u64, u64)) -> Result<(), BenchReject> {
+    if row.geometry != geometry {
+        return Err(BenchReject::Window(row.geometry.0, row.geometry.1, false));
+    }
+    Ok(())
+}
+
+fn fast_accepted(tier: HardwareTier, sample: &BenchmarkSample) -> bool {
+    let headroom = sample.p95_ms < 14. && sample.ms_per_frame < 11. && healthy(sample, 0);
+    match tier {
+        HardwareTier::High => headroom,
+        HardwareTier::Balanced => headroom || sustained_at(sample, 1000. / 60., 0),
+        _ => sustained_at(sample, 1000. / 60., 0),
+    }
+}
+
+fn optional_phase(
+    measure: &mut impl FnMut(HardwareTier, u64) -> Result<PhaseRow, BenchReject>,
+    tier: HardwareTier,
+    fps: u64,
+    geometry: (u64, u64),
+    notes: &mut Vec<String>,
+) -> Result<Option<PhaseRow>, BenchReject> {
+    match measure(tier, fps) {
+        Ok(row) => {
+            same_geometry(&row, geometry)?;
+            if row.tier != tier {
+                return Err(BenchReject::Invalid);
+            }
+            Ok(Some(row))
+        }
+        Err(reason @ (BenchReject::TimedOut | BenchReject::Insufficient(_))) => {
+            notes.push(format!(
+                "{} · {fps} fps not measured ({})",
+                tier.as_str(),
+                supplement_failure(&reason)
+            ));
+            Ok(None)
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
+fn measure_session(
+    mut measure: impl FnMut(HardwareTier, u64) -> Result<PhaseRow, BenchReject>,
+    high_available: bool,
+) -> Result<SessionOutcome, BenchReject> {
+    let baseline = measure(HardwareTier::Lite, 24)?;
+    if baseline.tier != HardwareTier::Lite || baseline.shader_error {
+        return Err(BenchReject::Invalid);
+    }
+    let geometry = baseline.geometry;
+    let mut outcome = SessionOutcome {
+        lite: Some(baseline.sample),
+        geometry: Some(geometry),
+        ..SessionOutcome::default()
+    };
+    if !lite_sustained(&baseline.sample) {
+        return Ok(outcome);
+    }
+    let mut notes = Vec::new();
+    let mut cinema = HardwareTier::Lite;
+    // Never let an unmeasured upper tier invalidate a genuinely measured baseline.
+    match optional_phase(
+        &mut measure,
+        HardwareTier::Balanced,
+        24,
+        geometry,
+        &mut notes,
+    )? {
+        None => outcome.cinema_inconclusive = true,
+        Some(row) => {
+            if row.shader_error || row.pass_count <= baseline.pass_count {
+                return Err(BenchReject::Incomplete(
+                    "Shader passes could not be confirmed for Balanced".into(),
+                ));
+            }
+            outcome.balanced = Some(row.sample);
+            if tier_accepted(HardwareTier::Balanced, &row.sample) {
+                cinema = HardwareTier::Balanced;
+                if high_available {
+                    match optional_phase(
+                        &mut measure,
+                        HardwareTier::High,
+                        24,
+                        geometry,
+                        &mut notes,
+                    )? {
+                        None => outcome.cinema_inconclusive = true,
+                        Some(high)
+                            if high.shader_error || high.pass_count <= baseline.pass_count =>
+                        {
+                            outcome.shader_failed = true;
+                            outcome.cinema_inconclusive = true;
+                            notes.push("high · 24 fps shader passes unconfirmed".into());
+                        }
+                        Some(high) => {
+                            outcome.high = Some(high.sample);
+                            if tier_accepted(HardwareTier::High, &high.sample) {
+                                cinema = HardwareTier::High;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // At higher cadence the proven 24 fps tier is the ceiling, not an obligation to test it.
+    outcome.fast = Some(HardwareTier::Lite);
+    match optional_phase(&mut measure, HardwareTier::Lite, 60, geometry, &mut notes)? {
+        None => outcome.fast_inconclusive = true,
+        Some(fast) => {
+            if fast.shader_error {
+                return Err(BenchReject::Invalid);
+            }
+            outcome.fast_qualified = fast_accepted(HardwareTier::Lite, &fast.sample);
+            if outcome.fast_qualified && cinema >= HardwareTier::Balanced {
+                match optional_phase(
+                    &mut measure,
+                    HardwareTier::Balanced,
+                    60,
+                    geometry,
+                    &mut notes,
+                )? {
+                    None => outcome.fast_inconclusive = true,
+                    Some(row) => {
+                        if row.shader_error || row.pass_count <= fast.pass_count {
+                            return Err(BenchReject::Incomplete(
+                                "Shader passes could not be confirmed for Balanced at 60 fps"
+                                    .into(),
+                            ));
+                        }
+                        if fast_accepted(HardwareTier::Balanced, &row.sample) {
+                            outcome.fast = Some(HardwareTier::Balanced);
+                            if cinema == HardwareTier::High {
+                                match optional_phase(
+                                    &mut measure,
+                                    HardwareTier::High,
+                                    60,
+                                    geometry,
+                                    &mut notes,
+                                )? {
+                                    None => outcome.fast_inconclusive = true,
+                                    Some(high)
+                                        if high.shader_error
+                                            || high.pass_count <= fast.pass_count =>
+                                    {
+                                        outcome.fast_inconclusive = true;
+                                        notes
+                                            .push("high · 60 fps shader passes unconfirmed".into());
+                                    }
+                                    Some(high)
+                                        if fast_accepted(HardwareTier::High, &high.sample) =>
+                                    {
+                                        outcome.fast = Some(HardwareTier::High)
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if outcome.cinema_inconclusive && outcome.fast_qualified && outcome.fast == Some(cinema) {
+        outcome.fast_inconclusive = true;
+    }
+    outcome.note = (!notes.is_empty()).then(|| notes.join("; "));
+    Ok(outcome)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn benchmark_mpv(
     mpv_bin: &Path,
@@ -1402,7 +1617,6 @@ fn benchmark_mpv(
     os: TargetOs,
     balanced_shaders: &Option<Vec<String>>,
     high_shaders: &Option<Vec<String>>,
-    heuristic_high: bool,
     shader_cache_dir: &Path,
     script_path: &Path,
     result_path: &Path,
@@ -1411,6 +1625,92 @@ fn benchmark_mpv(
     mode: WorkloadMode,
     depth: SampleDepth,
 ) -> Result<SessionOutcome, BenchReject> {
+    let lite = Some(Vec::new());
+    let finish = deadline.checked_sub(FINISH_RESERVE).unwrap_or(deadline);
+    let mut first = true;
+    measure_session(
+        |tier, fps| {
+            if CANCELLED.load(Ordering::Relaxed) {
+                return Err(BenchReject::Aborted);
+            }
+            let now = Instant::now();
+            let end = if first && finish <= now {
+                deadline.min(now + PHASE_TIMEOUT)
+            } else {
+                finish.min(now + PHASE_TIMEOUT)
+            };
+            first = false;
+            if end <= now {
+                return Err(BenchReject::TimedOut);
+            }
+            let shaders = match tier {
+                HardwareTier::Lite => &lite,
+                HardwareTier::Balanced => balanced_shaders,
+                HardwareTier::High => high_shaders,
+                _ => return Err(BenchReject::Invalid),
+            };
+            if shaders.is_none() {
+                return Err(BenchReject::Invalid);
+            }
+            ui::status_live(
+                "Calibration",
+                &format!("measuring {} · {fps} fps...", tier.as_str()),
+            );
+            let row = benchmark_phase(
+                mpv_bin,
+                sample,
+                os,
+                tier,
+                shaders,
+                fps,
+                shader_cache_dir,
+                script_path,
+                result_path,
+                end,
+                source,
+                mode,
+                depth,
+            )?;
+            ui::phase_info(
+                &format!("{} · {fps} fps", tier.as_str()),
+                &format!(
+                    "{:.1} ms median · {:.1} ms p95 · {} drops · {} · {} observations{}",
+                    row.sample.ms_per_frame,
+                    row.sample.p95_ms,
+                    row.sample.drops,
+                    ui::frame_budget(row.sample.p95_ms, 1000. / fps as f64),
+                    row.observations,
+                    if row.shader_error {
+                        " · shader evidence unconfirmed".into()
+                    } else if row.observations < MIN_BENCH_SAMPLES {
+                        format!(" · consistently over budget (fastest {:.1} ms)", row.min_ms)
+                    } else {
+                        String::new()
+                    }
+                ),
+            );
+            Ok(row)
+        },
+        high_shaders.is_some(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn benchmark_phase(
+    mpv_bin: &Path,
+    sample: &Path,
+    os: TargetOs,
+    tier: HardwareTier,
+    shaders: &Option<Vec<String>>,
+    fps: u64,
+    shader_cache_dir: &Path,
+    script_path: &Path,
+    result_path: &Path,
+    deadline: Instant,
+    source: [u64; 2],
+    mode: WorkloadMode,
+    depth: SampleDepth,
+) -> Result<PhaseRow, BenchReject> {
     match std::fs::remove_file(result_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1422,15 +1722,7 @@ fn benchmark_mpv(
     }
     std::fs::write(
         script_path,
-        build_bench_lua_for(
-            result_path,
-            balanced_shaders,
-            high_shaders,
-            heuristic_high,
-            source,
-            mode,
-            depth,
-        ),
+        build_phase_lua(result_path, tier, shaders, fps, source, mode, depth),
     )
     .map_err(|_| BenchReject::Incomplete("benchmark script could not be written".to_string()))?;
     let mut args = build_mpv_benchmark_args(sample, os, shader_cache_dir, script_path);
@@ -1440,6 +1732,9 @@ fn benchmark_mpv(
             .find(|arg| *arg == "--fullscreen=no")
             .ok_or(BenchReject::Invalid)?;
         *fullscreen = "--fullscreen=yes".into();
+    }
+    if fps == 60 {
+        args.insert(args.len() - 1, OsString::from("--speed=2.5"));
     }
     let mut cmd = Command::new(mpv_bin);
     cmd.args(&args);
@@ -1477,20 +1772,221 @@ fn benchmark_mpv(
             "benchmark stopped before it finished".to_string(),
         ));
     }
-    let outcome = parse_session_for(&raw, gpu_api(os), source, mode)?;
-    if high_shaders.is_none()
-        && (outcome.high.is_some() || outcome.fast == Some(HardwareTier::High))
-    {
-        return Err(BenchReject::Incomplete(
-            "Benchmark reported an unverified High shader chain".into(),
-        ));
+    let row = parse_phase_row(&raw, gpu_api(os), source, mode, fps)?;
+    if row.tier != tier {
+        return Err(BenchReject::Invalid);
     }
-    Ok(outcome)
+    Ok(row)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn measured_row(tier: HardwareTier, ms: f64, observations: u64) -> PhaseRow {
+        PhaseRow {
+            tier,
+            sample: BenchmarkSample {
+                ms_per_frame: ms,
+                p95_ms: ms,
+                drops: 0,
+                decoder_drops: 0,
+                paced: true,
+            },
+            geometry: (1920, 1080),
+            pass_count: if tier == HardwareTier::Lite { 3 } else { 9 },
+            shader_error: false,
+            observations,
+            min_ms: ms,
+        }
+    }
+
+    #[test]
+    fn adaptive_order_never_runs_overloaded_lower_tiers_at_higher_rates() {
+        let mut calls = Vec::new();
+        let outcome = measure_session(
+            |tier, fps| {
+                calls.push((tier, fps));
+                Ok(measured_row(
+                    tier,
+                    if tier == HardwareTier::Lite { 4. } else { 65. },
+                    if tier == HardwareTier::Lite { 40 } else { 12 },
+                ))
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                (HardwareTier::Lite, 24),
+                (HardwareTier::Balanced, 24),
+                (HardwareTier::Lite, 60)
+            ]
+        );
+        assert_eq!(outcome.fast, Some(HardwareTier::Lite));
+        assert!(outcome.fast_qualified);
+        assert!(!outcome.cinema_inconclusive);
+        assert_eq!(
+            select_calibrated_tier(
+                outcome.high.as_ref(),
+                outcome.balanced.as_ref(),
+                outcome.lite.as_ref(),
+                outcome.shader_failed,
+                HardwareTier::High
+            ),
+            (HardwareTier::Lite, true)
+        );
+    }
+
+    #[test]
+    fn tight_cinema_is_not_downgraded_by_the_fast_comparison() {
+        let mut calls = Vec::new();
+        let outcome = measure_session(
+            |tier, fps| {
+                calls.push((tier, fps));
+                Ok(measured_row(
+                    tier,
+                    if tier == HardwareTier::Lite { 4. } else { 40. },
+                    if fps == 60 && tier != HardwareTier::Lite {
+                        12
+                    } else {
+                        40
+                    },
+                ))
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                (HardwareTier::Lite, 24),
+                (HardwareTier::Balanced, 24),
+                (HardwareTier::High, 24),
+                (HardwareTier::Lite, 60),
+                (HardwareTier::Balanced, 60)
+            ]
+        );
+        assert_eq!(outcome.fast, Some(HardwareTier::Lite));
+        assert!(outcome.fast_qualified);
+        assert!(tier_accepted(
+            HardwareTier::Balanced,
+            &outcome.balanced.unwrap()
+        ));
+    }
+
+    #[test]
+    fn unmeasured_upper_tier_preserves_a_proven_baseline_and_never_claims_fast_success() {
+        let mut calls = Vec::new();
+        let outcome = measure_session(
+            |tier, fps| {
+                calls.push((tier, fps));
+                if tier == HardwareTier::Lite && fps == 24 {
+                    Ok(measured_row(tier, 4., 40))
+                } else {
+                    Err(BenchReject::TimedOut)
+                }
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                (HardwareTier::Lite, 24),
+                (HardwareTier::Balanced, 24),
+                (HardwareTier::Lite, 60)
+            ]
+        );
+        assert!(outcome.cinema_inconclusive && outcome.fast_inconclusive);
+        assert!(outcome.lite.is_some() && outcome.balanced.is_none());
+        assert!(!outcome.fast_qualified);
+        assert!(outcome.note.unwrap().contains("not measured"));
+    }
+
+    #[test]
+    fn healthy_tiers_qualify_independently_and_cancellation_is_fatal() {
+        let mut calls = Vec::new();
+        let outcome = measure_session(
+            |tier, fps| {
+                calls.push((tier, fps));
+                Ok(measured_row(tier, 5., 40))
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                (HardwareTier::Lite, 24),
+                (HardwareTier::Balanced, 24),
+                (HardwareTier::High, 24),
+                (HardwareTier::Lite, 60),
+                (HardwareTier::Balanced, 60),
+                (HardwareTier::High, 60)
+            ]
+        );
+        assert_eq!(outcome.fast, Some(HardwareTier::High));
+        assert!(outcome.fast_qualified);
+        let rejected = measure_session(
+            |tier, _| {
+                if tier == HardwareTier::Lite {
+                    Ok(measured_row(tier, 4., 40))
+                } else {
+                    Err(BenchReject::Aborted)
+                }
+            },
+            true,
+        );
+        assert_eq!(rejected, Err(BenchReject::Aborted));
+    }
+
+    #[test]
+    fn short_sample_can_only_prove_consistent_overload_not_qualification() {
+        let line = |minimum| {
+            format!("balanced 53 0 12 1920 1080 gpu-next vulkan 1 1280 720 9 0 53 0 1 {minimum}")
+        };
+        assert!(parse_phase_row(&line(53.), "vulkan", NORMAL, WorkloadMode::Standard, 24).is_ok());
+        assert!(parse_phase_row(&line(40.), "vulkan", NORMAL, WorkloadMode::Standard, 24).is_err());
+        assert!(parse_phase_row(&line(54.), "vulkan", NORMAL, WorkloadMode::Standard, 24).is_err());
+        let invalid = line(53.).replace("9 0 53", "9 1 53");
+        assert!(parse_phase_row(&invalid, "vulkan", NORMAL, WorkloadMode::Standard, 24).is_err());
+        let too_few = line(53.).replace("0 12 1920", "0 11 1920");
+        assert!(parse_phase_row(&too_few, "vulkan", NORMAL, WorkloadMode::Standard, 24).is_err());
+    }
+
+    #[test]
+    fn prior_evidence_is_only_retained_for_matching_hardware_and_inconclusive_rates() {
+        let profile = |cinema, fast, fast_qualified| Workload {
+            matrix_version: 0,
+            mode: WorkloadMode::Standard,
+            bit_depth: SampleDepth::Eight,
+            additional: vec![],
+            matrix_issue: None,
+            source: NORMAL,
+            cinema,
+            fast,
+            cinema_tight: false,
+            fast_qualified: Some(fast_qualified),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: "fixture".into(),
+            gpu: Some("gpu".into()),
+            driver: Some("driver".into()),
+        };
+        let prior = profile(HardwareTier::High, HardwareTier::Balanced, true);
+        let mut fresh = profile(HardwareTier::Lite, HardwareTier::Lite, false);
+        assert!(retain_verified_rates(&mut fresh, &prior, true, true));
+        assert_eq!(fresh.cinema, HardwareTier::High);
+        assert_eq!(fresh.fast, HardwareTier::Balanced);
+        let mut measured = profile(HardwareTier::Lite, HardwareTier::Lite, false);
+        assert!(!retain_verified_rates(&mut measured, &prior, false, true));
+        assert_eq!(measured.cinema, HardwareTier::Lite);
+        measured.driver = Some("different".into());
+        assert!(!retain_verified_rates(&mut measured, &prior, true, true));
+    }
 
     #[test]
     fn optional_measurement_deadline_reserves_time_and_never_extends_total_budget() {
@@ -1598,11 +2094,11 @@ mod tests {
             assert!(args.windows(2).any(|v| v == ["-color_trc", "bt709"]));
             assert!(!args.iter().any(|v| v == "mpeg4"));
         }
-        let script = build_bench_lua_for(
+        let script = build_phase_lua(
             Path::new("result"),
+            HardwareTier::Balanced,
             &Some(vec!["cfl".into()]),
-            &None,
-            false,
+            24,
             [1280, 720],
             WorkloadMode::ChromaUpscale720p,
             SampleDepth::Ten,
@@ -1655,11 +2151,11 @@ mod tests {
         let parsed = parse_session_for(&bad_chain, "vulkan", mode.source(), mode).unwrap();
         assert!(parsed.shader_failed);
         assert!(parsed.high.is_none());
-        let script = build_bench_lua_for(
+        let script = build_phase_lua(
             Path::new("result"),
-            &Some(vec!["cfl".into()]),
+            HardwareTier::High,
             &Some(vec!["ssim".into()]),
-            true,
+            24,
             mode.source(),
             mode,
             SampleDepth::Eight,
@@ -1817,36 +2313,34 @@ mod tests {
     }
 
     #[test]
-    fn bench_lua_proves_tiers_and_handles_high_without_balanced() {
-        let lua = build_bench_lua(
+    fn phase_script_has_exact_tier_and_never_seeks_between_workloads() {
+        let lua = build_phase_lua(
             Path::new("/tmp/cal.txt"),
-            &None,
+            HardwareTier::High,
             &Some(vec![
-                "/tmp/a:b/CfL.glsl".to_string(),
-                "/tmp/a;b/ArtCNN.glsl".to_string(),
+                "/tmp/a:b/CfL.glsl".into(),
+                "/tmp/a;b/ArtCNN.glsl".into(),
             ]),
-            false,
+            60,
             NORMAL,
+            WorkloadMode::Standard,
+            SampleDepth::Eight,
         );
-        assert!(lua.contains("balanced_shaders = nil"));
+        assert!(lua.contains("phase_tier = [=[high]=]"));
+        assert!(lua.contains("phase_fps = 60"));
         assert!(
-            lua.contains("high_shaders = { [=[/tmp/a:b/CfL.glsl]=], [=[/tmp/a;b/ArtCNN.glsl]=] }")
+            lua.contains("phase_shaders = { [=[/tmp/a:b/CfL.glsl]=], [=[/tmp/a;b/ArtCNN.glsl]=] }")
         );
-        assert!(lua.contains("tiers[#tiers + 1] = { name = \"high\""));
         assert!(lua.contains("set_property_native(\"glsl-shaders\""));
         assert!(lua.contains("enable_messages(\"error\")"));
-        assert!(lua.contains("log-message"));
         assert!(lua.contains("add_periodic_timer(0.008"));
         assert!(lua.contains("frame == last_frame"));
-        assert!(lua.contains("awaiting_restart"));
-        assert!(lua.contains("mp.commandv(\"seek\", \"0\", \"absolute+exact\")"));
+        assert!(!lua.contains("mp.commandv(\"seek\""));
         assert!(lua.contains("(end_pts-began_pts)/(speed*0.95)"));
-        assert!(lua.contains("frame_count > warmup"));
-        assert!(lua.contains("window_stable = 1\n    tier_error"));
-        assert!(lua.contains("dwidth"));
+        assert!(lua.contains("#samples >= min_samples"));
+        assert!(lua.contains("min_time >= reject_ms"));
         assert!(lua.contains("max_passes"));
         assert!(lua.contains("neon-cal-quit"));
-        assert!(lua.contains("create_osd_overlay"));
         assert!(!lua.contains("pass.avg"));
     }
 
@@ -1890,12 +2384,16 @@ mod tests {
             let raw = format!(
                 "high 14 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 {p95} 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1\n"
             );
-            let result = parse_benchmark_result(&raw, "vulkan");
+            let high = raw.lines().next().unwrap();
+            let result = parse_phase_row(
+                &format!("{high} 14"),
+                "vulkan",
+                NORMAL,
+                WorkloadMode::Standard,
+                24,
+            );
             if p95 == "39" {
-                assert!(!tier_accepted(
-                    HardwareTier::High,
-                    &result.unwrap().high.unwrap()
-                ));
+                assert!(!tier_accepted(HardwareTier::High, &result.unwrap().sample));
             } else {
                 assert!(result.is_err());
             }
@@ -1924,7 +2422,7 @@ mod tests {
             "balanced 12.0\n",
             "balanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\n",
             "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
-            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\nbalanced 12.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\n",
+            "lite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "balanced 12.0 0 19 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "balanced 12.0 0 61 1920 1080 gpu-next vulkan 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "balanced 12.0 0 40 1920 1080 gpu vulkan 1 1280 720 9 0 12.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
@@ -1965,12 +2463,10 @@ mod tests {
         let failed = parse_benchmark_result(
             "balanced 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 1 4.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "vulkan",
-        )
-        .unwrap();
-        assert!(failed.balanced.is_none());
-        assert!(failed.shader_failed);
+        );
+        assert!(matches!(failed, Err(BenchReject::Incomplete(_))));
         let no_extra_passes = parse_benchmark_result(
-            "high 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
+            "balanced 5.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 5.0 0 1\nhigh 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\nlite 4.0 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4.0 0 1\n",
             "vulkan",
         )
         .unwrap();
@@ -2249,7 +2745,8 @@ mod rate_tests {
             parse(&run.replace("9 0 9", "9 0 18")).unwrap().fast,
             Some(HardwareTier::Lite)
         );
-        assert!(parse("").is_err());
+        let incomplete = parse("").unwrap();
+        assert!(incomplete.fast_inconclusive && !incomplete.fast_qualified);
         assert!(parse(&run.replace("1920", "1919")).is_err());
     }
 }

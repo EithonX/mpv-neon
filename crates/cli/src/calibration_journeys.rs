@@ -116,10 +116,23 @@ impl Fixture {
     }
 
     fn mpv_result(&self, body: &str) {
+        let filter = r#"
+if grep -Eq '^(balanced|high|lite) ' "$out"; then
+    tier=$(sed -n 's/^local phase_tier = \[=\[\(.*\)\]=\]$/\1/p' "$script")
+    fps=$(sed -n 's/^local phase_fps = //p' "$script")
+    printf '%s %s\n' "$tier" "$fps" >> "$(dirname "$0")/phase-log"
+    awk -v tier="$tier" -v fps="$fps" '
+        $1=="fast" { rate=60; next }
+        $1==tier && (rate==60 ? fps==60 : fps==24) { print $0, $2; found=1 }
+        END { if (!found) print "unmeasured fixture phase unavailable" }
+    ' "$out" > "$out.phase"
+    mv "$out.phase" "$out"
+fi
+"#;
         self.tool(
             "mpv",
             &format!(
-                "#!/bin/sh\ntouch '{}'\nfor arg do\n    case \"$arg\" in --script=*) script=${{arg#--script=}};; esac\ndone\nout=$(sed -n 's/^local out_path = \\[=\\[\\(.*\\)\\]=\\]$/\\1/p' \"$script\")\n{body}\n",
+                "#!/bin/sh\ntouch '{}'\nfor arg do\n    case \"$arg\" in --script=*) script=${{arg#--script=}};; esac\ndone\nout=$(sed -n 's/^local out_path = \\[=\\[\\(.*\\)\\]=\\]$/\\1/p' \"$script\")\n{body}\n{filter}\n",
                 self.0.join("mpv-called").display()
             ),
         );
@@ -464,8 +477,8 @@ fn compact_measured_when_normal_workload_misses_deadline() {
     let dir = f.0.join("install");
     fs::write(dir.join("neon.toml"), "schema_version = 2\n").unwrap();
     let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
-    let compact = "balanced 22 0 40 1920 1080 gpu-next vulkan 1 854 480 9 0 27 0 1\nlite 3 0 40 1920 1080 gpu-next vulkan 1 854 480 3 0 4 0 1";
-    let chroma = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 12 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
+    let compact = "balanced 22 0 40 1920 1080 gpu-next vulkan 1 854 480 9 0 27 0 1\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 854 480 12 0 55 0 0\nlite 3 0 40 1920 1080 gpu-next vulkan 1 854 480 3 0 4 0 1";
+    let chroma = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 12 0 1\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1280 720 6 0 55 0 0\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
     f.mpv_result(&format!(
         r#"if grep -Fq 'local workload_mode = [=[chroma]=]' "$script"; then
 printf '{chroma}\nfast\n{chroma}\n' > "$out"
@@ -589,7 +602,7 @@ fn optional_cancellation_keeps_previous_receipts_and_fresh_measures_win_on_retry
     let old_base = fs::read(dir.join("neon-calibration.json")).unwrap();
     let old_matrix = fs::read(dir.join(CALIBRATION_MATRIX)).unwrap();
     let normal = "balanced 43 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 45 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
-    let chroma = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 12 0 1\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
+    let chroma = "balanced 10 0 40 1920 1080 gpu-next vulkan 1 1280 720 5 0 12 0 1\nhigh 55 0 12 1920 1080 gpu-next vulkan 1 1280 720 6 0 55 0 0\nlite 4 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 5 0 1";
     let scenario = |chroma: &str, sd: &str| {
         format!(
             r#"if grep -Fq 'local workload_mode = [=[chroma]=]' "$script"; then
@@ -731,13 +744,13 @@ fn unverified_high_chain_cannot_be_reported_as_measured() {
     fs::write(dir.join("shaders/ArtCNN_C4F32.glsl"), "//!HOOK MODIFIED\n").unwrap();
     let rows = "balanced 5 0 40 1920 1080 gpu-next vulkan 1 1280 720 9 0 7 0 1\\nhigh 6 0 40 1920 1080 gpu-next vulkan 1 1280 720 12 0 8 0 1\\nlite 2 0 40 1920 1080 gpu-next vulkan 1 1280 720 3 0 4 0 1";
     f.mpv_result(&format!("printf '{rows}\\nfast\\n{rows}\\n' > \"$out\""));
-    let before = f.config();
     let result = f.run("calibrate");
-    assert!(!result.status.success());
+    assert!(result.status.success(), "{result:?}");
+    let profile = neon_core::workload::Workload::load(&dir).unwrap();
+    assert_eq!(profile.cinema, neon_core::config::HardwareTier::Balanced);
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("unverified High shader chain"),
-        "{result:?}"
+        !fs::read_to_string(f.0.join("bin/phase-log"))
+            .unwrap()
+            .contains("high")
     );
-    assert_eq!(f.config(), before);
-    assert!(!dir.join("neon-calibration.json").exists());
 }

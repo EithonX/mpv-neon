@@ -455,7 +455,7 @@ impl Workload {
             self.cinema.as_str(),
             self.fast.as_str(),
             if self.fast_qualified == Some(false) {
-                " (deadline missed)"
+                " (not qualified)"
             } else {
                 ""
             }

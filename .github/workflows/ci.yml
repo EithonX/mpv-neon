@@ -211,6 +211,15 @@ jobs:
         run: |
           python scripts/verify_pe_exports.py target/release/neon.dll target/release/neon.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows candidate for hardware testing
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: neon-windows-candidate-${{ github.sha }}
+          path: target/release/neon.exe
+          retention-days: 3
+          if-no-files-found: error
 
   macos:
     needs: sync_revision

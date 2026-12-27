@@ -2341,6 +2341,30 @@ fn apply_calibration(
     if let Some(issue) = previous.as_ref().and_then(|p| p.matrix_issue.as_deref()) {
         ui::phase_warn("Calibration", issue);
     }
+    if let (Some(fresh), Some(prior)) = (result.profile.as_mut(), previous.as_ref()) {
+        let prior_record = if standard {
+            Some(prior)
+        } else {
+            prior
+                .additional
+                .iter()
+                .find(|record| record.mode == mode && record.bit_depth == depth)
+        };
+        if let Some(prior_record) = prior_record
+            && calibrate::retain_verified_rates(
+                fresh,
+                prior_record,
+                result.cinema_inconclusive,
+                result.fast_inconclusive,
+            )
+        {
+            result.chosen_tier = fresh.cinema;
+            ui::phase_info(
+                "Calibration",
+                "Retained compatible prior rate evidence where this comparison was inconclusive.",
+            );
+        }
+    }
     if let Some(measurement) = result.profile.take() {
         if standard {
             let mut base = measurement;
@@ -2419,7 +2443,7 @@ fn apply_calibration(
                 if profile.cinema_tight { " (tight)" } else { "" },
                 profile.fast.as_str(),
                 if profile.fast_qualified == Some(false) {
-                    " (safety cap; benchmark missed deadline)"
+                    " (safety cap; not qualified)"
                 } else {
                     ""
                 }
@@ -2445,7 +2469,7 @@ fn apply_calibration(
     apply_config_transaction(paths, &cfg, true, result.profile.as_ref(), standard)?;
     if standard && let Some(profile) = result.profile.as_ref() {
         if profile.fast_qualified == Some(false) {
-            ui::phase_warn("60 fps", "Lite safety cap · benchmark missed deadline");
+            ui::phase_warn("60 fps", "Lite safety cap · not qualified");
         } else {
             ui::phase_info(
                 "60 fps",

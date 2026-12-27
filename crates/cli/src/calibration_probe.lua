@@ -1,21 +1,12 @@
-local tiers = {}
-if balanced_shaders then tiers[#tiers + 1] = { name = "balanced", label = "Balanced", shaders = balanced_shaders } end
-local high_tier = nil
-if high_shaders and balanced_shaders then
-    high_tier = { name = "high", label = "High", shaders = high_shaders }
-elseif high_shaders then
-    tiers[#tiers + 1] = { name = "high", label = "High", shaders = high_shaders }
-end
-tiers[#tiers + 1] = { name = "lite", label = "Lite", shaders = {} }
-local fast = false
+local fast = phase_fps == 60
+local current = { name = phase_tier, label = phase_tier, shaders = phase_shaders }
 local began = 0
 local began_pts = nil
 local awaiting_restart = false
-local tier_idx = 0
-local current = nil
 local samples = {}
 local results = {}
-local frame_count = 0
+local phase_progress = 0
+local min_time = math.huge
 local last_frame = nil
 local baseline_drops = nil
 local baseline_decoder = nil
@@ -24,7 +15,6 @@ local win_w = 0
 local win_h = 0
 local window_stable = 1
 local tier_error = 0
-local pending_error = 0
 local max_passes = 0
 local function image_size()
     local d = mp.get_property_native("osd-dimensions")
@@ -32,6 +22,7 @@ local function image_size()
     return d.w - d.ml - d.mr, d.h - d.mt - d.mb
 end
 local done = false
+local started = false
 local overlay = mp.create_osd_overlay("ass-events")
 
 local function show_overlay(label)
@@ -49,10 +40,6 @@ local function write_lines(extra)
         f:close()
     end
     mp.commandv("quit")
-end
-
-local function write_all()
-    write_lines(nil)
 end
 
 local function median(values)
@@ -74,7 +61,6 @@ local function renderer_format()
     end
 end
 
-local start_tier
 local function finish_tier(end_pts, observed_wall)
     if not baseline_format or renderer_format() ~= baseline_format then
         write_lines("format")
@@ -94,47 +80,17 @@ local function finish_tier(end_pts, observed_wall)
     local paced = actual_speed and math.abs(actual_speed-speed)<=0.001
         and began_pts and end_pts and end_pts > began_pts
         and observed_wall-began <= (end_pts-began_pts)/(speed*0.95)
-    results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f %d %d",
+    results[#results + 1] = string.format("%s %.6f %d %d %d %d %s %s %d %d %d %d %d %.6f %d %d %.6f",
         current.name, med, drops-baseline_drops, #samples, win_w, win_h,
         mp.get_property("current-vo", ""), mp.get_property("gpu-api", ""), window_stable,
         mp.get_property_number("dwidth", 0), mp.get_property_number("dheight", 0),
-        max_passes, tier_error, p95, decoder-baseline_decoder, paced and 1 or 0)
-    if current.name == "balanced" and high_tier
-        and (heuristic_high or tier_error == 1 or (med > 0 and med < probe_max)) then
-        table.insert(tiers, tier_idx + 1, high_tier)
-        high_tier = nil
-    end
-    start_tier()
+        max_passes, tier_error, p95, decoder-baseline_decoder, paced and 1 or 0, min_time)
+    write_lines(nil)
 end
 
-start_tier = function(initial)
-    tier_idx = tier_idx + 1
-    current = tiers[tier_idx]
-    if not current and not fast then
-        fast = true
-        results[#results+1] = "fast"
-        tier_idx = 1
-        current = tiers[1]
-        mp.set_property_number("speed",2.5)
-    end
-    if not current then
-        write_all()
-        return
-    end
-    samples = {}
-    frame_count = 0
-    last_frame = nil
-    began_pts = nil
+local function start_phase()
+    phase_progress = mp.get_time()
     awaiting_restart = true
-    baseline_drops = nil
-    baseline_decoder = nil
-    baseline_format = nil
-    win_w = 0
-    win_h = 0
-    window_stable = 1
-    tier_error = pending_error
-    pending_error = 0
-    max_passes = 0
     show_overlay(current.label .. (fast and " · 60 fps" or " · 24 fps"))
     local linear = not (workload_mode=="downscale" and current.name=="high")
     mp.set_property_native("linear-downscaling", linear)
@@ -154,24 +110,26 @@ start_tier = function(initial)
             end
         end
     end
-    if not initial and not mp.commandv("seek", "0", "absolute+exact") then
-        write_lines("discontinuity")
-    end
 end
 
 mp.register_event("seek", function()
-    if not done and current and not awaiting_restart then write_lines("discontinuity") end
+    if started and not done and not awaiting_restart then write_lines("discontinuity") end
 end)
 mp.register_event("playback-restart", function()
-    if done or not current then return end
+    if done or not started then return end
     if not awaiting_restart then
+        if last_frame == nil then return end
         write_lines("discontinuity")
         return
     end
     awaiting_restart = false
 end)
 mp.register_event("end-file", function(event)
-    if not done and current and event.reason == "eof" then write_lines("discontinuity") end
+    if not done and event.reason == "eof" then
+        write_lines("unmeasured sample ended before enough rendered observations")
+    elseif not done and event.reason == "error" then
+        write_lines("invalid")
+    end
 end)
 
 mp.enable_messages("error")
@@ -182,33 +140,36 @@ mp.register_event("log-message", function(event)
         or string.find(text, "glsl", 1, true)
         or string.find(text, "libplacebo", 1, true)
         or string.find(text, "hook", 1, true) then
-        if current and #current.shaders > 0 then
-            tier_error = 1
-        elseif not current then
-            pending_error = 1
-        end
+        if #current.shaders > 0 then tier_error = 1 end
     end
 end)
 
 mp.add_periodic_timer(0.008, function()
-    if done or not current or awaiting_restart then return end
-    local pts = mp.get_property_number("time-pos")
+    if done or not started then return end
     local observed_wall = mp.get_time()
-    if not pts or pts < 0 or pts ~= pts then return end
-    if pts >= sample_duration then
-        write_lines("discontinuity")
+    if observed_wall - phase_progress > 8 then
+        write_lines("unmeasured playback stalled")
         return
     end
+    if awaiting_restart then return end
+    local pts = mp.get_property_number("time-pos")
+    if not pts or pts < 0 or pts ~= pts then return end
     -- The generated sample is constant-rate 24 fps, with millisecond timestamps.
     local frame = math.floor(pts*24 + 0.5)
     if frame == last_frame then return end
-    if (last_frame and frame < last_frame) or (not last_frame and frame > warmup/2) then
+    if last_frame and frame < last_frame then
         write_lines("discontinuity")
         return
     end
+    if not last_frame and frame >= warmup then return end
     last_frame = frame
-    frame_count = frame_count + 1
-    if frame_count == warmup then
+    phase_progress = observed_wall
+    local end_frame = math.floor(sample_duration*24) - 12
+    if frame >= end_frame and (not began_pts or #samples < min_samples) then
+        write_lines("unmeasured insufficient rendered observations")
+        return
+    end
+    if not began_pts and frame >= warmup - 1 then
         began = observed_wall
         began_pts = pts
         baseline_drops = mp.get_property_number("frame-drop-count")
@@ -236,7 +197,14 @@ mp.add_periodic_timer(0.008, function()
             return
         end
     end
-    if frame_count > warmup and frame_count <= last_sample then
+    if not began_pts or pts <= began_pts then return end
+    if frame >= last_sample and #samples >= min_samples then
+        local w,h = image_size()
+        if w ~= win_w or h ~= win_h then window_stable = 0 end
+        finish_tier(pts, observed_wall)
+        return
+    end
+    if frame >= warmup and #samples < last_sample - warmup then
         local w,h = image_size()
         if w ~= win_w or h ~= win_h then
             window_stable = 0
@@ -267,14 +235,16 @@ mp.add_periodic_timer(0.008, function()
                 chain_seen = chain_seen and ssim_final and ssim_mean
             end
             if #current.shaders > 0 and not chain_seen then tier_error = 1 end
-            if total_ns > 0 then samples[#samples + 1] = total_ns / 1e6 end
+            if total_ns > 0 then
+                local ms = total_ns / 1e6
+                samples[#samples + 1] = ms
+                min_time = math.min(min_time, ms)
+                if #samples >= reject_samples and min_time >= reject_ms and tier_error == 0 then
+                    finish_tier(pts, observed_wall)
+                    return
+                end
+            end
         end
-    elseif frame_count > last_sample then
-        local w,h = image_size()
-        if w ~= win_w or h ~= win_h then
-            window_stable = 0
-        end
-        finish_tier(pts, observed_wall)
     end
 end)
 
@@ -295,7 +265,8 @@ mp.add_forced_key_binding("q", "neon-cal-quit", abort)
 mp.add_forced_key_binding("Q", "neon-cal-quit-watch-later", abort)
 
 mp.register_event("file-loaded", function()
-    if tier_idx == 0 then
+    if not started then
+        started = true
         local source_w = mp.get_property_number("dwidth", 0)
         local source_h = mp.get_property_number("dheight", 0)
         if source_w ~= 0 and (source_w ~= source_width or source_h ~= source_height) then
@@ -307,6 +278,6 @@ mp.register_event("file-loaded", function()
             f:write("started\n")
             f:close()
         end
-        start_tier(true)
+        start_phase()
     end
 end)

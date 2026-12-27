@@ -2,13 +2,15 @@ local probe_file = assert(io.open("crates/cli/src/calibration_probe.lua", "r"))
 local probe = probe_file:read("*a")
 probe_file:close()
 
-local function run(scenario)
+local function run(scenario, tier, fps)
+    tier, fps = tier or "balanced", fps or 24
     local result = os.tmpname()
     local events, keys, timer = {}, {}, nil
-    local now, pts, drops, speed = 0, 0, 0, 1
-    local shaders, linear, pending_seek, quit = {}, true, false, false
-    local seeks, sampled = 0, 0
+    local now, pts, drops, speed = 0, 0, 0, fps/24
+    local shaders, linear, quit = {}, true, false
+    local sampled = 0
     local env = setmetatable({}, { __index = _G })
+    local cost = scenario=="slow" and 53 or scenario=="tight" and 40 or tier=="lite" and 4 or 12
     env.mp = {
         create_osd_overlay = function() return { update = function() end } end,
         register_event = function(name, callback) events[name] = callback end,
@@ -19,7 +21,6 @@ local function run(scenario)
         get_property_number = function(name, default)
             return ({
                 ["time-pos"] = pts,
-                ["estimated-frame-number"] = math.floor(pts*24 + 0.5),
                 ["frame-drop-count"] = drops,
                 ["decoder-frame-drop-count"] = 0,
                 ["speed"] = speed,
@@ -38,32 +39,21 @@ local function run(scenario)
         end,
         get_property_native = function(name, default)
             if name == "osd-dimensions" then
-                return { w = 1920, h = 1080, ml = 0, mr = 0, mt = 0, mb = 0 }
-            elseif name == "linear-downscaling" then
-                return linear
-            elseif name == "glsl-shaders" then
-                return shaders
+                return { w = scenario=="resize" and sampled>20 and 1800 or 1920, h = 1080, ml = 0, mr = 0, mt = 0, mb = 0 }
+            elseif name == "linear-downscaling" then return linear
+            elseif name == "glsl-shaders" then return shaders
             elseif name == "vo-passes" then
                 sampled = sampled + 1
-                if #shaders == 1 then
-                    return { fresh = {
-                        { last = 10000000, desc = "base" },
-                        { last = 1000000, desc = "Chroma From Luma Prediction (Upscaling Chroma)" },
-                    } }
-                elseif #shaders > 0 then
-                    return { fresh = {
-                        { last = 10000000, desc = "base" },
-                        { last = 42000000, desc = "ArtCNN C4F16 (Depth-To-Space)" },
-                        { last = 1000000, desc = "Chroma From Luma Prediction (Upscaling Chroma)" },
-                    } }
-                end
-                return { fresh = { { last = 10000000, desc = "base" } } }
+                if scenario=="missing-passes" then return nil end
+                if #shaders==0 then return {fresh={{last=cost*1000000,desc="base"}}} end
+                if #shaders==1 then return {fresh={{last=(cost-1)*1000000,desc="base"},{last=1000000,desc="Chroma From Luma Prediction (Upscaling Chroma)"}}} end
+                return {fresh={
+                    {last=(cost-2)*1000000,desc="base"},
+                    {last=1000000,desc=tier=="high" and "ArtCNN C4F32 (Depth-To-Space)" or "ArtCNN C4F16 (Depth-To-Space)"},
+                    {last=1000000,desc="Chroma From Luma Prediction (Upscaling Chroma)"},
+                }}
             end
             return default
-        end,
-        set_property_number = function(name, value)
-            assert(name == "speed")
-            speed = value
         end,
         set_property_native = function(name, value)
             if name == "glsl-shaders" then shaders = value
@@ -71,111 +61,87 @@ local function run(scenario)
             else error(name) end
         end,
         commandv = function(name, ...)
-            if name == "seek" then
-                local target, mode = ...
-                assert(target == "0" and mode == "absolute+exact")
-                assert(not pending_seek, "duplicate seek")
-                pending_seek = true
-                seeks = seeks + 1
-            elseif name == "change-list" then
-                if scenario ~= "uncleared" then shaders = {} end
+            assert(name ~= "seek", "isolated phase must never seek")
+            if name == "change-list" then
+                shaders = scenario=="uncleared" and {"unexpected"} or {}
             elseif name == "quit" then quit = true
             else error(name) end
             return true
         end,
     }
     local header = string.format([[
-local source_width, source_height = 1280,720
-local sample_duration = 6
-local renderer_formats = %s
-local workload_mode = %q
-local out_path = %q
-local warmup, last_sample, probe_max = 30,90,22
-local heuristic_high = false
-local balanced_shaders = %s
-local high_shaders = nil
+local source_width,source_height=1280,720
+local sample_duration=6
+local renderer_formats=%s
+local workload_mode=%q
+local out_path=%q
+local warmup,last_sample,min_samples,reject_samples,reject_ms=30,90,40,12,%.9f
+local phase_tier=%q
+local phase_fps=%d
+local phase_shaders=%s
 ]], scenario=="ten" and "{yuv420p10=true,p010=true}" or "{yuv420p=true,nv12=true}",
-        scenario=="chroma" and "chroma" or "standard", result,
-        scenario=="chroma" and '{"cfl"}' or '{"cfl","art"}')
+        scenario=="chroma" and "chroma" or "standard", result, 1000/fps*1.15, tier, fps,
+        tier=="lite" and "{}" or scenario=="chroma" and '{"cfl"}' or '{"cfl","art"}')
     assert(load(header .. probe, "calibration", "t", env))()
     events["file-loaded"]()
     timer()
-    assert(sampled == 0, "sampled before first playback-restart")
+    assert(sampled == 0, "sampled before playback-restart")
     events["playback-restart"]()
-    if scenario == "cancelled" then
-        keys["neon-cal-abort"]()
-    elseif scenario == "rewind" then
-        pts = 0.1
-        timer()
-        pts = 0
-        timer()
-    elseif scenario == "eof" then
-        events["end-file"]({reason="eof"})
-    elseif scenario == "unexpected-seek" then
-        events["seek"]()
-    elseif scenario == "wrong-format" or scenario == "wrong-color" then
-        for frame = 0,30 do pts=frame/24; now=pts; timer() end
-    elseif scenario == "format-change" then
-        for frame = 0,91 do pts=frame/24; now=pts; timer() end
+    if scenario=="duplicate" then events["playback-restart"]() end
+    if scenario=="cancelled" then keys["neon-cal-abort"]()
+    elseif scenario=="eof" then events["end-file"]({reason="eof"})
+    elseif scenario=="stalled" then now=9; timer()
+    elseif scenario=="seek" then events["seek"]()
+    elseif scenario=="restart" then pts=0.1; timer(); events["playback-restart"]()
+    elseif scenario=="rewind" then pts=0.1; timer(); pts=0; timer()
     else
-        for phase = 1,4 do
-            if phase > 1 then
-                assert(pending_seek, "tier did not seek to the start")
-                events["seek"]()
-                local before = sampled
-                -- Old timeline may remain visible while seek and decoder settle.
-                for _ = 1,30 do now = now + 0.02; pts = pts + 0.01; timer() end
-                assert(sampled == before, "sampled before playback-restart")
-                pending_seek = false
-                pts = 0
-                drops = 0
-                events["playback-restart"]()
+        for frame=0,143 do
+            if quit then break end
+            pts=math.floor(frame*1000/24+0.5)/1000
+            now=frame*(scenario=="slow" and 0.06 or 1/(24*speed))
+            if scenario=="slow" then drops=math.max(0,frame-40) end
+            if scenario=="sparse" then
+                if frame%2==0 then timer() end
+            elseif scenario=="too-sparse" then
+                if frame%5==0 then timer() end
+            else
+                timer()
             end
-            local start = now
-            local slow = #shaders > 1
-            local before = sampled
-            for frame = 0,143 do
-                if quit or pending_seek then break end
-                pts = math.floor(frame*1000/24+0.5)/1000
-                now = start + frame * (slow and 0.054 or 1/(24*speed))
-                drops = slow and math.max(0, math.min(15, frame-40)) or 0
-                -- A healthy 60fps source still advances while Lua misses some polls.
-                if phase ~= 4 or frame%10 ~= 5 then timer() end
-            end
-            assert(sampled-before == 60, "incorrect sample count for phase " .. phase)
         end
-        assert(seeks == 3 and quit, "all four isolated phases must complete")
+        if not quit then events["end-file"]({reason="eof"}) end
     end
-    local output = assert(io.open(result, "r"))
-    local text = output:read("*a")
-    output:close()
-    os.remove(result)
-    assert(quit, "calibration did not terminate")
-    return text
+    local f=assert(io.open(result,"r")); local data=f:read("*a"); f:close(); os.remove(result)
+    assert(quit, "phase did not terminate")
+    return data
 end
 
-local healthy = run("normal")
-local rows = {}
-for line in healthy:gmatch("[^\n]+") do
-    if line ~= "fast" then
-        local fields = {}
-        for field in line:gmatch("%S+") do fields[#fields+1] = field end
-        rows[#rows+1] = fields
+local function fields(s)
+    local t={}
+    for value in s:gmatch("%S+") do t[#t+1]=value end
+    assert(#t==17,s)
+    return t
+end
+for _,fps in ipairs({24,60}) do
+    for _,tier in ipairs({"lite","balanced","high"}) do
+        local healthy=fields(run("normal",tier,fps))
+        assert(healthy[1]==tier and healthy[4]=="60" and healthy[13]=="0" and healthy[16]=="1")
+        local sparse=fields(run("sparse",tier,fps))
+        assert(tonumber(sparse[4])>=40 and tonumber(sparse[4])<=60 and sparse[16]=="1")
     end
+    local slow=fields(run("slow","balanced",fps))
+    assert(slow[4]=="12" and slow[2]=="53.000000" and slow[17]=="53.000000" and slow[16]=="0")
 end
-assert(#rows == 4)
-assert(rows[1][1] == "balanced" and tonumber(rows[1][2]) >= 50 and rows[1][3] == "15" and rows[1][16] == "0")
-assert(rows[2][1] == "lite" and rows[2][3] == "0" and rows[2][16] == "1")
-assert(rows[4][1] == "lite" and rows[4][3] == "0" and rows[4][16] == "1", "missed Lua polls are not slow media pacing")
-assert(run("cancelled") == "aborted\n")
-assert(run("wrong-format") == "format\n")
-assert(run("wrong-color") == "format\n")
-assert(run("format-change") == "format\n")
-assert(run("chroma"):find("balanced 11.000000 0 60",1,true), "chroma-only probe needs no luma pass")
-assert(run("ten"):find("balanced 53.000000",1,true), "10-bit workload uses matching renderer format")
-for _, scenario in ipairs({"rewind", "eof", "unexpected-seek"}) do
-    assert(run(scenario):find("discontinuity", 1, true), scenario)
-end
-local uncleared = run("uncleared")
-assert(uncleared:find("lite [%d%.]+ %d+ %d+ %d+ %d+ gpu%-next vulkan %d+ %d+ %d+ %d+ 1 "), "uncleared Lite shader chain must be invalid")
-print("Calibration phase/pacing smoke passed")
+local tight=fields(run("tight","balanced",24))
+assert(tight[4]=="60" and tight[2]=="40.000000", "tight 24fps must receive full measurement")
+assert(run("duplicate")==run("normal"))
+assert(run("cancelled")=="aborted\n")
+assert(run("wrong-format")=="format\n")
+assert(run("wrong-color")=="format\n")
+assert(run("format-change")=="format\n")
+assert(run("chroma"):find("balanced 12.000000 0 60",1,true))
+assert(run("ten"):find("balanced 12.000000",1,true))
+for _,scenario in ipairs({"rewind","seek","restart"}) do assert(run(scenario)=="discontinuity\n",scenario) end
+for _,scenario in ipairs({"eof","stalled","too-sparse","missing-passes"}) do assert(run(scenario):find("unmeasured",1,true),scenario) end
+assert(fields(run("uncleared","lite",24))[13]=="1")
+assert(fields(run("resize"))[9]=="0")
+print("Isolated calibration phase, evidence and pacing smoke passed")
