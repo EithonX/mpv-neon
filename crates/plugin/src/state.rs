@@ -64,6 +64,7 @@ pub enum WorkloadSource {
     Calibrated,
     MeasuredSubset,
     NoShaderWork,
+    CustomFilters,
     Unmatched,
     Estimated,
     Manual,
@@ -102,8 +103,27 @@ impl WorkloadEvidence {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureMedia {
+    #[default]
+    Unknown,
+    None,
+    Moving,
+    Still,
+    Artwork,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShaderIssue {
+    pub asset: String,
+    pub status: neon_core::shader_assets::ShaderStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PictureProtocolState {
+    #[serde(default)]
+    pub media: PictureMedia,
     pub requested: String,
     pub decided: String,
     pub applied: String,
@@ -116,6 +136,8 @@ pub struct PictureProtocolState {
     pub power: String,
     #[serde(default)]
     pub workload: Option<WorkloadEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_issues: Vec<ShaderIssue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,9 +251,12 @@ impl StatePublisher {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkipTelemetry {
+    pub generation: u64,
+    pub revision: u64,
     pub active: bool,
     pub label: String,
     pub end_time: f64,
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,8 +272,10 @@ pub struct SearchTelemetry {
 }
 
 pub fn resolution_label(video_w: i64, video_h: i64, osd_w: i64, osd_h: i64) -> String {
-    if video_w > 0 && video_h > 0 {
+    if video_w > 0 && video_h > 0 && osd_w > 0 && osd_h > 0 {
         format!("{video_h}p->{osd_h}p")
+    } else if video_w > 0 && video_h > 0 {
+        format!("{video_h}p")
     } else {
         format!("{osd_w}x{osd_h}")
     }
@@ -306,6 +333,7 @@ mod tests {
                 status: "applied".into(),
             },
             picture: PictureProtocolState {
+                media: PictureMedia::Moving,
                 requested: "auto".into(),
                 decided: "high".into(),
                 applied: "high".into(),
@@ -332,6 +360,7 @@ mod tests {
                     limit: Some(HardwareTier::High),
                     source: WorkloadSource::Calibrated,
                 }),
+                shader_issues: Vec::new(),
             },
             capabilities: CapabilityFlags {
                 seekable: Some(true),
@@ -451,6 +480,7 @@ mod tests {
     #[test]
     fn telemetry_labels_cover_fallbacks() {
         assert_eq!(resolution_label(1920, 1080, 1280, 720), "1080p->720p");
+        assert_eq!(resolution_label(1920, 1080, 0, 0), "1080p");
         assert_eq!(resolution_label(0, 0, 1280, 720), "1280x720");
         assert_eq!(power_label(PowerSource::Ac), "AC");
         assert_eq!(power_label(PowerSource::Battery), "BAT");

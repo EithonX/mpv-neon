@@ -42,7 +42,7 @@ fn picture_contracts() {
             } else {
                 ShaderMode::Anime
             },
-            DebandMode::Auto,
+            DebandMode::Off,
             purist.then_some(true),
             &MediaSignals {
                 audio_langs: vec!["jpn".into()],

@@ -469,6 +469,16 @@ impl Shared {
         )
     }
 
+    pub fn release_disk(&self) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        state.retire_disk();
+        state.ahead = 0;
+        self.ready.notify_all();
+        true
+    }
+
     pub fn update(&self, target: usize, constrained: bool) -> Option<String> {
         let mut s = self.state.try_lock().ok()?;
         let ahead = target.min(s.tags.len() * 4 / 5);
@@ -818,6 +828,61 @@ mod tests {
     #[test]
     fn speculative_identity_mismatch_quarantines_cached_data() {
         check_speculative_error(200, &[], false, false);
+    }
+
+    #[test]
+    fn disabling_disk_releases_lease_without_canceling_required_reads() {
+        let dir = super::super::storage::fixture_dir();
+        let mut disk = Storage::open_at(&dir, super::super::storage::fixture_space).unwrap();
+        disk.put(1, &vec![9; BLOCK]).unwrap();
+        let mut tags = vec![None; disk.slots];
+        tags[1] = Some(1);
+        let shared = Shared {
+            state: Mutex::new(State {
+                disk: Some(disk),
+                tags,
+                pos: 0,
+                ahead: 4,
+                hot: Some((0, vec![7; BLOCK])),
+                failed: false,
+                reason: None,
+                prefetch_failure: None,
+                prefetch_reduced: false,
+                retry_at: None,
+                retrying: false,
+                pressure: DiskPressure::default(),
+                hits: 0,
+                received: 0,
+                sampled: Instant::now(),
+                rate: None,
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            agent: None,
+            worker: Mutex::new(None),
+            size: 3 * BLOCK as u64,
+        };
+        assert!(Storage::open_at(&dir, super::super::storage::fixture_space).is_err());
+        assert!(shared.release_disk());
+        let lease = Storage::open_at(&dir, super::super::storage::fixture_space).unwrap();
+        let raw = shared.update(0, false).unwrap();
+        let status: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(status["ram_only"], true);
+        assert_eq!(status["ahead"], 0);
+        assert!(!shared.stopped());
+        let mut out = [0; 8];
+        assert_eq!(shared.read(&mut out), 8);
+        assert_eq!(out, [7; 8]);
+        assert_eq!(shared.seek(BLOCK as i64), BLOCK as i64);
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(!state.cached(1));
+            assert_eq!(state.next(shared.size), Some(1));
+            assert_eq!(state.request_blocks(1), 1);
+        }
+        drop(lease);
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

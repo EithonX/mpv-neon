@@ -20,21 +20,23 @@ end
 
 local function current_track_label(kind, prop)
     local cur = mp.get_property_number(prop, 0)
-    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
-        if t.type == kind and t.id == cur then
-            local parts = {}
-            if t.lang and t.lang ~= "" then parts[#parts + 1] = t.lang end
-            if kind == "audio" and t.codec and t.codec ~= "" then
-                parts[#parts + 1] = t.codec
-            end
-            if kind == "audio" and t["demux-channel-count"] then
-                parts[#parts + 1] = tostring(t["demux-channel-count"]) .. "ch"
-            end
-            if #parts > 0 then return table.concat(parts, " · ") end
-            return "Track " .. t.id
+    for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type==kind and t.id==cur then
+            return R.language_name(t.lang) or string.format(T("Track %d"),t.id)
         end
     end
-    return "Off"
+    return T("Off")
+end
+
+local function root_subtitle_label()
+    local primary=mp.get_property_number("sid",0)>0 and mp.get_property_bool("sub-visibility",true)
+        and current_track_label("sub","sid") or nil
+    local secondary=mp.get_property_number("secondary-sid",0)>0 and mp.get_property_bool("secondary-sub-visibility",true)
+        and current_track_label("sub","secondary-sid") or nil
+    if primary and secondary then
+        return primary==secondary and (primary.." · "..T("Dual")) or (primary.." + "..secondary)
+    end
+    return primary or secondary or T("Off")
 end
 
 local function open_preferences(page)
@@ -68,9 +70,14 @@ local function watched(...)
 end
 
 local root_changes=watched("idle","playlist","playlist-pos","playlist-playing-pos","chapter-list","chapter",
-    "track-list","aid","sid","vid","current-tracks/video","speed","edition-list","current-edition","duration","path","user-data/neon/moments")
+    "track-list","aid","sid","secondary-sid","sub-visibility","secondary-sub-visibility","vid","current-tracks/video","speed","edition-list","current-edition","duration","path","user-data/neon/moments")
 local function root_state_key(state)
     return state and (state.shader_mode or true) or false
+end
+
+local function picture_mode_label(state)
+    local modes = {auto=T("Automatic"), purist="Purist", anime=T("Anime"), cinema=T("Cinema")}
+    return state and modes[state.shader_mode] or T("Unavailable")
 end
 
 local function build_root(state)
@@ -106,8 +113,8 @@ local function build_root(state)
             { label = T("Saved moments"), value = saved and saved.status=="ready" and tostring(#saved.items) or nil,
                 submenu = "moments" },
             { label = T("Audio"), value = current_track_label("audio", "aid"), submenu = "audio" },
-            { label = T("Subtitles"), value = current_track_label("sub", "sid"), submenu = "subtitles" },
-            { label = T("Video"), value = (state and state.shader_mode) or T("Unavailable"), submenu = "video" },
+            { label = T("Subtitles"), value = root_subtitle_label(), submenu = "subtitles" },
+            { label = T("Video"), value = picture_mode_label(state), submenu = "video" },
             { label = T("Playback"), value = string.format("%.2fx", mp.get_property_number("speed", 1.0)), submenu = "playback" },
             { label = T("Window"), submenu = "window" },
             { label = T("Tools"), submenu = "tools" },
@@ -241,6 +248,8 @@ function M.open_clipboard()
         R.notice(T("Enter a network path explicitly"),1.8)
     elseif reason=="explicit" then
         R.notice(T("Enter the path or URL explicitly"),1.8)
+    elseif reason=="invalid_file" then
+        R.notice(T("Could not open file"),1.6)
     elseif path=="" then
         R.notice(T("Clipboard is empty"),1.5)
     elseif not mp.commandv("loadfile",path,"replace") then
@@ -255,6 +264,8 @@ function M.open_file()
             local path,reason=R.clean_clipboard_path(value,nil,true)
             if reason=="remote" then
                 R.notice(T("Enter a network path explicitly"),1.8)
+            elseif path=="" and type(value)=="string" and value~="" then
+                R.notice(T("Could not open file"),1.6)
             elseif path ~= "" and not mp.commandv("loadfile",path,"replace") then
                 R.notice(T("Could not open file"),1.6)
             end
@@ -361,25 +372,40 @@ local function safe_label(value)
     if text ~= "" then return text end
 end
 
+local function remote_filename(path)
+    local tail = path:match("^[^?#]-://[^/?#]+(/[^?#]*)")
+    local name = tail and tail:match("([^/]+)$")
+    if not name or #name > 1024 then return nil end
+    name = safe_label((name:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex,16)) end)))
+    if not name or name:find("[/\\?#=&:%%]") or not name:lower():match("%.[a-z0-9]+$") then return nil end
+    local stem, ext = name:match("^(.+)%.([^.]*)$")
+    if not stem or not ({mkv=true, mp4=true, m4v=true, webm=true, mov=true, avi=true, ts=true})[ext:lower()] then
+        return nil
+    end
+    for token in stem:gmatch("[A-Za-z0-9_%-]+") do
+        if #token >= 24 then return nil end
+    end
+    return name
+end
+
 local function playlist_label(entry, i)
     local path = entry.filename or ""
     if not path:find("://", 1, true) then
         return safe_label(entry.title) or safe_label(path:match("([^/\\]+)$")) or ("Item " .. i)
     end
-    local fallback = "Stream " .. i
-    local tail = path:match("^[^?#]-://[^/?#]+(/[^?#]*)")
-    local name = tail and tail:match("([^/]+)$")
-    if not name or #name > 1024 then return fallback end
-    name = safe_label((name:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex,16)) end)))
-    if not name or name:find("[/\\?#=&:@%%]") or not name:lower():match("%.[a-z0-9]+$") then return fallback end
-    local stem, ext = name:match("^(.+)%.([^.]*)$")
-    if not stem or not ({mkv=true, mp4=true, m4v=true, webm=true, mov=true, avi=true, ts=true})[ext:lower()] then
-        return fallback
+    return remote_filename(path) or ("Stream " .. i)
+end
+
+function M.display_title(path, title)
+    if type(path) ~= "string" or path == "" then return "Neon" end
+    if path:find("://", 1, true) then
+        return remote_filename(path) or T("Stream")
     end
-    for token in stem:gmatch("[%w_%-]+") do
-        if #token >= 24 and (token:find("%d") or token:match("^%x+$")) then return fallback end
+    local label = safe_label(title)
+    if label and not label:find("://", 1, true) and not label:find("[?&][%w_%-]+=") then
+        return label
     end
-    return name
+    return safe_label(path:match("([^/\\]+)$")) or "Neon"
 end
 
 local function add_find(items, current, prompt)
@@ -639,6 +665,7 @@ local function build_playlist(state)
             id=id,index=i,filename=filename,title=entry.title,
             key = id and ("playlist:"..id) or ("playlist-index:"..i..":"..(filename or "")),
             queue_id = #pl>1 and id or nil,
+            queue_title = #pl>1,
             value = #pl>1 and id and "…" or nil,
             pill = (idx == pos) and "NOW" or nil,
             pill_active = (idx == pos),
@@ -700,7 +727,6 @@ local aniskip_labels = {
     ["Checking AniSkip"] = T("Checking AniSkip"),
     ["Skip times updated"] = T("Skip times updated"),
     ["No usable skip times"] = T("No usable skip times"),
-    ["SkipDB markers retained"] = T("SkipDB markers retained"),
     ["Media changed; AniSkip lookup discarded"] = T("Media changed; AniSkip lookup discarded"),
     ["AniSkip lookup busy"] = T("AniSkip lookup busy"),
     ["AniSkip lookup timed out"] = T("AniSkip lookup timed out"),
@@ -1262,14 +1288,23 @@ local function continuity_data(state)
         and not state.config_error then return state.track_continuity end
 end
 
+local seek_context, same_media
+
+local function continuity_ready(state)
+    if mp.get_property_bool("idle-active") or not catalog(state) then return end
+    local identity=seek_context(state)
+    if not identity then return end
+    return continuity_data(state),identity
+end
+
 local function continuity_row(state)
-    local data=continuity_data(state)
+    local data=continuity_ready(state)
     return {label=T("Track continuity"),submenu="track_continuity",disabled=not data,
         value=data and (data.scope=="playlist" and T("Playlist") or T("Same series")) or T("Unavailable")}
 end
 
 local function build_track_continuity(state)
-    local data=continuity_data(state)
+    local data,identity=continuity_ready(state)
     if not data then return {title=T("Track continuity"),width=360,items={{label=T("Unavailable"),disabled=true}}} end
     local statuses={
         automatic=T("Automatic"),manual=T("Manual"),carried=T("Remembered"),
@@ -1277,6 +1312,11 @@ local function build_track_continuity(state)
         explicit=T("mpv override"),failed=T("Not applied"),
     }
     local generation=string.format("%.0f",state.generation)
+    local function current()
+        if not mp.get_property_bool("idle-active") and same_media(identity) and catalog(state) then return true end
+        R.notice(T("Playback changed"),1.6)
+        return false
+    end
     local playlist=data.scope=="playlist"
     return {title=T("Track continuity"),width=410,items={
         {label=T("Audio"),value=statuses[data.audio] or T("Unavailable"),disabled=true},
@@ -1285,8 +1325,8 @@ local function build_track_continuity(state)
         {kind="separator"},
         {label=T("Keep choices for playlist"),value=playlist and T("Playlist") or T("Same series"),
             toggle=playlist,pill=playlist and "ON" or "OFF",pill_active=playlist,keep_open=true,
-            action=function() mp.commandv("script-message","neon-track-scope",playlist and "series" or "playlist",generation) end},
-        {label=T("Use defaults"),action=function() mp.commandv("script-message","neon-track-defaults",generation) end},
+            action=function() if current() then mp.commandv("script-message","neon-track-scope",playlist and "series" or "playlist",generation) end end},
+        {label=T("Use defaults"),action=function() if current() then mp.commandv("script-message","neon-track-defaults",generation) end end},
     }}
 end
 
@@ -1390,7 +1430,7 @@ end
 local function build_audio(state)
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
-    local aid = tonumber(mp.get_property_number("aid", 0)) or 0
+    local aid = tonumber((mp.get_property_number("aid", 0))) or 0
     local context=timing_context()
     local function select_audio(id,identity)
         if continuity_data(state) then
@@ -1405,10 +1445,13 @@ local function build_audio(state)
     end
     for _, t in ipairs(tracks) do
         if t.type == "audio" then
-            local parts = {}
-            if t.title and t.title ~= "" then parts[#parts + 1] = t.title end
-            if t.lang and t.lang ~= "" then parts[#parts + 1] = "[" .. t.lang .. "]" end
-            local label = (#parts > 0) and table.concat(parts, " ") or ("Track " .. t.id)
+            local lang=R.language_name(t.lang)
+            local title=safe_label(t.title)
+            if title and title:find("://",1,true) then title=nil end
+            local label=lang or title or string.format(T("Track %d"),t.id)
+            if lang and title and title:lower()~=lang:lower() then
+                label=title:lower():find(lang:lower(),1,true) and title or (lang.." · "..title)
+            end
             local active = (t.id == aid)
             local meta = {}
             if t.codec and t.codec ~= "" then meta[#meta + 1] = t.codec end
@@ -1740,11 +1783,33 @@ local function online_rows(items,state,prop)
     end
 end
 
+local function redundant_subtitle_title(name,lang,raw_lang,role)
+    if not name then return true end
+    if name:lower()==role:lower() or (lang and name:lower()==lang:lower()) then return true end
+    if not name:match("^[%w%s%p]+$") then return false end
+    local allowed={subtitle=true,subtitles=true,sub=true,subs=true}
+    local function add(value)
+        for word in (value or ""):lower():gmatch("%w+") do allowed[word]=true end
+    end
+    add(lang)
+    add(raw_lang)
+    add(R.language_name(raw_lang,true))
+    add(role)
+    if role=="Dialogue" or role=="Dialogue + signs" then allowed.full=true end
+    if role=="Signs / songs" or role=="Dialogue + signs" then allowed["and"]=true end
+    local seen=false
+    for word in name:lower():gmatch("%w+") do
+        if not allowed[word] then return false end
+        seen=true
+    end
+    return seen
+end
+
 local function build_sub_tracks(is_secondary, state)
     local data = catalog(state)
     local duplicates = {}
     local focus = 1
-    local items = {}
+    local items, removals = {}, {}
     local tracks = mp.get_property_native("track-list") or {}
     local prop = is_secondary and "secondary-sid" or "sid"
     local cur = mp.get_property_number(prop, 0)
@@ -1773,11 +1838,11 @@ local function build_sub_tracks(is_secondary, state)
             local info = data and data.tracks[tostring(t.id)]
             local name = safe_label(t.title)
             if name and (name:find("://", 1, true) or name:find("[/\\]")) then name = nil end
-            local lang = safe_label(t.lang)
+            local lang = R.language_name(t.lang)
             local label, detail
             if info then
-                lang = lang or safe_label(info.lang)
-                label = (lang and (lang:upper() .. " · ") or "") .. T(info.role)
+                lang = lang or R.language_name(info.lang)
+                label = (lang and (lang .. " · ") or "") .. T(info.role)
                 if name and type(info.source)=="string" and info.source~="Embedded" and info.source~="External" then
                     local prefix=info.source.." · "
                     if name:sub(1,#prefix)==prefix then
@@ -1790,7 +1855,7 @@ local function build_sub_tracks(is_secondary, state)
                         end
                     end
                 end
-                if name and name~="" and name:lower() ~= info.role:lower() then
+                if name and name~="" and not redundant_subtitle_title(name,lang,t.lang or info.lang,info.role) then
                     label = label .. " · " .. name
                 end
                 local raw_codec = (safe_label(t.codec) or ""):lower()
@@ -1803,8 +1868,10 @@ local function build_sub_tracks(is_secondary, state)
                 detail = short_codecs[raw_codec] or raw_codec:upper()
                 if info.source ~= "Embedded" then detail = T(info.source) end
             else
-                label = name or (not lang and ("Subtitle " .. t.id)) or ""
-                if lang then label = (name and label .. " " or "") .. "[" .. lang .. "]" end
+                label = lang or name or string.format(T("Subtitle %d"),t.id)
+                if lang and name and name:lower()~=lang:lower() then
+                    label = name:lower():find(lang:lower(),1,true) and name or (lang.." · "..name)
+                end
             end
             local first = duplicates[label]
             if first then
@@ -1815,6 +1882,17 @@ local function build_sub_tracks(is_secondary, state)
             if active then focus = #items + 1 end
             local occupied = t.id == other
             local identity,key=track_choice(t)
+            if t.external then
+                local source=info and safe_label(info.source) or "External"
+                local filename=type(t["external-filename"])=="string"
+                    and safe_label(t["external-filename"]:match("[^/\\]+$"))
+                local removal_label=label
+                if not name and source=="External" and filename then
+                    removal_label=removal_label.." · "..filename
+                end
+                removals[#removals+1]={identity=identity,
+                    label="#"..t.id.."  "..removal_label.." · "..T(source)}
+            end
             items[#items + 1] = {
                 label = label,
                 key = "subtitle:"..key,
@@ -1839,6 +1917,21 @@ local function build_sub_tracks(is_secondary, state)
                 })
             end,
         }
+        if #removals>0 then
+            items[#items+1]={label=T("Remove external subtitle"),key="subtitle:remove",
+                action=function()
+                    local labels={}
+                    for i,entry in ipairs(removals) do labels[i]=entry.label end
+                    M.open_input("select",{prompt=T("Remove from this file"),items=labels,submit=function(index)
+                        local entry=removals[index]
+                        if not entry then return end
+                        choose_track(entry.identity,context,function(id,identity)
+                            mp.commandv("script-message","neon-remove-sub",tostring(id),
+                                string.format("%.0f",data.generation),identity)
+                        end)
+                    end})
+                end}
+        end
         if data.online then
             local sources, ids = {}, {}
             local function source(enabled, id, label)
@@ -1941,7 +2034,8 @@ local function playing_identity()
     local pos=mp.get_property_number("playlist-playing-pos",-1)
     local path=mp.get_property("path")
     local raw=mp.get_property_native("user-data/neon/state")
-    if pos<0 or type(path)~="string" or path=="" or type(raw)~="string" then return end
+    if mp.get_property_bool("idle-active") or not finite(mp.get_property_native("time-pos"))
+        or pos<0 or type(path)~="string" or path=="" or type(raw)~="string" then return end
     local id=mp.get_property_native("playlist/"..pos.."/id")
     local ok,live=pcall(require("mp.utils").parse_json, raw)
     if not id or not ok or type(live)~="table" or not finite(live.generation) or live.generation<=0
@@ -1949,13 +2043,13 @@ local function playing_identity()
     return {id=id,path=path,edition=mp.get_property_number("current-edition"),generation=live.generation}
 end
 
-local function same_media(expected)
+same_media = function(expected)
     local current=playing_identity()
     return expected and current and expected.id==current.id and expected.path==current.path
         and expected.edition==current.edition and expected.generation==current.generation
 end
 
-local function seek_context(state)
+seek_context = function(state)
     local identity=playing_identity()
     if not identity or not state or state.generation~=identity.generation then return end
     return identity
@@ -2269,13 +2363,28 @@ local function live_target()
     return latest
 end
 
+local function picture_media(state)
+    local picture=state and state.picture
+    return type(picture)=="table" and picture.media or nil
+end
+
+local function has_picture(state)
+    local media=picture_media(state)
+    return media==nil or media=="moving" or media=="still" or media=="artwork"
+end
+
+local function has_motion(state)
+    local media=picture_media(state)
+    return media==nil or media=="moving"
+end
+
 local function build_video(state)
     local deband = mp.get_property_bool("deband")
-    local bpp_str = (state and type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
     local smooth_applied = mp.get_property_bool("interpolation")==true
         and mp.get_property("video-sync")=="display-resample" and mp.get_property("tscale")=="oversample"
     local smooth_error = state and state.smooth_pans_error
+    local moving,visual=has_motion(state),has_picture(state)
     local smooth_note
     if smooth_error=="Smooth pans restoration incomplete" then smooth_note=T("Restore incomplete")
     elseif smooth_error=="Smooth pans controlled by custom settings" then smooth_note=T("Custom settings")
@@ -2292,14 +2401,14 @@ local function build_video(state)
         items = {
             {
                 label = T("Shader Mode"),
-                disabled = not state,
-                value = (state and state.shader_mode) or T("Unavailable"),
+                disabled = not state or not moving,
+                value = moving and picture_mode_label(state) or T("Unavailable"),
                 submenu = "shader_modes",
             },
             {
                 label = T("Deband"), toggle = (deband==true),
-                disabled = not state or deband==nil,
-                value = deband==nil and T("Unavailable") or bpp_str,
+                disabled = not state or not visual or deband==nil,
+                value = deband==nil and T("Unavailable") or nil,
                 pill = deband and "ON" or nil,
                 pill_active = deband,
                 keep_open = true,
@@ -2307,36 +2416,36 @@ local function build_video(state)
             },
             {
                 label = T("Smooth Pans"), toggle = (smooth),
-                value = smooth_note,
-                disabled = not state,
-                pill = smooth and "ON" or nil,
-                pill_active = smooth,
+                value = moving and smooth_note or not moving and T("Unavailable") or nil,
+                disabled = not state or not moving,
+                pill = moving and smooth and "ON" or nil,
+                pill_active = moving and smooth,
                 keep_open = true,
                 action = function() mp.commandv("script-message", "neon-toggle-smooth-pans") end,
             },
             { kind = "separator" },
             {
-                label = T("Cycle Aspect Ratio"),
+                label = T("Cycle Aspect Ratio"), disabled=not visual,
                 value = mp.get_property_number("video-aspect-override",-1)>0 and
                     string.format("%.2f",mp.get_property_number("video-aspect-override")) or T("Auto"),
                 keep_open = true,
                 action = function() mp.commandv("cycle-values", "video-aspect-override", "16:9", "4:3", "2.35:1", "-1") end,
             },
             {
-                label = T("Rotate 90 deg"),
+                label = T("Rotate 90 deg"), disabled=not visual,
                 value = tostring(mp.get_property_number("video-rotate",0)).."°",
                 keep_open = true,
                 action = function() mp.commandv("cycle-values", "video-rotate", "90", "180", "270", "0") end,
             },
             {
-                label = T("Screenshot (with subs)"),
+                label = T("Screenshot (with subs)"), disabled=not visual,
                 action = function() mp.commandv("screenshot", "subtitles") end,
             },
             {
-                label = T("Signal"), submenu = "video_signal",
+                label = T("Signal"), submenu = "video_signal", disabled=not visual,
             },
             {
-                label = T("Screenshot (video only)"),
+                label = T("Screenshot (video only)"), disabled=not visual,
                 action = function() mp.commandv("screenshot", "video") end,
             },
         },
@@ -2350,6 +2459,8 @@ end
 local function build_speed()
     local cur = mp.get_property_number("speed", 1.0)
     local presets = { 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0 }
+    local bitstream = mp.get_property("audio-params/format",""):lower():match("^spdif")
+        or mp.get_property("audio-out-params/format",""):lower():match("^spdif")
     local items,matched = {},false
     for _, sp in ipairs(presets) do
         local active = math.abs(cur - sp) < 0.001
@@ -2358,11 +2469,14 @@ local function build_speed()
             label = string.format("%.2fx", sp),
             pill = active and "ON" or nil,
             pill_active = active,
-            action = function() mp.set_property_number("speed", sp) end,
+            disabled = bitstream ~= nil and sp ~= 1.0,
+            action = function() mp.commandv("script-message", "neon-speed-set", tostring(sp)) end,
         }
     end
-    return {title=matched and T("Speed") or (T("Speed").." · "..string.format("%.2fx",cur)),
-        focus=not matched and 0 or nil,width=240,items=items}
+    local title=matched and T("Speed") or (T("Speed").." · "..string.format("%.2fx",cur))
+    if bitstream then title=title.." · "..T("Passthrough") end
+    return {title=title,
+        focus=not matched and 0 or nil,width=bitstream and 320 or 240,items=items}
 end
 
 local function recent_actions()
@@ -2542,7 +2656,7 @@ local function build_loop(state)
                 end
             end},
         {kind="separator"},
-        {label=T("Export Lossless A-B Clip"),value=state and state.clip_exporting and T("Exporting clip") or T("Keyframe-aligned cut"),
+        {label=T("Export A-B Clip"),value=state and state.clip_exporting and T("Exporting clip") or T("Keyframe cut"),
             disabled=not valid or not state or state.clip_exporting or not context.path
                 or context.path:find("://",1,true)~=nil,action=function()
                 if same_loop(context,a,b) then
@@ -2691,8 +2805,12 @@ local function build_playback(state)
             },
             {
                 label = T("Reload Current"),
-                disabled = not mp.get_property_bool("seekable") or mp.get_property_number("duration",0)<=0,
-                action = function() mp.commandv("script-message", "neon-reload-current") end,
+                disabled = not context or not seek_duration(),
+                action = function()
+                    if not same_media(context) then R.notice(T("Playback changed"),1.6); return end
+                    if not seek_duration() then R.notice(T("Playback is not seekable"),1.6); return end
+                    mp.commandv("script-message", "neon-reload-current")
+                end,
             },
             {
                 label = T("Sleep timer"),value=sleep_summary(),submenu="sleep_timer",
@@ -2775,10 +2893,10 @@ local function reading(key)
 end
 
 function M.buffer_summary()
+    if mp.get_property_bool("paused-for-cache") then return T("Buffering") end
     local seconds = reading("demuxer-cache-duration")
     local speed = reading("speed")
     if not seconds or not speed or speed == 0 then return "–" end
-    if mp.get_property_bool("paused-for-cache") then return T("Buffering") end
     return string.format(T("%.1f s ahead"), seconds / speed)
 end
 
@@ -2820,6 +2938,7 @@ local workload_sources = {
     calibrated=T("Stored measurement"),
     measured_subset=T("Measured filters only"),
     no_shader_work=T("No optional shader work"),
+    custom_filters=T("Custom settings"),
     unmatched=T("Signal not measured"),
     estimated=T("Hardware estimate"),
     manual=T("Manual profile"),
@@ -2828,23 +2947,67 @@ local workload_sources = {
 }
 local workload_limits = {purist="Purist",lite="Lite",balanced="Balanced",high="High"}
 
+local function append_shader_issues(items,picture)
+    if type(picture)~="table" or type(picture.shader_issues)~="table" then return end
+    for _,issue in ipairs(picture.shader_issues) do
+        if type(issue)=="table" and type(issue.asset)=="string"
+            and #issue.asset<=64 and issue.asset:match("^[%w_.%-]+$") then
+            local label=issue.status=="missing" and T("Missing shader")
+                or issue.status=="modified" and T("Modified shader") or T("Shader unavailable")
+            items[#items+1]=detail(label,issue.asset)
+        end
+    end
+end
+
 local function video_signal(state)
+    local source_known=picture_media(state)==nil or ((reading("video-params/w") or 0)>0 and (reading("video-params/h") or 0)>0)
+    if not has_picture(state) or not source_known then
+        return {title=T("Video signal"),width=320,items={detail(T("Status"),T("Unavailable"))}}
+    end
+    local moving=has_motion(state)
     local picture = state and state.picture
     local workload = type(picture)=="table" and picture.workload
     if type(workload)~="table" then workload={} end
-    local decoder=mp.get_property("hwdec-current")
-    local fps=reading("container-fps")
+    local function text_prop(key)
+        local value=mp.get_property(key)
+        return type(value)=="string" and value:match("%S") and value or nil
+    end
+    local function dimensions(w,h)
+        if type(w)=="number" and type(h)=="number" and w>0 and h>0 and w<=32768 and h<=32768 then
+            return string.format("%.0f×%.0f",w,h)
+        end
+    end
+    local function video_size(prefix)
+        return dimensions(reading(prefix.."/w"),reading(prefix.."/h"))
+    end
+    local function pixel_format(prefix)
+        return text_prop(prefix.."/hw-pixelformat") or text_prop(prefix.."/pixelformat")
+    end
+    local function join(a,b)
+        return a and b and (a.." · "..b) or a or b
+    end
+    local function rendered_image()
+        local d=mp.get_property_native("osd-dimensions")
+        if type(d)~="table" then return nil end
+        for _,k in ipairs({"w","h","ml","mr","mt","mb"}) do
+            if type(d[k])~="number" or math.abs(d[k])>32768 or d[k]~=d[k] then return nil end
+        end
+        return dimensions(d.w-d.ml-d.mr,d.h-d.mt-d.mb)
+    end
+    local decoder=text_prop("hwdec-current")
+    local fps=math.max(reading("container-fps") or 0,reading("estimated-vf-fps") or 0)
     local speed=reading("speed")
+    local refresh=reading("display-fps")
     local passes=mp.get_property_native("vo-passes")
     local fresh=type(passes)=="table" and passes.fresh
     local cost
     if type(fresh)=="table" and #fresh>0 then
         local sum=0
         for _,pass in ipairs(fresh) do
-            if type(pass.avg)~="number" or pass.avg<=0 then sum=0 break end
+            if type(pass.avg)~="number" or not (pass.avg>0 and pass.avg<math.huge) then sum=0 break end
             sum=sum+pass.avg
         end
-        if sum>0 then cost=string.format("%.2f ms",sum/1e6) end
+        if sum>0 and sum<math.huge then cost=string.format("%.2f ms",sum/1e6) end
     end
     local list=mp.get_property_native("glsl-shaders")
     local names={}
@@ -2856,22 +3019,45 @@ local function video_signal(state)
             end
         end
     end
-    return {title=T("Video signal"),width=480,items={
+    local page={title=T("Video signal"),width=480,items={
         detail(T("Playback"),mp.get_property_native("user-data/neon/pressure")),
         detail(T("Workload limit"),workload_limits[workload.limit]),
         detail(T("Workload basis"),workload_sources[workload.source]),
-        detail(T("Decoder"),decoder=="no" and "Software" or decoder),
-        detail(T("Pixel format"),mp.get_property("video-params/hw-pixelformat") or mp.get_property("video-params/pixelformat")),
-        detail(T("Transfer"),mp.get_property("video-params/gamma")),
-        detail(T("Primaries"),mp.get_property("video-params/primaries")),
-        detail(T("Output"),mp.get_property("current-vo")),
-        detail(T("Frame budget"),fps and fps>0 and speed and speed>0 and string.format("%.2f ms",1000/(fps*speed))),
+        detail(T("Decoder"),decoder=="no" and T("Software") or decoder),
+        detail(T("Source size"),video_size("video-params")),
+        detail(T("Pixel format"),pixel_format("video-params")),
+        detail(T("Render input"),join(video_size("video-out-params"),pixel_format("video-out-params"))),
+        detail(T("Rendered image"),rendered_image()),
+        detail(T("Transfer"),text_prop("video-params/gamma")),
+        detail(T("Primaries"),text_prop("video-params/primaries")),
+        detail(T("Output transfer"),text_prop("video-target-params/gamma")),
+        detail(T("Output primaries"),text_prop("video-target-params/primaries")),
+        detail(T("Tone mapping setting"),text_prop("tone-mapping")),
+        detail(T("Output"),join(text_prop("current-vo"),text_prop("gpu-api"))),
+        detail(T("Refresh rate"),refresh and refresh>0 and string.format("%.2f Hz",refresh)),
+        detail(T("Frame budget"),fps>0 and speed and speed>0 and string.format("%.2f ms",1000/(fps*speed))),
         detail(T("Render passes"),cost),
         detail(T("Decoder drops"),reading("decoder-frame-drop-count")),
-        detail(T("Software threads"),(not decoder or decoder=="no") and (reading("vd-lavc-threads")==0 and T("Auto") or reading("vd-lavc-threads")) or "–"),
+        detail(T("Software threads"),decoder=="no" and (reading("vd-lavc-threads")==0 and T("Auto") or reading("vd-lavc-threads")) or nil),
         detail(T("Output drops"),reading("frame-drop-count")),
         detail(T("Configured"),type(list)=="table" and (#names>0 and table.concat(names," + ") or T("None"))),
+        detail(T("Luma scaler setting"),text_prop("scale")),
+        detail(T("Chroma scaler setting"),text_prop("cscale")),
+        detail(T("Downscaler setting"),text_prop("dscale")),
     }}
+    if not moving then
+        local motion_metrics={
+            [T("Playback")]=true,[T("Workload limit")]=true,[T("Workload basis")]=true,
+            [T("Frame budget")]=true,[T("Render passes")]=true,
+            [T("Decoder drops")]=true,[T("Output drops")]=true,
+        }
+        for i=#page.items,1,-1 do
+            if motion_metrics[page.items[i].label] then table.remove(page.items,i) end
+        end
+    else
+        append_shader_issues(page.items,picture)
+    end
+    return page
 end
 
 local function audio_sync()
@@ -2879,7 +3065,7 @@ local function audio_sync()
     for _,ms in ipairs({-100,-25,-10,0,10,25,100}) do
         local label=ms==0 and T("Reset delay") or string.format("%+d ms",ms)
         items[#items+1]={label=label,value=ms==0 and signed_ms("audio-delay") or nil,keep_open=true,
-            disabled=(tonumber(mp.get_property_number("aid",0)) or 0)<=0,
+            disabled=(tonumber((mp.get_property_number("aid",0))) or 0)<=0,
             action=function()
                 if not M.adjust_audio_delay(ms/1000,ms==0) then R.notice(T("Timing not applied"),1.8) end
             end}
@@ -2928,7 +3114,11 @@ local function buffer_page(state)
         table.insert(page.items,4,row(T("Disk buffer"),mode=="bypass" and T("Bypassed") or T("RAM only")))
     end
     if disk then
-        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting") or disk.prefetch_failure and T("Read-ahead paused") or disk.ram_only and T("RAM only") or disk.metered and T("Metered") or (disk.slow or disk.prefetch_reduced) and T("Reduced") or T("Active")
+        local off=disk.ram_only and mp.get_property("cache")=="no"
+        local status=disk.failed and T("Interrupted") or disk.retrying and T("Waiting")
+            or disk.prefetch_failure and T("Read-ahead paused") or off and T("Off")
+            or disk.ram_only and T("RAM only") or disk.metered and T("Metered")
+            or (disk.slow or disk.prefetch_reduced) and T("Reduced") or T("Active")
         local reasons={denied=T("Access denied"),gone=T("File unavailable"),limited=T("Rate limited"),identity=T("File unavailable"),transport=T("Interrupted")}
         local detail=reasons[disk.failed and disk.reason or disk.prefetch_failure]
         if detail and detail~=status then status=status.." · "..detail end
@@ -2986,20 +3176,26 @@ local function session_page(state)
     end
     local sub, picture = object(state.subtitles), object(state.picture)
     local items = {
-        detail(T("Subtitles"), selection(sub.requested, sub.applied)),
+        {label=T("Subtitles"), value=selection(sub.requested, sub.applied), submenu="subtitles",
+            disabled=type(state.subtitles)~="table"},
         detail(T("Status"), code(sub.reason or sub.status)),
-        detail(T("Video"), selection(picture.requested, picture.decided)),
-        detail(T("Luma"), filter(picture.luma)),
-        detail(T("Chroma"), filter(picture.chroma)),
-        detail(T("Downscaling"), filter(picture.downscale)),
-        detail(T("Renderer"), code(picture.applied)),
-        detail(T("Playback"), code(picture.pressure)),
-        detail(T("Power"), picture.pending_ac and T("Pending pause") or code(picture.power)),
-        {kind="separator"},
-        detail(T("Overrides"), type(state.overridden_properties) == "table" and tostring(#state.overridden_properties)),
-        detail(T("Write failures"), count(state.property_failures)),
-        detail(T("Worker drops"), count(state.worker_drops)),
     }
+    if has_picture(state) then items[#items+1]={label=T("Video signal"), submenu="video_signal"} end
+    items[#items+1]={label=T("Audio signal"), submenu="audio_signal"}
+    if has_motion(state) then
+        items[#items+1]=detail(T("Video"), selection(picture.requested, picture.decided))
+        items[#items+1]=detail(T("Luma"), filter(picture.luma))
+        items[#items+1]=detail(T("Chroma"), filter(picture.chroma))
+        items[#items+1]=detail(T("Downscaling"), filter(picture.downscale))
+        items[#items+1]=detail(T("Renderer"), code(picture.applied))
+        items[#items+1]=detail(T("Playback"), code(picture.pressure))
+        append_shader_issues(items,picture)
+    end
+    items[#items+1]=detail(T("Power"), picture.pending_ac and T("Pending pause") or code(picture.power))
+    items[#items+1]={kind="separator"}
+    items[#items+1]=detail(T("Overrides"), type(state.overridden_properties) == "table" and tostring(#state.overridden_properties))
+    items[#items+1]=detail(T("Write failures"), count(state.property_failures))
+    items[#items+1]=detail(T("Worker drops"), count(state.worker_drops))
     local custom = object(state.user_config_overrides)
     if state.user_config_uncertain == true or #custom > 0 then
         items[#items+1] = {kind="separator"}
@@ -3027,19 +3223,66 @@ local function session_page(state)
     return {title=T("Session"), width=510, items=items}
 end
 
+local binding_prefixes = {
+    ["no-osd"]=true,["osd-auto"]=true,["osd-bar"]=true,["osd-msg"]=true,["osd-msg-bar"]=true,
+    raw=true,["expand-properties"]=true,repeatable=true,nonrepeatable=true,
+    nonscalable=true,scalable=true,async=true,sync=true,
+}
 local function binding_message(cmd)
     if type(cmd) ~= "string" then return end
-    local name = cmd:match("^script%-message%s+([%w%-_]+)") or cmd:match("^script%-binding%s+([%w%-_]+)")
+    local command,rest=cmd:match("^%s*(%S+)%s*(.*)$")
+    while binding_prefixes[command] do command,rest=rest:match("^(%S+)%s*(.*)$") end
+    if command~="script-message" and command~="script-binding" then return end
+    local name=rest:match('^"([^"]+)"%s') or rest:match('^"([^"]+)"$') or rest:match("^(%S+)")
+    if not name or not name:match("^[%w_%-/]+$") then return end
+    if command=="script-binding" and name then
+        name=name:match("^neon_ui/(.+)$") or (not name:find("/",1,true) and name or nil)
+    end
     if name == "neon-potplayer-rclick" or name == "neon-menu-open-keyboard" then return "neon-menu-open-here" end
     if name == "neon-potplayer-rclick-dbl" then return "neon-primary-double" end
     return name
 end
 
-function M.shortcuts(actions, bindings)
+local function playback_binding(binding)
+    if binding.owner=="console" then return false end
+    if binding.owner~="neon_ui" then return true end
+    local name=type(binding.cmd)=="string" and binding.cmd:match("script%-binding%s+neon_ui/([%w_%-]+)")
+    if not name then return true end
+    return not (name:match("^neon%-menu%-") or name:match("^neon%-search%-")
+        or name:match("^neon%-input%-guard%-") or name:match("^neon%-guard%-")
+        or name:match("^neon%-hub%-") or name=="neon-release-lock"
+        or name=="neon-esc-swallow" or name=="neon-activation-swallow")
+end
+
+local function canonical_default(key)
+    if not key then return end
+    if key:lower()=="tab" then return "TAB" end
+    return (key:gsub("^(.*)Shift%+([a-zA-Z])$",function(mods,letter) return mods..letter:upper() end))
+end
+
+local mouse_labels={
+    MBTN_LEFT=T("Left click"),MBTN_RIGHT=T("Right click"),
+    MBTN_LEFT_DBL=T("Double left-click"),MBTN_RIGHT_DBL=T("Double right-click"),
+}
+local function display_binding(key)
+    if mouse_labels[key] then return mouse_labels[key] end
+    if key=="TAB" then return "Tab" end
+    if key=="MENU" then return "Menu" end
+    local mods,letter=key:match("^(.*%+)([A-Za-z])$")
+    if mods then
+        return mods..(letter:match("%u") and not mods:find("Shift+",1,true) and "Shift+" or "")..letter:upper()
+    end
+    if key:match("^[A-Za-z]$") then
+        return (key:match("%u") and "Shift+" or "")..key:upper()
+    end
+    return key
+end
+
+local function effective_bindings(bindings)
     local winners, by_message = {}, {}
     for _,b in ipairs(bindings or {}) do
         local key = b.key
-        if type(key) == "string" and type(b.priority) == "number" and b.priority >= 0 then
+        if type(key) == "string" and type(b.priority) == "number" and b.priority >= 0 and playback_binding(b) then
             local other = winners[key]
             if not other or b.priority > other.priority
                 or (b.priority == other.priority and other.is_weak and not b.is_weak) then
@@ -3054,16 +3297,42 @@ function M.shortcuts(actions, bindings)
             table.insert(by_message[message],key)
         end
     end
+    return winners,by_message
+end
+
+function M.shortcut_hint(message,bindings,preferred)
+    local _,by_message=effective_bindings(bindings)
+    local keys=by_message[message] or {}
+    local default=canonical_default(preferred)
+    local candidates={}
+    for _,key in ipairs(keys) do
+        local label=display_binding(key)
+        if safe_label(label)==label and #R.utf8_chars(label)<=32 then
+            if key==default then return label end
+            candidates[#candidates+1]=label
+        end
+    end
+    table.sort(candidates,function(a,b) return #a==#b and a<b or #a<#b end)
+    return candidates[1]
+end
+
+function M.shortcuts(actions, bindings)
+    local winners,by_message=effective_bindings(bindings)
     local labels = {}
     for _,a in ipairs(actions) do
         local keys = by_message[a.script_message] or {}
         table.sort(keys)
         if a.default_binding or #keys>0 then
-            local value = #keys > 0 and table.concat(keys,", ") or T("Unassigned")
-            local other = winners[a.default_binding]
+            local display={}
+            for _,key in ipairs(keys) do display[#display+1]=display_binding(key) end
+            local value = #display > 0 and table.concat(display,", ") or T("Unassigned")
+            local default=canonical_default(a.default_binding)
+            local other = winners[default]
             if other and binding_message(other.cmd) ~= a.script_message then
-                local source = safe_label(other.owner) or safe_label(other.section) or "mpv"
-                value = value.."   ·   "..a.default_binding.." "..T("overridden by").." "..source
+                local source = safe_label(other.owner)
+                    or (other.section=="default" and (other.is_weak and "mpv" or "input.conf")
+                        or safe_label(other.section)) or "mpv"
+                value = value.."   ·   "..display_binding(default).." "..T("overridden by").." "..source
             end
             labels[#labels+1] = T(a.default_label).."    "..value
         end
@@ -3113,9 +3382,11 @@ local function build_tools(state)
             },
             {
                 label = T("Copy Title"),
-                disabled = mp.get_property("media-title","")=="",
+                disabled = mp.get_property("path","")=="",
                 action = function()
-                    copy_text(mp.get_property("media-title", ""), T("Copied title"))
+                    local path = mp.get_property("path","")
+                    local title = path~="" and M.display_title(path, mp.get_property("media-title","")) or ""
+                    copy_text(title, T("Copied title"))
                 end,
             },
             {
@@ -3129,8 +3400,8 @@ local function build_tools(state)
             },
             { kind = "separator" },
             {
-                label = T("Export Lossless A-B Clip"),
-                value = (state and state.clip_exporting) and T("Exporting clip") or T("Keyframe-aligned cut"),
+                label = T("Export A-B Clip"),
+                value = (state and state.clip_exporting) and T("Exporting clip") or T("Keyframe cut"),
                 disabled = not state or state.clip_exporting or not mp.get_property_bool("seekable")
                     or mp.get_property("path","")=="" or mp.get_property("path",""):find("://",1,true)~=nil
                     or not (mp.get_property_number("ab-loop-a",-1)>=0
@@ -3139,9 +3410,10 @@ local function build_tools(state)
             },
             {
                 label = T("Render HUD"), toggle = (hud),
-                disabled = not state,
-                pill = hud and "ON" or nil,
-                pill_active = hud,
+                disabled = not state or not has_picture(state),
+                value = not has_picture(state) and T("Unavailable") or nil,
+                pill = has_picture(state) and hud and "ON" or nil,
+                pill_active = has_picture(state) and hud,
                 keep_open = true,
                 action = function() mp.commandv("script-message", "neon-hud-toggle") end,
             },

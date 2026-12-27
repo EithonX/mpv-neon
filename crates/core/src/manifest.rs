@@ -249,6 +249,24 @@ impl Manifest {
             .filter(|a| a.kind != AssetKind::Unknown && a.tiers.contains(&lookup))
             .collect()
     }
+
+    pub fn distribution_assets(&self) -> Vec<&ManifestAsset> {
+        self.assets
+            .iter()
+            .filter(|asset| {
+                asset.kind != AssetKind::Unknown
+                    && asset.tiers.iter().any(|tier| {
+                        matches!(
+                            tier,
+                            ManifestTier::Purist
+                                | ManifestTier::Lite
+                                | ManifestTier::Balanced
+                                | ManifestTier::High
+                        )
+                    })
+            })
+            .collect()
+    }
 }
 
 fn valid_https_url(url: &str) -> bool {

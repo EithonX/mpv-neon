@@ -223,15 +223,110 @@ fn source(paths: &InstallPaths) -> Result<(NeonConfig, String), SyncError> {
     Ok((cfg, fingerprint))
 }
 
-pub fn sync(paths: &InstallPaths) -> Result<bool, SyncError> {
+fn lock_install(paths: &InstallPaths) -> Result<atomic::ManagerLock, SyncError> {
     paths.validate_target_dir()?;
     atomic::validate_destination_ancestors(
         &paths.root_dir,
         &atomic::ownership_path(&paths.config_dir),
     )?;
-    let _lock = atomic::lock(&paths.root_dir)?;
+    let lock = atomic::lock(&paths.root_dir)?;
     atomic::recover_interrupted_transaction(&paths.root_dir)?;
+    Ok(lock)
+}
+
+#[cfg(test)]
+pub fn sync(paths: &InstallPaths) -> Result<bool, SyncError> {
+    let _lock = lock_install(paths)?;
     sync_locked(paths)
+}
+
+fn verify_playback_components(paths: &InstallPaths) -> Result<(), SyncError> {
+    let repair = |detail: String| {
+        SyncError::Update(format!(
+            "Neon playback files need repair: {detail}. Run neon repair, or use neon open --safe to play without Neon."
+        ))
+    };
+    let ownership = atomic::load_ownership(&paths.config_dir)
+        .map_err(repair)?
+        .ok_or_else(|| repair("missing ownership receipt".into()))?;
+    let versions = crate::provision::Versions::read_receipt(paths)
+        .map_err(repair)?
+        .ok_or_else(|| repair("missing versions receipt".into()))?;
+    let plugin = format!("scripts/{}", paths.plugin_filename);
+    let mut required = vec![plugin.clone()];
+    required.extend(
+        [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ]
+        .into_iter()
+        .map(|name| format!("scripts/neon_ui/{name}")),
+    );
+    for relative in required {
+        let path = paths.config_dir.join(&relative);
+        atomic::validate_destination_ancestors(&paths.root_dir, &path).map_err(repair)?;
+        if !ownership.config_files.contains(&relative) {
+            return Err(repair(format!("{relative} is not recorded as managed")));
+        }
+        let expected = versions
+            .recorded_digest(&relative)
+            .ok_or_else(|| repair(format!("{relative} has no integrity record")))?;
+        if !atomic::regular_file_metadata(&path)
+            .map_err(|error| repair(error.to_string()))?
+            .is_some_and(|metadata| metadata.len() > 0)
+            || (relative == plugin && !crate::native_binary_ok(&path))
+            || !crate::provision::digest(&path)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        {
+            return Err(repair(format!(
+                "{relative} is missing, damaged or unverified"
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let expected = versions
+            .recorded_digest("mpv.exe")
+            .ok_or_else(|| repair("mpv.exe has no integrity record".into()))?;
+        if !ownership.runtime_files.iter().any(|name| name == "mpv.exe")
+            || atomic::validate_destination_ancestors(&paths.root_dir, &paths.mpv_bin).is_err()
+            || !crate::native_binary_ok(&paths.mpv_bin)
+            || !crate::provision::digest(&paths.mpv_bin)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        {
+            return Err(repair("mpv.exe is missing, damaged or unverified".into()));
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_open(paths: &InstallPaths) -> Result<atomic::ManagerLock, SyncError> {
+    let lock = lock_install(paths)?;
+    verify_playback_components(paths)?;
+    crate::provision::require_supported_mpv(&paths.mpv_bin).map_err(|error| {
+        SyncError::Update(format!(
+            "{error} Use neon open --safe to play without Neon."
+        ))
+    })?;
+    let (cfg, _) = source(paths)?;
+    crate::provision::require_profile_shaders(paths, cfg.effective_tier()).map_err(|error| {
+        SyncError::Update(format!(
+            "{error} Use neon open --safe to play without Neon."
+        ))
+    })?;
+    if crate::provision::complete_generated_adapter_receipts(paths, &lock, cfg.effective_tier())? {
+        crate::ui::phase_info("Upgrade", "verified generated script receipts completed");
+    }
+    crate::provision::verify_playback_adapters(paths).map_err(|error| {
+        SyncError::Update(format!(
+            "{error} Use neon open --safe to play without Neon."
+        ))
+    })?;
+    sync_locked(paths)?;
+    Ok(lock)
 }
 
 pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {

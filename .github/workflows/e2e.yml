@@ -20,7 +20,7 @@ jobs:
       - name: Install Rust, mpv, and ffmpeg
         run: |
           pacman -Sy --noconfirm --needed archlinux-keyring
-          pacman -Syu --noconfirm --needed base-devel cmake nasm perl rustup mpv ffmpeg python ttf-dejavu
+          pacman -Syu --noconfirm --needed base-devel cmake nasm perl rustup mpv ffmpeg python openssl ttf-dejavu
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
           rustc --version
           MPV_VER="$(mpv --version | head -n1 | sed -n 's/^mpv v\{0,1\}\([0-9][0-9.]*\).*/\1/p')"
@@ -29,12 +29,15 @@ jobs:
         run: cargo build --locked --workspace
       - name: E2e smoke
         run: python3 scripts/e2e_smoke.py
-      - name: Fetch checksum-pinned ModernZ test asset
+      - name: Fetch checksum-pinned visual fixtures
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, urllib.request
+          import hashlib, json, os, pathlib, sys, urllib.request
+          sys.path.insert(0, "scripts")
+          from settings_smoke import settings_fonts
           manifest = json.load(open("manifest.json"))
-          for asset_id, env_name in (("modernz_lua", "NEON_MODERNZ_LUA"), ("modernz_icons", "NEON_MODERNZ_ICONS")):
+          for asset_id, env_name in (("modernz_lua", "NEON_MODERNZ_LUA"), ("modernz_icons", "NEON_MODERNZ_ICONS"),
+                                     ("pause_indicator_lite", "NEON_PAUSE_INDICATOR_LUA")):
               asset = next(a for a in manifest["assets"] if a["id"] == asset_id)
               target = pathlib.Path(os.environ["RUNNER_TEMP"]) / pathlib.Path(asset["dest"]).name
               with urllib.request.urlopen(asset["url"], timeout=30) as response:
@@ -44,6 +47,10 @@ jobs:
               target.write_bytes(data)
               with open(os.environ["GITHUB_ENV"], "a") as out:
                   out.write(f"{env_name}={target}\n")
+          fonts_root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "neon-visual-fonts"
+          settings_fonts(fonts_root, include_icons=False)
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              out.write(f"NEON_TEXT_FONT_DIR={fonts_root / 'fonts'}\n")
           PY
       - name: Generated configuration playback journeys
         run: python3 scripts/playback_journeys.py
@@ -58,7 +65,9 @@ jobs:
       - name: Reload and one-shot stop
         run: python3 scripts/queue_smoke.py
       - name: Automatic skip and explicit navigation
-        run: python3 scripts/skip_navigation_smoke.py
+        run: |
+          python3 scripts/skip_navigation_smoke.py
+          python3 scripts/skip_provider_journeys.py
       - name: Loop range, repetitions and session timer
         run: python3 scripts/loop_timer_smoke.py
       - name: History visibility and deletion
@@ -80,12 +89,15 @@ jobs:
       - name: Signal smoke
         run: python3 scripts/signal_smoke.py
       - name: Discovery smoke
-        run: python3 scripts/discovery_smoke.py
+        run: |
+          python3 scripts/discovery_smoke.py
+          python3 scripts/online_subtitle_journeys.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: failure()
+        if: ${{ !cancelled() }}
         with:
           name: neon-runtime
           path: |
             target/neon-runtime/runtime.json
             target/neon-ui/*.png
           if-no-files-found: ignore
+          retention-days: 3

@@ -50,7 +50,7 @@ fn eval(
 
 #[test]
 fn select_subtitles_consistently_across_dub_and_translation_tracks() {
-    // Default dub signs.
+    // Default Primary includes dialogue even when audio matches.
     let s01 = eval(
         SubtitleMode::Primary,
         "eng",
@@ -61,7 +61,7 @@ fn select_subtitles_consistently_across_dub_and_translation_tracks() {
             sub(3, "English [CC]", "eng", "subrip", false, false, false),
         ],
     );
-    assert_eq!(s01, (Some(1), None));
+    assert_eq!(s01, (Some(2), None));
 
     // Actual dub words beat translation.
     let s02 = eval(
@@ -240,7 +240,7 @@ fn rejects_neural_luma_at_1_2x() {
     let plan = build_quality_plan(
         HardwareTier::High,
         ShaderMode::Auto,
-        DebandMode::Auto,
+        DebandMode::Off,
         None,
         &signals,
         &metrics,

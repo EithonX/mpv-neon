@@ -144,6 +144,7 @@ fn ordinal_number(token: &str) -> Option<u32> {
 
 fn roman_number(token: &str) -> Option<u32> {
     match token.to_ascii_uppercase().as_str() {
+        "I" => Some(1),
         "II" => Some(2),
         "III" => Some(3),
         "IV" => Some(4),
@@ -165,7 +166,7 @@ pub(crate) fn extract_season_marker(title: &str) -> (String, Option<u32>) {
         let last = tokens[tokens.len() - 1].trim_matches(|c: char| !c.is_ascii_alphanumeric());
         let prev = tokens[tokens.len() - 2].trim_matches(|c: char| !c.is_ascii_alphanumeric());
         if prev.eq_ignore_ascii_case("season")
-            && let Ok(n) = last.parse::<u32>()
+            && let Some(n) = last.parse::<u32>().ok().or_else(|| roman_number(last))
             && (1..=20).contains(&n)
         {
             return (clean(tokens.len() - 2), Some(n));
@@ -182,9 +183,6 @@ pub(crate) fn extract_season_marker(title: &str) -> (String, Option<u32>) {
             && let Ok(n) = rest.parse::<u32>()
             && (1..=20).contains(&n)
         {
-            return (clean(tokens.len() - 1), Some(n));
-        }
-        if let Some(n) = roman_number(last) {
             return (clean(tokens.len() - 1), Some(n));
         }
     }
@@ -218,7 +216,7 @@ pub fn parse_anime_episode(filename: &str) -> Option<AnimeEpisode> {
         _ => base,
     };
 
-    let cleaned = strip_bracket_groups(stem);
+    let cleaned = strip_release_groups(stem)?;
     for (i, _) in cleaned.match_indices('.') {
         let mut prefix = cleaned[..i]
             .split([' ', '.', '_'])
@@ -299,21 +297,112 @@ pub fn parse_anime_episode(filename: &str) -> Option<AnimeEpisode> {
     })
 }
 
-fn strip_bracket_groups(s: &str) -> String {
+fn identity_group(group: &str) -> bool {
+    group
+        .trim()
+        .parse::<u16>()
+        .is_ok_and(|year| (1900..=2099).contains(&year))
+        || group.split_whitespace().any(|word| {
+            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let upper = word.to_ascii_uppercase();
+            matches!(
+                upper.as_str(),
+                "SEASON" | "PART" | "OVA" | "OAD" | "SP" | "SPECIAL" | "SPECIALS" | "NCOP" | "NCED"
+            ) || parse_season_episode_token(word).is_some()
+                || upper.strip_prefix('S').is_some_and(|tail| {
+                    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+}
+
+fn technical_group(group: &str) -> bool {
+    let mut tokens = group
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .peekable();
+    tokens.peek().is_some()
+        && tokens.all(|token| {
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "360p"
+                    | "480p"
+                    | "576p"
+                    | "720p"
+                    | "1080p"
+                    | "1440p"
+                    | "2160p"
+                    | "4k"
+                    | "uhd"
+                    | "hdr"
+                    | "hdr10"
+                    | "dv"
+                    | "x264"
+                    | "x265"
+                    | "h264"
+                    | "h265"
+                    | "avc"
+                    | "hevc"
+                    | "av1"
+                    | "8bit"
+                    | "10bit"
+                    | "12bit"
+                    | "bd"
+                    | "bdrip"
+                    | "bluray"
+                    | "blu"
+                    | "ray"
+                    | "web"
+                    | "dl"
+                    | "webdl"
+                    | "webrip"
+                    | "remux"
+                    | "aac"
+                    | "flac"
+                    | "opus"
+                    | "dual"
+                    | "audio"
+            )
+        })
+}
+
+fn strip_release_groups(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
-    let mut square = 0usize;
-    let mut paren = 0usize;
+    let mut group = String::new();
+    let mut open = None;
+    let mut depth = 0usize;
     for ch in s.chars() {
-        match ch {
-            '[' => square += 1,
-            ']' => square = square.saturating_sub(1),
-            '(' => paren += 1,
-            ')' => paren = paren.saturating_sub(1),
-            _ if square == 0 && paren == 0 => out.push(ch),
-            _ => {}
+        if let Some(marker) = open {
+            if ch == marker {
+                depth += 1;
+                group.push(' ');
+            } else if (marker == '[' && ch == ']') || (marker == '(' && ch == ')') {
+                depth -= 1;
+                if depth == 0 {
+                    if (marker == '[' && identity_group(&group))
+                        || (marker == '(' && !technical_group(&group))
+                    {
+                        out.push_str(&group);
+                    }
+                    out.push(' ');
+                    open = None;
+                } else {
+                    group.push(' ');
+                }
+            } else {
+                group.push(ch);
+            }
+        } else if matches!(ch, '[' | '(') {
+            open = Some(ch);
+            depth = 1;
+            group.clear();
+            out.push(' ');
+        } else if matches!(ch, ']' | ')') {
+            return None;
+        } else {
+            out.push(ch);
         }
     }
-    out
+    open.is_none().then_some(out)
 }
 
 fn collapse_spaces(s: &str) -> String {
@@ -657,6 +746,55 @@ mod tests {
                 .map(|p| (p.title, p.season, p.episode)),
             Some(("Show Name".to_string(), None, 5))
         );
+    }
+
+    #[test]
+    fn meaningful_parentheses_and_franchise_numbers_are_not_discarded() {
+        for (name, title, season) in [
+            (
+                "[Group] Example (Season 2) - 03 [1080p].mkv",
+                "Example",
+                Some(2),
+            ),
+            (
+                "[Group] Example [Season 2] - 03 [1080p].mkv",
+                "Example",
+                Some(2),
+            ),
+            ("Example Season III - 03.mkv", "Example", Some(3)),
+            ("Lupin III - 03.mkv", "Lupin III", None),
+            (
+                "Example (BD 1080p x265 10bit FLAC) - 03.mkv",
+                "Example",
+                None,
+            ),
+            ("Example [2012] - 03.mkv", "Example 2012", None),
+            (
+                "JoJo's Bizarre Adventure (Stardust Crusaders) - 03.mkv",
+                "JoJo's Bizarre Adventure Stardust Crusaders",
+                None,
+            ),
+            ("Example (2012) - 03.mkv", "Example 2012", None),
+            ("Example (1993) - 03.mkv", "Example 1993", None),
+        ] {
+            assert_eq!(
+                parse_anime_episode(name),
+                Some(AnimeEpisode {
+                    title: title.into(),
+                    season,
+                    episode: 3
+                }),
+                "{name}"
+            );
+        }
+        for name in [
+            "Example (OVA) - 03.mkv",
+            "Example [OVA] - 03.mkv",
+            "Example (Part 2) - 03.mkv",
+            "Example - 03 [S01E04].mkv",
+        ] {
+            assert_eq!(parse_anime_episode(name), None, "{name}");
+        }
     }
 
     #[test]

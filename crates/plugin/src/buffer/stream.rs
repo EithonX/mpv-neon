@@ -1,4 +1,5 @@
 use super::reader::{Prepared, Shared};
+use crate::mpv_abi::FileHook;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{
     Arc, Mutex,
@@ -8,8 +9,6 @@ use std::sync::{
 type Ptr = *mut c_void;
 type Open = unsafe extern "C" fn(Ptr, *const c_char, *mut Info) -> c_int;
 type Register = unsafe extern "C" fn(Ptr, *const c_char, Ptr, Open) -> c_int;
-type Hook = unsafe extern "C" fn(Ptr, u64, *const c_char, c_int) -> c_int;
-type Continue = unsafe extern "C" fn(Ptr, u64) -> c_int;
 
 #[repr(C)]
 struct Info {
@@ -23,10 +22,6 @@ struct Info {
 
 #[unsafe(no_mangle)]
 pub static pfn_mpv_stream_cb_add_ro: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-#[unsafe(no_mangle)]
-pub static pfn_mpv_hook_add: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-#[unsafe(no_mangle)]
-pub static pfn_mpv_hook_continue: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 struct Ticket {
     owner: usize,
@@ -37,28 +32,25 @@ static PENDING: Mutex<Option<Ticket>> = Mutex::new(None);
 
 pub struct Registration {
     handle: Ptr,
-    resume: Continue,
+    hook: FileHook,
 }
 
 impl Registration {
     pub fn new(handle: Ptr) -> Option<Self> {
         let register = pfn_mpv_stream_cb_add_ro.load(Ordering::Acquire);
-        let hook = pfn_mpv_hook_add.load(Ordering::Acquire);
-        let resume = pfn_mpv_hook_continue.load(Ordering::Acquire);
-        if register.is_null() || hook.is_null() || resume.is_null() {
+        if register.is_null() {
             return None;
         }
         // SAFETY: mpv's C plugin loader initializes these symbols before plugin entry.
         unsafe {
             let register: Register = std::mem::transmute(register);
-            let hook: Hook = std::mem::transmute(hook);
-            let resume: Continue = std::mem::transmute(resume);
-            if register(handle, c"neonbuf".as_ptr(), handle, open) < 0
-                || hook(handle, 0, c"on_load".as_ptr(), 30) < 0
-            {
+            if register(handle, c"neonbuf".as_ptr(), handle, open) < 0 {
                 return None;
             }
-            Some(Self { handle, resume })
+            Some(Self {
+                handle,
+                hook: FileHook::load(handle)?,
+            })
         }
     }
     pub fn offer(&self, prepared: Prepared) -> Option<String> {
@@ -80,10 +72,7 @@ impl Registration {
         }
     }
     pub fn resume(&self, id: u64) {
-        // SAFETY: run on the host's event loop with a live hook id.
-        unsafe {
-            (self.resume)(self.handle, id);
-        }
+        self.hook.resume(id);
     }
 }
 

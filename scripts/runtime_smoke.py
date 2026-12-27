@@ -15,6 +15,7 @@ local utils = require "mp.utils"
 local step, start = 1, mp.get_time()
 local state
 local last_generation = 0
+local compare_deband_ready = false
 local function msg(...) mp.commandv("script-message", ...) end
 local function advance()
     print("OBSERVATION=" .. utils.format_json({
@@ -61,6 +62,12 @@ mp.add_periodic_timer(0.05, function()
         if not matches(1,"dual",1,nil) then return end
         next_file()
     elseif step==6 and matches(2,"dual",1,2) then
+        if not compare_deband_ready then
+            compare_deband_ready=true
+            msg("neon-deband-toggle")
+            return
+        end
+        if not mp.get_property_bool("deband") then return end
         advance()
         msg("neon-ab-bypass","on")
     elseif step==7 and state.ab_bypass then
@@ -70,7 +77,7 @@ mp.add_periodic_timer(0.05, function()
         if mp.get_property_bool("deband") then return end
         advance()
         msg("neon-ab-bypass","off")
-    elseif step==9 and not state.ab_bypass and mp.get_property_bool("deband") then
+    elseif step==9 and not state.ab_bypass and not mp.get_property_bool("deband") then
         advance()
         msg("neon-set-shader-mode","purist")
     elseif step==10 and state.picture.applied=="purist_configured" and not mp.get_property_bool("deband") then
@@ -127,6 +134,8 @@ def main():
             assert workload["source"] == source and workload.get("limit") is None, workload
         if any(row["picture"]["applied"]!="bypassed" or row["deband"] for row in observations[6:8]):
             raise SystemExit("Compare did not preserve base picture")
+        if not observations[5]["deband"] or observations[8]["deband"]:
+            raise SystemExit("Compare did not retain the requested deband change after release")
         report=Path(__file__).resolve().parents[1]/"target/neon-runtime"
         report.mkdir(parents=True,exist_ok=True)
         (report/"runtime.json").write_text(json.dumps(observations,indent=2)+"\n",encoding="utf-8")
@@ -136,7 +145,7 @@ def main():
 PICTURE_DRIVER = r"""
 local mp=require "mp"
 local utils=require "mp.utils"
-local step,start=1,mp.get_time()
+local step,start=0,mp.get_time()
 local function msg(...) mp.commandv("script-message",...) end
 local function advance() step=step+1; start=mp.get_time() end
 local function read(key)
@@ -153,7 +162,12 @@ mp.add_periodic_timer(.035,function()
     local gen=tostring(state.generation)
     local sid=mp.get_property_number("sid")
     local deband=mp.get_property_bool("deband")
-    if step==1 and sid then
+    if step==0 and sid then
+        if deband or #(mp.get_property_native("glsl-shaders") or {})~=0 then return fail("unexpected optional processing") end
+        advance(); msg("neon-ab-bypass","on")
+    elseif step==1 and sid then
+        if state.ab_bypass then return fail("no-op comparison reported active") end
+        if mp.get_time()-start<.25 then return end
         if (mp.get_property_native("user-data/neon/lookup") or "")~="" or (mp.get_property_native("user-data/neon/skipdb-lookup") or "")~="" then return fail("offline lookup enabled") end
         if deband then return fail("unexpected initial deband") end
         advance(); msg("neon-deband-toggle")

@@ -42,6 +42,8 @@ struct CaseSub {
 #[derive(Debug, Deserialize, Default)]
 struct CaseOptions {
     #[serde(default)]
+    always_dialogue: Option<bool>,
+    #[serde(default)]
     prefer_accessibility: bool,
     #[serde(default)]
     allow_translation_second: bool,
@@ -87,7 +89,10 @@ fn run_case(case: &SelectionCase, tracks: &[SubTrack]) -> ExpectedSlots {
         selected: true,
     };
     let opts = SelectionOptions {
-        always_dialogue: false,
+        always_dialogue: case
+            .options
+            .always_dialogue
+            .unwrap_or(SelectionOptions::default().always_dialogue),
         prefer_accessibility: case.options.prefer_accessibility,
         allow_translation_second: case.options.allow_translation_second,
         dubtitles_only: case.options.dubtitles_only,
@@ -228,12 +233,18 @@ fn external_origin_alone_proves_nothing() {
 
 #[test]
 fn negated_forced_is_not_a_signs_track() {
-    let case = &load_cases()[0];
-    let mut tracks = to_sub_tracks(case);
+    let mut case = load_cases()
+        .into_iter()
+        .find(|case| case.id == "S01")
+        .unwrap();
+    let mut tracks = to_sub_tracks(&case);
     tracks.truncate(1);
     tracks[0].title = "Not Forced".into();
     tracks[0].forced = false;
-    assert_eq!(run_case(case, &tracks).primary, None);
+    case.options.always_dialogue = Some(false);
+    assert_eq!(run_case(&case, &tracks).primary, None);
+    case.options.always_dialogue = Some(true);
+    assert_eq!(run_case(&case, &tracks).primary, Some(1));
 }
 
 #[test]

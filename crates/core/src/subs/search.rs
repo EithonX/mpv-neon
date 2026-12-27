@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::nonneg_u64;
 
@@ -14,6 +16,10 @@ pub struct SearchMatch {
     pub start_sec: f64,
     pub timestamp_str: String,
     pub snippet: String,
+    #[serde(default)]
+    pub match_start_byte: usize,
+    #[serde(default)]
+    pub match_end_byte: usize,
 }
 
 pub(crate) fn format_timestamp(secs: f64) -> String {
@@ -80,12 +86,30 @@ fn collapse_ws(s: &str) -> String {
 
 pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
     let trimmed = content.trim_start_matches('\u{feff}').trim_start();
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered.contains("[events]") || lowered.starts_with("[script info]") {
-        parse_ass(trimmed)
-    } else {
-        parse_srt_or_vtt(trimmed)
+    let mut lines = trimmed.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line == "WEBVTT"
+            || line
+                .strip_prefix("WEBVTT")
+                .is_some_and(|s| s.starts_with([' ', '\t']))
+            || parse_srt_vtt_timing(line).is_some()
+        {
+            break;
+        }
+        if line.eq_ignore_ascii_case("[events]") || line.eq_ignore_ascii_case("[script info]") {
+            if lines
+                .peek()
+                .is_some_and(|next| parse_srt_vtt_timing(next).is_some())
+            {
+                break;
+            }
+            return parse_ass(trimmed);
+        }
     }
+    parse_srt_or_vtt(trimmed)
 }
 
 const DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -328,10 +352,7 @@ fn parse_srt_vtt_block(lines: &[&str]) -> Option<SubtitleCue> {
         }
         (*second, rest)
     };
-    let (lhs, rhs) = timing_line.split_once("-->")?;
-    let start = parse_srt_vtt_time(lhs.trim())?;
-    let rhs_time = rhs.split_whitespace().next().unwrap_or("");
-    let end = parse_srt_vtt_time(rhs_time).filter(|&end| end > start)?;
+    let (start, end) = parse_srt_vtt_timing(timing_line)?;
     let text = strip_ass_and_html_tags(&text_lines.join(" "));
     if text.is_empty() {
         return None;
@@ -341,6 +362,14 @@ fn parse_srt_vtt_block(lines: &[&str]) -> Option<SubtitleCue> {
         end_secs: end,
         text,
     })
+}
+
+fn parse_srt_vtt_timing(line: &str) -> Option<(f64, f64)> {
+    let (lhs, rhs) = line.split_once("-->")?;
+    let start = parse_srt_vtt_time(lhs.trim())?;
+    let rhs_time = rhs.split_whitespace().next().unwrap_or("");
+    let end = parse_srt_vtt_time(rhs_time).filter(|&end| end > start)?;
+    Some((start, end))
 }
 
 fn parse_ass_time(s: &str) -> Option<f64> {
@@ -381,6 +410,85 @@ fn parse_srt_vtt_time(s: &str) -> Option<f64> {
     }
 }
 
+const SNIPPET_SCALARS: usize = 320;
+const BEFORE_MATCH_SCALARS: usize = 24;
+
+fn original_span(text: &str, lower_span: Range<usize>) -> Range<usize> {
+    let mut lower_offset = 0;
+    let mut start = 0;
+    let mut end = text.len();
+    for (offset, ch) in text.char_indices() {
+        let next = lower_offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if lower_offset <= lower_span.start && lower_span.start < next {
+            start = offset;
+        }
+        if lower_offset < lower_span.end && lower_span.end <= next {
+            end = offset + ch.len_utf8();
+            break;
+        }
+        lower_offset = next;
+    }
+    start..end
+}
+
+fn grapheme_span(text: &str, span: Range<usize>) -> Range<usize> {
+    let mut start = span.start;
+    let mut end = span.end;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let next = offset + grapheme.len();
+        if offset <= span.start && span.start < next {
+            start = offset;
+        }
+        if offset < span.end && span.end <= next {
+            end = next;
+            break;
+        }
+    }
+    start..end
+}
+
+fn excerpt(text: &str, lower_span: Range<usize>) -> (String, Range<usize>) {
+    let focus = grapheme_span(text, original_span(text, lower_span));
+    if text.chars().take(SNIPPET_SCALARS + 1).count() <= SNIPPET_SCALARS {
+        return (text.to_owned(), focus);
+    }
+
+    let mut start = focus.start;
+    let mut context = BEFORE_MATCH_SCALARS;
+    for grapheme in text[..focus.start].graphemes(true).rev() {
+        let scalars = grapheme.chars().take(context + 1).count();
+        if scalars > context {
+            break;
+        }
+        start -= grapheme.len();
+        context -= scalars;
+    }
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    let prefix = snippet.len();
+    let mut used = usize::from(start > 0);
+    let mut copied_end = start;
+    for grapheme in text[start..].graphemes(true) {
+        let remaining = SNIPPET_SCALARS - used;
+        let scalars = grapheme.chars().take(remaining + 1).count();
+        let needs_suffix = copied_end + grapheme.len() < text.len();
+        if scalars > remaining.saturating_sub(usize::from(needs_suffix)) {
+            break;
+        }
+        snippet.push_str(grapheme);
+        copied_end += grapheme.len();
+        used += scalars;
+    }
+    let range =
+        prefix + focus.start.min(copied_end) - start..prefix + focus.end.min(copied_end) - start;
+    if copied_end < text.len() {
+        snippet.push('…');
+    }
+    (snippet, range)
+}
+
 pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<SearchMatch> {
     let q = query.trim().to_lowercase();
     if q.is_empty() || limit == 0 {
@@ -392,16 +500,22 @@ pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<Searc
 
     for cue in cues {
         let low = cue.text.to_lowercase();
-        if low.contains(&q) {
-            exact.push(cue);
+        if let Some(start) = low.find(&q) {
+            exact.push((cue, start..start + q.len()));
             if exact.len() == limit {
                 break;
             }
         } else if token_hits.len() < limit
             && tokens.len() > 1
-            && tokens.iter().all(|tok| low.contains(tok))
+            && let Some((first, last)) =
+                tokens
+                    .iter()
+                    .try_fold((usize::MAX, 0), |(first, last), token| {
+                        let at = low.find(token)?;
+                        Some((first.min(at), last.max(at + token.len())))
+                    })
         {
-            token_hits.push(cue);
+            token_hits.push((cue, first..last));
         }
     }
 
@@ -409,10 +523,15 @@ pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<Searc
         .into_iter()
         .chain(token_hits)
         .take(limit)
-        .map(|c| SearchMatch {
-            start_sec: c.start_secs,
-            timestamp_str: format_timestamp(c.start_secs),
-            snippet: c.text.chars().take(320).collect(),
+        .map(|(c, span)| {
+            let (snippet, range) = excerpt(&c.text, span);
+            SearchMatch {
+                start_sec: c.start_secs,
+                timestamp_str: format_timestamp(c.start_secs),
+                snippet,
+                match_start_byte: range.start,
+                match_end_byte: range.end,
+            }
         })
         .collect()
 }
@@ -539,6 +658,30 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_format_is_determined_before_dialogue_text() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\nThe [Events] calendar is ready.";
+        assert_eq!(validate_downloaded_srt(srt), Ok(()));
+        assert_eq!(search_cues(&parse_subtitles(srt), "calendar", 12).len(), 1);
+        for cue in [
+            "1\n00:00:01,000 --> 00:00:03,000\n[Events]\nCalendar",
+            "[Events]\n00:00:01,000 --> 00:00:03,000\nCalendar",
+            "WEBVTT title\n\n00:01.000 --> 00:03.000\n[Script Info]\n[Events] Calendar",
+        ] {
+            let hits = search_cues(&parse_subtitles(cue), "calendar", 12);
+            assert_eq!(hits.len(), 1, "{cue}");
+            assert_eq!(hits[0].start_sec, 1.);
+        }
+        for ass in [
+            "\u{feff}; 00:00:01,000 --> 00:00:03,000\n\n[Script Info]\nTitle: Test\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01,0:00:03,Calendar",
+            "; Comment\n[events]\nFormat: Start, End, Text\nDialogue: 0:00:01,0:00:03,Calendar",
+        ] {
+            let cues = parse_subtitles(ass);
+            assert_eq!(cues.len(), 1, "{ass}");
+            assert_eq!(cues[0].text, "Calendar");
+        }
+    }
+
+    #[test]
     fn parses_ass_with_custom_format_order_and_strips_tags() {
         let ass = "\
 [Script Info]
@@ -580,6 +723,91 @@ Open the blue key box now.
         let ranked = search_cues(&cues, "red key", 12);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].timestamp_str, "00:10");
+    }
+
+    #[test]
+    fn long_dialogue_excerpts_retain_the_search_match() {
+        let cues = [
+            SubtitleCue {
+                start_secs: 7.0,
+                end_secs: 8.0,
+                text: format!(
+                    "{}red door and the blue key at the end",
+                    "Unrelated dialogue. ".repeat(50)
+                ),
+            },
+            SubtitleCue {
+                start_secs: 12.0,
+                end_secs: 13.0,
+                text: format!("{}red key", "Earlier text. ".repeat(90)),
+            },
+        ];
+        let ranked = search_cues(&cues, "red key", 2);
+        assert_eq!(
+            ranked.iter().map(|c| c.start_sec).collect::<Vec<_>>(),
+            [12.0, 7.0]
+        );
+        assert!(
+            ranked[0].snippet.contains("red key"),
+            "exact match hidden from excerpt"
+        );
+        assert!(
+            ranked[1].snippet.contains("red door") && ranked[1].snippet.contains("blue key"),
+            "token matches hidden from excerpt"
+        );
+        assert!(
+            ranked
+                .iter()
+                .all(|c| c.snippet.starts_with('…') && c.snippet.chars().count() <= 320)
+        );
+        assert_eq!(
+            &ranked[0].snippet[ranked[0].match_start_byte..ranked[0].match_end_byte],
+            "red key"
+        );
+        assert_eq!(
+            &ranked[1].snippet[ranked[1].match_start_byte..ranked[1].match_end_byte],
+            "red door and the blue key"
+        );
+    }
+
+    #[test]
+    fn excerpt_spans_preserve_original_unicode_and_graphemes() {
+        let cue = |text: String| SubtitleCue {
+            start_secs: 2.0,
+            end_secs: 3.0,
+            text,
+        };
+        for (text, query, original) in [
+            (
+                format!("{}İstanbul and cafe\u{301} after", "İ earlier ".repeat(100)),
+                "i\u{307}stanbul",
+                "İstanbul",
+            ),
+            (format!("{}ΟΣ at the end", "世界 ".repeat(150)), "ος", "ΟΣ"),
+            (
+                format!("{}cafe\u{301} and Bengali বাংলা", "a ".repeat(200)),
+                "e",
+                "e\u{301}",
+            ),
+            (format!("{}বাংলা and 👩‍💻", "先 ".repeat(180)), "বাংলা", "বাংলা"),
+            (format!("{}👩‍💻 works", "先 ".repeat(180)), "💻", "👩‍💻"),
+        ] {
+            // The first single-letter match is intentionally within 'café' in this fixture.
+            let hits = search_cues(&[cue(text)], query, 1);
+            let hit = &hits[0];
+            assert_eq!(
+                &hit.snippet[hit.match_start_byte..hit.match_end_byte],
+                original
+            );
+            assert!(hit.snippet.chars().count() <= SNIPPET_SCALARS);
+            assert!(hit.snippet.is_char_boundary(hit.match_start_byte));
+            assert!(hit.snippet.is_char_boundary(hit.match_end_byte));
+        }
+        let huge = cue(format!("x{}", "\u{301}".repeat(800)));
+        let hit = &search_cues(&[huge], "x", 1)[0];
+        assert!(hit.snippet.chars().count() <= SNIPPET_SCALARS);
+        assert_eq!(hit.match_start_byte, hit.match_end_byte);
+        assert_eq!(hit.snippet, "…");
     }
 
     #[test]

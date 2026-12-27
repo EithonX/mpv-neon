@@ -50,12 +50,23 @@ pub struct SubFeatures {
     pub external: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionOptions {
     pub always_dialogue: bool,
     pub prefer_accessibility: bool,
     pub allow_translation_second: bool,
     pub dubtitles_only: bool,
+}
+
+impl Default for SelectionOptions {
+    fn default() -> Self {
+        Self {
+            always_dialogue: true,
+            prefer_accessibility: false,
+            allow_translation_second: false,
+            dubtitles_only: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,12 +98,18 @@ impl LangTag {
         if trimmed.is_empty() {
             return None;
         }
-        let mut parts = trimmed.split(['-', '_']).filter(|p| !p.is_empty());
+        let mut parts = trimmed.split(['-', '_']);
         let first = parts.next()?;
         let base = canonical_lang_base(first)?;
+        if !(2..=3).contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
         let mut script = None;
         let mut region = None;
         for sub in parts {
+            if sub.is_empty() || sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
             if sub.len() == 4 && sub.chars().all(|c| c.is_ascii_alphabetic()) && script.is_none() {
                 script = Some(sub.to_string());
             } else if ((sub.len() == 2 && sub.chars().all(|c| c.is_ascii_alphabetic()))
@@ -193,23 +210,23 @@ pub struct SubSelection {
 fn canonical_lang_base(base: &str) -> Option<&str> {
     match base {
         "" | "und" | "zxx" | "mis" | "mul" => None,
-        "en" | "eng" => Some("en"),
-        "es" | "spa" => Some("es"),
-        "fr" | "fre" | "fra" => Some("fr"),
-        "de" | "ger" | "deu" => Some("de"),
-        "ja" | "jpn" | "jp" => Some("ja"),
-        "pt" | "por" => Some("pt"),
-        "ar" | "ara" => Some("ar"),
-        "hi" | "hin" => Some("hi"),
-        "bn" | "ben" => Some("bn"),
+        "en" | "eng" | "english" => Some("en"),
+        "es" | "spa" | "spanish" => Some("es"),
+        "fr" | "fre" | "fra" | "french" => Some("fr"),
+        "de" | "ger" | "deu" | "german" => Some("de"),
+        "ja" | "jpn" | "jp" | "japanese" => Some("ja"),
+        "pt" | "por" | "portuguese" => Some("pt"),
+        "ar" | "ara" | "arabic" => Some("ar"),
+        "hi" | "hin" | "hindi" => Some("hi"),
+        "bn" | "ben" | "bengali" => Some("bn"),
         "zh" | "chi" | "zho" => Some("zh"),
-        "ko" | "kor" => Some("ko"),
+        "ko" | "kor" | "korean" => Some("ko"),
         "it" | "ita" => Some("it"),
         "ru" | "rus" => Some("ru"),
         "nl" | "dut" | "nld" => Some("nl"),
         "el" | "gre" | "ell" => Some("el"),
         "pl" | "pol" => Some("pl"),
-        "tr" | "tur" => Some("tr"),
+        "tr" | "tur" | "turkish" => Some("tr"),
         "ro" | "rum" | "ron" => Some("ro"),
         "hu" | "hun" => Some("hu"),
         "sv" | "swe" => Some("sv"),
@@ -383,32 +400,30 @@ fn contains_phrase(padded: &str, phrase: &str) -> bool {
 }
 
 fn infer_lang_from_title(padded: &str) -> Option<LangTag> {
-    if contains_phrase(padded, "english") || contains_phrase(padded, "eng") {
-        LangTag::parse("en")
-    } else if contains_phrase(padded, "spanish")
-        || contains_phrase(padded, "español")
-        || contains_phrase(padded, "espanol")
-        || contains_phrase(padded, "castellano")
-        || contains_phrase(padded, "latino")
-    {
-        LangTag::parse("es")
-    } else if contains_phrase(padded, "japanese") || contains_phrase(padded, "jpn") {
-        LangTag::parse("ja")
-    } else if contains_phrase(padded, "hindi") {
-        LangTag::parse("hi")
-    } else if contains_phrase(padded, "french") || contains_phrase(padded, "français") {
-        LangTag::parse("fr")
-    } else if contains_phrase(padded, "german") || contains_phrase(padded, "deutsch") {
-        LangTag::parse("de")
-    } else if contains_phrase(padded, "portuguese") {
-        LangTag::parse("pt")
-    } else if contains_phrase(padded, "arabic") {
-        LangTag::parse("ar")
-    } else if contains_phrase(padded, "korean") {
-        LangTag::parse("ko")
-    } else {
-        None
+    let labels: &[(&str, &[&str])] = &[
+        ("en", &["english", "eng"]),
+        (
+            "es",
+            &["spanish", "español", "espanol", "castellano", "latino"],
+        ),
+        ("ja", &["japanese", "jpn"]),
+        ("hi", &["hindi"]),
+        ("fr", &["french", "français"]),
+        ("de", &["german", "deutsch"]),
+        ("pt", &["portuguese"]),
+        ("ar", &["arabic"]),
+        ("ko", &["korean"]),
+        ("bn", &["bengali"]),
+        ("tr", &["turkish"]),
+    ];
+    let mut matches = labels
+        .iter()
+        .filter(|(_, aliases)| aliases.iter().any(|label| contains_phrase(padded, label)));
+    let (lang, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
     }
+    LangTag::parse(lang)
 }
 
 fn extract_dub_variant(padded: &str) -> Option<String> {
@@ -947,11 +962,12 @@ pub fn select_subtitles_with_options(
                         (
                             u8::from(ev.lang.as_ref().is_some_and(|l| l.exact_match(first_pref))),
                             if options.prefer_accessibility {
-                                accessibility_rank(ev, options)
+                                u8::from(ev.is_accessible)
                             } else {
                                 0
                             },
-                            caption_wording_rank(ev),
+                            u8::from(ev.wording == TrackWording::Dubbed),
+                            u8::from(options.prefer_accessibility || !ev.is_accessible),
                             u8::from(ev.coverage == TrackCoverage::Combined),
                             u8::from(ev.coverage != TrackCoverage::Unknown),
                             u8::from(t.default),
@@ -1163,11 +1179,7 @@ pub fn select_subtitles_with_options(
                     let is_current = current_sid == Some(t.id);
                     (
                         u8::from(exact_lang),
-                        if options.prefer_accessibility {
-                            accessibility_rank(ev, options)
-                        } else {
-                            0
-                        },
+                        u8::from(ev.is_accessible == options.prefer_accessibility),
                         u8::from(learned_match),
                         u8::from(explicit_translation),
                         u8::from(ev.coverage != TrackCoverage::Unknown),
@@ -1245,6 +1257,38 @@ mod tests {
     }
 
     #[test]
+    fn malformed_and_named_language_tags_use_verified_language_evidence() {
+        assert_eq!(LangTag::parse("English"), LangTag::parse("eng"));
+        assert_eq!(LangTag::parse("Hindi"), LangTag::parse("hin"));
+        assert_eq!(LangTag::parse("Turkish"), LangTag::parse("tur"));
+        assert!(LangTag::parse("unknown").is_none());
+        assert!(LangTag::parse("en--US").is_none());
+        assert!(LangTag::parse("en/ja").is_none());
+        assert_eq!(
+            extract_track_evidence(&sub(1, "unknown", "English SDH", "subrip")).lang,
+            LangTag::parse("en")
+        );
+        assert!(
+            extract_track_evidence(&sub(2, "und", "English / Hindi", "subrip"))
+                .lang
+                .is_none()
+        );
+        assert_eq!(
+            extract_track_evidence(&sub(3, "hin", "English / Hindi", "subrip")).lang,
+            LangTag::parse("hi")
+        );
+        assert!(!extract_track_evidence(&sub(4, "hin", "HI", "subrip")).is_accessible);
+        assert_eq!(
+            audio_lang_tag(Some(&audio("unknown", "Turkish Original"))),
+            LangTag::parse("tr")
+        );
+        assert_eq!(
+            classify_audio(Some(&audio("unknown", "English / Hindi"))),
+            AudioClass::Unknown
+        );
+    }
+
+    #[test]
     fn foreign_disc_preserves_sole_unlabelled_default_forced_bitmap() {
         let mut dvd = sub(1, "eng", "", "dvd_subtitle");
         dvd.default = true;
@@ -1271,12 +1315,12 @@ mod tests {
     }
 
     #[test]
-    fn english_dub_picks_signs_track_in_primary_mode() {
+    fn english_dub_picks_signs_when_full_dialogue_is_explicitly_disabled() {
         let mut s1 = sub(1, "eng", "Signs & Songs", "ass");
         s1.forced = true;
         let mut s2 = sub(2, "eng", "Full Dialogue", "ass");
         s2.default = true;
-        let sel = select_subtitles(
+        let sel = select_subtitles_with_options(
             SubtitleMode::Primary,
             Some(&audio("eng", "")),
             &[s1, s2],
@@ -1284,13 +1328,17 @@ mod tests {
             None,
             &SessionSubLearner::default(),
             &["en".to_string()],
+            &SelectionOptions {
+                always_dialogue: false,
+                ..Default::default()
+            },
         );
         assert_eq!(sel.primary_sid, Some(1));
         assert_eq!(sel.secondary_sid, None);
     }
 
     #[test]
-    fn full_dialogue_is_opt_in_for_matching_audio_and_empty_language_delegates() {
+    fn full_dialogue_and_accessibility_are_independent_and_empty_language_delegates() {
         let tracks = [
             sub(1, "eng", "Signs & Songs", "ass"),
             sub(2, "eng", "Full Dialogue", "srt"),
@@ -1336,6 +1384,73 @@ mod tests {
             &opts,
         );
         assert_eq!(d.primary_sid, None);
+    }
+
+    #[test]
+    fn ordinary_english_pgs_beats_sdh_by_default_with_sdh_fallback() {
+        let ordinary = sub(1, "eng", "English", "hdmv_pgs_subtitle");
+        let mut sdh = sub(2, "eng", "English SDH", "hdmv_pgs_subtitle");
+        sdh.hearing_impaired = true;
+        sdh.default = true;
+        let mut forced = sub(3, "eng", "Full Dialogue", "hdmv_pgs_subtitle");
+        forced.forced = true;
+        let unrelated = sub(4, "spa", "Full Dialogue", "hdmv_pgs_subtitle");
+        let commentary = sub(5, "eng", "Director Commentary", "hdmv_pgs_subtitle");
+        let pick = |spoken, tracks: &[SubTrack], opts: SelectionOptions| {
+            select_subtitles_with_options(
+                SubtitleMode::Primary,
+                Some(&audio(spoken, "")),
+                tracks,
+                None,
+                None,
+                &SessionSubLearner::default(),
+                &["en".into()],
+                &opts,
+            )
+            .primary_sid
+        };
+        let candidates = [sdh.clone(), forced, unrelated, commentary, ordinary.clone()];
+        for spoken in ["eng", "jpn"] {
+            assert_eq!(
+                pick(spoken, &candidates, SelectionOptions::default()),
+                Some(1)
+            );
+            assert_eq!(
+                pick(spoken, &candidates[..4], SelectionOptions::default()),
+                Some(2)
+            );
+            assert_eq!(
+                pick(spoken, &candidates[1..4], SelectionOptions::default()),
+                None
+            );
+            assert_eq!(
+                pick(
+                    spoken,
+                    &candidates,
+                    SelectionOptions {
+                        prefer_accessibility: true,
+                        ..Default::default()
+                    }
+                ),
+                Some(2)
+            );
+        }
+        assert_eq!(
+            pick(
+                "eng",
+                &[ordinary.clone(), sdh.clone()],
+                SelectionOptions {
+                    always_dialogue: false,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        let dub = sub(6, "eng", "English Dub Captions", "ass");
+        assert_eq!(
+            pick("eng", &[ordinary, sdh, dub], SelectionOptions::default()),
+            Some(6)
+        );
     }
 
     #[test]

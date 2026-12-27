@@ -28,6 +28,10 @@ M.TOKENS = {
     shadow = "#08080A",
 }
 
+function M.modal_fits(osd_w,osd_h)
+    return osd_w>=240 and osd_h>=180
+end
+
 function M.scale_for(osd_h)
     local scale = (osd_h or 1080) / 1080
     if scale < 0.75 then return 0.75 end
@@ -62,24 +66,77 @@ local function plain_http_url(url)
     return port~=nil and (tonumber(port) or math.huge)<=65535
 end
 
+local function valid_uri_path(path)
+    local i=1
+    while i<=#path do
+        local lead=path:byte(i)
+        local n,code,minimum
+        if lead<128 then n,code,minimum=1,lead,0
+        elseif lead>=194 and lead<=223 then n,code,minimum=2,lead-192,128
+        elseif lead>=224 and lead<=239 then n,code,minimum=3,lead-224,2048
+        elseif lead>=240 and lead<=244 then n,code,minimum=4,lead-240,65536
+        else return false end
+        for j=1,n-1 do
+            local b=path:byte(i+j)
+            if not b or b<128 or b>191 then return false end
+            code=code*64+b-128
+        end
+        if code<minimum or code>0x10ffff or (code>=0xd800 and code<=0xdfff)
+            or code<32 or (code>=127 and code<=159) then return false end
+        i=i+n
+    end
+    return true
+end
+
 function M.clean_clipboard_path(text, windows, explicit_entry)
     if type(text) ~= "string" then return "" end
     if windows == nil then windows = package.config:sub(1,1) == "\\" end
     local trimmed = text:match("^%s*(.-)%s*$") or ""
-    trimmed = trimmed:match('^"(.*)"$') or trimmed:match("^'(.*)'$") or trimmed
-    if trimmed:find("%c") then return "" end
+    local quoted = trimmed:match('^"(.*)"$') or trimmed:match("^'(.*)'$")
     local function unc(path)
         return path:match("^[\\/][\\/]") ~= nil
     end
+    local function safe_local(path)
+        if path=="" or path=="-" or path:find("%c") or unc(path) or path:find("://",1,true) then return false end
+        local scheme=path:match("^([%a][%w+%.%-]*):")
+        return not scheme or (windows and #scheme==1 and path:match("^[%a]:[\\/]")~=nil)
+    end
+    if quoted then
+        trimmed=quoted
+    elseif trimmed~=text and safe_local(text) and safe_local(trimmed) then
+        local info=require("mp.utils").file_info(text)
+        if info and info.is_file then return text end
+    end
+    if trimmed:find("%c") then return "" end
     if trimmed:sub(1,5):lower()=="file:" then
-        if trimmed:sub(1,7):lower()~="file://" then return "", "remote" end
-        local host,path = trimmed:sub(8):match("^([^/]*)(/.*)$")
-        if not path then return "" end
-        if host~="" and host:lower()~="localhost" then return "", "remote" end
+        local rest=trimmed:sub(6)
+        local path
+        if rest:sub(1,2)=="//" then
+            local host
+            host,path=rest:sub(3):match("^([^/]*)(/.*)$")
+            if not path then return "", "invalid_file" end
+            if host~="" and host:lower()~="localhost" then return "", "remote" end
+        elseif rest:sub(1,1)=="/" then
+            path=rest
+        else
+            return "", "invalid_file"
+        end
+        if path:find("[?#]") then return "", "invalid_file" end
+        local at=1
+        while true do
+            local pos=path:find("%",at,true)
+            if not pos then break end
+            if not path:sub(pos+1,pos+2):match("^%x%x$") then return "", "invalid_file" end
+            at=pos+3
+        end
         path=path:gsub("%%(%x%x)",function(hex) return string.char(tonumber(hex,16)) end)
         if unc(path) then return "", "remote" end
-        if windows and path:match("^/[a-zA-Z]:/") then path=path:sub(2) end
-        return path:find("%c") and "" or path
+        if not valid_uri_path(path) then return "", "invalid_file" end
+        if windows then
+            if not path:match("^/[a-zA-Z]:[\\/]") then return "", "invalid_file" end
+            path=path:sub(2)
+        end
+        return path
     end
     if explicit_entry then return trimmed end
     if (windows and unc(trimmed)) or trimmed:sub(1,6):lower()=="smb://" then return "", "remote" end
@@ -92,6 +149,27 @@ function M.clean_clipboard_path(text, windows, explicit_entry)
         end
     end
     return trimmed
+end
+
+function M.language_name(raw,untranslated)
+    if type(raw)~="string" or #raw>40 then return nil end
+    local tag=raw:match("^%s*(.-)%s*$"):lower():gsub("_","-")
+    local base,tail=tag:match("^([a-z][a-z][a-z]?)(.*)$")
+    if not base or T.unspecified[base] then return nil end
+    if tail~="" and (tail:sub(1,1)~="-" or tail:sub(-1)=="-" or tail:find("--",1,true)) then return nil end
+    local qualifiers={}
+    for qualifier in tail:gmatch("([^%-]+)") do
+        if not qualifier:match("^[a-z0-9]+$") or #qualifier<2 or #qualifier>8 then return nil end
+        if #qualifier==4 and qualifier:match("^[a-z]+$") then
+            qualifier=qualifier:sub(1,1):upper()..qualifier:sub(2)
+        else
+            qualifier=qualifier:upper()
+        end
+        qualifiers[#qualifiers+1]=qualifier
+    end
+    base=T.aliases[base] or base
+    local name=T.language_names[base] and (untranslated and T.language_names[base] or T(T.language_names[base])) or base:upper()
+    return #qualifiers>0 and (name.." ("..table.concat(qualifiers,", ")..")") or name
 end
 
 function M.hex_to_bgr(hex)
@@ -197,7 +275,11 @@ function M.marquee_slice(str, max_chars, offset)
     return table.concat(out)
 end
 
-local function char_units(c)
+local function char_units(c, font)
+    if font==M.FONT_MONO and #c==1 then return 0.62 end
+    if c==" " then return 0.32 end
+    if c=="·" then return 0.47 end
+    if c:match("^[frt]$") then return 0.43 end
     if #c > 1 or c:match("[MW@%%]") then return 1 end
     if c == "m" then return 0.9 end
     if c:match("[w&QO]") then return 0.8 end
@@ -216,8 +298,8 @@ local function starts_rtl(str)
     return false
 end
 
-function M.estimate_width(str, font_size)
-    local key = tostring(font_size) .. ":" .. tostring(str)
+function M.estimate_width(str, font_size, font)
+    local key = tostring(font_size) .. ":" .. tostring(font==M.FONT_MONO) .. ":" .. tostring(str)
     local cached = width_cache[key]
     if cached then
         return cached
@@ -229,7 +311,7 @@ function M.estimate_width(str, font_size)
     local chars = M.utf8_chars(str)
     local units = 0
     for i = 1, #chars do
-        units = units + char_units(chars[i])
+        units = units + char_units(chars[i],font)
     end
     local w = math.ceil(units * (font_size or 16))
     width_cache[key] = w
@@ -237,17 +319,17 @@ function M.estimate_width(str, font_size)
     return w
 end
 
-function M.fit_text(str, font_size, width, from_end)
+function M.fit_text(str, font_size, width, from_end, font)
     str = tostring(str or "")
     if width <= 0 then return "" end
-    if M.estimate_width(str, font_size) <= width then return str end
+    if M.estimate_width(str, font_size,font) <= width then return str end
     local remaining = width - font_size
     if remaining < 0 then return "" end
     local chars = M.utf8_chars(str)
     local count = 0
     for i = 1, #chars do
         local c = chars[from_end and (#chars - i + 1) or i]
-        remaining = remaining - char_units(c) * font_size
+        remaining = remaining - char_units(c,font) * font_size
         if remaining < 0 then break end
         count = i
     end
@@ -258,6 +340,60 @@ function M.fit_text(str, font_size, width, from_end)
         return "…" .. table.concat(chars, "", 1, count)
     end
     return table.concat(chars, "", 1, count) .. "…"
+end
+
+function M.fit_match(str,font_size,width,start_byte,end_byte)
+    str=tostring(str or "")
+    if type(start_byte)~="number" or type(end_byte)~="number" or start_byte%1~=0 or end_byte%1~=0
+        or start_byte<0 or end_byte<=start_byte or end_byte>#str then
+        return M.fit_text(str,font_size,width)
+    end
+    if M.estimate_width(str,font_size)<=width then return str,start_byte,end_byte end
+    local chars=M.utf8_chars(str)
+    local first,last,offset=nil,nil,0
+    local used=0
+    for i,c in ipairs(chars) do
+        local next_offset=offset+#c
+        if offset<end_byte and next_offset>start_byte then
+            first=first or i
+            last=i
+            used=used+char_units(c)*font_size
+        end
+        if next_offset>=end_byte then break end
+        offset=next_offset
+    end
+    if not first then return M.fit_text(str,font_size,width) end
+    local ellipsis=M.estimate_width("…",font_size)
+    if first>1 then used=used+ellipsis end
+    if last<#chars then used=used+ellipsis end
+    if used>width then
+        local leading=first>1 and "…" or ""
+        local remaining=width-(first>1 and ellipsis or 0)
+        if remaining<=0 then return M.fit_text(str,font_size,width) end
+        return leading..M.fit_text(table.concat(chars,"",first),font_size,remaining)
+    end
+    local left,right=first,last
+    local function expand_left(limit)
+        while left>1 do
+            local added=char_units(chars[left-1])*font_size-(left==2 and ellipsis or 0)
+            if used+added>limit then break end
+            left=left-1
+            used=used+added
+        end
+    end
+    expand_left(used+(width-used)*0.35)
+    while right<#chars do
+        local added=char_units(chars[right+1])*font_size-(right==#chars-1 and ellipsis or 0)
+        if used+added>width then break end
+        right=right+1
+        used=used+added
+    end
+    expand_left(width)
+    local prefix=left>1 and "…" or ""
+    local before=table.concat(chars,"",left,first-1)
+    local match=table.concat(chars,"",first,last)
+    return prefix..before..match..table.concat(chars,"",last+1,right)..(right<#chars and "…" or ""),
+        #prefix+#before,#prefix+#before+#match
 end
 
 function M.marquee_fit(str, font_size, width, offset)
@@ -276,6 +412,47 @@ function M.marquee_fit(str, font_size, width, offset)
         out[#out + 1] = c
     end
     return table.concat(out)
+end
+
+function M.fit_queue_title(str, font_size, width, offset)
+    str = tostring(str or "")
+    if width <= font_size then return M.fit_text(str, font_size, width, true) end
+    if M.estimate_width(str, font_size) <= width then return str end
+    local budget = width - font_size
+    local lower = str:lower()
+    local first, last = lower:match("%f[%a]()s%d+e%d+()%f[^%w]")
+    if not first then first, last = lower:match("%f[%a]()episode[%s._%-]*%d+()%f[^%w]") end
+    if not first then first, last = lower:match("%f[%a]()e%d+()%f[^%w]") end
+
+    local prefix, tail
+    if first and first > 1 then
+        local rest = str:sub(first)
+        if M.estimate_width(rest, font_size) <= budget * .72 then
+            prefix, tail = str:sub(1, first - 1), rest
+        else
+            local episode = str:sub(first, last - 1) .. (last <= #str and "…" or "")
+            if M.estimate_width(episode, font_size) <= budget * .72 then
+                prefix, tail = str:sub(1, first - 1), episode
+            end
+        end
+    end
+    if not tail then
+        local chars = M.utf8_chars(str)
+        local n, used = #chars, 0
+        while n > 1 do
+            local advance = char_units(chars[n]) * font_size
+            if used + advance > budget * .54 then break end
+            used, n = used + advance, n - 1
+        end
+        if n == #chars then return M.fit_text(str, font_size, width, true) end
+        prefix, tail = table.concat(chars, "", 1, n), table.concat(chars, "", n + 1)
+    end
+
+    prefix, tail = prefix:gsub("%s+$", ""), tail:gsub("^%s+", "")
+    local suffix = "…" .. tail
+    local head_width = width - M.estimate_width(suffix, font_size)
+    local head = M.marquee_fit(prefix, font_size, head_width, math.max(0, (offset or 0) - 4)):gsub("%s+$", "")
+    return head .. suffix
 end
 
 function M.draw_round_rect(x, y, w, h, r, fill_hex, alpha_hex, border_hex, border_px)
@@ -307,9 +484,21 @@ function M.draw_text(x, y, text, opts)
     local alpha = opts.alpha or "00"
     local clip = opts.clip and string.format("\\clip(%d,%d,%d,%d)",
         opts.clip[1], opts.clip[2], opts.clip[3], opts.clip[4]) or ""
+    local payload=M.ass_escape(text)
+    local first,last=opts.match_start_byte,opts.match_end_byte
+    local function boundary(index)
+        local byte=text:byte(index+1)
+        return not byte or byte<128 or byte>=192
+    end
+    if type(text)=="string" and type(first)=="number" and type(last)=="number"
+        and first%1==0 and last%1==0 and first>=0 and last>first and last<=#text
+        and boundary(first) and boundary(last) then
+        payload=M.ass_escape(text:sub(1,first)).."{\\1c&H"..M.hex_to_bgr(M.TOKENS.text).."&}"
+            ..M.ass_escape(text:sub(first+1,last)).."{\\1c&H"..color.."&}"..M.ass_escape(text:sub(last+1))
+    end
     return string.format(
         "{\\an%d\\pos(%.1f,%.1f)\\fn%s\\fs%d\\b%d\\bord0\\shad0\\1c&H%s&\\1a&H%s&%s}%s",
-        align, x, y, font, size, bold, color, alpha, clip, M.ass_escape(text)
+        align, x, y, font, size, bold, color, alpha, clip, payload
     )
 end
 
@@ -357,6 +546,66 @@ function M.draw_check(x, y, size, color_hex)
     return a.text
 end
 
+function M.panel_geometry(items, row_h, separator_h, available)
+    local offsets={0}
+    local total=0
+    for i,item in ipairs(items) do
+        total=total+(item.kind=="separator" and separator_h or row_h)
+        offsets[i+1]=total
+    end
+    local body_h=math.min(math.max(row_h,total),available)
+    local last_start=math.max(1,#items)
+    while last_start>1 and total-offsets[last_start-1]<=body_h do
+        last_start=last_start-1
+    end
+    return offsets,body_h,last_start,total
+end
+
+function M.panel_last(panel,start)
+    local offsets=panel.row_offsets
+    if not offsets then return math.min(#panel.items,start+(panel.max_rows or 1)-1) end
+    local last=start-1
+    for i=start,#panel.items do
+        if offsets[i+1]-offsets[start]>panel.body_h then break end
+        last=i
+    end
+    return last
+end
+
+function M.panel_scroll(panel,start)
+    panel.scroll=math.max(1,math.min(panel.max_scroll or math.max(1,#panel.items-panel.max_rows+1),start))
+    if panel.row_offsets then panel.max_rows=math.max(1,M.panel_last(panel,panel.scroll)-panel.scroll+1) end
+end
+
+function M.panel_reveal(panel,index)
+    if index<=0 then return end
+    if index<panel.scroll then
+        M.panel_scroll(panel,index)
+    elseif index>=panel.scroll+panel.max_rows then
+        local start=index
+        if panel.row_offsets then
+            while start>1 and panel.row_offsets[index+1]-panel.row_offsets[start-1]<=panel.body_h do
+                start=start-1
+            end
+        else
+            start=index-panel.max_rows+1
+        end
+        M.panel_scroll(panel,start)
+    end
+end
+
+function M.panel_row_rect(panel,index)
+    local start=panel.scroll or 1
+    if index<start or index>=start+(panel.max_rows or 10) or not panel.items[index] then return nil end
+    local row_h=panel.row_h or M.scaled(44,panel.scale)
+    local pad=panel.pad or M.scaled(10,panel.scale)
+    local header_h=panel.header_h or (panel.title and M.scaled(40,panel.scale) or 0)
+    local offsets=panel.row_offsets
+    local offset=offsets and offsets[index]-offsets[start] or (index-start)*row_h
+    local height=offsets and offsets[index+1]-offsets[index] or row_h
+    return {x=panel.x+pad,y=panel.y+pad+header_h+offset,w=panel.w-pad*2,h=height}
+end
+
 function M.back_rect(panel)
     if not panel.back or not panel.title then return nil end
     local pad = panel.pad or M.scaled(10, panel.scale)
@@ -389,7 +638,7 @@ function M.render_panel(panel, accent_hex, marquee_offset)
                 count_txt = string.format("%d/%d", panel.selected or 1, #items)
             end
         end
-        local count_w = count_txt and (M.estimate_width(count_txt, font_value) + M.scaled(12, scale)) or 0
+        local count_w = count_txt and (M.estimate_width(count_txt, font_value,M.FONT_MONO) + M.scaled(12, scale)) or 0
         local title_x = x + pad + M.scaled(8, scale)
         local back = M.back_rect(panel)
         if back then
@@ -424,11 +673,9 @@ function M.render_panel(panel, accent_hex, marquee_offset)
 
     for i = start_idx, visible_end do
         local item = items[i]
-        local row_idx = i - start_idx
-        local ry = y + pad + header_h + (row_idx * row_h)
-        local rx = x + pad
-        local rw = w - (pad * 2)
-        local rh = row_h - M.scaled(2, scale)
+        local rect=M.panel_row_rect(panel,i)
+        local ry,rx,rw=rect.y,rect.x,rect.w
+        local rh=rect.h-M.scaled(2,scale)
         local is_selected = (i == panel.selected)
         local is_hovered = (i == panel.hovered)
 
@@ -483,7 +730,9 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             local avail = math.max(0, label_end - label_x)
             item._label_width = avail
             local label = item.label or ""
-            if is_selected and M.estimate_width(label, font_item) > avail then
+            if item.queue_title then
+                label = M.fit_queue_title(label, font_item, avail, is_selected and marquee_offset or 0)
+            elseif is_selected and M.estimate_width(label, font_item) > avail then
                 label = M.marquee_fit(label, font_item, avail, marquee_offset)
             else
                 label = M.fit_text(label, font_item, avail, item.label_tail)
@@ -535,10 +784,12 @@ function M.render_panel(panel, accent_hex, marquee_offset)
 
     if #items > max_rows then
         local track_y = y + pad + header_h
-        local track_h = max_rows * row_h
-        local thumb_h = math.max(M.scaled(18, scale), math.floor(track_h * max_rows / #items))
-        local span = math.max(1, #items - max_rows)
-        local thumb_y = track_y + math.floor((track_h - thumb_h) * math.min(1, math.max(0, (start_idx - 1) / span)))
+        local track_h = panel.body_h or max_rows * row_h
+        local total=panel.total_body or #items*row_h
+        local thumb_h = math.min(track_h,math.max(M.scaled(18, scale), math.floor(track_h*track_h/total)))
+        local offset=panel.row_offsets and panel.row_offsets[start_idx] or (start_idx-1)*row_h
+        local span=math.max(1,total-track_h)
+        local thumb_y = track_y + math.floor((track_h - thumb_h) * math.min(1, math.max(0, offset/span)))
         lines[#lines + 1] = M.draw_round_rect(x + w - M.scaled(5, scale), thumb_y,
             M.scaled(3, scale), thumb_h, 1, M.TOKENS.muted, "80", M.TOKENS.muted, 0)
     end

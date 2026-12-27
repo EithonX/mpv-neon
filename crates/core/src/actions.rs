@@ -168,6 +168,19 @@ pub const BASE_ACTIONS: &[ActionDescriptor] = &[
     },
 ];
 
+pub fn actions_for_preset(preset: crate::config::InputPreset) -> Vec<ActionDescriptor> {
+    BASE_ACTIONS
+        .iter()
+        .copied()
+        .map(|mut action| {
+            if preset == crate::config::InputPreset::Potplayer && action.id == "ui.primary_double" {
+                action.default_binding = Some("MBTN_RIGHT_DBL");
+            }
+            action
+        })
+        .collect()
+}
+
 pub fn find_action_by_id(id: &str) -> Option<&'static ActionDescriptor> {
     BASE_ACTIONS.iter().find(|action| action.id == id)
 }
@@ -274,6 +287,32 @@ mod tests {
         assert_eq!(
             find_action_by_message("neon-hud-toggle").map(|a| a.id),
             Some("ui.hud_toggle")
+        );
+    }
+
+    #[test]
+    fn preset_shortcut_help_matches_the_generated_fullscreen_binding() {
+        use crate::config::InputPreset;
+        for (preset, expected) in [
+            (InputPreset::Default, "MBTN_LEFT_DBL"),
+            (InputPreset::Potplayer, "MBTN_RIGHT_DBL"),
+        ] {
+            let actions = actions_for_preset(preset);
+            assert_eq!(actions.len(), BASE_ACTIONS.len());
+            assert_eq!(
+                actions
+                    .iter()
+                    .find(|action| action.id == "ui.primary_double")
+                    .unwrap()
+                    .default_binding,
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            find_action_by_id("ui.primary_double")
+                .unwrap()
+                .default_binding,
+            Some("MBTN_LEFT_DBL")
         );
     }
 

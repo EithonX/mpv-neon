@@ -352,6 +352,38 @@ def inspect_media(cli_bin: Path, install_dir: Path, clip: Path, tmp: Path) -> No
     assert ffprobe["width"] == 1280 and ffprobe["height"] == 720, ffprobe
     assert ffprobe["primary"] is not None, ffprobe
     if sys.platform != "win32":
+        intended = tmp / "inspect #100% বাংলা.mkv"
+        shutil.copyfile(clip, intended)
+        uri = intended.as_uri()
+        uri_cwd = tmp / "inspect-uri-cwd"
+        uri_cwd.mkdir()
+        decoy_media = tmp / "low_bpp_1080p.mkv"
+        for local_uri in (uri, "file://localhost" + uri[7:], "file:" + uri[7:]):
+            decoy = uri_cwd / local_uri
+            decoy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(decoy_media, decoy)
+            result = subprocess.run([
+                str(cli_bin), "--dir", str(install_dir), "inspect", local_uri,
+                "--metadata-source", "ffprobe", "--json"
+            ], cwd=uri_cwd, capture_output=True, text=True, check=True, timeout=30)
+            inspected = json.loads(result.stdout)
+            assert inspected["file"] == intended.name, (local_uri, inspected)
+            for key in ("width", "height", "duration"):
+                assert inspected[key] == ffprobe[key], (local_uri, key, inspected)
+        relative_uri = "file:relative.mkv"
+        shutil.copyfile(decoy_media, uri_cwd / relative_uri)
+        for request, should_succeed in ((relative_uri, False), ("./" + relative_uri, True)):
+            result = subprocess.run([
+                str(cli_bin), "--dir", str(install_dir), "inspect", request,
+                "--metadata-source", "ffprobe", "--json"
+            ], cwd=uri_cwd, capture_output=True, text=True, timeout=30)
+            inspected = json.loads(result.stdout)
+            if should_succeed:
+                assert result.returncode == 0 and inspected["file"] == relative_uri, inspected
+                assert inspected["width"] == 1920 and inspected["height"] == 1080, inspected
+            else:
+                assert result.returncode != 0 and inspected["status"] == "error", inspected
+
         tools = tmp / "inspect-tools"
         tools.mkdir()
         mpv = shutil.which("mpv")
@@ -368,6 +400,28 @@ def inspect_media(cli_bin: Path, install_dir: Path, clip: Path, tmp: Path) -> No
             assert local[key] == ffprobe[key], (key, local, ffprobe)
         assert local["primary"]["stream"] == ffprobe["primary"]["stream"], (local, ffprobe)
         assert local["primary"]["language"] == ffprobe["primary"]["language"], (local, ffprobe)
+        for label, primaries, transfer, matrix, expected in [
+            ("sdr", 1, 1, 1, "geometric_candidate"),
+            ("pq", 9, 16, 9, "excluded_source"),
+            ("hlg", 9, 18, 9, "excluded_source"),
+        ]:
+            tagged = tmp / f"inspect-{label}.mkv"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-i", str(clip), "-map", "0:v:0",
+                "-c", "copy", "-bsf:v",
+                f"h264_metadata=colour_primaries={primaries}:transfer_characteristics={transfer}:matrix_coefficients={matrix}",
+                str(tagged)
+            ], check=True, timeout=20)
+            for reader in ("ffprobe", "mpv"):
+                result = subprocess.run([
+                    str(cli_bin), "--dir", str(install_dir), "inspect", str(tagged),
+                    "--display", "1920x1080", "--metadata-source", reader, "--json"
+                ], capture_output=True, text=True, check=True, timeout=30)
+                signal = json.loads(result.stdout)
+                assert signal["shader_preflight"] == expected, (reader, label, signal)
+                assert signal["source_transfer"] and signal["source_primaries"], signal
+                if expected == "excluded_source":
+                    assert signal["candidate_shaders"] == [], signal
 
 
 def exercise_invalid_configuration(tmp: Path, plugin: Path, clip: Path) -> None:

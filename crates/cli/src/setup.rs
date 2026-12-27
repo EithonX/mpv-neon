@@ -202,12 +202,47 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("uk", "Ukrainian"),
     ("nl", "Dutch"),
     ("sv", "Swedish"),
+    ("bg", "Bulgarian"),
+    ("ca", "Catalan"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("el", "Greek"),
+    ("et", "Estonian"),
+    ("eu", "Basque"),
+    ("fa", "Persian"),
+    ("fi", "Finnish"),
+    ("gl", "Galician"),
+    ("gu", "Gujarati"),
+    ("he", "Hebrew"),
+    ("hr", "Croatian"),
+    ("hu", "Hungarian"),
+    ("kn", "Kannada"),
+    ("lt", "Lithuanian"),
+    ("lv", "Latvian"),
+    ("ml", "Malayalam"),
+    ("mr", "Marathi"),
+    ("ms", "Malay"),
+    ("nb", "Norwegian Bokmål"),
+    ("ne", "Nepali"),
+    ("nn", "Norwegian Nynorsk"),
+    ("no", "Norwegian"),
+    ("pa", "Punjabi"),
+    ("ro", "Romanian"),
+    ("si", "Sinhala"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("sr", "Serbian"),
 ];
 
 pub fn language_name(code: &str) -> &str {
+    let tag = neon_core::subs::scorer::LangTag::parse(code);
+    let base = tag
+        .as_ref()
+        .filter(|tag| tag.script.is_none() && tag.region.is_none())
+        .map_or(code, |tag| tag.base.as_str());
     LANGUAGES
         .iter()
-        .find(|(key, _)| *key == code)
+        .find(|(key, _)| *key == base)
         .map_or(code, |(_, name)| *name)
 }
 
@@ -587,7 +622,10 @@ fn customize(profile: &mut Profile, locked: Locked) -> Result<bool, String> {
                     .collect::<Vec<_>>();
                 match choose(
                     "Subtitle mode",
-                    &["Dual pairs complementary tracks when available.".into()],
+                    &[
+                        "Primary selects full dialogue when available.".into(),
+                        "Dual pairs complementary tracks when available.".into(),
+                    ],
                     &labels,
                     options
                         .iter()
@@ -666,6 +704,10 @@ mod tests {
         assert!(filter_languages("tam", &[]).contains(&"ta".into()));
         assert!(filter_languages("fil", &[]).contains(&"fil".into()));
         assert!(!valid_code("../"));
+        assert_eq!(language_name("JPN"), "Japanese");
+        assert_eq!(language_name("fas"), "Persian");
+        assert_eq!(language_name("pt-BR"), "pt-BR");
+        assert_eq!(language_name("qaa"), "qaa");
         assert_eq!(
             language_summary(&["ja".into(), "en".into()]),
             "Japanese → English"

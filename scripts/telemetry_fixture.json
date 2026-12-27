@@ -6,7 +6,7 @@
   "revision": 1,
   "action_id": "subtitles.mode_cycle",
   "subtitles": {
-    "always_dialogue": false,
+    "always_dialogue": true,
     "automation_enabled": true,
     "requested": "dual",
     "decided": "dual",
@@ -19,6 +19,7 @@
     "status": "applied"
   },
   "picture": {
+    "media": "moving",
     "requested": "auto",
     "decided": "high",
     "applied": "high",

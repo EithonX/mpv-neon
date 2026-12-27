@@ -31,6 +31,28 @@ fn seed_complete_install(root: &std::path::Path) {
     }
 }
 
+fn record_playback_fixture(root: &std::path::Path, source: &str, manager_digest: &str) {
+    use sha2::Digest;
+    let mut files = serde_json::Map::new();
+    files.insert("neon".into(), serde_json::json!([source, manager_digest]));
+    for relative in [
+        "scripts/libneon.so",
+        "scripts/neon_ui/main.lua",
+        "scripts/neon_ui/pages.lua",
+        "scripts/neon_ui/renderer.lua",
+        "scripts/neon_ui/widgets.lua",
+        "scripts/neon_ui/neon_i18n.lua",
+    ] {
+        let hash = hex::encode(sha2::Sha256::digest(fs::read(root.join(relative)).unwrap()));
+        files.insert(relative.into(), serde_json::json!([source, hash]));
+    }
+    fs::write(
+        root.join("installed-versions.json"),
+        serde_json::json!({"files":files}).to_string(),
+    )
+    .unwrap();
+}
+
 fn append_marker(path: &std::path::Path) {
     for _ in 0..50 {
         match fs::OpenOptions::new().append(true).open(path) {
@@ -622,6 +644,11 @@ fn compiler_handoff_rejects_future_settings_before_output() {
     assert!(!home.join("mpv.conf").exists());
     fs::create_dir_all(home.join("scripts")).unwrap();
     fs::write(home.join("scripts/.thumbfast-upstream.inc"), "-- upstream").unwrap();
+    fs::write(
+        home.join("scripts/.pause-indicator-upstream.inc"),
+        "-- upstream",
+    )
+    .unwrap();
     fs::write(home.join("target-settings.toml"), "schema_version = 2").unwrap();
     let result = run();
     assert!(result.status.success());
@@ -630,6 +657,10 @@ fn compiler_handoff_rejects_future_settings_before_output() {
     assert_eq!(
         fs::read(home.join("scripts/thumbfast.lua")).unwrap(),
         include_bytes!("../src/thumbfast.lua")
+    );
+    assert_eq!(
+        fs::read(home.join("scripts/pause_indicator_lite.lua")).unwrap(),
+        include_bytes!("../src/pause_indicator_lite.lua")
     );
     fs::remove_dir_all(home).unwrap();
 }
@@ -645,6 +676,10 @@ fn open_refreshes_before_spawning_and_private_ignores_cached_notice() {
     fs::write(
         &bin,
         r#"#!/bin/sh
+if [ "$1" = --version ]; then
+    printf 'mpv %s\n' "${NEON_TEST_MPV_VERSION:-0.42.0}"
+    exit 0
+fi
 printf '%s\n' "$NEON_UPDATE_AVAILABLE" "$NEON_PRIVATE" > "$HOME/record.tmp"
 printf 'credentials:%s:%s:%s:%s:%s:%s:%s\n' "${GITHUB_TOKEN-unset}" "${GH_TOKEN-unset}" "${NEON_OPENSUBTITLES_KEY-unset}" "${NEON_OPENSUBTITLES_TOKEN-unset}" "${NEON_SUBDL_KEY-unset}" "${NEON_ENV_CANARY-unset}" "${LANG-unset}" >> "$HOME/record.tmp"
 printf '%s\n' "$@" >> "$HOME/record.tmp"
@@ -659,11 +694,7 @@ mv "$HOME/record.tmp" "$HOME/record"
         .as_secs();
     let a = "a".repeat(64);
     let b = "b".repeat(64);
-    fs::write(
-        root.join("installed-versions.json"),
-        serde_json::json!({"files":{"neon":[a,b]}}).to_string(),
-    )
-    .unwrap();
+    record_playback_fixture(&root, &a, &b);
     fs::write(
         root.join(".neon-check.json"),
         serde_json::json!({"installed":a,"candidate":b,"channel":"stable","checked":now})
@@ -704,7 +735,7 @@ mv "$HOME/record.tmp" "$HOME/record"
         }
         panic!("mpv did not launch")
     };
-    let raw = "schema_version = 2\n[audio]\nalang = [\"ja\"]\n";
+    let raw = "schema_version = 2\n[hardware]\ntier = \"lite\"\n[audio]\nalang = [\"ja\"]\n";
     fs::write(root.join("neon.toml"), raw).unwrap();
     let normal = launch(&["--", "--file name.mkv"], false);
     assert!(normal.starts_with("1\n\n") && normal.ends_with("--\n--file name.mkv\n"));
@@ -719,6 +750,63 @@ mv "$HOME/record.tmp" "$HOME/record"
     assert!(private.contains("credentials:unset:unset:unset:unset:unset:keep-fixture:C"));
     let offline = launch(&["--", "clip.mkv"], true);
     assert!(offline.contains("credentials:unset:unset:unset:unset:unset:keep-fixture:C"));
+
+    let rejected_version = |version: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_neon"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("NEON_TEST_MPV_VERSION", version)
+            .args(["--dir", root.to_str().unwrap(), "open"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("mpv 0.42 or newer") && error.contains("--safe"),
+            "{error}"
+        );
+        assert!(
+            !home.join("record").exists(),
+            "unsupported mpv was launched"
+        );
+    };
+    rejected_version("0.40.0");
+    rejected_version("git-build");
+
+    let config_before = fs::read(root.join("mpv.conf")).unwrap();
+    let rejected_launch = |relative: &str| {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_neon"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("NEON_OFFLINE", "1")
+            .args(["--dir", root.to_str().unwrap(), "open"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            error.contains(relative) && error.contains("neon open --safe"),
+            "{error}"
+        );
+        assert!(!home.join("record").exists());
+        assert_eq!(fs::read(root.join("mpv.conf")).unwrap(), config_before);
+    };
+    let ui = root.join("scripts/neon_ui/main.lua");
+    let original = fs::read(&ui).unwrap();
+    fs::write(&ui, "-- modified").unwrap();
+    rejected_launch("scripts/neon_ui/main.lua");
+    assert_eq!(fs::read(&ui).unwrap(), b"-- modified");
+    fs::write(ui, original).unwrap();
+    let plugin = root.join("scripts/libneon.so");
+    let original = fs::read(&plugin).unwrap();
+    fs::remove_file(&plugin).unwrap();
+    rejected_launch("scripts/libneon.so");
+    let safe = launch(&["--safe"], true);
+    assert!(safe.contains("--no-config") && safe.contains("Safe mode"));
+    assert!(!plugin.exists());
+    fs::write(plugin, original).unwrap();
 
     let editor = home.join("editor");
     fs::write(&editor, r#"#!/bin/sh
@@ -793,6 +881,171 @@ printf '%s' "$1" > "$HOME/editor-record"
         fs::read_to_string(root.join("neon.toml")).unwrap(),
         "invalid = ["
     );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn unsupported_runtime_never_reports_installation_ready() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("neon-runtime-version-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let fixture = home.join("fixture");
+    let bundle = home.join("bundle");
+    fs::create_dir_all(bundle.join("ui/neon_ui")).unwrap();
+    seed_complete_install(&fixture);
+    fs::copy(
+        fixture.join("scripts/libneon.so"),
+        bundle.join("libneon.so"),
+    )
+    .unwrap();
+    for name in [
+        "main.lua",
+        "pages.lua",
+        "renderer.lua",
+        "widgets.lua",
+        "neon_i18n.lua",
+    ] {
+        fs::copy(
+            fixture.join("scripts/neon_ui").join(name),
+            bundle.join("ui/neon_ui").join(name),
+        )
+        .unwrap();
+    }
+    let player = home.join("mpv");
+    fs::write(
+        &player,
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 99\necho 'mpv v0.40.0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&player, fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, offline) in [("online", false), ("offline", true)] {
+        let root = home.join(name);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_neon"));
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .args([
+                "--dir",
+                root.to_str().unwrap(),
+                "install",
+                "--tier",
+                "lite",
+                "--bundle-dir",
+                bundle.to_str().unwrap(),
+                "--skip-calibrate",
+            ]);
+        if offline {
+            command.arg("--offline");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let details = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            details.contains("mpv 0.42 or newer") && !details.contains("Ready."),
+            "{details}"
+        );
+        assert!(!root.join("neon.toml").exists());
+        assert!(!root.join("installed-versions.json").exists());
+        assert!(!root.join("scripts/libneon.so").exists());
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn direct_install_over_existing_release_refuses_before_creating_lock() {
+    let home = std::env::temp_dir().join(format!("neon-existing-install-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let root = home.join("install");
+    seed_complete_install(&root);
+    let raw = "schema_version = 2\n[hardware]\ntier = \"high\"\n[updates]\nchannel = \"stable\"\n";
+    fs::write(root.join("neon.toml"), raw).unwrap();
+    let receipt = fs::read(root.join("installed-versions.json")).unwrap();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let run = || {
+        run_neon(
+            exe,
+            &home,
+            &[
+                "--dir",
+                root.to_str().unwrap(),
+                "install",
+                "--tier",
+                "lite",
+                "--channel",
+                "beta",
+            ],
+        )
+    };
+    let result = run();
+    assert!(!result.status.success(), "{result:?}");
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("neon update") && error.contains("neon repair"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(root.join("neon.toml")).unwrap(), raw);
+    assert_eq!(
+        fs::read(root.join("installed-versions.json")).unwrap(),
+        receipt
+    );
+    assert!(!root.join(".neon-manager").exists());
+    assert!(!root.join("snapshots").exists());
+
+    fs::remove_file(root.join("neon.toml")).unwrap();
+    let result = run();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Restore your settings backup"));
+    assert!(!root.join("neon.toml").exists());
+    assert!(!root.join(".neon-manager").exists());
+    fs::write(root.join(".neon-tx.json"), "{broken").unwrap();
+    let result = run();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("incomplete installation transaction")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".neon-tx.json")).unwrap(),
+        "{broken"
+    );
+    assert!(!root.join(".neon-manager").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn selecting_uninstalled_quality_profile_preserves_preferences_and_config() {
+    let home = std::env::temp_dir().join(format!("neon-profile-assets-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let root = home.join("install");
+    seed_complete_install(&root);
+    let raw = "schema_version=2\n[hardware]\ntier=\"lite\"\n";
+    fs::write(root.join("neon.toml"), raw).unwrap();
+    let generated = fs::read(root.join("mpv.conf")).unwrap();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let result = run_neon(
+        exe,
+        &home,
+        &[
+            "--dir",
+            root.to_str().unwrap(),
+            "config",
+            "set",
+            "hardware.tier",
+            "high",
+        ],
+    );
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("Run neon update online"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(root.join("neon.toml")).unwrap(), raw);
+    assert_eq!(fs::read(root.join("mpv.conf")).unwrap(), generated);
+    assert!(!root.join("neon.previous.toml").exists());
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1050,6 +1303,16 @@ fn custom_install_is_resolved_from_running_root_or_owned_path_manager() {
     seed_complete_install(&root);
     let manager = root.join("neon");
     copy_with_retry(std::path::Path::new(env!("CARGO_BIN_EXE_neon")), &manager);
+    record_playback_fixture(
+        &root,
+        "fixture",
+        &hex::encode(Sha256::digest(fs::read(&manager).unwrap())),
+    );
+    fs::write(
+        root.join("neon.toml"),
+        "schema_version=2\n[hardware]\ntier=\"lite\"\n",
+    )
+    .unwrap();
     let output = run_neon(&manager, &home, &["config", "path"]);
     assert!(output.status.success(), "{output:?}");
     assert!(
@@ -1061,6 +1324,10 @@ fn custom_install_is_resolved_from_running_root_or_owned_path_manager() {
     use std::os::unix::fs::PermissionsExt;
     let player = home.join("mpv");
     fs::write(&player, r#"#!/bin/sh
+if [ "$1" = --version ]; then
+    echo "mpv 0.42.0"
+    exit 0
+fi
 printf '%s\n' "$NEON_PRIVATE" "$NEON_DISK_BUFFER" "$NEON_ONLINE_PREVIEWS" "$@" > "$HOME/launch-record.tmp"
 mv "$HOME/launch-record.tmp" "$HOME/launch-record"
 "#).unwrap();

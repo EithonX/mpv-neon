@@ -843,8 +843,8 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         key: "video.deband_mode",
         section: "video",
         field: "deband_mode",
-        summary: "Automatic or explicit debanding filter policy",
-        accepted_values: "auto | on | off",
+        summary: "Enable by default outside Purist; toggle per file. Legacy auto means off.",
+        accepted_values: "on | off",
         scope: "global",
         restart_behavior: "restart_required",
     },
@@ -915,7 +915,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         key: "subtitles.always_dialogue",
         section: "subtitles",
         field: "always_dialogue",
-        summary: "Prefer full subtitles in the selected speech language in Primary mode",
+        summary: "Select full dialogue in Primary even when subtitle and speech languages match",
         accepted_values: "true | false",
         scope: "global",
         restart_behavior: "restart_required",
@@ -1014,7 +1014,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         key: "cache.ram_override_mib",
         section: "cache",
         field: "ram_override_mib",
-        summary: "Explicit forward cache cap in MiB (0 = automatic)",
+        summary: "Used to calculate cache limits; 0 uses detected RAM.",
         accepted_values: "u64 MiB (0 = auto)",
         scope: "global",
         restart_behavior: "restart_required",
@@ -1161,6 +1161,61 @@ mod tests {
         cfg.subtitles.font_size = 42;
         cfg.ui.accent_color = "#7AA2F7".to_string();
         cfg
+    }
+
+    #[test]
+    fn legacy_deband_auto_is_an_explicit_off_pin_not_a_third_mode() {
+        let defaults = NeonConfig::default();
+        assert_eq!(defaults.video.deband_mode, DebandMode::Off);
+        for raw in [
+            "schema_version=2\n[video]\ndeband_mode='auto' # legacy pin\n",
+            "\u{feff}schema_version=1\n[video]\ndeband_mode='auto' # legacy pin\n",
+            "[video]\ndeband_mode='auto' # legacy pin\n",
+        ] {
+            let sparse = SparseConfig::from_toml_str(raw).unwrap();
+            let resolved = resolve_sparse(&sparse, &defaults).unwrap();
+            let trace = &resolved.traces["video.deband_mode"];
+            assert_eq!(trace.effective, "\"off\"");
+            assert_eq!(trace.release_default, "\"off\"");
+            assert_eq!(trace.source, SettingSource::UserPin);
+            assert_eq!(resolved.effective, defaults);
+            let mut changed_defaults = defaults.clone();
+            changed_defaults.video.deband_mode = DebandMode::On;
+            assert_eq!(
+                resolve_sparse(&sparse, &changed_defaults)
+                    .unwrap()
+                    .effective
+                    .video
+                    .deband_mode,
+                DebandMode::Off
+            );
+            assert!(portable(raw).unwrap().contains("deband_mode = \"off\""));
+            assert!(
+                sparse
+                    .to_toml_string()
+                    .unwrap()
+                    .contains("deband_mode = \"off\"")
+            );
+            let edited = set_toml_leaf(raw, "audio", "default_volume", "55").unwrap();
+            assert!(edited.contains("deband_mode='auto' # legacy pin"));
+            assert_eq!(edited.starts_with('\u{feff}'), raw.starts_with('\u{feff}'));
+            let migrated = preview_v1_to_v2(raw, &[], &defaults).unwrap();
+            assert!(migrated.preserved_pins.contains("video.deband_mode"));
+            assert_eq!(migrated.backup_bytes, raw.as_bytes());
+            assert!(
+                migrated
+                    .migrated_sparse
+                    .to_toml_string()
+                    .unwrap()
+                    .contains("deband_mode = \"off\"")
+            );
+        }
+        let desc = SETTINGS_DESCRIPTORS
+            .iter()
+            .find(|d| d.key == "video.deband_mode")
+            .unwrap();
+        assert_eq!(desc.accepted_values, "on | off");
+        assert!(NeonConfig::from_toml_str("[video]\ndeband_mode='automatic'").is_err());
     }
 
     #[test]
@@ -1472,7 +1527,13 @@ fn insert_reset_and_reapply() {
 
 pub fn portable(raw: &str) -> Result<String, ConfigError> {
     let mut value: toml::Value = toml::from_str(raw.trim_start_matches('\u{feff}'))?;
-    SparseConfig::from_toml_str(raw)?;
+    let parsed = SparseConfig::from_toml_str(raw)?;
+    if let (Some(mode), Some(video)) = (
+        parsed.video.deband_mode,
+        value.get_mut("video").and_then(toml::Value::as_table_mut),
+    ) {
+        video.insert("deband_mode".into(), toml::Value::try_from(mode)?);
+    }
     if let Some(hw) = value
         .get_mut("hardware")
         .and_then(toml::Value::as_table_mut)

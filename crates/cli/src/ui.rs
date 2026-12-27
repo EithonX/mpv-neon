@@ -144,8 +144,14 @@ pub(crate) fn sanitize_text(text: &str) -> String {
         .collect()
 }
 
-fn single_line(text: &str) -> String {
-    sanitize_text(text).replace('\n', " ")
+pub(crate) fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\n' => ' ',
+            ch if neon_core::title::unsafe_display_char(ch) => '\u{fffd}',
+            ch => ch,
+        })
+        .collect()
 }
 
 pub(crate) fn truncate_to_width(text: &str, max_width: usize) -> String {
@@ -551,6 +557,10 @@ mod tests {
         assert_eq!(truncate_to_width("abcdefghij", 0), "");
         assert_eq!(truncate_to_width("你好世界你好", 5).width(), 5);
         assert_eq!(single_line("a\x1b[31mb\tc\nd"), "a\u{fffd}[31mb\u{fffd}c d");
+        assert_eq!(
+            single_line("বাংলা\u{202e}日本語\u{2028}title"),
+            "বাংলা\u{fffd}日本語\u{fffd}title"
+        );
     }
     #[test]
     fn live_details_are_bounded() {

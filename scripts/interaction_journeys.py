@@ -131,8 +131,243 @@ mp.add_periodic_timer(.025,function()
 end)
 """
 
+CUSTOM_MODAL = r"""
+local function key(name) mp.commandv("keypress",name) end
+local function binding(name)
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find(name,1,true) then return true end
+    end
+    return false
+end
+local function unchanged()
+    return mp.get_property_bool("pause") and mp.get_property_number("playlist-pos")==0
+end
+mp.add_periodic_timer(.025,function()
+    local age=mp.get_time()-start
+    if age>6 then fail("custom modal ownership");return end
+    local s=state()
+    if not s or s.generation==0 or not mp.get_property_number("time-pos") then return end
+    if step==1 then
+        next_step();key("F9")
+    elseif step==2 and age>.25 then
+        if mp.get_property_bool("pause") then fail("custom binding did not work outside modal");return end
+        mp.set_property_bool("pause",true)
+        next_step();key("Shift+F10")
+    elseif step==3 and binding("neon-menu-esc") then
+        next_step();key("F9");key("Ctrl+k")
+    elseif step==4 and age>.3 then
+        if not unchanged() or not binding("neon-menu-esc") then fail("custom key escaped menu");return end
+        next_step();key("ESC")
+    elseif step==5 and not binding("neon-menu-esc") then
+        next_step();key("Ctrl+f")
+    elseif step==6 and binding("neon-search-esc") then
+        next_step();key("F9");key("Ctrl+k");key("q");key("SPACE");key("x")
+    elseif step==7 and age>.3 then
+        local results=utils.parse_json(mp.get_property_native("user-data/neon/search_results","") or "")
+        if not results or results.query~="q x" then return end
+        if not unchanged() or not binding("neon-search-esc") then fail("custom key escaped search");return end
+        next_step();key("ESC")
+    elseif step==8 and not binding("neon-search-esc") then
+        next_step();msg("neon-menu-open-standalone","playback")
+    elseif step==9 and binding("neon-menu-esc") then
+        next_step();key("g");key("o");key("ENTER")
+    elseif step==10 and binding("neon-input-guard-PLAY") and mp.get_property_bool("user-data/mpv/console/open") then
+        next_step();key("F9")
+    elseif step==11 and age>.3 then
+        if not unchanged() then fail("custom key escaped native input");return end
+        next_step();key("HOME");key("Ctrl+k");key("7");key("ENTER")
+    elseif step==12 and not binding("neon-input-guard-PLAY") and age>.3 then
+        if not unchanged() or math.abs(mp.get_property_number("time-pos",0)-7)>.2 then
+            fail("native input editing or submit failed");return
+        end
+        next_step();key("F9")
+    elseif step==13 and age>.3 then
+        if mp.get_property_bool("pause") then fail("custom pause remained blocked");return end
+        mp.set_property_bool("pause",true);next_step();key("Ctrl+k")
+    elseif step==14 and mp.get_property_number("playlist-pos")==1 then ok()
+    end
+end)
+"""
+
+
+SHORTCUTS = r"""
+package.path="scripts/neon_ui/?.lua;"..package.path
+local Pages=require "pages"
+local function key(name) mp.commandv("keypress",name) end
+local function binding(name)
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find(name,1,true) then return true end
+    end
+    return false
+end
+local function accurate()
+    local actions=utils.parse_json(mp.get_property_native("user-data/neon/actions") or "")
+    if not actions then return false end
+    local labels=table.concat(Pages.shortcuts(actions,mp.get_property_native("input-bindings")),"\n")
+    for _,expected in ipairs({
+        "Lock Controls    Ctrl+Shift+L","Retry Stream    Ctrl+Shift+R","Undo Skip    Ctrl+Z",
+        "Primary Click    Left click","Toggle Fullscreen    Double left-click",
+        "Toggle Picture HUD    F9   ·   Ctrl+I overridden by input.conf",
+        "Skip Segment    Unassigned   ·   Tab overridden by input.conf","Cycle Subtitle Mode    Ctrl+L",
+        "Search Subtitles    Ctrl+F","Export A-B Clip    Ctrl+Shift+C",
+    }) do
+        if not labels:find(expected,1,true) then fail("missing shortcut: "..expected);return false end
+    end
+    if labels:find("overridden by neon_ui",1,true) then fail("modal guard advertised as user override");return false end
+    return true
+end
+mp.add_periodic_timer(.025,function()
+    local age=mp.get_time()-start
+    if age>5 then fail("shortcut picker");return end
+    local s=state()
+    if not s or s.generation==0 or not mp.get_property_number("time-pos") then return end
+    if step==1 then
+        next_step();msg("neon-menu-open-standalone","tools")
+    elseif step==2 and binding("neon-menu-esc") then
+        if not accurate() then return end
+        next_step();key("k");key("e");key("y");key("b");key("ENTER")
+    elseif step==3 and mp.get_property_bool("user-data/mpv/console/open") then
+        if not accurate() then return end
+        next_step();key("F9");key("Ctrl+u");key("h");key("u");key("d")
+    elseif step==4 and age>.1 then
+        if s.hud_visible then fail("shortcut picker leaked F9");return end
+        if binding("neon-activation-swallow") then fail("completed Enter press still owns native input");return end
+        next_step();key("ENTER")
+    elseif step==5 and not mp.get_property_bool("user-data/mpv/console/open") then
+        next_step();key("F9")
+    elseif step==6 and s.hud_visible then
+        next_step();key("Ctrl+i")
+    elseif step==7 and age>.2 then
+        if not mp.get_property_bool("mute") then fail("custom override was not restored");return end
+        next_step();msg("neon-menu-open-standalone","tools")
+    elseif step==8 and binding("neon-menu-esc") then
+        next_step();key("k");key("e");key("y");key("b");mp.commandv("keydown","ENTER")
+    elseif step==9 and mp.get_property_bool("user-data/mpv/console/open") then
+        next_step()
+    elseif step==10 and age>.9 then
+        if not mp.get_property_bool("user-data/mpv/console/open") then fail("held Enter submitted newly opened input");return end
+        next_step();mp.commandv("keyup","ENTER")
+    elseif step==11 and age>.1 then
+        if not mp.get_property_bool("user-data/mpv/console/open") then fail("release submitted native input");return end
+        next_step();key("Ctrl+u");key("h");key("u");key("d");key("ENTER")
+    elseif step==12 and not mp.get_property_bool("user-data/mpv/console/open") then
+        next_step();msg("neon-menu-open-standalone","playback")
+    elseif step==13 and binding("neon-menu-esc") then
+        next_step();key("g");key("o");mp.commandv("keydown","ENTER")
+    elseif step==14 and mp.get_property_bool("user-data/mpv/console/open") then
+        next_step()
+    elseif step==15 and age>.85 then
+        if not mp.get_property_bool("user-data/mpv/console/open") then fail("held Enter submitted time input");return end
+        next_step();mp.commandv("keyup","ENTER")
+    elseif step==16 and age>.1 then
+        if not mp.get_property_bool("user-data/mpv/console/open") then fail("release submitted time input");return end
+        next_step();key("HOME");key("Ctrl+k");key("1");key("7");mp.commandv("keydown","ENTER")
+    elseif step==17 and age>.55 then
+        if mp.get_property_bool("user-data/mpv/console/open") then fail("fresh Enter down did not submit time input");return end
+        if mp.get_property_number("playlist-pos")~=0 or math.abs(mp.get_property_number("time-pos",0)-17)>.2 then
+            fail("held fresh activation leaked transport or incorrect time");return
+        end
+        next_step();mp.commandv("keyup","ENTER")
+    elseif step==18 and age>.15 then
+        if mp.get_property_number("playlist-pos")~=0 then fail("fresh release leaked transport");return end
+        ok()
+    end
+end)
+"""
+
+
+MEDIA_KINDS = r"""
+package.path="scripts/neon_ui/?.lua;"..package.path
+local Pages=require "pages"
+local Widgets=require "widgets"
+local function row(page,label,s)
+    for _,r in ipairs(Pages.build_page(page,s).items) do
+        if r.label==label then return r end
+    end
+end
+local function hud(s)
+    local old=s.hud_visible
+    s.hud_visible=true
+    local text=Widgets.render_hud(s,640,360)
+    s.hud_visible=old
+    return text
+end
+local function no_motion(s)
+    return not s.effective_bpp and not s.drops and not s.picture.workload
+        and s.picture.pressure=="" and s.content_kind=="unknown"
+end
+local function no_picture(s)
+    return no_motion(s) and s.picture.media=="none" and s.picture.applied=="inactive"
+        and hud(s)=="" and not row("session","Video signal",s)
+        and row("video_signal","Status",s).value=="Unavailable"
+        and row("tools","Render HUD",s).disabled
+end
+local function static_picture(s)
+    local text=hud(s)
+    return no_motion(s) and row("video_signal","Source size",s).value=="240×180"
+        and not row("video_signal","Frame budget",s) and not row("video_signal","Output drops",s)
+        and not text:find("BPP",1,true) and not text:find("Output drops",1,true) and text:find("240×180",1,true)
+end
+local function next_file()
+    next_step();mp.commandv("playlist-next","force")
+end
+mp.add_periodic_timer(.05,function()
+    local age=mp.get_time()-start
+    if age>7 then fail("media-kind transition timeout");return end
+    local s=state()
+    if not s or not s.picture then return end
+    local idx=mp.get_property_number("playlist-pos",-1)
+    local pos=mp.get_property_number("time-pos")
+    if step==1 and idx==0 and pos and s.generation>0 and s.picture.media=="none" then
+        if not no_picture(s) or not row("root","Audio",s) or row("playback","Go to time…",s).disabled
+            or row("playback","Speed",s).disabled then fail("audio only claims picture or loses audio controls");return end
+        next_step();mp.commandv("seek","5","absolute+exact");mp.commandv("keypress","c")
+    elseif step==2 and age>.3 and pos and math.abs(pos-5)<.2 then
+        if math.abs(mp.get_property_number("speed")-1.1)>.001 then fail("audio speed unavailable");return end
+        mp.set_property_number("speed",1);next_file()
+    elseif step==3 and idx==1 and s.picture.media=="artwork" then
+        if not mp.get_property_bool("current-tracks/video/albumart") or not static_picture(s)
+            or row("playback","Go to time…",s).disabled then fail("artwork fabricated motion diagnostics");return end
+        next_file()
+    elseif step==4 and idx==2 and s.picture.media=="still" then
+        if not static_picture(s) or not row("video","Smooth Pans",s).disabled
+            or not row("playback","Go to time…",s).disabled or row("video","Rotate 90 deg",s).disabled then
+            fail("still picture controls and diagnostics");return
+        end
+        next_step();row("video","Rotate 90 deg",s).action()
+    elseif step==5 and age>.2 and mp.get_property_number("video-rotate")==90 then
+        mp.set_property_number("video-rotate",0);next_file()
+    elseif step==6 and idx==3 and s.picture.media=="moving" then
+        local budget=row("video_signal","Frame budget",s)
+        if not budget or budget.value=="–" or not s.effective_bpp or not hud(s):find("Output drops",1,true) then
+            fail("moving video lost actual metrics");return
+        end
+        next_step();mp.set_property("vid","no")
+    elseif step==7 and s.picture.media=="none" then
+        if not no_picture(s) or mp.get_property_number("aid",0)<=0 then fail("video disable stale picture or audio lost");return end
+        next_step();mp.set_property_number("vid",1)
+    elseif step==8 and s.picture.media=="moving" and age>.15 then
+        if not row("video_signal","Frame budget",s) then fail("video metrics not restored");return end
+        next_step();mp.commandv("stop")
+    elseif step==9 and mp.get_property_bool("idle-active") and s.picture.media=="none" then
+        if not no_picture(s) then fail("idle retained picture diagnostics");return end
+        ok()
+    end
+end)
+"""
+
+
 DUAL_SEARCH = r"""
 local function key(name) mp.commandv("keypress",name) end
+local function effective_tab()
+    local best
+    for _,binding in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if type(binding.key)=="string" and binding.key:upper()=="TAB"
+            and type(binding.priority)=="number" and binding.priority>=0
+            and (not best or binding.priority>best.priority) then best=binding end
+    end
+    return best and best.cmd or ""
+end
 local function result_slot()
     local raw=mp.get_property_native("user-data/neon/search_results")
     local result=type(raw)=="string" and utils.parse_json(raw)
@@ -153,7 +388,12 @@ mp.add_periodic_timer(.025,function()
         next_step(); msg("neon-sub-search-toggle")
     elseif step==2 and result_slot() then
         if result_slot()~="sid" then fail("search default chose secondary signs"); return end
+        if not effective_tab():find("neon-search-slot",1,true) then
+            fail("primary result published before real TAB ownership"); return
+        end
         next_step(); key("TAB")
+    elseif step==3 and s.action_id=="playback.skip_accept" then
+        fail("search TAB leaked into playback"); return
     elseif step==3 and result_slot()=="secondary-sid" then
         next_step(); key("ESC"); mp.commandv("seek","5.5","absolute+exact")
     elseif step==4 and age>.3 and not mp.get_property_bool("seeking") then
@@ -317,12 +557,16 @@ mp.add_periodic_timer(.05,function()
             mp.add_timeout(.05,type_next)
         end
         type_next()
-    elseif step==3 and mp.get_property("path")==os.getenv("NEON_OPEN_FIXTURE")
-        and not mp.get_property_bool("idle-active") then ok() end
+    elseif step==3 and not mp.get_property_bool("idle-active") and mp.get_property_number("time-pos") then
+        if mp.get_property("path")~=os.getenv("NEON_OPEN_FIXTURE") then fail("idle picker opened wrong local path");return end
+        ok()
+    end
 end)
 """
 
 POTPLAYER = r"""
+package.path="scripts/neon_ui/?.lua;"..package.path
+local Pages=require "pages"
 local function key(name) mp.commandv("keypress",name) end
 local function menu()
     for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
@@ -335,7 +579,12 @@ mp.add_periodic_timer(.025,function()
     if age>5 then fail("potplayer preset"); return end
     local s=state()
     if not s or s.generation==0 then return end
-    if step==1 then next_step(); key("MBTN_RIGHT")
+    if step==1 then
+        local actions=utils.parse_json(mp.get_property_native("user-data/neon/actions") or "")
+        local labels=actions and table.concat(Pages.shortcuts(actions,mp.get_property_native("input-bindings")),"\n") or ""
+        if not labels:find("Toggle Fullscreen    Double right-click",1,true)
+            or labels:find("Double left-click overridden",1,true) then fail("PotPlayer misreports fullscreen binding");return end
+        next_step(); key("MBTN_RIGHT")
     elseif step==2 and age>.24 then
         if menu() then fail("right single preempted double"); return end
         next_step(); key("MBTN_RIGHT_DBL")
@@ -357,8 +606,25 @@ mp.add_periodic_timer(.025,function()
         next_step(); key("q")
     elseif step==11 and age>.2 and not menu() then next_step(); key("MBTN_LEFT")
     elseif step==12 then
-        if not mp.get_property_bool("pause") then next_step(); ok()
+        if not mp.get_property_bool("pause") then
+            mp.set_property_bool("pause",true)
+            mp.set_property_bool("fullscreen",false)
+            next_step();key("Shift+F10")
         elseif age>.25 then fail("potplayer instant click") end
+    elseif step==13 and menu() then
+        next_step()
+        mp.commandv("keydown","MBTN_RIGHT")
+        mp.add_timeout(.02,function() mp.commandv("keyup","MBTN_RIGHT") end)
+    elseif step==14 and not menu() and age>.025 then
+        next_step()
+        mp.commandv("keydown","MBTN_RIGHT")
+        mp.add_timeout(.02,function() mp.commandv("keyup","MBTN_RIGHT") end)
+    elseif step==15 and age>.45 then
+        if menu() or mp.get_property_bool("fullscreen") then fail("modal dismissal became fullscreen");return end
+        next_step();key("MBTN_RIGHT_DBL")
+    elseif step==16 and age>.15 then
+        if not mp.get_property_bool("fullscreen") or menu() then fail("ordinary fullscreen double did not recover");return end
+        next_step();ok()
     end
 end)
 """
@@ -441,6 +707,74 @@ mp.add_periodic_timer(.05,function()
 end)
 """
 
+PASSTHROUGH_SPEED = r"""
+local held_speed
+local function key(name) mp.commandv("keypress",name) end
+local function speed(value) return math.abs(mp.get_property_number("speed",0)-value)<.001 end
+local function bitstream() return (mp.get_property("audio-out-params/format","") or ""):match("^spdif")~=nil end
+local function menu_open()
+    for _,b in ipairs(mp.get_property_native("input-bindings") or {}) do
+        if b.priority>=0 and b.cmd and b.cmd:find("neon-menu-esc",1,true) then return true end
+    end
+    return false
+end
+mp.add_periodic_timer(.05,function()
+    local age=mp.get_time()-start
+    if age>7 then fail("speed bitstream transition at "..step); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and bitstream() and s.audio_path=="passthrough" then
+        next_step();key("c")
+    elseif step==2 and age>.25 then
+        if not speed(1) or not bitstream() then fail("speed increase changed bitstream playback");return end
+        next_step();key("x")
+    elseif step==3 and age>.25 then
+        if not speed(1) or not bitstream() then fail("speed decrease changed bitstream playback");return end
+        next_step();key("z")
+    elseif step==4 and age>.25 then
+        if not speed(1) or not bitstream() then fail("remembered speed changed bitstream playback");return end
+        next_step();msg("neon-menu-open-standalone","speed")
+    elseif step==5 and menu_open() then
+        next_step();key("HOME");key("ENTER")
+    elseif step==6 and age>.25 then
+        if not speed(1) or not bitstream() then fail("speed menu changed bitstream playback");return end
+        if menu_open() then key("ESC");start=mp.get_time();return end
+        next_step();mp.set_property_bool("pause",false);key("c")
+    elseif step==7 and age>.35 then
+        if not speed(1) or not bitstream() or mp.get_property_bool("pause") then fail("playing speed change bypassed bitstream guard");return end
+        mp.set_property_bool("pause",true)
+        -- Explicit native mpv changes remain possible, and neutral reset remains reachable.
+        mp.set_property_number("speed",1.25);next_step()
+    elseif step==8 and age>.25 then
+        if not speed(1.25) then fail("explicit mpv speed override was intercepted");return end
+        next_step();key("BS")
+    elseif step==9 and age>.25 then
+        if not speed(1) then fail("neutral speed reset blocked on bitstream");return end
+        next_step();mp.set_property_number("aid",1)
+    elseif step==10 and not bitstream() and s.audio_path=="pcm" then
+        next_step();key("c")
+    elseif step==11 and age>.25 then
+        if not speed(1.1) then fail("PCM speed increase did not recover");return end
+        next_step();key("z")
+    elseif step==12 and age>.25 then
+        if not speed(1) then fail("remembered PCM reset failed");return end
+        next_step();key("z")
+    elseif step==13 and age>.25 then
+        if not speed(1.1) then fail("remembered PCM speed restore failed");return end
+        next_step();mp.commandv("keydown","c")
+    elseif step==14 and age>.8 then
+        mp.commandv("keyup","c")
+        held_speed=mp.get_property_number("speed",0)
+        if held_speed<=1.35 then fail("PCM held speed key lost repeat behavior");return end
+        next_step()
+    elseif step==15 and age>.25 then
+        if not speed(held_speed) then fail("PCM speed continued after key release");return end
+        ok()
+    end
+end)
+"""
+
+
 IDLE_PROFILE = r"""
 local confirmed_at, mismatch_at
 local function has_neon()
@@ -503,6 +837,223 @@ end)
 """
 
 
+SLOW_PRELOAD = r"""
+package.path="scripts/neon_ui/?.lua;"..package.path
+local Pages=require "pages"
+local first=os.getenv("NEON_OPEN_FIXTURE")
+local second=mp.get_property_native("playlist/1/filename")
+local function prop(name) return mp.get_property_native(name) end
+local function catalog()
+    return utils.parse_json(prop("user-data/neon/catalog") or "") or {}
+end
+local function menu()
+    for _,binding in ipairs(prop("input-bindings") or {}) do
+        if binding.priority>=0 and binding.cmd and binding.cmd:find("neon-menu-esc",1,true) then return true end
+    end
+    return false
+end
+local function row(page,label)
+    for _,item in ipairs(Pages.build_page(page,state()).items) do
+        if item.label==label then return item end
+    end
+end
+local function check(value,reason)
+    if not value then error(reason) end
+end
+local function sleep(seconds)
+    local until_time=mp.get_time()+seconds
+    repeat coroutine.yield() until mp.get_time()>=until_time
+end
+local function await(predicate,reason)
+    local until_time=mp.get_time()+4
+    repeat
+        if predicate() then return end
+        coroutine.yield()
+    until mp.get_time()>=until_time
+    error(reason)
+end
+local function keys(...)
+    for _,key in ipairs({...}) do
+        mp.commandv("keypress",key)
+        sleep(.04)
+    end
+end
+local function open_page(...)
+    keys("Shift+F10")
+    await(menu,"root menu did not open")
+    keys(...)
+    keys("ENTER")
+    check(menu(),"submenu did not open")
+end
+local function close_page()
+    keys("ESC")
+    check(menu(),"submenu Back did not return to root")
+    keys("ESC")
+    await(function() return not menu() end,"root menu did not close")
+end
+local function disabled(page,label)
+    local item=row(page,label)
+    check(item and item.disabled==true,page..": actionable while loading: "..label)
+end
+local function ready(path)
+    local live=state()
+    return live and live.generation>0 and catalog().generation==live.generation
+        and prop("path")==path and type(prop("time-pos"))=="number" and not prop("seeking")
+end
+local hold,hold_timer,arm
+local function release()
+    if hold_timer then hold_timer:kill();hold_timer=nil end
+    if hold then local hook=hold;hold=nil;hook:cont() end
+end
+mp.add_hook("on_preloaded",100,function(hook)
+    if arm and prop("path")==second then
+        arm=false;hold=hook;hook:defer()
+        hold_timer=mp.add_timeout(7,function()
+            release();fail("delayed preload exceeded deadline")
+        end)
+    end
+end)
+local defaults={}
+mp.register_script_message("neon-track-defaults",function(generation)
+    defaults[#defaults+1]=generation
+end)
+local function run()
+    await(function() return ready(first) end,"first media not ready")
+    check(state().sub_mode=="off" and not prop("sub-visibility"),"configured Off did not apply")
+    msg("neon-set-sub-mode","primary")
+    await(function() return state().sub_mode=="primary" and prop("sub-visibility") end,"primary setup failed")
+    local first_generation=state().generation
+    next_step();arm=true;mp.commandv("loadfile",second,"replace")
+    await(function() return hold~=nil end,"native preload was not held")
+    check(not prop("idle-active") and type(prop("time-pos"))~="number"
+        and catalog().generation~=state().generation,"fixture is not waiting for current media")
+    open_page("a","u","d")
+    disabled("audio","Track continuity")
+    disabled("track_continuity","Unavailable")
+    close_page()
+    open_page("s","u","b")
+    disabled("subtitles","Track continuity")
+    close_page()
+    open_page("p","l","a","y","b")
+    for _,label in ipairs({"Go to time…","A-B Loop","Loop File","Reload Current"}) do
+        disabled("playback",label)
+    end
+    close_page()
+    check(#defaults==0 and hold~=nil,"loading menu dispatched defaults or preload ended early")
+    release()
+    next_step()
+    await(function() return ready(second) and state().generation~=first_generation end,"replacement did not load")
+    local current=state().generation
+    local continuity=row("subtitles","Track continuity")
+    check(continuity and not continuity.disabled,"loaded continuity unavailable")
+    open_page("s","u","b")
+    keys("t","r","a","c","k","ENTER","END","ENTER")
+    await(function()
+        return #defaults==1 and state().sub_mode=="off" and not prop("sub-visibility")
+    end,"loaded keyboard Use defaults did not apply")
+    check(defaults[1]==tostring(current),"defaults addressed stale generation")
+    await(function() return not menu() end,"defaults menu did not close")
+    next_step()
+    open_page("p","l","a","y","b")
+    keys("g","o","ENTER")
+    await(function() return prop("user-data/mpv/console/open")==true end,"loaded Go to time unavailable")
+    keys("Ctrl+u","5","ENTER")
+    await(function()
+        return not prop("user-data/mpv/console/open") and not prop("seeking")
+            and math.abs((prop("time-pos") or -100)-5)<.2
+    end,"loaded Go to time did not seek")
+    check(state().generation==current and prop("path")==second and prop("pause"),"time entry leaked transport")
+    next_step();mp.commandv("stop")
+    await(function() return prop("idle-active")==true end,"idle did not converge")
+    check(not row("root","Audio") and not row("root","Subtitles"),"idle exposes media track menus")
+    disabled("track_continuity","Unavailable")
+    for _,label in ipairs({"Go to time…","A-B Loop","Loop File","Reload Current"}) do
+        disabled("playback",label)
+    end
+    keys("Shift+F10")
+    await(menu,"idle root menu unavailable")
+    keys("ESC")
+    await(function() return not menu() end,"idle root did not close")
+    ok()
+end
+local journey=coroutine.create(run)
+mp.add_periodic_timer(.025,function()
+    if finished or coroutine.status(journey)=="dead" then return end
+    local good,reason=coroutine.resume(journey)
+    if not good then release();fail(reason) end
+end)
+"""
+
+
+TRANSITION_OWNERSHIP = r"""
+local generation, count = 0, 0
+local expected_deband, expected_visibility
+local second = mp.get_property_native("playlist/1/filename")
+local first = os.getenv("NEON_OPEN_FIXTURE")
+local function load(path, options)
+    return mp.commandv("loadfile", path, "replace", "-1", options or "")
+end
+local function loaded(path, s)
+    return s and s.generation and s.generation>generation
+        and s.picture and s.picture.media=="moving"
+        and mp.get_property("path")==path and not mp.get_property_bool("seeking",true)
+end
+local timer
+timer=mp.add_periodic_timer(.015,function()
+    if finished then timer:kill();return end
+    if mp.get_time()-start>5 then fail("transition ownership timeout");return end
+    local s=state()
+    if step==1 and loaded(first,s) then
+        generation=s.generation
+        if mp.get_property_bool("deband") or mp.get_property_bool("sub-visibility") then
+            fail("A initial deband or subtitle visibility"); return
+        end
+        next_step();msg("neon-deband-toggle")
+    elseif step==2 and mp.get_property_bool("deband") then
+        expected_deband=count%2==0
+        expected_visibility=count%2~=0
+        local options="deband="..(expected_deband and "yes" or "no")
+            ..",sub-visibility="..(expected_visibility and "yes" or "no")..",scale=bilinear"
+        next_step()
+        if not load(second,options) then fail("explicit B load");return end
+    elseif step==3 and loaded(second,s) and mp.get_time()-start>.12 then
+        generation=s.generation
+        if not mp.get_property_bool("option-info/deband/set-locally")
+            or mp.get_property_bool("deband")~=expected_deband
+            or mp.get_property_bool("sub-visibility")~=expected_visibility
+            or mp.get_property("scale")~="bilinear" then
+            fail("old file restoration changed new file-local options");return
+        end
+        count=count+1
+        if count==20 then
+            next_step();mp.commandv("stop")
+        else
+            step=1;start=mp.get_time()
+            if not load(first) then fail("A reopen");return end
+        end
+    elseif step==4 and mp.get_property_bool("idle-active") and mp.get_time()-start>.2 then
+        if mp.get_property_bool("deband") then fail("idle deband leaked");return end
+        generation=s.generation
+        next_step();load(first)
+    elseif step==5 and loaded(first,s) then
+        generation=s.generation
+        next_step();msg("neon-deband-toggle")
+    elseif step==6 and mp.get_property_bool("deband") then
+        if not mp.set_property_bool("file-local-options/deband",true) then
+            fail("mid-file local override fixture");return
+        end
+        next_step(); load(first..".missing")
+    elseif step==7 and mp.get_property_bool("idle-active") and mp.get_time()-start>.2 then
+        if mp.get_property_bool("deband") then fail("failed load retained deband");return end
+        next_step();load(first)
+    elseif step==8 and loaded(first,s) then
+        if mp.get_property_bool("deband") then fail("reopen retained deband");return end
+        ok()
+    end
+end)
+"""
+
+
 def main():
     cli, plugin = locate_binaries()
     with tempfile.TemporaryDirectory(prefix="neon-interactions-") as tmp:
@@ -528,7 +1079,7 @@ def main():
         subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
         shutil.copytree(ROOT / "ui/neon_ui", cfg / "scripts/neon_ui", dirs_exist_ok=True)
 
-        def run(name, script, *paths, private=False, extra_args=()):
+        def run(name, script, *paths, private=False, extra_args=(), open_fixture=None):
             driver = root / f"{name}.lua"
             driver.write_text(COMMON + script)
             result = subprocess.run([
@@ -537,7 +1088,7 @@ def main():
                 "--input-doubleclick-time=300", "--term-status-msg=", "--ytdl=no", *extra_args, *map(str, paths)
             ], cwd=cfg, capture_output=True, text=True, timeout=20,
                 env=dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE=str(int(private)),
-                         NEON_OPEN_FIXTURE=str(fixture), NEON_LANGUAGE="en",
+                         NEON_OPEN_FIXTURE=str(open_fixture or fixture), NEON_LANGUAGE="en",
                          NEON_TRACK_ORIGINAL=str(original), NEON_TRACK_REPLACEMENT=str(replacement)))
             out = result.stdout + result.stderr
             if result.returncode or "JOURNEY_OK" not in out or "Lua error" in out or f"[{name}] FAIL" in out:
@@ -551,9 +1102,37 @@ def main():
         run("preferences_with_explicit_volume_cap", CAPPED_PREFS, fixture, extra_args=("--volume-max=100",))
         assert json.loads((cfg / "neon-state.json").read_text())["volume"] == 147.25
         run("idle_path_with_spaces", IDLE, private=True)
+        if os.name == "posix":
+            trailing = fixture.with_name(fixture.name + " ")
+            try:
+                with fixture.open("rb") as original_media, trailing.open("xb") as trailing_media:
+                    shutil.copyfileobj(original_media, trailing_media)
+            except FileExistsError:
+                pass  # Filesystem does not distinguish a trailing space from the existing sibling.
+            else:
+                assert not trailing.samefile(fixture)
+                run("idle_exact_trailing_space_path", IDLE, private=True, open_fixture=trailing)
+        audio_only, cover, art = root / "Audio.mp3", root / "Cover.png", root / "Album.mp3"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=15",
+                        "-c:a", "libmp3lame", audio_only], check=True, timeout=15)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=240x180",
+                        "-frames:v", "1", "-threads", "1", cover], check=True, timeout=15)
+        subprocess.run(["ffmpeg", "-v", "error", "-i", audio_only, "-i", cover, "-map", "0:a", "-map", "1:v",
+                        "-c:a", "copy", "-c:v", "png", "-disposition:v", "attached_pic", art],
+                       check=True, timeout=15)
+        run("media_kind_diagnostics", MEDIA_KINDS, audio_only, art, cover, fixture, private=True,
+            extra_args=("--force-window=yes","--cover-art-auto=no"))
         second = root / "Second episode.mkv"
         shutil.copy2(fixture, second)
         run("modal_transport_and_contested_click", FOCUS, fixture, second, private=True)
+        (cfg / "user-input.conf").write_text("F9 cycle pause\nCtrl+k playlist-next\n", encoding="utf8")
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+        run("custom_bindings_modal_ownership", CUSTOM_MODAL, fixture, second, private=True)
+        (cfg / "user-input.conf").write_text("F9 script-message neon-hud-toggle\nCtrl+i cycle mute\nTab ignore\n", encoding="utf8")
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+        run("effective_shortcut_picker", SHORTCUTS, fixture, second, private=True)
+        (cfg / "user-input.conf").unlink()
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
         dual = root / "Dual subtitle fixture.mkv"
         primary, signs = root / "primary.srt", root / "signs.srt"
         primary.write_text("1\n00:00:05,000 --> 00:00:07,000\nPRIMARY\n")
@@ -586,11 +1165,19 @@ def main():
         subprocess.run([cli,"compile-bundle",cfg],check=True,capture_output=True,timeout=15)
         run("acoustics_bitstream_to_pcm",PASSTHROUGH_AUDIO,bitstream,private=True,
             extra_args=("--audio-spdif=ac3","--aid=2"))
+        run("speed_controls_preserve_bitstream",PASSTHROUGH_SPEED,bitstream,private=True,
+            extra_args=("--audio-spdif=ac3","--aid=2"))
         text += "[input]\npreset='potplayer'\n"
         (cfg / "target-settings.toml").write_text(text)
         (cfg / "neon.toml").write_text(text)
         subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
         run("potplayer_mouse_and_keyboard", POTPLAYER, fixture, private=True)
+        transition_text = text + "[video]\ndeband_mode='off'\n[subtitles]\ndefault_mode='off'\n"
+        (cfg / "target-settings.toml").write_text(transition_text)
+        (cfg / "neon.toml").write_text(transition_text)
+        subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+        run("file_local_options_survive_rapid_replacement", TRANSITION_OWNERSHIP, fixture, second, private=True)
+        run("slow_preload_menu_readiness", SLOW_PRELOAD, fixture, second, private=True)
 
 
 if __name__ == "__main__":

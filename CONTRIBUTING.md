@@ -7,7 +7,7 @@ Contributions are welcome. Keep changes focused, verifiable, and aligned with Ne
 - Rust (version pinned in `rust-toolchain.toml`)
 - Lua 5.2 (`luac5.2` for syntax verification)
 - Python 3.11+
-- `mpv` and `ffmpeg` (for the headless end-to-end smoke test)
+- mpv 0.42+, FFmpeg and OpenSSL (for actual playback and local HTTPS provider journeys)
 
 ## Local checks
 
@@ -22,8 +22,10 @@ python3 scripts/hygiene_check.py
 cargo build --locked --workspace
 python3 scripts/e2e_smoke.py
 python3 scripts/discovery_smoke.py
+python3 scripts/online_subtitle_journeys.py
 python3 scripts/signal_smoke.py
 python3 scripts/recovery_smoke.py
+lua5.2 scripts/calibration_smoke.lua
 python3 scripts/locale_check.py
 NEON_LANGUAGE=es lua5.2 scripts/locale_smoke.lua
 python3 scripts/release_check.py --test
@@ -31,6 +33,8 @@ python3 scripts/install_edge.py
 ```
 
 On Linux, `python3 scripts/compare_playback.py path/to/local.mkv` compares the installed release build with stock mpv using paired trials and a local HTTP origin. Build with `cargo build --locked --release --workspace` first. It is a diagnostic, not a release performance claim. Do not commit personal media or private URLs.
+
+The Linux CI native Settings and mpv E2E jobs retain synthetic visual evidence for three days, including passing runs. Review the actual images after interaction changes. The rendered OSD journey uses libmpv's software render API and checksum-pinned upstream control scripts; it does not establish GPU performance or Windows desktop appearance.
 
 Before tagging, run Upstream Asset Sync and review the proposed URLs, hashes and archive members. The release workflow requires `python3 scripts/sync_upstream.py --check`. CI checks the declared Rust 1.93 floor on Linux and uses the pinned release toolchain for the native matrix.
 

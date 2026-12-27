@@ -59,7 +59,7 @@ jobs:
       - name: Install Lua and desktop smoke dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends lua5.2 xvfb xauth xdotool libgl1-mesa-dri libxkbcommon-x11-0
+          sudo apt-get install -y -qq --no-install-recommends lua5.2 xvfb xauth xdotool imagemagick libgl1-mesa-dri libxkbcommon-x11-0
       - name: Validate workflow definitions
         run: |
           curl --fail --silent --show-error --location https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
@@ -68,13 +68,15 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color=false
       - name: Lua syntax
         run: |
-          for f in ui/neon_ui/*.lua crates/cli/src/inspect_probe.lua; do
+          for f in ui/neon_ui/*.lua crates/cli/src/*_probe.lua; do
             luac5.2 -p "$f"
           done
       - name: UI smoke
         run: lua5.2 scripts/ui_smoke.lua
       - name: UI interactions
         run: lua5.2 scripts/ui_edge.lua
+      - name: Calibration phase isolation
+        run: lua5.2 scripts/calibration_smoke.lua
       - name: Manifest and hygiene
         run: |
           python3 scripts/sync_upstream.py --check
@@ -101,6 +103,17 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Prepare pinned Settings fonts
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from settings_smoke import settings_fonts
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "neon-settings-fonts"
+          settings_fonts(root)
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              out.write(f"NEON_PINNED_FONTS={root / 'fonts'}\n")
+          PY
       - name: Rust tests
         run: cargo test --locked --workspace
       - name: Rust docs
@@ -114,6 +127,13 @@ jobs:
         run: python3 scripts/cli_journeys.py target/debug/neon
       - name: Native Settings smoke
         run: xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/settings_smoke.py target/debug/neon
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: neon-native-settings
+          path: target/neon-settings/*.png
+          retention-days: 3
+          if-no-files-found: ignore
 
   e2e:
     needs: sync_revision

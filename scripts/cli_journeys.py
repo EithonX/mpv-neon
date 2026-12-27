@@ -6,6 +6,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -66,7 +67,116 @@ def terminal(args, steps, width=96, height=28):
                 pass
 
 
+def destructive_confirmations():
+    # Use a short actual path even on macOS (whose TMPDIR is usually long).
+    with tempfile.TemporaryDirectory(prefix="neon-review-", dir=Path("/tmp").resolve()) as temporary:
+        base = Path(temporary)
+
+        def fixture(root):
+            root.mkdir()
+            managed = b"# generated configuration\n"
+            (root / "mpv.conf").write_bytes(managed)
+            (root / "installed-versions.json").write_text(json.dumps({
+                "files": {"mpv.conf": ["fixture", hashlib.sha256(managed).hexdigest()]}
+            }))
+            (root / ".neon-ownership.json").write_text(json.dumps({
+                "schema_version": 1, "config_files": ["mpv.conf", "installed-versions.json"],
+                "runtime_files": []
+            }))
+            for name in ("neon.toml", "neon-calibration.json", "user.conf",
+                         "neon-history.jsonl", "neon-moments.json", "media.mkv", "personal.txt"):
+                (root / name).write_bytes(name.encode())
+
+        def snapshot(root):
+            return {str(path.relative_to(root)): (path.stat().st_ino, path.stat().st_mode,
+                    path.read_bytes() if path.is_file() else None) for path in root.rglob("*")}
+
+        root = base / "owned"
+        fixture(root)
+        before = snapshot(root)
+        for width, key in ((80, b"\r"), (96, b"\x1b"), (96, b"\x03")):
+            code, output = terminal(["--dir", str(root), "uninstall"], [
+                (b"Esc cancel", key),
+            ], width=width)
+            assert code == 130 and b"Cancelled. Nothing was changed." in output, output
+            assert (b">  Keep unchanged" in output or "›  Keep unchanged".encode() in output), output
+            assert b"Continue? [y/N]" not in output, output
+            assert str(root).encode() in output and b"verified snapshots" in output, output
+            for disclosure in (b"preferences", b"calibration", b"overrides", b"viewing history",
+                               b"saved moments", b"media files", b"unverified data"):
+                assert disclosure in output, output
+            assert snapshot(root) == before, "Cancelled uninstall changed files or created a lock"
+
+        # An existing stable manager lock must not be replaced or modified by a review.
+        (root / ".neon-manager").touch()
+        before = snapshot(root)
+        code, output = terminal(["--dir", str(root), "uninstall"], [
+            (b"Esc cancel", b"\x1b"),
+        ], width=80)
+        assert code == 130 and snapshot(root) == before, output
+
+        # No clipping of the reviewed path or consequences in a narrow terminal.
+        long_root = base / ("owned-" + "x" * 80)
+        fixture(long_root)
+        long_before = snapshot(long_root)
+        for target, width, expected in ((root, 44, before), (long_root, 96, long_before)):
+            code, output = terminal(["--dir", str(target), "uninstall"], [
+                (b"Continue? [y/N]", b"n\n"),
+            ], width=width)
+            assert code == 130 and str(target).encode() in output, output
+            assert b"verified snapshots" in output and b"unverified data" in output, output
+            assert snapshot(target) == expected, "Declined uninstall changed files"
+
+        # Purge remains typed consent, not a selectable/destructive default.
+        code, output = terminal(["--dir", str(root), "uninstall", "--purge-user"], [
+            (b"Type purge to confirm:", b"yes\n"),
+        ], width=96)
+        assert code == 130 and b"Keep unchanged" not in output, output
+        for disclosure in (b"Remove permanently", b"calibration", b"saved moments",
+                           b"media files", b"unverified or unrelated data"):
+            assert disclosure in output, output
+        assert snapshot(root) == before, output
+
+        # Review local-data repair counts without actually discarding records.
+        data_root = base / "data"
+        data_root.mkdir()
+        (data_root / "neon.toml").write_text("schema_version = 2\n")
+        media = data_root / "movie.mkv"
+        media.write_bytes(b"synthetic media")
+        record = {"path": str(media), "title": "Movie", "time_pos": 50, "duration": 100,
+                  "record_id": "a" * 32}
+        (data_root / "neon-history.jsonl").write_text(json.dumps(record) + "\ninvalid\n")
+        (data_root / "neon-moments.json").write_text(json.dumps({"version": 1, "media": [
+            {"key": "a" * 64, "items": [
+                {"id": "b" * 32, "time_ms": 5000, "label": "Moment"}, {"id": "invalid"}
+            ]},
+            {"key": "invalid", "items": []}
+        ]}))
+        before = snapshot(data_root)
+        for command, store, disclosures in (
+            (["history", "clear"], "neon-history.jsonl",
+             (b"Media, preferences", b"Close all player windows", b"restore removed entries")),
+            (["history", "repair"], "neon-history.jsonl",
+             (b"Valid local records to keep: 1", b"Invalid, duplicate or over-limit records to discard: 1",
+              b"Oversized titles to shorten: 0", b"Discarded data cannot be recovered")),
+            (["moments", "repair"], "neon-moments.json",
+             (b"Moments to keep: 1", b"Invalid, duplicate or over-limit records to discard: 1",
+              b"Malformed media groups to discard: 1", b"Discarded data cannot be recovered")),
+        ):
+            for width in (80, 96):
+                code, output = terminal(["--dir", str(data_root), *command], [
+                    (b"Esc cancel", b"\r"),
+                ], width=width)
+                assert code == 130 and b"Cancelled." in output, output
+                assert (b">  Keep unchanged" in output or "›  Keep unchanged".encode() in output), output
+                assert b"Continue? [y/N]" not in output and str(data_root / store).encode() in output, output
+                for disclosure in disclosures:
+                    assert disclosure in output, output
+                assert snapshot(data_root) == before, "Cancelled review changed local data or locks"
+
+
 def main():
+    destructive_confirmations()
     with tempfile.TemporaryDirectory(prefix="neon-cli-journey-") as temporary:
         base = Path(temporary)
         install = base / "new"
@@ -114,31 +224,82 @@ def main():
         write_history()
         rows = list_history()
         assert rows[0]["id"] != stable_id, "New record incarnation reused stale identity"
+        record["title"] = "Movie\nSecond line\u202e\u001b[31m"
+        write_history()
+        rendered = subprocess.run([BIN, "--dir", root, "history"], check=True, capture_output=True, text=True).stdout
+        row = next(line for line in rendered.splitlines() if rows[0]["id"] in line)
+        assert "Movie Second line" in row and "\u202e" not in rendered and "\u001b" not in rendered
+        assert list_history()[0]["item"]["title"] == record["title"]
+        record["title"] = "Movie"
+        write_history()
         valid_history = history.read_text()
         fake_bin = base / "fake-bin"
         fake_bin.mkdir()
         fake_mpv = fake_bin / "mpv"
         fake_mpv.write_text(
-            '#!/bin/sh\n{ printf "%s\\n" "${NEON_HISTORY_RESUME-}"; printf "%s\\n" "$@"; } > "$NEON_CAPTURE.tmp"\n'
+            '#!/bin/sh\nif [ "$1" = --version ]; then echo "mpv 0.42.0"; exit 0; fi\n'
+            '{ printf "%s\\n" "${NEON_HISTORY_RESUME-}"; printf "%s\\n" "$@"; } > "$NEON_CAPTURE.tmp"\n'
             'mv "$NEON_CAPTURE.tmp" "$NEON_CAPTURE"\n'
         )
         fake_mpv.chmod(0o700)
         captured = base / "mpv-args"
         env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
                    NEON_CAPTURE=str(captured), NEON_HISTORY_RESUME="inherited-stale", NEON_PRIVATE="0")
-        def launch(args):
+        refused = subprocess.run([BIN, "--dir", root, "open", str(media)], env=env, capture_output=True)
+        assert refused.returncode != 0 and b"neon open --safe" in refused.stderr and not captured.exists(), refused
+        playback_root = base / "playback"
+        plugin = "libneon.dylib" if sys.platform == "darwin" else "libneon.so"
+        sources = {
+            f"scripts/{plugin}": BIN.with_name(plugin),
+            **{
+                f"scripts/neon_ui/{name}": Path(__file__).resolve().parent.parent / "ui" / "neon_ui" / name
+                for name in ("main.lua", "pages.lua", "renderer.lua", "widgets.lua", "neon_i18n.lua")
+            },
+        }
+        files = {}
+        for relative, source in sources.items():
+            dest = playback_root / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
+            files[relative] = ["fixture", hashlib.sha256(dest.read_bytes()).hexdigest()]
+        (playback_root / "neon.toml").write_text('schema_version = 2\n[hardware]\ntier = "lite"\n')
+        (playback_root / "neon-history.jsonl").write_text(valid_history)
+        (playback_root / ".neon-ownership.json").write_text(json.dumps({
+            "schema_version": 1, "config_files": list(files) + ["installed-versions.json"], "runtime_files": []
+        }))
+        (playback_root / "installed-versions.json").write_text(json.dumps({"files":files}))
+        def launch(args, target=playback_root):
             captured.unlink(missing_ok=True)
-            result = subprocess.run([BIN, "--dir", root, *args], env=env, capture_output=True)
+            result = subprocess.run([BIN, "--dir", target, *args], env=env, capture_output=True)
             assert result.returncode == 0, result.stderr
             for _ in range(100):
                 if captured.exists():
                     return captured.read_text().splitlines()
                 time.sleep(0.02)
             raise AssertionError("Player launch was not captured")
+        safe = launch(["open", "--safe", str(media)], root)
+        assert "--no-config" in safe and "--load-scripts=no" in safe, safe
+        assert not (root / ".neon-manager").exists()
         opened = launch(["open", str(media)])
         assert opened[0] == "" and "--start=0" not in opened, opened
+        uri_media = base / "বাংলা Film #100%.mkv"
+        localhost_uri = uri_media.as_uri().replace("file:///", "file://localhost/")
+        for uri in (uri_media.as_uri(), localhost_uri, uri_media.as_uri().replace("file:///", "file:/")):
+            opened = launch(["open", uri])
+            assert opened[-2:] == ["--", str(uri_media)], opened
+        opened = launch(["open", "--", "--no-pause", str(uri_media)])
+        assert opened[-3:] == ["--", "--no-pause", str(uri_media)], opened
+        for bad in ("file://server/share/a.mkv", "file:relative.mkv", "file:///tmp/a%ZZ.mkv",
+                    "file:///tmp/a%FF.mkv", "file:///tmp/a#fragment",
+                    "file://localhost/%2fserver/share/a.mkv"):
+            for safe_args in ([], ["--safe"]):
+                captured.unlink(missing_ok=True)
+                refused = subprocess.run([BIN, "--dir", playback_root, "open", *safe_args, bad],
+                                         env=env, capture_output=True)
+                assert refused.returncode != 0 and b"file URI" in refused.stderr and not captured.exists(), refused
+
         captured.unlink(missing_ok=True)
-        stale_resume = subprocess.run([BIN, "--dir", root, "history", "resume", stable_id], env=env, capture_output=True)
+        stale_resume = subprocess.run([BIN, "--dir", playback_root, "history", "resume", stable_id], env=env, capture_output=True)
         assert stale_resume.returncode != 0 and not captured.exists(), stale_resume
         resumed = launch(["history", "resume", rows[0]["id"]])
         assert json.loads(resumed[0]) == {"path":str(media),"time_pos":55,"duration":100,"record_id":"b"*32}, resumed
@@ -146,7 +307,7 @@ def main():
         assert resumed[resumed.index("--")+1:] == [str(media)]
         captured.unlink()
         private_resume = subprocess.run(
-            [BIN,"--dir",root,"history","resume",rows[0]["id"]],
+            [BIN,"--dir",playback_root,"history","resume",rows[0]["id"]],
             env=dict(env,NEON_PRIVATE="1"),capture_output=True)
         assert private_resume.returncode!=0 and not captured.exists(), private_resume
         history.write_text(valid_history + "invalid entry\n")
@@ -180,6 +341,19 @@ def main():
             (b"settings * >", b"\x04"),
         ])
         assert code != 0 and b"unsaved" in output.lower(), output
+        assert (root / "neon.toml").read_text() == "schema_version = 2\n"
+        code, output = terminal(["--plain", "--dir", str(root), "settings", "--terminal"], [
+            (b"settings >", b"help\n"),
+            (b"Type a setting key to edit it.", b"review\n"),
+            (b"No preference changes to review.", b"apply\n"),
+            (b"No changes to save.", b"audio.default_volume\n"),
+            (b"Enter TOML value", b"93\n"),
+            (b"settings * >", b"review\n"),
+            (b"audio.default_volume:", b"quit\n"),
+            (b"Unsaved preferences. Apply or discard before quitting.", b"discard\n"),
+            (b"Unsaved preferences discarded.", b"quit\n"),
+        ], width=44, height=16)
+        assert code == 0 and b"Preferences saved." not in output, output
         assert (root / "neon.toml").read_text() == "schema_version = 2\n"
         archive = root / ".neon-release"
         archive.write_bytes(b"cached release")

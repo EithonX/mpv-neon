@@ -22,6 +22,19 @@ impl ContentKind {
     }
 }
 
+pub fn safe_shader_input(gamma: &str, primaries: &str, rotation: i64, still: bool) -> bool {
+    !still
+        && rotation.rem_euclid(180) == 0
+        && matches!(
+            gamma,
+            "bt.1886" | "bt.709" | "srgb" | "gamma2.2" | "gamma2.4" | "gamma2.8"
+        )
+        && matches!(
+            primaries,
+            "bt.709" | "bt.601-525" | "bt.601-625" | "bt.470m"
+        )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MediaSignals {
     pub audio_langs: Vec<String>,
@@ -254,12 +267,14 @@ where
     let upscaling = enlarged(metrics.display_w, metrics.video_w)
         && enlarged(metrics.display_h, metrics.video_h);
 
-    let downscaling = metrics.video_w > 0
+    let reduced = |src: u32, out: u32| out > 0 && u64::from(src) * 100 > u64::from(out) * 105;
+    let reduced_width = reduced(metrics.video_w, metrics.display_w);
+    let reduced_height = reduced(metrics.video_h, metrics.display_h);
+    let known_geometry = metrics.video_w > 0
         && metrics.video_h > 0
         && metrics.display_w > 0
-        && metrics.display_h > 0
-        && ((f64::from(metrics.video_w) > f64::from(metrics.display_w) * 1.05)
-            || (f64::from(metrics.video_h) > f64::from(metrics.display_h) * 1.05));
+        && metrics.display_h > 0;
+    let downscaling = known_geometry && (reduced_width || reduced_height);
 
     let mut shaders = Vec::new();
     let mut linear_downscaling = true;
@@ -313,14 +328,16 @@ where
                     }
                 }
             }
-            if downscaling
+            if known_geometry
+                && reduced_width
+                && reduced_height
                 && push_if_present(
                     &mut shaders,
                     "~~/shaders/SSimDownscaler.glsl",
                     &shader_exists,
                 )
             {
-                // SSimDownscaler handles linearization internally; disabling mpv's pass avoids double conversion.
+                // The pinned SSimDownscaler is tuned for gamma-light filtering.
                 linear_downscaling = false;
             }
         }
@@ -433,7 +450,7 @@ mod tests {
             let plan = build_quality_plan(
                 HardwareTier::High,
                 ShaderMode::Anime,
-                DebandMode::Auto,
+                DebandMode::Off,
                 None,
                 &MediaSignals::default(),
                 &metrics,
@@ -456,7 +473,7 @@ mod tests {
         let plan = build_quality_plan(
             HardwareTier::High,
             ShaderMode::Anime,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &MediaSignals::default(),
             &metrics,
@@ -477,7 +494,7 @@ mod tests {
         let plan = build_quality_plan(
             HardwareTier::High,
             ShaderMode::Anime,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &MediaSignals::default(),
             &metrics,
@@ -499,7 +516,7 @@ mod tests {
         let plan = build_quality_plan(
             HardwareTier::High,
             ShaderMode::Anime,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &MediaSignals::default(),
             &metrics,
@@ -533,7 +550,7 @@ mod tests {
         let plan = build_quality_plan(
             HardwareTier::High,
             ShaderMode::Auto,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &signals,
             &metrics,
@@ -543,6 +560,38 @@ mod tests {
         assert!(!plan.upscaling);
         assert!(!plan.downscaling);
         assert_eq!(plan.shaders, vec!["~~/shaders/CfL_Prediction.glsl"]);
+    }
+
+    #[test]
+    fn deband_policy_respects_explicit_defaults_file_override_and_purist() {
+        for (mode, manual, expected) in [
+            (DebandMode::Off, None, false),
+            (DebandMode::On, None, true),
+            (DebandMode::Off, Some(true), true),
+            (DebandMode::On, Some(false), false),
+        ] {
+            for (tier, shader_mode, purist) in [
+                (HardwareTier::Lite, ShaderMode::Auto, false),
+                (HardwareTier::High, ShaderMode::Auto, false),
+                (HardwareTier::Purist, ShaderMode::Auto, true),
+                (HardwareTier::High, ShaderMode::Purist, true),
+            ] {
+                let plan = build_quality_plan(
+                    tier,
+                    shader_mode,
+                    mode,
+                    manual,
+                    &MediaSignals::default(),
+                    &VideoMetrics::default(),
+                    |_| false,
+                );
+                assert_eq!(
+                    plan.deband,
+                    expected && !purist,
+                    "{tier:?} {shader_mode:?} {mode:?} {manual:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -569,7 +618,7 @@ mod tests {
         let remux_plan = build_quality_plan(
             HardwareTier::Balanced,
             ShaderMode::Auto,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &cinema_signals,
             &remux,
@@ -586,7 +635,7 @@ mod tests {
         let webdl_plan = build_quality_plan(
             HardwareTier::Balanced,
             ShaderMode::Auto,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &cinema_signals,
             &low_webdl,
@@ -618,7 +667,7 @@ mod tests {
         let plan = build_quality_plan(
             HardwareTier::High,
             ShaderMode::Auto,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &signals,
             &metrics,
@@ -630,6 +679,39 @@ mod tests {
             plan.shaders
                 .contains(&"~~/shaders/SSimDownscaler.glsl".to_string())
         );
+    }
+
+    #[test]
+    fn ssim_requires_two_dimensional_downscaling() {
+        for (w, h) in [(1920, 2160), (3840, 1080), (1920, 2120)] {
+            let plan = build_quality_plan(
+                HardwareTier::High,
+                ShaderMode::Cinema,
+                DebandMode::Off,
+                None,
+                &MediaSignals::default(),
+                &VideoMetrics {
+                    video_w: 3840,
+                    video_h: 2160,
+                    display_w: w,
+                    display_h: h,
+                    pixel_format: "yuv420p".into(),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert!(plan.downscaling);
+            assert!(
+                plan.linear_downscaling,
+                "mixed-axis {w}×{h} must keep native linear scaling"
+            );
+            assert!(
+                !plan
+                    .shaders
+                    .iter()
+                    .any(|shader| shader.contains("SSimDownscaler"))
+            );
+        }
     }
 
     #[test]
@@ -656,7 +738,7 @@ mod tests {
         let plan = build_quality_plan(
             HardwareTier::Balanced,
             ShaderMode::Auto,
-            DebandMode::Auto,
+            DebandMode::Off,
             None,
             &signals,
             &metrics,

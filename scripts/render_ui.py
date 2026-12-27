@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -43,6 +44,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 OUT.mkdir(exist_ok=True, parents=True)
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
+    font_dir = os.environ.get("NEON_TEXT_FONT_DIR")
+    if font_dir:
+        shutil.copytree(font_dir, root / "fonts")
+    elif os.environ.get("CI"):
+        raise RuntimeError("Pinned visual font fixture was not prepared")
+    ass_filter = "ass=frame.ass:fontsdir=fonts" if font_dir else "ass=frame.ass"
     driver = root / "render.lua"
     driver.write_text(LUA, encoding="utf8")
     subprocess.run(
@@ -76,7 +83,7 @@ with tempfile.TemporaryDirectory() as td:
                 "-i",
                 f"color=c=0x30353d:s={width}x{height}",
                 "-vf",
-                "ass=frame.ass",
+                ass_filter,
                 "-frames:v",
                 "1",
                 "-threads",

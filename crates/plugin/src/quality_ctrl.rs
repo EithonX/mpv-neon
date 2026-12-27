@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use neon_core::config::{DebandMode, HardwareTier, ShaderMode};
-use neon_core::quality::{self, MediaSignals, QualityPlan, VideoMetrics};
+use neon_core::quality::{
+    self, ContentKind, MediaSignals, QualityPlan, VideoMetrics, safe_shader_input,
+};
 use neon_core::skip::Chapter;
 
 use crate::mpv_abi::MpvHandle;
+use crate::state::PictureMedia;
 use crate::subs_ctrl::parse_track_list;
 
 #[derive(Default)]
@@ -87,19 +90,6 @@ fn render_ms(mpv: &MpvHandle) -> Option<f64> {
     Some(total as f64 / 1e6)
 }
 
-fn safe_shader_input(gamma: &str, primaries: &str, rotation: i64, still: bool) -> bool {
-    !still
-        && rotation.rem_euclid(180) == 0
-        && matches!(
-            gamma,
-            "bt.1886" | "bt.709" | "srgb" | "gamma2.2" | "gamma2.4" | "gamma2.8"
-        )
-        && matches!(
-            primaries,
-            "bt.709" | "bt.601-525" | "bt.601-625" | "bt.470m"
-        )
-}
-
 pub fn image_size(mpv: &MpvHandle) -> [u32; 2] {
     let dimensions = mpv.get_property_json("osd-dimensions");
     let axis = |size: &str, lo: &str, hi: &str| -> u32 {
@@ -117,6 +107,21 @@ pub fn image_size(mpv: &MpvHandle) -> [u32; 2] {
             .unwrap_or_default()
     };
     [axis("w", "ml", "mr"), axis("h", "mt", "mb")]
+}
+
+pub fn picture_media(mpv: &MpvHandle) -> PictureMedia {
+    if mpv.get_property_string("vid").as_deref() == Some("no") {
+        PictureMedia::None
+    } else if mpv.get_property_flag("current-tracks/video/albumart") == Some(true) {
+        PictureMedia::Artwork
+    } else if mpv.get_property_flag("current-tracks/video/image") == Some(true) {
+        PictureMedia::Still
+    } else if mpv.get_property_i64("vid").is_some_and(|id| id > 0) || !source_size(mpv).contains(&0)
+    {
+        PictureMedia::Moving
+    } else {
+        PictureMedia::Unknown
+    }
 }
 
 pub fn collect_media_info(mpv: &MpvHandle) -> (MediaSignals, VideoMetrics) {
@@ -245,8 +250,15 @@ fn renderer_pixel_format(mpv: &MpvHandle) -> String {
 pub struct QualityInputs {
     image: [u32; 2],
     source: [u32; 2],
+    observed_source: Option<[u32; 2]>,
     rotation: i64,
+    output_rotation: Option<i64>,
+    media: PictureMedia,
+    shader_control: bool,
+    adapter: Option<String>,
+    software_renderer: Option<bool>,
     format: String,
+    observed_format: String,
     gamma: Option<String>,
     primaries: Option<String>,
     output_gamma: Option<String>,
@@ -260,11 +272,22 @@ pub struct QualityInputs {
 
 impl QualityInputs {
     pub fn read(mpv: &MpvHandle, workload_hz: Option<f64>) -> Self {
+        let api = mpv.get_property_string("gpu-api");
         Self {
             image: image_size(mpv),
             source: renderer_source_size(mpv),
+            observed_source: observed_renderer_source_size(mpv),
             rotation: effective_rotation(mpv),
+            output_rotation: mpv.get_property_i64("video-out-params/rotate"),
+            media: picture_media(mpv),
+            shader_control: mpv.automatic_allowed("glsl-shaders"),
+            adapter: api
+                .as_deref()
+                .and_then(adapter_selector)
+                .and_then(|key| mpv.get_property_string(key)),
+            software_renderer: mpv.get_property_flag("gpu-sw"),
             format: renderer_pixel_format(mpv),
+            observed_format: observed_renderer_pixel_format(mpv),
             gamma: mpv.get_property_string("video-params/gamma"),
             primaries: mpv.get_property_string("video-params/primaries"),
             output_gamma: mpv.get_property_string("video-out-params/gamma"),
@@ -272,7 +295,7 @@ impl QualityInputs {
             decoder: mpv.get_property_string("hwdec-current"),
             display_hz: mpv.get_property_string("display-fps"),
             renderer: mpv.get_property_string("current-vo"),
-            api: mpv.get_property_string("gpu-api"),
+            api,
             cadence: match workload_hz {
                 Some(hz) if (1.0..=24.05).contains(&hz) => 1,
                 Some(hz) if (24.05..=25.).contains(&hz) => 2,
@@ -291,17 +314,68 @@ fn pick_pixel_format(hw_pixel_format: Option<String>, pixel_format: Option<Strin
         .unwrap_or_default()
 }
 
+fn known_color(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !matches!(*value, "" | "unknown" | "auto" | "unspecified"))
+}
+
+fn shader_color_support(gamma: Option<&str>, primaries: Option<&str>) -> Option<bool> {
+    let gamma = known_color(gamma);
+    let primaries = known_color(primaries);
+    if gamma.is_some_and(|g| !safe_shader_input(g, "bt.709", 0, false))
+        || primaries.is_some_and(|p| !safe_shader_input("srgb", p, 0, false))
+    {
+        Some(false)
+    } else if gamma.is_some() && primaries.is_some() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn renderer_color_support(mpv: &MpvHandle) -> Option<bool> {
+    let source = shader_color_support(
+        mpv.get_property_string("video-params/gamma").as_deref(),
+        mpv.get_property_string("video-params/primaries").as_deref(),
+    );
+    let output = shader_color_support(
+        mpv.get_property_string("video-out-params/gamma").as_deref(),
+        mpv.get_property_string("video-out-params/primaries")
+            .as_deref(),
+    );
+    match (source, output) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn adapter_selector(api: &str) -> Option<&'static str> {
+    match api {
+        "vulkan" => Some("vulkan-device"),
+        "d3d11" => Some("d3d11-adapter"),
+        _ => None,
+    }
+}
+
 pub fn calibration_renderer_matches(
     mpv: &MpvHandle,
     profile: &neon_core::workload::Workload,
 ) -> bool {
-    if mpv.get_property_string("gpu-api").as_deref() != Some(profile.api.as_str()) {
+    if mpv.get_property_string("gpu-api").as_deref() != Some(profile.api.as_str())
+        || renderer_color_support(mpv) != Some(true)
+        || !matches!(
+            mpv.get_property_string("video-out-params/gamma").as_deref(),
+            Some("bt.1886" | "bt.709")
+        )
+        || mpv
+            .get_property_string("video-out-params/primaries")
+            .as_deref()
+            != Some("bt.709")
+    {
         return false;
     }
-    let selector = match profile.api.as_str() {
-        "vulkan" => "vulkan-device",
-        "d3d11" => "d3d11-adapter",
-        _ => return false,
+    let Some(selector) = adapter_selector(&profile.api) else {
+        return false;
     };
     // Calibration runs without user configuration and cannot attest a different explicit adapter selection.
     mpv.get_property_string(selector)
@@ -309,6 +383,7 @@ pub fn calibration_renderer_matches(
         && mpv.get_property_flag("gpu-sw") != Some(true)
 }
 
+#[cfg(test)]
 pub fn build_plan(
     mpv: &MpvHandle,
     config_dir: Option<&Path>,
@@ -317,8 +392,73 @@ pub fn build_plan(
     deband_mode: DebandMode,
     manual_deband: Option<bool>,
 ) -> QualityPlan {
+    build_plan_with_assets(
+        mpv,
+        tier,
+        shader_mode,
+        deband_mode,
+        manual_deband,
+        |shader| config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file()),
+    )
+}
+
+pub fn optional_shader_work(mpv: &MpvHandle, shader_mode: ShaderMode) -> Option<bool> {
+    match picture_media(mpv) {
+        PictureMedia::None | PictureMedia::Still | PictureMedia::Artwork => return Some(false),
+        PictureMedia::Unknown => return None,
+        PictureMedia::Moving => {}
+    }
+    if shader_mode == ShaderMode::Purist
+        || effective_rotation(mpv).rem_euclid(180) != 0
+        || mpv
+            .get_property_i64("video-out-params/rotate")
+            .is_some_and(|r| r.rem_euclid(180) != 0)
+        || renderer_color_support(mpv) == Some(false)
+    {
+        return Some(false);
+    }
     let (signals, mut metrics) = collect_media_info(mpv);
-    let effective_bpp = quality::compute_effective_bpp(&metrics);
+    [metrics.video_w, metrics.video_h] = renderer_source_size(mpv);
+    metrics.pixel_format = renderer_pixel_format(mpv);
+    if metrics.video_w == 0
+        || metrics.video_h == 0
+        || metrics.display_w == 0
+        || metrics.display_h == 0
+        || metrics.pixel_format.is_empty()
+    {
+        return None;
+    }
+    let has_geometry_work = !quality::build_quality_plan(
+        HardwareTier::High,
+        shader_mode,
+        DebandMode::Off,
+        None,
+        &signals,
+        &metrics,
+        |_| true,
+    )
+    .shaders
+    .is_empty();
+    if !has_geometry_work {
+        Some(false)
+    } else {
+        renderer_color_support(mpv)
+    }
+}
+
+pub(crate) fn build_plan_with_assets(
+    mpv: &MpvHandle,
+    tier: HardwareTier,
+    shader_mode: ShaderMode,
+    deband_mode: DebandMode,
+    manual_deband: Option<bool>,
+    shader_exists: impl Fn(&str) -> bool,
+) -> QualityPlan {
+    let (signals, mut metrics) = collect_media_info(mpv);
+    let media = picture_media(mpv);
+    let effective_bpp = (media == PictureMedia::Moving)
+        .then(|| quality::compute_effective_bpp(&metrics))
+        .flatten();
     [metrics.video_w, metrics.video_h] = renderer_source_size(mpv);
     metrics.pixel_format = renderer_pixel_format(mpv);
     let gamma = mpv
@@ -331,7 +471,8 @@ pub fn build_plan(
     let still = mpv.get_property_flag("current-tracks/video/image") == Some(true);
     let out_gamma = mpv.get_property_string("video-out-params/gamma");
     let out_primaries = mpv.get_property_string("video-out-params/primaries");
-    let safe_input = safe_shader_input(&gamma, &primaries, rotation, still)
+    let safe_input = media == PictureMedia::Moving
+        && safe_shader_input(&gamma, &primaries, rotation, still)
         && safe_shader_input(
             out_gamma.as_deref().unwrap_or(&gamma),
             out_primaries.as_deref().unwrap_or(&primaries),
@@ -352,11 +493,12 @@ pub fn build_plan(
         manual_deband,
         &signals,
         &metrics,
-        |shader| {
-            qualified && config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file())
-        },
+        |shader| qualified && shader_exists(shader),
     );
     plan.effective_bpp = effective_bpp;
+    if media != PictureMedia::Moving {
+        plan.content_kind = ContentKind::Unknown;
+    }
     if !safe_input {
         plan.scale = "spline36";
         plan.cscale = "spline36";
@@ -587,6 +729,49 @@ mod tests {
     }
 
     #[test]
+    fn cover_art_never_infers_motion_bitrate_from_audio_file() {
+        use crate::mpv_abi::test_support::MockMpv;
+        let mut mock = MockMpv::new(&[
+            ("vid", "1"),
+            ("current-tracks/video/albumart", "yes"),
+            ("current-tracks/video/image", "yes"),
+            ("filename", "Album S01E01.mp3"),
+            ("duration", "20"),
+            ("file-size", "1000000"),
+            ("container-fps", "1"),
+            ("video-params/w", "320"),
+            ("video-params/h", "240"),
+            ("video-params/pixelformat", "rgb24"),
+        ]);
+        let plan = build_plan(
+            mock.handle(),
+            None,
+            HardwareTier::High,
+            ShaderMode::Auto,
+            DebandMode::Off,
+            None,
+        );
+        assert_eq!(picture_media(mock.handle()), PictureMedia::Artwork);
+        assert_eq!(plan.effective_bpp, None);
+        assert_eq!(plan.content_kind, ContentKind::Unknown);
+        mock.set_prop("current-tracks/video/albumart", "no");
+        assert_eq!(picture_media(mock.handle()), PictureMedia::Still);
+        mock.set_prop("current-tracks/video/image", "no");
+        assert_eq!(picture_media(mock.handle()), PictureMedia::Moving);
+        let motion = build_plan(
+            mock.handle(),
+            None,
+            HardwareTier::High,
+            ShaderMode::Auto,
+            DebandMode::Off,
+            None,
+        );
+        assert!(motion.effective_bpp.is_some());
+        mock.set_prop("vid", "no");
+        assert_eq!(picture_media(mock.handle()), PictureMedia::None);
+    }
+
+    #[test]
     fn measured_pressure_distinguishes_decoder_and_supply() {
         let mut p = PlaybackPressure::default();
         for (r, d, low, delayed, want) in [
@@ -758,7 +943,7 @@ mod tests {
                 None,
                 HardwareTier::High,
                 ShaderMode::Auto,
-                DebandMode::Auto,
+                DebandMode::Off,
                 None,
             );
             apply_plan_to_mpv(mock.handle(), &plan);

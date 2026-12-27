@@ -12,14 +12,19 @@ use std::process::ExitCode;
 #[derive(Clone, Subcommand)]
 pub enum HistoryAction {
     /// Open an item by its stable identifier. Neon restores its saved position.
-    Resume { id: String },
+    Resume {
+        /// Identifier from the history list.
+        id: String,
+    },
     /// Repair damaged history, retaining valid local records.
     Repair {
+        /// Confirm repairing local history without prompting.
         #[arg(long)]
         yes: bool,
     },
     /// Clear the Neon history log; media and mpv's independent history stay intact.
     Clear {
+        /// Confirm clearing Neon history without prompting.
         #[arg(long)]
         yes: bool,
     },
@@ -149,10 +154,12 @@ fn repair_local_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, Str
         "Repair Neon history?",
         &[
             format!("Target: {}", paths.config_dir.join(name).display()),
+            format!("Valid local records to keep: {}", repair.retained),
             format!(
-                "Keep {} valid local records; discard {} invalid, duplicate or over-limit records; shorten {} oversized titles.",
-                repair.retained, repair.discarded, repair.shortened_titles
+                "Invalid, duplicate or over-limit records to discard: {}",
+                repair.discarded
             ),
+            format!("Oversized titles to shorten: {}", repair.shortened_titles),
             "Discarded data cannot be recovered. No private backup is created.".into(),
             "Close playback before repairing.".into(),
         ],
@@ -172,11 +179,13 @@ fn repair_local_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, Str
 pub enum MomentsAction {
     /// Repair malformed records in the saved moments store.
     Repair {
+        /// Confirm repairing saved moments without prompting.
         #[arg(long)]
         yes: bool,
     },
     /// Clear all saved moments, including those for unavailable media.
     Clear {
+        /// Confirm clearing all saved moments without prompting.
         #[arg(long)]
         yes: bool,
     },
@@ -237,10 +246,13 @@ pub fn moments(paths: &InstallPaths, action: Option<&MomentsAction>) -> Result<E
                 "Repair saved moments?",
                 &[
                     format!("Target: {}", paths.config_dir.join(name).display()),
+                    format!("Moments to keep: {}", repair.store.count()),
                     format!(
-                        "Keep {} moments; discard {} invalid, duplicate or over-limit records and {} malformed media groups.",
-                        repair.store.count(),
-                        repair.discarded_records,
+                        "Invalid, duplicate or over-limit records to discard: {}",
+                        repair.discarded_records
+                    ),
+                    format!(
+                        "Malformed media groups to discard: {}",
                         repair.discarded_groups
                     ),
                     "Discarded data cannot be recovered. No private backup is created.".into(),
@@ -307,7 +319,8 @@ fn clear_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
             ),
             summary,
             "Media, preferences, and mpv's independent history are kept.".into(),
-            "Close all player windows before clearing, so a running session cannot restore removed entries.".into(),
+            "Close all player windows before clearing.".into(),
+            "Running sessions can restore removed entries.".into(),
         ],
         "Clear history",
         yes,
@@ -407,7 +420,7 @@ pub fn history(
                     history_resume: Some(entry),
                 },
             )?;
-            println!("Opening {}", ui::sanitize_text(&entry.title));
+            println!("Opening {}", ui::single_line(&entry.title));
         }
         Some(HistoryAction::Clear { .. } | HistoryAction::Repair { .. }) => {
             unreachable!("handled before listing history")
@@ -448,7 +461,7 @@ pub fn history(
                     println!(
                         "{}  {}  ·  {:.0}%{}",
                         history_id(e),
-                        ui::sanitize_text(&e.title),
+                        ui::single_line(&e.title),
                         percent,
                         if Path::new(&e.path).is_file() {
                             ""
@@ -468,6 +481,7 @@ pub fn history(
 pub enum CacheAction {
     /// Clear only the verified inactive release download archive.
     Clear {
+        /// Confirm deleting the verified inactive download without prompting.
         #[arg(long)]
         yes: bool,
     },

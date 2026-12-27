@@ -72,7 +72,33 @@ fn imdb(id: &str) -> bool {
         .is_some_and(|s| (7..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
 }
 fn gest_id(id: &str) -> bool {
-    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    id.len() == 22
+        && id
+            .bytes()
+            .try_fold(0_u128, |value, byte| {
+                let digit = match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'A'..=b'Z' => byte - b'A' + 10,
+                    b'a'..=b'z' => byte - b'a' + 36,
+                    _ => return None,
+                };
+                value.checked_mul(62)?.checked_add(u128::from(digit))
+            })
+            .is_some()
+}
+
+fn gest_subtitle_id(id: &str, episode: u32) -> bool {
+    if gest_id(id) {
+        return true;
+    }
+    let Some((pack, file)) = id.strip_prefix("sp_").and_then(|id| id.split_once('_')) else {
+        return false;
+    };
+    gest_id(pack)
+        && (file
+            .strip_prefix("ep_")
+            .is_some_and(|number| number == episode.to_string())
+            || file.strip_prefix("entry_").is_some_and(gest_id))
 }
 impl Search {
     fn kind(&self) -> &'static str {
@@ -197,7 +223,9 @@ impl Search {
             let field = |k: &str| r[k].as_str().unwrap_or_default();
             let (url, desc, filename, hearing, evidence) = if gest {
                 let id = field("subtitleId");
-                if !gest_id(id)
+                if !self
+                    .episode
+                    .is_some_and(|(_, episode)| gest_subtitle_id(id, episode))
                     || r["completed"] != true
                     || !field("language").eq_ignore_ascii_case(gest_language(&self.lang)?)
                 {
@@ -577,6 +605,70 @@ mod tests {
             matches!(t.as_ref(),Task::Fetch{url,..} if url=="https://api.gestdown.info/subtitles/download/3Df15bUM1njyzL2GHv0PaX")
         );
     }
+    #[test]
+    fn gestdown_lists_only_single_episode_pack_results() {
+        let q = query(Source::Gest, "Example Series S02E03 | en");
+        let pack = "0000000000000000000006";
+        let entry = "0000000000000000000007";
+        let valid = [
+            format!("sp_{pack}_ep_3"),
+            format!("sp_{pack}_entry_{entry}"),
+        ];
+        let bad = [
+            format!("sp_{pack}"),
+            format!("sp_{pack}_ep_4"),
+            format!("sp_{pack}_ep_03"),
+            format!("sp_{pack}_ep_3/../4"),
+            format!("sp_{pack}_entry_../../other"),
+            format!("sp_{pack}_entry_{entry}?x=1"),
+            format!("sp_{pack}_entry_{entry}_ep_3"),
+            "sp_zzzzzzzzzzzzzzzzzzzzzz_ep_3".into(),
+            format!("sp_{pack}_entry_zzzzzzzzzzzzzzzzzzzzzz"),
+        ];
+        let item = |id: &str| {
+            json!({
+                "subtitleId":id, "completed":true, "language":"English",
+                "version":"WEB", "downloadUri":"https://untrusted.invalid/unsafe"
+            })
+        };
+        let mut subtitles: Vec<_> = valid.iter().chain(&bad).map(|id| item(id)).collect();
+        let mut wrong_language = item("sp_0000000000000000000008_ep_3");
+        wrong_language["language"] = json!("French");
+        let mut incomplete = item("sp_0000000000000000000009_ep_3");
+        incomplete["completed"] = json!(false);
+        subtitles.extend([wrong_language, incomplete]);
+        let mut data = json!({
+            "episode":{"season":2,"number":3,"show":"Example Series"},
+            "matchingSubtitles":subtitles
+        });
+        let choices = rows(q.tracks(&data).unwrap());
+        let urls: HashSet<_> = choices
+            .iter()
+            .map(|choice| {
+                let Action::Public(task) = &choice.action else {
+                    panic!()
+                };
+                let Task::Fetch { url, .. } = task.as_ref() else {
+                    panic!()
+                };
+                url.clone()
+            })
+            .collect();
+        assert_eq!(choices.len(), valid.len());
+        assert_eq!(
+            urls,
+            valid
+                .iter()
+                .map(|id| format!("{GEST}/subtitles/download/{id}"))
+                .collect()
+        );
+        data["episode"]["number"] = json!(4);
+        assert!(q.tracks(&data).is_err());
+        data["episode"]["number"] = json!(3);
+        data["episode"]["show"] = json!("Different Series");
+        assert!(q.tracks(&data).is_err());
+    }
+
     #[test]
     fn movie_series_and_unsafe_urls() {
         let q = query(Source::Stremio, "Interstellar | en");

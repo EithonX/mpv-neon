@@ -70,6 +70,7 @@ impl DoctorReport {
                     | "calibration"
                     | "neon-path"
                     | "integrity"
+                    | "runtime selection"
                     | "transaction"
                     | "generated configuration" => check.component.as_str(),
                     _ => "other",
@@ -263,6 +264,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
         if !record.exists() {
             continue;
         }
+        let mut supplemental = Vec::new();
         let (status, detail) = if let Some(w) = loader(&paths.config_dir) {
             if !w.matches_device(
                 Some(hardware.gpu_name.as_str()),
@@ -273,21 +275,22 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
                     "Calibration is stale for the current GPU or driver. Run neon calibrate."
                         .into(),
                 )
-            } else if let Some(issue) = w.matrix_issue {
-                (CheckStatus::Warn, issue)
             } else {
-                (
-                    CheckStatus::Ok,
-                    format!(
-                        "24 fps {} · 60 fps {} · {}x{} · {} · {} workload records",
-                        w.cinema.as_str(),
-                        w.fast.as_str(),
-                        w.width,
-                        w.height,
-                        w.api,
-                        w.additional.len() + 1
-                    ),
-                )
+                supplemental.extend(w.additional.iter().map(|record| CheckItem {
+                    component: component.into(),
+                    status: CheckStatus::Ok,
+                    detail: record.summary(),
+                }));
+                let mut detail = format!("{} · {}", w.summary(), w.api);
+                if let Some(command) = w.chroma_followup() {
+                    detail.push_str(&format!(" · lighter 720p: {command}"));
+                }
+                if let Some(issue) = w.matrix_issue {
+                    detail.push_str(&format!(" · {issue}"));
+                    (CheckStatus::Warn, detail)
+                } else {
+                    (CheckStatus::Ok, detail)
+                }
             }
         } else if crate::settings::read(&record).is_ok_and(|text| {
             serde_json::from_str::<neon_core::config::HardwareTier>(&text).is_ok()
@@ -307,6 +310,7 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             status,
             detail,
         });
+        checks.extend(supplemental);
     }
     let plugin = paths.plugin_dest();
     checks.push(match file_state(&plugin) {
@@ -522,10 +526,22 @@ pub fn run_doctor(paths: &InstallPaths) -> DoctorReport {
             neon_core::config::NeonConfig::effective_tier,
         );
         checks.push(integrity_check(paths, manifest, tier));
-        if let Ok(Some(versions)) = crate::provision::Versions::read_receipt(paths)
-            && let Some(check) = manager_release_warning(crate::BUILD_TAG, versions.release_tag())
-        {
-            checks.push(check);
+        if let Ok(Some(versions)) = crate::provision::Versions::read_receipt(paths) {
+            if let Some(check) = manager_release_warning(crate::BUILD_TAG, versions.release_tag()) {
+                checks.push(check);
+            }
+            checks.extend(
+                crate::provision::runtime_alternates(&versions, paths, manifest, hardware.avx2)
+                    .into_iter()
+                    .map(|alternate| CheckItem {
+                        component: "runtime selection".into(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "{} Run neon update to retry preferred runtime.",
+                            alternate.detail()
+                        ),
+                    }),
+            );
         }
     }
 
@@ -618,6 +634,14 @@ fn integrity_check(
         );
     }
     let missing = versions.missing_coverage(paths, manifest, tier);
+    if !missing.is_empty()
+        && crate::provision::pending_generated_adapter_receipts(paths, manifest, tier, &versions)
+    {
+        return item(
+            CheckStatus::Warn,
+            "Generated script bytes verified; receipt completion pending. Open Neon once or run neon repair.".into(),
+        );
+    }
     if !missing.is_empty() {
         return item(
             CheckStatus::Fail,
@@ -634,21 +658,19 @@ fn integrity_check(
 }
 
 fn check_mpv(mpv_bin: &Path) -> CheckItem {
-    let mut cmd = Command::new(mpv_bin);
-    cmd.arg("--version");
-    match crate::proc::run_output_timeout(&mut cmd, Duration::from_secs(10)) {
-        Ok(out) if out.status.success() => {
-            let first = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("mpv")
-                .trim()
-                .to_string();
-            let status = mpv_version_verdict(&first);
-            let detail = match status {
-                CheckStatus::Ok => first,
-                CheckStatus::Fail => format!("{first} (mpv >= 0.42 required)"),
-                CheckStatus::Warn => format!("{first} (cannot verify mpv >= 0.42)"),
+    use crate::provision::MpvVersionStatus;
+    match crate::provision::inspect_mpv(mpv_bin) {
+        Ok((version, verdict)) => {
+            let (status, detail) = match verdict {
+                MpvVersionStatus::Supported => (CheckStatus::Ok, version),
+                MpvVersionStatus::TooOld => (
+                    CheckStatus::Fail,
+                    format!("{version} (mpv >= 0.42 required)"),
+                ),
+                MpvVersionStatus::Unverified => (
+                    CheckStatus::Fail,
+                    format!("{version} (cannot verify mpv >= 0.42)"),
+                ),
             };
             CheckItem {
                 component: "mpv".to_string(),
@@ -656,37 +678,12 @@ fn check_mpv(mpv_bin: &Path) -> CheckItem {
                 detail,
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CheckItem {
+        Err(error) => CheckItem {
             component: "mpv".to_string(),
             status: CheckStatus::Fail,
-            detail: format!("timed out after 10s ({})", mpv_bin.display()),
-        },
-        Ok(_) | Err(_) => CheckItem {
-            component: "mpv".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!("not executable ({})", mpv_bin.display()),
+            detail: error,
         },
     }
-}
-
-fn mpv_version_verdict(line: &str) -> CheckStatus {
-    let token = line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .trim_start_matches('v');
-    let clean = token.split('-').next().unwrap_or(token);
-    let mut parts = clean.split('.');
-    if let (Some(maj), Some(min)) = (
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-        parts.next().and_then(|s| s.parse::<u32>().ok()),
-    ) {
-        if maj >= 1 || min >= 42 {
-            return CheckStatus::Ok;
-        }
-        return CheckStatus::Fail;
-    }
-    CheckStatus::Warn
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -870,22 +867,34 @@ mod tests {
 
     #[test]
     fn parses_mpv_versions_with_suffixes_and_major_bumps() {
+        use crate::provision::{MpvVersionStatus, mpv_version_status};
         assert_eq!(
-            mpv_version_verdict("mpv v0.42.0-dirty Copyright"),
-            CheckStatus::Ok
-        );
-        assert_eq!(mpv_version_verdict("mpv 1.0.0 Copyright"), CheckStatus::Ok);
-        assert_eq!(
-            mpv_version_verdict("mpv git-2026-01-01 Copyright"),
-            CheckStatus::Warn
+            mpv_version_status("mpv v0.42.0-dirty Copyright"),
+            MpvVersionStatus::Supported
         );
         assert_eq!(
-            mpv_version_verdict("mpv 0.40.0 Copyright"),
-            CheckStatus::Fail
+            mpv_version_status("mpv 1.0.0 Copyright"),
+            MpvVersionStatus::Supported
         );
         assert_eq!(
-            mpv_version_verdict("mpv 0.41.9 Copyright"),
-            CheckStatus::Fail
+            mpv_version_status("mpv git-2026-01-01 Copyright"),
+            MpvVersionStatus::Unverified
+        );
+        assert_eq!(
+            mpv_version_status("mpv 0.40.0 Copyright"),
+            MpvVersionStatus::TooOld
+        );
+        assert_eq!(
+            mpv_version_status("mpv 0.41.9 Copyright"),
+            MpvVersionStatus::TooOld
+        );
+        assert_eq!(
+            mpv_version_status("not-mpv 0.42.0"),
+            MpvVersionStatus::Unverified
+        );
+        assert_eq!(
+            mpv_version_status("mpv 0.42.bad"),
+            MpvVersionStatus::Unverified
         );
     }
 

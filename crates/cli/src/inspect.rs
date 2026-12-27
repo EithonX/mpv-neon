@@ -1,6 +1,6 @@
 use crate::{InstallPaths, NeonConfig, atomic, provision, ui};
 use neon_core::config::SubtitleMode;
-use neon_core::quality::{MediaSignals, VideoMetrics, build_quality_plan};
+use neon_core::quality::{MediaSignals, VideoMetrics, build_quality_plan, safe_shader_input};
 use neon_core::subs::scorer::{
     AudioTrack, LangTag, SelectionOptions, SessionSubLearner, SubTrack, extract_track_evidence,
     select_subtitles_with_options,
@@ -32,6 +32,11 @@ struct Inspection {
     quality_limit: String,
     effective_bpp: Option<f64>,
     candidate_shaders: Vec<String>,
+    unavailable_shaders: Vec<String>,
+    source_transfer: Option<String>,
+    source_primaries: Option<String>,
+    source_rotation: Option<i64>,
+    shader_preflight: &'static str,
     scale: String,
     deband: bool,
     predicted_audio: Option<i64>,
@@ -82,6 +87,81 @@ fn disposition(v: &Value, key: &str) -> bool {
     v["disposition"][key].as_i64() == Some(1)
 }
 
+fn color_value(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|v| !matches!(*v, "" | "unknown" | "unspecified" | "reserved" | "auto"))
+}
+
+fn source_rotation(video: &Value, source: &str) -> Option<i64> {
+    if source == "mpv" {
+        return video["rotation"].as_i64();
+    }
+    if let Some(matrix) = video["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["side_data_type"] == "Display Matrix")
+    {
+        return matrix["rotation"].as_i64();
+    }
+    match &video["tags"]["rotate"] {
+        Value::Null => Some(0),
+        value => value.as_str()?.parse().ok(),
+    }
+}
+
+fn source_preflight(
+    video: &Value,
+    source: &str,
+) -> (Option<String>, Option<String>, Option<i64>, &'static str) {
+    let transfer = color_value(&video["color_transfer"]);
+    let primaries = color_value(&video["color_primaries"]);
+    let rotation = source_rotation(video, source);
+    let (gamma, gamut) = if source == "ffprobe" {
+        (
+            transfer.map(|v| match v {
+                "bt709" | "smpte170m" | "bt2020-10" | "bt2020-12" => "bt.1886",
+                "iec61966-2-1" => "srgb",
+                "gamma22" => "gamma2.2",
+                "gamma28" => "gamma2.8",
+                _ => v,
+            }),
+            primaries.map(|v| match v {
+                "bt709" => "bt.709",
+                "smpte170m" => "bt.601-525",
+                "bt470bg" => "bt.601-625",
+                "bt470m" => "bt.470m",
+                _ => v,
+            }),
+        )
+    } else {
+        (transfer, primaries)
+    };
+    // Check known exclusions even when another source parameter is unknown.
+    let known_exclusion = rotation.is_some_and(|r| r.rem_euclid(180) != 0)
+        || gamma.is_some_and(|g| !safe_shader_input(g, "bt.709", 0, false))
+        || gamut.is_some_and(|p| !safe_shader_input("srgb", p, 0, false))
+        || disposition(video, "still_image");
+    let status = if known_exclusion {
+        "excluded_source"
+    } else if gamma.is_none()
+        || gamut.is_none()
+        || rotation.is_none()
+        || color_value(&video["pix_fmt"]).is_none()
+    {
+        "unknown_source"
+    } else {
+        "geometric_candidate"
+    };
+    (
+        transfer.map(str::to_owned),
+        primaries.map(str::to_owned),
+        rotation,
+        status,
+    )
+}
+
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum MetadataSource {
     Ffprobe,
@@ -123,7 +203,9 @@ fn plan(
     let raw = &probe.raw;
     let video = streams(raw, "video")
         .into_iter()
-        .find(|v| !disposition(v, "attached_pic"))
+        .find(|v| {
+            !disposition(v, "attached_pic") && (probe.source != "mpv" || v["selected"] == true)
+        })
         .ok_or("No video stream found.")?;
     let audio = streams(raw, "audio");
     let subs = streams(raw, "subtitle");
@@ -167,7 +249,20 @@ fn plan(
         codec: string(&video["codec_name"]),
         pixel_format: string(&video["pix_fmt"]),
     };
-    let quality = build_quality_plan(
+    let (source_transfer, source_primaries, source_rotation, shader_preflight) =
+        source_preflight(video, probe.source);
+    let pins = neon_core::shader_assets::ShaderPins::embedded();
+    let mut unavailable_shaders = Vec::new();
+    let desired = build_quality_plan(
+        cfg.effective_tier(),
+        cfg.video.shader_mode,
+        cfg.video.deband_mode,
+        None,
+        &signals,
+        &metrics,
+        |_| shader_preflight == "geometric_candidate",
+    );
+    let mut quality = build_quality_plan(
         cfg.effective_tier(),
         cfg.video.shader_mode,
         cfg.video.deband_mode,
@@ -175,13 +270,28 @@ fn plan(
         &signals,
         &metrics,
         |path| {
+            if shader_preflight != "geometric_candidate" {
+                return false;
+            }
             let Some(rel) = path.strip_prefix("~~/") else {
                 return false;
             };
             let file = paths.config_dir.join(rel);
             atomic::validate_destination_ancestors(&paths.root_dir, &file).is_ok()
-                && atomic::regular_file_metadata(&file).is_ok_and(|m| m.is_some())
+                && atomic::open_regular_read(&file).is_ok_and(|reader| {
+                    pins.verify(path, reader) == neon_core::shader_assets::ShaderStatus::Verified
+                })
         },
+    );
+    if shader_preflight != "geometric_candidate" {
+        quality.scale = "spline36";
+        quality.cscale = "spline36";
+    }
+    unavailable_shaders.extend(
+        desired
+            .shaders
+            .into_iter()
+            .filter(|asset| !quality.shaders.contains(asset)),
     );
     // mpv's live selection is not available until playback. The input to the
     // real subtitle scorer is either an explicit stream or a metadata estimate.
@@ -261,11 +371,12 @@ fn plan(
     };
     let mut limitations = vec![
         "Metadata preflight only, not a benchmark or a promise of runtime settings.",
-        "Color space, rotation, external tracks, user overrides, power and real playback headroom can change the result.",
+        "Candidates use source metadata and requested display geometry, not actual renderer geometry, calibrated headroom, output color or applied shaders.",
+        "External tracks, filters, user overrides and power can change the runtime result.",
         "Stream numbers are container indexes, not mpv track IDs.",
     ];
     if probe.source == "mpv" {
-        limitations.push("mpv read a paused frame with null video and audio output; no playback window or network lookup was opened.");
+        limitations.push("mpv read a paused frame with null video and audio output; its decoded signal may include inferred color metadata. No playback window or network lookup was opened.");
     }
     if display.is_none() {
         limitations.push("Display dimensions unknown; size-dependent shaders cannot be predicted. Use --display WIDTHxHEIGHT.");
@@ -281,6 +392,11 @@ fn plan(
         quality_limit: cfg.effective_tier().as_str().to_owned(),
         effective_bpp: quality.effective_bpp,
         candidate_shaders: quality.shaders,
+        unavailable_shaders,
+        source_transfer,
+        source_primaries,
+        source_rotation,
+        shader_preflight,
         scale: quality.scale.into(),
         deband: quality.deband,
         predicted_audio: chosen_audio.map(|a| a.id),
@@ -359,11 +475,15 @@ fn mpv_metadata(value: &Value) -> Value {
             "width": non_null(&track["demux-w"], &params["w"]),
             "height": non_null(&track["demux-h"], &params["h"]),
             "avg_frame_rate": non_null(&track["demux-fps"], &value["fps"]),
+            "selected": selected_video,
+            "color_transfer": if selected_video { params["gamma"].clone() } else { Value::Null },
+            "color_primaries": if selected_video { params["primaries"].clone() } else { Value::Null },
+            "rotation": if selected_video { params["rotate"].clone() } else { Value::Null },
             "pix_fmt": if selected_video { params["pixelformat"].clone() } else { Value::Null },
             "bit_rate": if selected_video { value["bitrate"].clone() } else { Value::Null },
             "tags": { "language": track["lang"], "title": track["title"] },
             "disposition": { "default": flag("default"), "forced": flag("forced"),
-                "hearing_impaired": flag("hearing-impaired"), "comment": flag("commentary"), "attached_pic": flag("albumart") },
+                "hearing_impaired": flag("hearing-impaired"), "comment": flag("commentary"), "attached_pic": flag("albumart"), "still_image": flag("image") },
         }))
     }).collect::<Vec<_>>();
     let chapters = value["chapters"]
@@ -440,7 +560,7 @@ fn probe_metadata(
     let result = crate::proc::run_output_timeout_limited(Command::new(probe).args([
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FORMAT_WHITELIST,
         "-probesize", "16000000", "-analyzeduration", "10000000",
-        "-show_entries", "format=duration,size:stream=index,codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,bit_rate:stream_tags=language,title:stream_disposition=default,forced,hearing_impaired,comment,attached_pic:chapter_tags=title",
+        "-show_entries", "format=duration,size:stream=index,codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,bit_rate,color_transfer,color_primaries:stream_tags=language,title,rotate:stream_side_data=side_data_type,rotation:stream_disposition=default,forced,hearing_impaired,comment,attached_pic,still_image:chapter_tags=title",
         "-of", "json", "-i",
     ]).arg(file), Duration::from_secs(20), 2 * 1024 * 1024);
     match result {
@@ -484,7 +604,7 @@ pub fn run(
             serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
         );
     } else {
-        println!("{}", ui::sanitize_text(&result.file));
+        println!("{}", ui::single_line(&result.file));
         println!(
             "{} × {} · {} · {}\n",
             result.width,
@@ -504,11 +624,49 @@ pub fn run(
         if let Some(bpp) = result.effective_bpp {
             println!("Source BPP    {bpp:.3} (estimated)");
         }
+        println!(
+            "Source color  {} / {} · rotation {}",
+            result
+                .source_transfer
+                .as_deref()
+                .map_or("unknown".into(), ui::sanitize_text),
+            result
+                .source_primaries
+                .as_deref()
+                .map_or("unknown".into(), ui::sanitize_text),
+            result
+                .source_rotation
+                .map_or("unknown".into(), |r| format!("{r}°"))
+        );
+        println!(
+            "Shader preflight  {}",
+            match result.shader_preflight {
+                "excluded_source" => "Source outside optional shader policy",
+                "unknown_source" => "Source signal incomplete; no shader prediction",
+                _ => "Geometric candidates only; runtime qualification required",
+            }
+        );
         if !result.candidate_shaders.is_empty() {
             println!(
                 "Candidates    {}",
                 result
                     .candidate_shaders
+                    .iter()
+                    .map(|s| s.rsplit('/').next().unwrap_or(s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if result.candidate_shaders.is_empty() && result.shader_preflight == "geometric_candidate" {
+            println!(
+                "Candidates    None for the requested geometry, settings and installed assets"
+            );
+        }
+        if !result.unavailable_shaders.is_empty() {
+            println!(
+                "Unavailable   {} (missing or unverified; run neon repair)",
+                result
+                    .unavailable_shaders
                     .iter()
                     .map(|s| s.rsplit('/').next().unwrap_or(s))
                     .collect::<Vec<_>>()
@@ -530,9 +688,9 @@ pub fn run(
                 println!(
                     "{slot:13} stream {} · {} · {} · {}",
                     c.stream,
-                    ui::sanitize_text(&c.language),
+                    ui::single_line(&c.language),
                     c.coverage,
-                    ui::sanitize_text(&c.title)
+                    ui::single_line(&c.title)
                 );
             }
         }
@@ -561,6 +719,51 @@ mod tests {
         );
         assert!(local_media_path(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn known_unsafe_and_unknown_signals_do_not_qualify_geometric_candidates() {
+        for (source, transfer, primaries, rotation, status) in [
+            ("ffprobe", "smpte2084", "bt2020", 0, "excluded_source"),
+            ("ffprobe", "arib-std-b67", "bt2020", 0, "excluded_source"),
+            ("ffprobe", "bt709", "bt709", 90, "excluded_source"),
+            ("ffprobe", "unknown", "bt709", 0, "unknown_source"),
+            ("ffprobe", "bt709", "bt709", 0, "geometric_candidate"),
+            ("mpv", "pq", "bt.2020", 0, "excluded_source"),
+            ("mpv", "hlg", "bt.2020", 0, "excluded_source"),
+            ("mpv", "bt.1886", "bt.709", 90, "excluded_source"),
+            ("mpv", "bt.1886", "bt.709", 0, "geometric_candidate"),
+        ] {
+            let video = serde_json::json!({
+                "color_transfer": transfer, "color_primaries": primaries,
+                "rotation": rotation, "pix_fmt": "yuv420p10",
+                "side_data_list": [{"side_data_type":"Display Matrix", "rotation":rotation}]
+            });
+            assert_eq!(
+                source_preflight(&video, source).3,
+                status,
+                "{source} {transfer}"
+            );
+        }
+        assert_eq!(
+            source_preflight(&serde_json::json!({}), "mpv").3,
+            "unknown_source"
+        );
+    }
+
+    #[test]
+    fn mpv_signal_belongs_only_to_selected_video() {
+        let metadata = mpv_metadata(&serde_json::json!({
+            "track":[
+                {"ff-index":0,"type":"video","selected":false},
+                {"ff-index":1,"type":"video","selected":true}
+            ],
+            "params":{"gamma":"pq","primaries":"bt.2020","rotate":90,"pixelformat":"yuv420p10"}
+        }));
+        let video = streams(&metadata, "video");
+        assert!(video[0]["color_transfer"].is_null());
+        assert_eq!(source_preflight(video[1], "mpv").3, "excluded_source");
+        assert_eq!(source_rotation(video[1], "mpv"), Some(90));
     }
 
     #[test]

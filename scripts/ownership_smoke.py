@@ -13,10 +13,13 @@ local mp = require "mp"
 local u = require "mp.utils"
 local start = mp.get_time()
 local expected = u.parse_json(os.getenv("NEON_EXPECTED"))
+local finished = false
 mp.add_periodic_timer(.05, function()
+    if finished then return end
     local state = u.parse_json(mp.get_property_native("user-data/neon/state","") or "")
     if not state or state.generation < 1 or mp.get_time() - start < .6 then return end
     local function fail(label, actual)
+        finished = true
         print("OWNERSHIP_FAIL",label,u.format_json(actual),u.format_json(state))
         mp.commandv("quit","1")
     end
@@ -41,6 +44,7 @@ mp.add_periodic_timer(.05, function()
         start = mp.get_time()
         return
     end
+    finished = true
     print("OWNERSHIP_OK")
     mp.commandv("quit","0")
 end)
@@ -110,7 +114,7 @@ def main():
             ], env=dict(os.environ, NEON_PRIVATE="1", NEON_OFFLINE="1",
                         NEON_EXPECTED=json.dumps(expected)),
                 capture_output=True, text=True, timeout=15)
-            if result.returncode or "OWNERSHIP_OK" not in result.stdout:
+            if result.returncode or result.stdout.count("OWNERSHIP_OK") != 1 or "OWNERSHIP_FAIL" in result.stdout:
                 raise SystemExit(name + "\n" + result.stdout + result.stderr)
         print("Real mpv user configuration, includes, profiles, aliases, manual visibility, and unrelated automation passed")
 

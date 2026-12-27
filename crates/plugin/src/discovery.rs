@@ -278,8 +278,58 @@ fn valid_subtitle(path: &Path) -> bool {
             .is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 16 * 1024 * 1024)
 }
 
-fn selection(mpv: &MpvHandle) -> [Option<i64>; 2] {
-    ["sid", "secondary-sid"].map(|k| mpv.get_property_i64(k))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Selection {
+    ids: [Option<i64>; 2],
+    tracks: [Option<serde_json::Value>; 3],
+}
+
+fn selection(mpv: &MpvHandle) -> Option<Selection> {
+    let ids = [
+        crate::continuity::observed_slot(mpv, "sid")?,
+        crate::continuity::observed_slot(mpv, "secondary-sid")?,
+    ];
+    let aids = crate::continuity::observed_slot(mpv, "aid")?;
+    let inventory = mpv.get_property_json("track-list")?;
+    let inventory = inventory.as_array()?;
+    let mut tracks = [None, None, None];
+    for (slot, (id, kind)) in [(ids[0], "sub"), (ids[1], "sub"), (aids, "audio")]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(id) = id {
+            let mut matches = inventory
+                .iter()
+                .filter(|t| t["type"].as_str() == Some(kind) && t["id"].as_i64() == Some(id));
+            let t = matches.next()?;
+            if matches.next().is_some()
+                || t["codec"].as_str().is_none_or(str::is_empty)
+                || if t["external"].as_bool() == Some(true) {
+                    t["external-filename"].as_str().is_none_or(str::is_empty)
+                } else {
+                    t["ff-index"].as_u64().is_none() && t["src-id"].as_i64().is_none()
+                }
+            {
+                return None;
+            }
+            tracks[slot] = Some(json!([
+                id,
+                t["src-id"],
+                t["ff-index"],
+                t["external"],
+                t["external-filename"],
+                t["codec"],
+                t["lang"],
+                t["title"],
+                t["forced"],
+                t["commentary"],
+                t["hearing-impaired"],
+                t["original"],
+                t["visual-impaired"]
+            ]));
+        }
+    }
+    Some(Selection { ids, tracks })
 }
 
 fn role(t: &SubTrack) -> &'static str {
@@ -359,22 +409,34 @@ pub struct File {
     title: String,
     lang: String,
 }
-impl Drop for File {
-    fn drop(&mut self) {
+impl File {
+    fn owns_current_contents(&self) -> bool {
         let Some(digest) = self.owned_digest else {
-            return;
+            return false;
         };
         if !fs::symlink_metadata(&self.path)
             .is_ok_and(|m| m.is_file() && m.len() <= 2 * 1024 * 1024)
         {
-            return;
+            return false;
         }
         let mut data = Vec::new();
-        if fs::File::open(&self.path)
+        fs::File::open(&self.path)
             .and_then(|file| file.take(2 * 1024 * 1024 + 1).read_to_end(&mut data))
             .is_ok()
             && <[u8; 32]>::from(Sha256::digest(&data)) == digest
-        {
+    }
+
+    fn same_download(&self, incoming: &Self) -> bool {
+        self.content_id.is_some()
+            && self.content_id == incoming.content_id
+            && self.lang == incoming.lang
+            && self.owns_current_contents()
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.owns_current_contents() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -710,7 +772,7 @@ pub struct Finder {
     language: String,
     prompt: &'static str,
     online_job: bool,
-    selection: [Option<i64>; 2],
+    selection: Option<Selection>,
     request: Option<u64>,
     started: Option<Instant>,
     ui_ticket: Option<String>,
@@ -745,6 +807,10 @@ impl Finder {
             ..Default::default()
         }
     }
+    fn selection_matches(&self, mpv: &MpvHandle) -> bool {
+        self.selection.is_some() && self.selection == selection(mpv)
+    }
+
     pub fn cancel(&mut self) {
         self.request = None;
         self.started = None;
@@ -762,6 +828,14 @@ impl Finder {
         } else {
             false
         }
+    }
+
+    pub fn reject_stale_result(&mut self, mpv: &MpvHandle, generation: u64, request: u64) -> bool {
+        if self.request != Some(request) {
+            return false;
+        }
+        self.cancel_active(mpv, generation, "Playback changed");
+        true
     }
 
     pub fn cancel_ui(&mut self, ticket: &str) -> bool {
@@ -1021,19 +1095,19 @@ impl Finder {
                         return result;
                     }
                     Action::Public(task) => {
-                        if self.selection != selection(mpv) {
+                        if !self.selection_matches(mpv) {
                             return Err("Subtitle selection changed");
                         }
                         Job::Public(task)
                     }
                     Action::Subdl(task) => {
-                        if self.selection != selection(mpv) {
+                        if !self.selection_matches(mpv) {
                             return Err("Subtitle selection changed");
                         }
                         Job::Subdl(task)
                     }
                     Action::Download(id, title, lang) => {
-                        if self.selection != selection(mpv) {
+                        if !self.selection_matches(mpv) {
                             return Err("Subtitle selection changed");
                         }
                         Job::Download(id, title, lang)
@@ -1048,6 +1122,9 @@ impl Finder {
                 self.cancel();
                 self.online_job = kind != "local";
                 self.selection = selection(mpv);
+                if self.selection.is_none() {
+                    return Err("Could not verify current track selection");
+                }
                 self.slot = match args.get(4).map(String::as_str) {
                     Some("sid") => 0,
                     Some("secondary-sid") => 1,
@@ -1063,7 +1140,7 @@ impl Finder {
                         release: media_name(&path).unwrap_or_default().to_lowercase(),
                         audio: subs_ctrl::parse_track_list(mpv)
                             .0
-                            .and_then(|t| neon_core::subs::scorer::LangTag::parse(&t.lang))
+                            .and_then(|t| neon_core::subs::scorer::audio_lang_tag(Some(&t)))
                             .map(|tag| tag.base),
                         secondary: self.slot == 1,
                         fps: mpv.get_property_f64("container-fps"),
@@ -1185,7 +1262,7 @@ impl Finder {
             Ok(answer) => answer,
             Err(error) => {
                 let outcome = json!({"status":"failed","error":error});
-                if !previous.is_empty() && self.selection == selection(mpv) {
+                if !previous.is_empty() && self.selection_matches(mpv) {
                     self.publish_choices(mpv, generation, request, ticket, previous, Some(outcome));
                 } else {
                     self.publish_outcome(mpv, generation, request, ticket.as_deref(), &outcome);
@@ -1198,7 +1275,7 @@ impl Finder {
                 let episodes = choices
                     .first()
                     .is_some_and(|c| matches!(c.action, Action::Append(..)));
-                if !episodes && self.selection != selection(mpv) {
+                if !episodes && !self.selection_matches(mpv) {
                     self.publish_outcome(
                         mpv,
                         generation,
@@ -1217,7 +1294,7 @@ impl Finder {
                     Ok(id) => json!({"status":"track_ready","track":id}),
                     Err(error) => json!({"status":"failed","error":error}),
                 };
-                if !previous.is_empty() && (result.is_ok() || self.selection == selection(mpv)) {
+                if !previous.is_empty() && (result.is_ok() || self.selection_matches(mpv)) {
                     self.publish_choices(mpv, generation, request, ticket, previous, Some(outcome));
                 } else {
                     self.publish_outcome(mpv, generation, request, ticket.as_deref(), &outcome);
@@ -1228,7 +1305,7 @@ impl Finder {
     }
 
     fn commit_subtitle(&mut self, mpv: &MpvHandle, file: File) -> Result<i64> {
-        if self.selection != selection(mpv) {
+        if !self.selection_matches(mpv) {
             return Err("Subtitle selection changed");
         }
         if !valid_subtitle(&file.path) {
@@ -1238,21 +1315,24 @@ impl Finder {
         self.reconcile_files(&old);
         let mut matches = Vec::new();
         for (&id, path) in &old {
-            let same_content = file.content_id.is_some()
-                && self
-                    .saved_file(path)
-                    .is_some_and(|saved| saved.content_id == file.content_id);
+            let same_content = self
+                .saved_file(path)
+                .is_some_and(|saved| saved.same_download(&file));
             if same_file_path(path, &file.path) || same_content {
                 matches.push(id);
             }
         }
+        let selected = self
+            .selection
+            .as_ref()
+            .ok_or("Subtitle selection changed")?;
         if matches
             .iter()
-            .any(|id| self.selection[1 - self.slot] == Some(*id))
+            .any(|id| selected.ids[1 - self.slot] == Some(*id))
         {
             return Err("Already selected in the other slot");
         }
-        if let Some(id) = self.selection[self.slot].filter(|id| matches.contains(id)) {
+        if let Some(id) = selected.ids[self.slot].filter(|id| matches.contains(id)) {
             return Ok(id);
         }
         match matches.as_slice() {
@@ -1318,6 +1398,25 @@ mod tests {
         assert!(!valid_header_key("inject\r\nHeader"));
         assert!(!valid_header_key("é"));
         assert!(!valid_header_key(&"x".repeat(513)));
+    }
+
+    #[test]
+    fn downloaded_identity_requires_same_language_and_unchanged_owned_content() {
+        let payload = include_str!("../tests/fixtures/providers/sample.srt");
+        let english = provider::store(payload, "English".into(), "en".into()).unwrap();
+        let duplicate = provider::store(payload, "Other source".into(), "en".into()).unwrap();
+        let hindi = provider::store(payload, "Hindi".into(), "hi".into()).unwrap();
+        assert!(english.same_download(&duplicate));
+        assert!(!english.same_download(&hindi));
+        fs::write(&english.path, "Changed after download").unwrap();
+        assert!(!english.same_download(&duplicate));
+        let changed = english.path.clone();
+        drop(english);
+        assert_eq!(
+            fs::read_to_string(&changed).unwrap(),
+            "Changed after download"
+        );
+        fs::remove_file(changed).unwrap();
     }
 
     #[test]
@@ -1587,6 +1686,11 @@ mod tests {
             ("secondary-sid", "no"),
             ("sub-visibility", "yes"),
             ("secondary-sub-visibility", "no"),
+            ("aid", "no"),
+            (
+                "track-list",
+                r#"[{"id":1,"type":"sub","codec":"subrip","ff-index":1},{"id":2,"type":"sub","codec":"ass","ff-index":2}]"#,
+            ),
         ]);
         let mut finder = Finder::new(false, &["en".into()]);
         finder.request = Some(7);
@@ -1598,8 +1702,8 @@ mod tests {
             action: Action::Download(99, "Better".into(), "en".into()),
             display: None,
         }]);
-        assert_eq!(selection(mock.handle()), [Some(2), None]);
-        assert_eq!(finder.selection, [Some(1), None]);
+        assert_eq!(selection(mock.handle()).unwrap().ids, [Some(2), None]);
+        assert_eq!(finder.selection.as_ref().unwrap().ids, [Some(1), None]);
         assert_eq!(
             finder.finish(mock.handle(), 1, 7, Ok(choice)).unwrap_err(),
             "Subtitle selection changed"
@@ -1612,7 +1716,9 @@ mod tests {
         assert_eq!(mock.prop("sid").as_deref(), Some("2"));
 
         finder.request = Some(8);
-        finder.selection = [Some(1), None];
+        mock.set_prop("sid", "1");
+        finder.selection = selection(mock.handle());
+        mock.set_prop("sid", "2");
         let tmp = std::env::temp_dir().join(format!("neon-x45-{}.srt", std::process::id()));
         std::fs::write(&tmp, "1\n00:00:00,000 --> 00:00:01,000\nLate\n").unwrap();
         let file = File {
@@ -1633,8 +1739,114 @@ mod tests {
     }
 
     #[test]
+    fn finder_requires_identifiable_selected_tracks_but_ignores_unselected_changes() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "1"),
+            ("secondary-sid", "no"),
+            ("aid", "no"),
+            ("track-list", r#"[{"id":1,"type":"sub","codec":"subrip"}]"#),
+        ]);
+        assert!(selection(mock.handle()).is_none());
+        mock.set_prop(
+            "track-list",
+            r#"[{"id":1,"type":"sub","codec":"subrip","ff-index":1}]"#,
+        );
+        let previous = selection(mock.handle()).unwrap();
+        mock.set_prop(
+            "track-list",
+            r#"[{"id":1,"type":"sub","codec":"subrip","ff-index":1},{"id":2,"type":"sub","codec":"ass","ff-index":2}]"#,
+        );
+        assert_eq!(selection(mock.handle()).unwrap(), previous);
+        mock.set_prop(
+            "track-list",
+            r#"[{"id":1,"type":"sub","codec":"subrip","ff-index":2}]"#,
+        );
+        assert_ne!(selection(mock.handle()).unwrap(), previous);
+    }
+
+    #[test]
+    fn finder_rejects_reused_subtitle_id_or_changed_audio_before_completion() {
+        for (new_tracks, new_aid) in [
+            (
+                r#"[{"type":"sub","id":1,"codec":"subrip","external":true,"external-filename":"replacement.srt"},{"type":"audio","id":1,"lang":"eng","codec":"aac","ff-index":0}]"#,
+                "1",
+            ),
+            (
+                r#"[{"type":"sub","id":1,"codec":"subrip","external":true,"external-filename":"original.srt"},{"type":"audio","id":2,"lang":"hin","codec":"aac","ff-index":1}]"#,
+                "2",
+            ),
+        ] {
+            let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+                ("sid", "1"),
+                ("secondary-sid", "no"),
+                ("aid", "1"),
+                (
+                    "track-list",
+                    r#"[{"type":"sub","id":1,"codec":"subrip","external":true,"external-filename":"original.srt"},{"type":"audio","id":1,"lang":"eng","codec":"aac","ff-index":0}]"#,
+                ),
+            ]);
+            let mut finder = Finder {
+                online_job: true,
+                slot: 0,
+                request: Some(7),
+                selection: selection(mock.handle()),
+                ..Default::default()
+            };
+            mock.set_prop("track-list", new_tracks);
+            mock.set_prop("aid", new_aid);
+            let choice = Answer::Choices(vec![Choice {
+                label: "English release".into(),
+                action: Action::Download(99, "English".into(), "en".into()),
+                display: None,
+            }]);
+            assert_eq!(
+                finder.finish(mock.handle(), 1, 7, Ok(choice)).unwrap_err(),
+                "Subtitle selection changed"
+            );
+            assert!(finder.choices.is_empty());
+            assert!(finder.request.is_none());
+            let failure: serde_json::Value =
+                serde_json::from_str(&mock.prop("user-data/neon/finder").unwrap()).unwrap();
+            assert_eq!(failure["outcome"]["error"], "Subtitle selection changed");
+
+            finder.request = Some(8);
+            let tmp = std::env::temp_dir().join(format!(
+                "neon-finder-identity-{}-{new_aid}.srt",
+                std::process::id()
+            ));
+            fs::write(&tmp, "1\n00:00:00,000 --> 00:00:01,000\nLate\n").unwrap();
+            let file = File {
+                path: tmp.clone(),
+                online: true,
+                content_id: None,
+                owned_digest: None,
+                source: "test",
+                title: "Late".into(),
+                lang: "en".into(),
+            };
+            assert_eq!(
+                finder
+                    .finish(mock.handle(), 1, 8, Ok(Answer::Subtitle(file)))
+                    .unwrap_err(),
+                "Subtitle selection changed"
+            );
+            assert_eq!(mock.prop("sid").as_deref(), Some("1"));
+            assert_eq!(mock.prop("aid").as_deref(), Some(new_aid));
+            fs::remove_file(tmp).unwrap();
+        }
+    }
+
+    #[test]
     fn online_download_failure_keeps_candidates_but_never_reuses_stale_selection() {
-        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[("sid", "1")]);
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("sid", "1"),
+            ("secondary-sid", "no"),
+            ("aid", "no"),
+            (
+                "track-list",
+                r#"[{"id":1,"type":"sub","codec":"subrip","ff-index":1},{"id":2,"type":"sub","codec":"ass","ff-index":2}]"#,
+            ),
+        ]);
         let candidate = Choice {
             label: "English release".into(),
             action: Action::Download(99, "English".into(), "en".into()),

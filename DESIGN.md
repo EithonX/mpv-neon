@@ -16,16 +16,16 @@ Panels use dark charcoal surfaces paired with a warm amber focus accent (`#FF823
 | Text (`text`) | `#F3F3F5` | Menu titles, active items, dialogue matches, HUD telemetry |
 | Muted (`muted`) | `#A3A3AD` | Section headers, disabled items, time hints |
 | Value (`value`) | `#C9C9D1` | Menu values |
-| Accent (`accent`) | `#FF8232` | ModernZ seekbar fill and hover only |
+| Accent (`accent`) | `#FF8232` | Seekbar, selection indicator, focus and deliberate highlights |
 | Shadow (`shadow`) | `#08080A` | Single elevation shadow beneath panels and pills |
 
 The configured `ui.accent_color` replaces the default accent. The selection surface stays fixed. The idle hub backdrop is opaque (`#0B0B0D`). Search accepts text keys, limits queries to 512 UTF-8 bytes and removes one code point per Backspace. File transitions close both overlays.
 
 ## Contrast Targets
 
-- Primary text (`#F3F3F5`) over Panel (`#121214`) exceeds 16.5:1 contrast.
-- Muted text (`#A3A3AD`) over Panel (`#121214`) exceeds 7.5:1 contrast.
-- Accent Amber (`#FF8232`) over Panel (`#121214`) exceeds 7.4:1 contrast, and Panel text (`#121214`) on Accent pills exceeds 7.4:1.
+- Primary text (`#F3F3F5`) over Panel (`#121214`) has approximately 16.9:1 contrast.
+- Muted text (`#A3A3AD`) over Panel (`#121214`) has approximately 7.5:1 contrast.
+- Accent Amber (`#FF8232`) and Panel (`#121214`) have approximately 7.6:1 contrast.
 
 ## Typography
 
@@ -35,8 +35,8 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 
 ## Interface Rules
 
-- **Transient overlays:** Nothing stays visible during normal viewing except skip pills (auto-dismissed after 6 seconds) or an explicitly toggled Render HUD.
-- **Navigation:** Context menus cascade only when every visible panel fits. Narrow windows use a single drill-down page with a clickable back affordance; hovering cannot replace the current page. Choices open on their active value; toggles show both states without shifting labels.
+- **Transient overlays:** Status notices expire even while paused. Skip pills use a bounded visible-time budget; the Render HUD stays visible only when explicitly enabled and no modal owns the screen. A paused indicator is restored only while actually paused. Player controls yield to Neon menus, search, input and the lock state.
+- **Navigation:** Context menus cascade only when every visible panel fits. Narrow windows use a single drill-down page with a clickable back affordance; hovering cannot replace the current page. Choices open on their active value; toggles show both states without shifting labels. Very small PiP windows keep playback controls available; menus and search ask the viewer to enlarge the window rather than clip actions.
 - **Direct property binding:** Every menu row, toggle, and widget button maps to a real mpv property or `neon` plugin command.
 - **Bounded text and redraws:** Long titles and subtitle lines truncate on UTF-8 boundaries or scroll via a bounded width cache (4096 entries); the marquee timer only redraws when the selected row overflows.
 - **No Lua subprocesses:** Network requests, subtitle extraction, and clip export run on separate Rust worker threads. Lua renders `user-data/neon/*` state and dispatches user actions via `script-message`.

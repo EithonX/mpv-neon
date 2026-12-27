@@ -81,9 +81,9 @@ pub enum ShaderMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DebandMode {
-    #[default]
-    Auto,
     On,
+    #[default]
+    #[serde(alias = "auto")]
     Off,
 }
 
@@ -303,7 +303,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         Self {
             shader_mode: ShaderMode::Auto,
-            deband_mode: DebandMode::Auto,
+            deband_mode: DebandMode::Off,
             smooth_pans: false,
             icc_auto: false,
         }
@@ -348,7 +348,7 @@ impl Default for SubtitlesConfig {
         Self {
             slang: vec!["en".to_string()],
             smart_subs: true,
-            always_dialogue: false,
+            always_dialogue: true,
             prefer_accessibility: false,
             allow_translation_second: false,
             dubtitles_only: false,
@@ -480,6 +480,27 @@ mod tests {
             cfg.validate(),
             Err(ConfigError::UnsupportedSchema(99))
         ));
+    }
+
+    #[test]
+    fn full_dialogue_follows_default_unless_explicitly_disabled() {
+        assert!(NeonConfig::default().subtitles.always_dialogue);
+        for schema in [1, 2] {
+            let raw = format!("schema_version={schema}\n");
+            assert!(
+                NeonConfig::from_toml_str(&raw)
+                    .unwrap()
+                    .subtitles
+                    .always_dialogue
+            );
+            let raw = format!("{raw}[subtitles]\nalways_dialogue=false\n");
+            assert!(
+                !NeonConfig::from_toml_str(&raw)
+                    .unwrap()
+                    .subtitles
+                    .always_dialogue
+            );
+        }
     }
 
     #[test]

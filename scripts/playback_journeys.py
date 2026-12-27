@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from struct import pack
 import subprocess
 import tempfile
 
@@ -82,6 +83,50 @@ mp.add_periodic_timer(.05,function()
     elseif step==2 and selected(1,nil) then
         next_step(); msg("neon-toggle-full-dialogue")
     elseif step==3 and selected(3,nil) then ok() end
+end)
+"""
+PGS_DIALOGUE = r"""
+local function bitmap_tracks()
+    local tracks=mp.get_property_native("track-list") or {}
+    local count=0
+    for _,track in ipairs(tracks) do
+        if track.type=="sub" then
+            count=count+1
+            if track.codec~="hdmv_pgs_subtitle" or track.lang~="eng" then
+                fail("expected English PGS tracks");return false
+            end
+        end
+    end
+    return count==2
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("default bitmap dialogue"); return end
+    local s=state()
+    if not s or s.generation==0 or not bitmap_tracks() then return end
+    if step==1 and selected(1,nil) and s.subtitles.always_dialogue then
+        next_step(); msg("neon-select-sub","sid","0",tostring(s.generation))
+    elseif step==2 and selected(nil,nil) and s.subtitles.scope=="file" then
+        if mp.get_time()-start<.4 then return end
+        next_step(); msg("neon-set-sub-mode","primary")
+    elseif step==3 and selected(1,nil) then
+        next_step(); msg("neon-toggle-full-dialogue")
+    elseif step==4 and selected(nil,nil) and not s.subtitles.always_dialogue then
+        next_step(); msg("neon-toggle-full-dialogue")
+    elseif step==5 and selected(1,nil) and s.subtitles.always_dialogue then ok() end
+end)
+"""
+PGS_EXPECT = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("bitmap selection"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local matched
+    if explicit then
+        matched=mp.get_property("sid")=="no" and s.track_continuity.primary=="explicit"
+    else
+        matched=selected(expected,nil)
+    end
+    if matched and s.subtitles.always_dialogue==full_dialogue and mp.get_time()-start>.4 then ok() end
 end)
 """
 DELEGATE = r"""
@@ -336,6 +381,48 @@ mp.add_periodic_timer(.05,function()
     end
 end)
 """
+CUSTOM_SKIP_SHORTCUTS = r"""
+package.path="scripts/neon_ui/?.lua;"..package.path
+local Pages=require "pages"
+local function at(position)
+    return math.abs(mp.get_property_number("time-pos",0)-position)<.2 and not mp.get_property_bool("seeking")
+end
+local function active()
+    local skip=utils.parse_json(mp.get_property_native("user-data/neon/skip","") or "")
+    return skip and skip.active
+end
+local function key(name) mp.commandv("keypress",name) end
+mp.add_periodic_timer(.05,function()
+    local age=mp.get_time()-start
+    if age>8 then fail("custom skip shortcut or undo expiry");return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and active() and mp.get_property_bool("user-data/neon/skip-notice-ui-ready") then
+        local bindings=mp.get_property_native("input-bindings")
+        if Pages.shortcut_hint("neon-skip-accept",bindings,"Tab")~="F7"
+            or Pages.shortcut_hint("neon-skip-undo",bindings,"Ctrl+z")~="F8" then fail("wrong effective skip keys");return end
+        next_step();mp.commandv("seek","5","absolute+exact")
+    elseif step==2 and at(5) and active() then
+        next_step();key("TAB");key("Ctrl+z")
+    elseif step==3 and age>.25 then
+        if not at(5) then fail("overridden default skip moved playback");return end
+        next_step();key("F7")
+    elseif step==4 and at(20) and not active() then
+        next_step();key("F8")
+    elseif step==5 and at(5) and active() then
+        next_step();key("F7")
+    elseif step==6 and at(20) and not active() then
+        next_step()
+    elseif step==7 and age>5.3 then
+        next_step();key("F8")
+    elseif step==8 and age>.3 then
+        if not at(20) then fail("undo remained after five seconds");return end
+        ok()
+    end
+end)
+"""
+
+
 CHAPTER_UPDATE = r"""
 local old_revision, generation, new_revision
 local function skip()
@@ -646,6 +733,49 @@ mp.add_periodic_timer(.05,function()
         and t.primary=="automatic" and t.secondary=="automatic" then ok() end
 end)
 """
+MULTILINGUAL_CONTINUITY = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("multilingual continuity"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local t=s.track_continuity
+    local position=mp.get_property_number("playlist-playing-pos")
+    local aid=mp.get_property_number("aid")
+    local g=tostring(s.generation)
+    if step==1 and position==0 and aid==1 and selected(1,nil) and t.primary=="automatic" then
+        next_step(); msg("neon-select-audio","2",g)
+    elseif step==2 and aid==2 and t.audio=="manual" and selected(1,nil) then
+        next_step(); msg("neon-select-sub","sid","3",g)
+    elseif step==3 and selected(3,nil) and t.primary=="manual" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==4 and position==1 and aid==1 and selected(1,nil)
+        and t.audio=="carried" and t.primary=="carried" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==5 and position==2 and aid==1 and selected(2,nil)
+        and t.audio=="unavailable" and t.primary=="unavailable" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==6 and position==3 and aid==1 and selected(1,nil)
+        and t.audio=="carried" and t.primary=="carried" then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==7 and position==4 and aid==1 and selected(1,nil)
+        and t.audio=="automatic" and t.primary=="automatic" then
+        local count=0
+        for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+            if track.type=="sub" then
+                count=count+1
+                if track.codec~="dvd_subtitle" or track.lang~="eng" then
+                    fail("expected English DVD subtitle")
+                    return
+                end
+            elseif track.type=="audio" and track.id==aid and track.lang~="tur" then
+                fail("expected Turkish audio")
+                return
+            end
+        end
+        if count==1 then ok() end
+    end
+end)
+"""
 PLAYLIST_SCOPE = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("opt-in playlist continuity"); return end
@@ -758,6 +888,13 @@ mp.add_periodic_timer(.05,function()
 end)
 """
 EDITED_SEARCH = r"""
+local function matched(result, expected)
+    if #result.results~=1 then return false end
+    local hit=result.results[1]
+    return hit.snippet:find(expected,1,true)~=nil
+        and type(hit.match_start_byte)=="number" and type(hit.match_end_byte)=="number"
+        and hit.snippet:sub(hit.match_start_byte+1,hit.match_end_byte)==expected
+end
 local function query(s, text, ticket)
     local sid=tostring(mp.get_property_number("sid"))
     msg("neon-sub-search",text,"sid",tostring(s.generation),sid,tostring(ticket))
@@ -770,16 +907,16 @@ mp.add_periodic_timer(.05,function()
     if step==1 and mp.get_property_number("sid") then
         next_step(); query(s,"Alpha",1)
     elseif step==2 and result and result.request==1 and result.status=="ready" then
-        if #result.results~=1 or not result.results[1].snippet:find("Alpha") then fail("old file"); return end
+        if not matched(result,"Alpha") then fail("old file excerpt"); return end
         next_step()
         local file=assert(io.open(os.getenv("NEON_EDITED_SEARCH"),"wb"))
-        file:write("1\n00:00:01,000 --> 00:00:02,000\nBravo\n")
+        file:write("1\n00:00:01,000 --> 00:00:02,000\n"..string.rep("Updated context. ",30).."Bravo\n")
         file:close()
         mp.commandv("sub-reload")
     elseif step==3 and mp.get_time()-start>.2 then
         next_step(); query(s,"Bravo",2)
     elseif step==4 and result and result.request==2 and result.status=="ready" then
-        if #result.results~=1 or not result.results[1].snippet:find("Bravo") then fail("stale cue cache"); return end
+        if not matched(result,"Bravo") then fail("stale cue cache or edited excerpt"); return end
         next_step(); query(s,"Alpha",3)
     elseif step==5 and result and result.request==3 and result.status=="ready" then
         if #result.results~=0 then fail("old cue retained"); return end
@@ -809,6 +946,21 @@ mp.add_periodic_timer(.05,function()
     if resume and math.abs(resume-21)<.1 then ok() end
 end)
 """
+
+
+def synthetic_pgs(path):
+    def segment(pts, kind, data):
+        return pack(">2sIIBH", b"PG", pts, pts, kind, len(data)) + data
+
+    pcs = pack(">HHBHBBB", 160, 90, 0x10, 0, 0x80, 0, 0) + bytes([1]) + pack(">HBBHH", 0, 0, 0, 2, 2)
+    wds = bytes([1]) + pack(">BHHHH", 0, 2, 2, 2, 2)
+    pds = bytes([0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255])
+    rle = b"\x01\x01\x00\x00" * 2
+    ods = pack(">HBB", 0, 0, 0xc0) + (len(rle) + 4).to_bytes(3, "big") + pack(">HH", 2, 2) + rle
+    clear = pack(">HHBHBBB", 160, 90, 0x10, 1, 0, 0, 0) + bytes([0])
+    path.write_bytes(b"".join(segment(9000, kind, payload) for kind, payload in
+                     [(0x16, pcs), (0x17, wds), (0x14, pds), (0x15, ods), (0x80, b"")])
+                     + segment(90000, 0x16, clear) + segment(90000, 0x80, b""))
 
 
 def main():
@@ -841,6 +993,7 @@ def main():
             (cfg / "target-settings.toml").write_text(text)
             (cfg / "neon.toml").write_text(text)
             subprocess.run([cli, "compile-bundle", cfg], check=True, capture_output=True, timeout=15)
+            assert (cfg / "neon.toml").read_text() == text, "Generated configuration pinned sparse defaults"
             return cfg
 
         def run(name, lua, cfg, media, *args, private=True, ui=False, cwd=None):
@@ -884,6 +1037,13 @@ def main():
                         "-map_chapters", "1", "-c", "copy", chapter_media], check=True, timeout=30)
         run("manual_chapter_skip_and_undo", MANUAL_SKIP,
             profile("skip_manual", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n"), chapter_media)
+        custom_skip = profile("skip_custom", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n")
+        (custom_skip / "user-input.conf").write_text(
+            "Tab ignore\nCtrl+z ignore\nF7 script-message neon-skip-accept\nF8 script-message neon-skip-undo\n"
+        )
+        subprocess.run([cli, "compile-bundle", custom_skip], check=True, capture_output=True, timeout=15)
+        run("custom_skip_shortcuts_and_undo_expiry", CUSTOM_SKIP_SHORTCUTS, custom_skip, chapter_media,
+            ui=True, cwd=custom_skip)
         run("late_chapters_replace_stale_skip", CHAPTER_UPDATE,
             profile("skip_changed", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n"), chapter_media, "--idle=yes")
         run("automatic_skip_undo_does_not_repeat", AUTO_SKIP,
@@ -898,10 +1058,32 @@ def main():
         next_media = root / "next.mkv"
         shutil.copyfile(clip, next_media)
         os.environ["NEON_NEXT"] = str(next_media)
-        run("audio_switch", SUBS, profile("switch", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1")
+        run("audio_switch", SUBS, profile("switch", "[subtitles]\ndefault_mode='primary'\nalways_dialogue=false\n"), clip, "--aid=1")
         run("late_translation", LATE, profile("late", "[subtitles]\ndefault_mode='primary'\n"), late_clip, "--aid=1")
         run("same_language_dialogue", OPTIONS,
             profile("options", "[subtitles]\nalways_dialogue=true\nprefer_accessibility=true\n"), clip, "--aid=2")
+        pgs = root / "dialogue.sup"
+        synthetic_pgs(pgs)
+        bitmap = root / "English PGS.mkv"
+        bitmap_sdh = root / "English SDH only.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-f", "sup", "-i", pgs,
+                        "-map", "0:v", "-map", "0:a:1", "-map", "1:s", "-map", "1:s",
+                        "-c", "copy", "-metadata:s:s", "language=eng",
+                        "-metadata:s:s:0", "title=English", "-metadata:s:s:1", "title=English SDH",
+                        "-disposition:s:0", "0", "-disposition:s:1", "default+hearing_impaired", bitmap],
+                       check=True, timeout=15)
+        subprocess.run(["ffmpeg", "-v", "error", "-i", bitmap, "-map", "0:v", "-map", "0:a",
+                        "-map", "0:s:1", "-c", "copy", bitmap_sdh], check=True, timeout=15)
+        run("default_english_bitmap_dialogue", PGS_DIALOGUE, profile("pgs_default", ""), bitmap)
+        run("bitmap_accessibility_preference", "local expected=2;local full_dialogue=true;local explicit=false\n"+PGS_EXPECT,
+            profile("pgs_accessible", "[subtitles]\nprefer_accessibility=true\n"), bitmap)
+        run("bitmap_sdh_only_fallback", "local expected=1;local full_dialogue=true;local explicit=false\n"+PGS_EXPECT,
+            profile("pgs_sdh_only", ""), bitmap_sdh)
+        run("bitmap_explicit_full_dialogue_off", "local expected=nil;local full_dialogue=false;local explicit=false\n"+PGS_EXPECT,
+            profile("pgs_dialogue_off", "[subtitles]\nalways_dialogue=false\n"), bitmap)
+        run("bitmap_explicit_native_sid_off", "local expected=nil;local full_dialogue=true;local explicit=true\n"+PGS_EXPECT,
+            profile("pgs_native_off", ""), bitmap, "--sid=no")
+
         run("empty_slang_delegates", DELEGATE, profile("delegate", "[subtitles]\nslang=[]\n"), clip,
             "--aid=1", "--slang=en")
         run("native_keyboard_pick_delegated_reload", NATIVE_DELEGATE_RELOAD,
@@ -978,6 +1160,38 @@ def main():
             profile("prefer_sdh", "[subtitles]\ndefault_mode='dual'\nprefer_accessibility=true\n"), root / "choice-sdh.mkv")
         run("commentary_audio_uses_matching_commentary_caption", CAPTION_POLICY,
             profile("commentary", "[subtitles]\ndefault_mode='dual'\n"), commentary_media)
+        multilingual = [root / f"Multilingual.S01E{n:02d}.mkv" for n in range(1, 5)]
+        def multilingual_remux(destination, audio_tracks, subtitle_tracks):
+            args = ["ffmpeg", "-v", "error", "-i", clip, "-map", "0:v"]
+            for index, (source, lang, title) in enumerate(audio_tracks):
+                args.extend(["-map", f"0:a:{source}", f"-metadata:s:a:{index}", f"language={lang}",
+                             f"-metadata:s:a:{index}", f"title={title}"])
+            for index, (source, lang, title, disposition) in enumerate(subtitle_tracks):
+                args.extend(["-map", f"0:s:{source}", f"-metadata:s:s:{index}", f"language={lang}",
+                             f"-metadata:s:s:{index}", f"title={title}", f"-disposition:s:{index}", disposition])
+            subprocess.run([*args, "-c", "copy", destination], check=True, timeout=10)
+
+        hindi = (0, "hin", "Hindi Dub")
+        english = (1, "eng", "English Dub")
+        ordinary = (1, "English", "English", "0")
+        ambiguous = (1, "und", "English / Hindi", "default")
+        sdh = (2, "unknown", "English SDH", "hearing_impaired")
+        forced = (0, "eng", "English Forced", "forced")
+        multilingual_remux(multilingual[0], [hindi, english], [ordinary, ambiguous, sdh, forced])
+        multilingual_remux(multilingual[1], [english, hindi],
+                           [(2, "eng", "English SDH", "hearing_impaired"), forced, ordinary])
+        multilingual_remux(multilingual[2], [hindi], [forced, ordinary, ambiguous])
+        shutil.copyfile(multilingual[1], multilingual[3])
+        turkish_dvd = root / "Turkish film.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-i", pgs,
+                        "-map", "0:v", "-map", "0:a:0", "-map", "1:s",
+                        "-c:v", "copy", "-c:a", "copy", "-c:s", "dvdsub",
+                        "-metadata:s:a:0", "language=tur", "-metadata:s:a:0", "title=Turkish",
+                        "-metadata:s:s:0", "language=eng", "-disposition:s:0", "default+forced",
+                        turkish_dvd], check=True, timeout=10)
+        run("multilingual_episode_continuity_and_unrelated_dvd", MULTILINGUAL_CONTINUITY,
+            profile("multilingual", "[audio]\nalang=['hi','en']\n"), turkish_dvd,
+            *(str(p) for p in multilingual))
         run("explicit_movie_playlist_scope", PLAYLIST_SCOPE,
             profile("movie_scope", continuity_settings), movie2, str(movie))
 
@@ -988,7 +1202,7 @@ def main():
             profile("native_delegated", "[subtitles]\nslang=[]\n"), episodes[1],
             "--slang=en", str(episodes[0]))
         search_sub = root / "search-edit.srt"
-        search_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nAlpha\n")
+        search_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\n" + "Earlier context. " * 30 + "Alpha\n")
         os.environ["NEON_EDITED_SEARCH"] = str(search_sub)
         run("search_refreshes_after_same_file_edit", EDITED_SEARCH,
             profile("edit_search", "[subtitles]\nsmart_subs=false\n"), clip,

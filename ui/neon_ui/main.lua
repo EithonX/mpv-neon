@@ -40,9 +40,9 @@ local history_entries = {}
 local search_state = nil
 
 local panels = {}
-local locked, unlock_timer, old_visibility = false, nil, nil
+local locked, unlock_timer = false, nil
 local lock_bindings = {}
-local menu_open = false
+local menu_open, idle_root_open = false, false
 local search_open = false
 local hub_keys_bound = false
 local search_query = ""
@@ -51,9 +51,11 @@ local search_selected = 1
 local search_hits = {}
 local search_rect
 local search_wait_timer
+local search_context
 local hub_selected = 1
 local hub_focus_key
 local hub_hits = {}
+local open_failure = {}
 local skip_rect = nil
 local skip_hide_timer, skip_visible_since = nil, nil
 local skip_remaining = 0
@@ -70,6 +72,70 @@ local ui_generation = 0
 local esc_release_timer
 local pointer_suppress_until = 0
 local menu_entry_guard
+
+local display_path, display_title
+local function set_display_title(title)
+    if title ~= display_title and mp.set_property("user-data/neon/display-title", title) then
+        display_title = title
+    end
+end
+local function clear_display_title()
+    display_path = nil
+    set_display_title("Neon")
+end
+local function sync_display_title()
+    local path = mp.get_property("path", "")
+    if not display_path or path ~= display_path or mp.get_property_bool("idle-active", false) then
+        set_display_title("Neon")
+        return
+    end
+    set_display_title(Pages.display_title(path, mp.get_property("media-title", "")))
+end
+clear_display_title()
+
+local pause_indicator_hidden
+local osc_hidden, osc_restore, osc_release_timer = false, nil, nil
+
+local function suppress_osc(mode)
+    if mode ~= "auto" and mode ~= "always" and mode ~= "never" then return end
+    if not osc_restore or mode ~= "never" then osc_restore = mode end
+    if mode ~= "never" then
+        mp.commandv("script-message", "osc-visibility", "never", "no-osd")
+    end
+end
+
+mp.observe_property("user-data/osc/visibility", "native", function(_, mode)
+    if osc_hidden then suppress_osc(mode) end
+end)
+
+local function sync_modal_overlays()
+    local hidden = menu_open or search_open or locked or Pages.input_active()
+    if hidden ~= pause_indicator_hidden then
+        if mp.set_property_bool("user-data/neon/pause-indicator-hidden", hidden) then
+            pause_indicator_hidden = hidden
+        end
+    end
+    if hidden then
+        if osc_release_timer then
+            osc_release_timer:kill()
+            osc_release_timer = nil
+        end
+        if not osc_hidden then
+            osc_hidden = true
+            suppress_osc(mp.get_property_native("user-data/osc/visibility"))
+        end
+    elseif osc_hidden and not osc_release_timer then
+        osc_release_timer = mp.add_timeout(0, function()
+            osc_release_timer = nil
+            osc_hidden = false
+            local mode = osc_restore
+            osc_restore = nil
+            if mode and mode ~= "never" then
+                mp.commandv("script-message", "osc-visibility", mode, "no-osd")
+            end
+        end)
+    end
+end
 
 local function note_keyboard_input()
     mouse_anchor_x, mouse_anchor_y = mp.get_mouse_pos()
@@ -131,7 +197,9 @@ local function clear_activation_guard()
     mp.remove_key_binding("neon-activation-swallow")
 end
 
-local function activation_timeout(guard, held)
+local function activation_timeout(guard, held, forwarding)
+    guard.held=held
+    if not held and not forwarding and Pages.input_active() then clear_activation_guard(); return end
     if activation_timer then activation_timer:kill() end
     activation_timer=mp.add_timeout(held and 2 or math.max(0,guard.until_time-mp.get_time()),function()
         if activation_guard==guard then clear_activation_guard() end
@@ -146,6 +214,20 @@ local function consume_activation(key, ev)
     mp.add_forced_key_binding(key,"neon-activation-swallow",function(event)
         if activation_guard~=guard then return end
         if event and (event.canceled or event.event=="up") then activation_timeout(guard,false)
+        elseif event and (event.event=="down" or event.event=="press") and Pages.input_active()
+            and mp.get_property_bool("user-data/mpv/console/open") then
+            for _,binding in ipairs(mp.get_property_native("input-bindings") or {}) do
+                local target=binding.key==key and binding.owner=="console" and binding.priority>=0
+                    and type(binding.cmd)=="string"
+                    and (binding.cmd:match("^nonscalable script%-binding (console/[%w_%-]+)$")
+                        or binding.cmd:match("^script%-binding (console/[%w_%-]+)$"))
+                if target then
+                    guard.until_time=mp.get_time()+doubleclick_window()
+                    activation_timeout(guard,event.event=="down",true)
+                    mp.commandv("script-binding",target)
+                    return
+                end
+            end
         elseif event and (event.event=="down" or event.event=="repeat") then activation_timeout(guard,true) end
     end,{complex=true,repeatable=true})
     activation_timeout(guard,ev.event=="down")
@@ -176,6 +258,10 @@ end
 local function osd_dims()
     local w, h = mp.get_osd_size()
     return (w and w > 0) and w or 1280, (h and h > 0) and h or 720
+end
+
+local function modal_fits()
+    return R.modal_fits(osd_dims())
 end
 
 local function idle_hub_enabled()
@@ -220,6 +306,16 @@ local function remove_hub_keys()
 end
 
 local render_widgets, recent_menu
+local enlarge_timer
+
+local function enlarge_notice()
+    if enlarge_timer then enlarge_timer:kill() end
+    enlarge_timer=mp.add_timeout(1.6,function()
+        enlarge_timer=nil
+        render_widgets()
+    end)
+    render_widgets()
+end
 
 local function sync_hub_keys(hub_visible)
     if not hub_visible or #hub_hits == 0 then
@@ -291,9 +387,13 @@ local function layout_panel(page_id, anchor_x, anchor_y)
     local row_h = R.scaled(44, scale)
     local pad = R.scaled(10, scale)
     local header_h = page.title and R.scaled(40, scale) or 0
-    local max_rows = math.max(1, math.min(11, #page.items, math.floor((osd_h - 24 - pad * 2 - header_h) / row_h)))
+    local control_menu=(page_id=="root" and not page.title) or page_id=="audio" or page_id=="subtitles"
+        or page_id=="video" or page_id=="playback" or page_id=="window" or page_id=="tools"
+    local budget=math.max(row_h,math.min((control_menu and 14 or 11)*row_h,osd_h-24-pad*2-header_h))
+    local capacity=math.max(1,math.floor(budget/row_h))
+    local offsets,body_h,max_scroll,total_body=R.panel_geometry(page.items,row_h,R.scaled(12,scale),budget)
     local w = math.min(R.scaled(page.width or 310, scale), math.max(1, osd_w - 24))
-    local h = (pad * 2) + header_h + (max_rows * row_h)
+    local h = pad*2+header_h+body_h
     local x = math.max(12, math.min(anchor_x, osd_w - w - 12))
     local y = math.max(12, math.min(anchor_y, osd_h - h - 12))
     local first_sel, active_sel = 0, nil
@@ -316,8 +416,7 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         end
         first_sel=active_sel or first_sel
     end
-    local scroll = math.max(1, math.min(first_sel - math.floor(max_rows/2), #page.items-max_rows+1))
-    return {
+    local panel = {
         id = page_id,
         title = page.title,
         items = page.items,
@@ -332,11 +431,18 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         pad = pad,
         scale = scale,
         header_h = header_h,
-        max_rows = max_rows,
-        scroll = scroll,
+        body_h=body_h,
+        row_offsets=offsets,
+        total_body=total_body,
+        max_scroll=max_scroll,
+        max_rows=capacity,
+        scroll=1,
         selected = first_sel,
         hovered = nil,
     }
+    R.panel_scroll(panel,first_sel-math.floor(capacity/2))
+    R.panel_reveal(panel,first_sel)
+    return panel
 end
 
 local function reset_skip_budget()
@@ -360,6 +466,7 @@ local function skip_visibility(visible)
 end
 
 render_widgets = function()
+    sync_modal_overlays()
     local osd_w, osd_h = osd_dims()
     local parts = {}
     skip_rect = nil
@@ -369,9 +476,10 @@ render_widgets = function()
     search_rect = nil
     local hub_visible = false
 
-    local hud = Widgets.render_hud(telemetry, osd_w, osd_h)
-    if hud ~= "" then
-        parts[#parts + 1] = hud
+    if not menu_open and not search_open and not locked and not Pages.input_active()
+        and not mp.get_property_bool("idle-active",false) then
+        local hud = Widgets.render_hud(telemetry, osd_w, osd_h)
+        if hud ~= "" then parts[#parts + 1] = hud end
     end
 
     if search_open then
@@ -380,11 +488,11 @@ render_widgets = function()
         search_hits, search_rect = hits, rect
     elseif not menu_open and not locked and not Pages.input_active() then
         local idle = mp.get_property_bool("idle-active", false)
-        if idle and idle_hub_enabled() then
+        if idle and idle_hub_enabled() and R.modal_fits(osd_w,osd_h) then
             if hub_selected < 1 then
                 hub_selected = 1
             end
-            local txt, hits, selected = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry,hub_focus_key)
+            local txt, hits, selected = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry,hub_focus_key,open_failure.message)
             if txt ~= "" then
                 parts[#parts + 1] = txt
                 hub_hits = hits
@@ -392,8 +500,15 @@ render_widgets = function()
                 hub_selected=selected
                 hub_focus_key=hub_hits[hub_selected] and hub_hits[hub_selected].key
             end
-        elseif skip_state and skip_state.active and skip_remaining>0 and not locked then
-            local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
+        elseif idle and open_failure.message then
+            local font = R.scaled(20, R.scale_for(osd_h))
+            parts[#parts+1] = R.draw_text(osd_w/2, osd_h/2,
+                R.fit_text(open_failure.message, font, math.max(0, osd_w-40)),
+                {size=font,color=R.TOKENS.text,align=5})
+        elseif not idle and skip_state and skip_state.active and skip_remaining>0 and not locked
+            and telemetry and skip_state.generation==telemetry.generation then
+            local shortcut=Pages.shortcut_hint("neon-skip-accept",mp.get_property_native("input-bindings"),"Tab")
+            local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry,shortcut)
             if txt ~= "" then
                 parts[#parts + 1] = txt
                 skip_rect = rect
@@ -401,6 +516,17 @@ render_widgets = function()
         end
     end
 
+    if enlarge_timer and not R.modal_fits(osd_w,osd_h) and not locked then
+        local width=math.max(0,osd_w-8)
+        if width>=24 and osd_h>=24 then
+            local font=math.min(14,math.floor(osd_h/3))
+            local text=R.fit_text(T("Enlarge window"),font,width-12)
+            local box_w=math.min(width,R.estimate_width(text,font)+12)
+            local box_h=font+10
+            parts[#parts+1]=R.draw_round_rect((osd_w-box_w)/2,4,box_w,box_h,5,R.TOKENS.panel,"00")
+            parts[#parts+1]=R.draw_text(osd_w/2,4+box_h/2,text,{size=font,align=5})
+        end
+    end
     sync_hub_keys(hub_visible)
     skip_visibility(skip_rect~=nil)
 
@@ -418,8 +544,9 @@ local function position_child(parent_idx, item_idx, child)
     local parent = panels[parent_idx]
     local osd_w, osd_h = osd_dims()
     local gap = 4
-    local row = math.max(0, math.min(item_idx - parent.scroll, parent.max_rows - 1))
-    local row_y = parent.y + parent.pad + parent.header_h + row * parent.row_h
+    local row=math.max(parent.scroll,math.min(item_idx,parent.scroll+parent.max_rows-1))
+    local rect=R.panel_row_rect(parent,row)
+    local row_y=rect and rect.y or parent.y+parent.pad+parent.header_h
     child.y = math.max(12, math.min(row_y, osd_h - child.h - 12))
     child.back = true
     child.stacked = false
@@ -442,6 +569,7 @@ local function position_child(parent_idx, item_idx, child)
 end
 
 local function render_menus()
+    sync_modal_overlays()
     local osd_w, osd_h = osd_dims()
     if not menu_open or #panels == 0 then
         submit_overlay(menu_ov,osd_w,osd_h,"")
@@ -471,8 +599,70 @@ local function guard_transport(prefix, enabled)
     end
 end
 
+local native_guards = {}
+local modal_keys = {"UP","DOWN","LEFT","RIGHT","SPACE","ENTER","KP_ENTER","ESC","MBTN_LEFT",
+    "MBTN_RIGHT","WHEEL_UP","WHEEL_DOWN","HOME","END","PGUP","PGDWN","TAB","BS","Ctrl+ENTER",
+    "Shift+ENTER","Ctrl+MBTN_LEFT","Shift+MBTN_LEFT"}
+local modal_switches = {
+    ["script-message neon-menu-open-keyboard"]=true,
+    ["script-message neon-sub-search-toggle"]=true,
+    ["script-message neon-lock-controls"]=true,
+}
+
+local function clear_native_guards(prefix)
+    for key in pairs(native_guards[prefix] or {}) do
+        mp.remove_key_binding(prefix.."native-"..key)
+    end
+    native_guards[prefix]=nil
+end
+
+local function guard_native(prefix, input_mode)
+    local bindings=mp.get_property_native("input-bindings") or {}
+    local skip, defaults, desired = {SPACE=true,SHARP=true,IDEOGRAPHIC_SPACE=true}, {}, {}
+    for _,key in ipairs(transport_keys) do skip[key:upper()]=true end
+    if not input_mode then
+        for _,key in ipairs(modal_blocked_keys) do skip[key:upper()]=true end
+        for _,key in ipairs(modal_keys) do skip[key:upper()]=true end
+    end
+    local console_ready=false
+    for _,binding in ipairs(bindings) do
+        if type(binding.key)=="string" and type(binding.priority)=="number" and binding.priority>=0 then
+            local key=binding.key
+            if input_mode and binding.owner=="console" then
+                skip[key:upper()]=true
+                console_ready=true
+            elseif binding.section=="default" then
+                local old=defaults[key]
+                if not old or binding.priority>old.priority
+                    or (binding.priority==old.priority and old.is_weak and not binding.is_weak) then
+                    defaults[key]=binding
+                end
+            end
+        end
+    end
+    for key,binding in pairs(defaults) do
+        local upper=key:upper()
+        if not skip[upper] and upper~="CLOSE_WIN" and upper~="MOUSE_MOVE" and upper~="MOUSE_ENTER"
+            and upper~="MOUSE_LEAVE" and upper~="ANY_UNICODE" and #R.utf8_chars(key)>1
+            and binding.cmd~="script-message neon-lock-controls"
+            and (input_mode or not modal_switches[binding.cmd]) then
+            desired[key]=true
+        end
+    end
+    local current=native_guards[prefix] or {}
+    for key in pairs(current) do
+        if not desired[key] then mp.remove_key_binding(prefix.."native-"..key) end
+    end
+    for key in pairs(desired) do
+        if not current[key] then mp.add_forced_key_binding(key,prefix.."native-"..key,function() end) end
+    end
+    native_guards[prefix]=desired
+    return console_ready
+end
+
 local function guard_modal(prefix, extras)
     guard_transport(prefix,true)
+    guard_native(prefix,false)
     for _, key in ipairs(modal_blocked_keys) do
         mp.add_forced_key_binding(key, prefix..key, function() end)
     end
@@ -482,16 +672,49 @@ local function guard_modal(prefix, extras)
 end
 local function unguard_modal(prefix, extras)
     guard_transport(prefix,false)
+    clear_native_guards(prefix)
     for _, key in ipairs(modal_blocked_keys) do mp.remove_key_binding(prefix..key) end
     for _, key in ipairs(extras) do mp.remove_key_binding(prefix..key) end
 end
 
+local input_guard_timer
+local function stop_input_guard_timer()
+    if input_guard_timer then input_guard_timer:kill(); input_guard_timer=nil end
+end
+
 Pages.on_input_change = function()
+    stop_input_guard_timer()
     local active = Pages.input_active()
-    if active then cancel_pointer() end
+    if active and not modal_fits() then
+        Pages.cancel_input()
+        enlarge_notice()
+        return
+    end
+    if active then
+        cancel_pointer()
+        if activation_guard and not activation_guard.held then clear_activation_guard() end
+    end
     guard_transport("neon-input-guard-",active)
+    if active then
+        if not guard_native("neon-input-guard-",true) then
+            local deadline=mp.get_time()+2
+            input_guard_timer=mp.add_periodic_timer(.025,function()
+                if not Pages.input_active() then stop_input_guard_timer(); return end
+                if guard_native("neon-input-guard-",true) then stop_input_guard_timer()
+                elseif mp.get_time()>=deadline then
+                    stop_input_guard_timer()
+                    Pages.cancel_input()
+                    R.notice(T("Input").." · "..T("Unavailable"),1.5)
+                end
+            end)
+        end
+    else clear_native_guards("neon-input-guard-") end
     render_widgets()
 end
+
+mp.observe_property("user-data/mpv/console/open","bool",function(_,open)
+    if open and Pages.input_active() and guard_native("neon-input-guard-",true) then stop_input_guard_timer() end
+end)
 
 local function remove_menu_keys()
     unguard_modal("neon-menu-guard-", {"TAB","BS","Ctrl+ENTER","Shift+ENTER","Ctrl+MBTN_LEFT","Shift+MBTN_LEFT"})
@@ -511,7 +734,7 @@ local function close_menu()
         return
     end
     ui_generation = ui_generation + 1
-    menu_open = false
+    menu_open, idle_root_open = false, false
     panels = {}
     slider_drag = nil
     menu_entry_guard = nil
@@ -549,8 +772,10 @@ local function close_search()
     end
     ui_generation = ui_generation + 1
     search_open = false
+    search_context = nil
     if search_wait_timer then search_wait_timer:kill(); search_wait_timer = nil end
     remove_search_keys()
+    mp.flush_keybindings()
     render_widgets()
 end
 
@@ -569,12 +794,7 @@ local function clear_hover()
 end
 
 local function ensure_scroll(panel)
-    if panel.selected == 0 then return end
-    if panel.selected < panel.scroll then
-        panel.scroll = panel.selected
-    elseif panel.selected >= panel.scroll + panel.max_rows then
-        panel.scroll = panel.selected - panel.max_rows + 1
-    end
+    R.panel_reveal(panel,panel.selected)
 end
 
 local function selectable_row(panel, i)
@@ -592,8 +812,7 @@ local function visible_selection(panel, from_end)
 end
 
 local function scroll_panel(panel, target, from_end)
-    local max_scroll = math.max(1, #panel.items - panel.max_rows + 1)
-    panel.scroll = math.max(1, math.min(max_scroll, target))
+    R.panel_scroll(panel,target)
     if panel.selected < panel.scroll or panel.selected >= panel.scroll + panel.max_rows then
         panel.selected = visible_selection(panel, from_end)
     end
@@ -678,9 +897,9 @@ local function page_selection(delta)
         scroll_panel(p, p.scroll + delta * p.max_rows, delta < 0)
     else
         local target = math.max(1, math.min(#p.items, p.selected + delta * p.max_rows))
-        local start = math.max(1, math.min(p.scroll + delta * p.max_rows, #p.items - p.max_rows + 1))
+        local start = math.max(1, math.min(p.scroll + delta * p.max_rows,p.max_scroll))
         local has_action = false
-        for i = start, math.min(#p.items, start + p.max_rows - 1) do
+        for i = start,R.panel_last(p,start) do
             if selectable_row(p,i) then has_action = true; break end
         end
         if has_action then
@@ -704,23 +923,36 @@ local function typeahead(char)
     end
     typeahead_until = now + 0.8
     if char == "q" or char == "Q" then close_menu(); return end
-    typeahead_buffer = typeahead_buffer .. char:lower()
+    local previous, letter = typeahead_buffer, char:lower()
+    typeahead_buffer = previous .. letter
     local p = panels[#panels]
-    if not p then
+    if not p then return end
+    local function matches(idx)
+        local item=p.items[idx]
+        return item and item.kind~="separator" and not item.disabled and item.label
+            and item.label:lower():sub(1,#typeahead_buffer)==typeahead_buffer
+    end
+    local function next_match()
+        local n=#p.items
+        for step=1,n do
+            local idx=((p.selected-1+step)%n)+1
+            if matches(idx) then return idx end
+        end
+    end
+    if previous~="" and matches(p.selected) then
+        render_menus()
         return
     end
-    local n = #p.items
-    for step = 1, n do
-        local idx = ((p.selected - 1 + step) % n) + 1
-        local item = p.items[idx]
-        if item.kind ~= "separator" and not item.disabled and item.label
-            and item.label:lower():sub(1, #typeahead_buffer) == typeahead_buffer then
-            p.selected = idx
-            ensure_scroll(p)
-            marquee_offset = 0
-            render_menus()
-            return
-        end
+    local idx=next_match()
+    if not idx and previous==letter then
+        typeahead_buffer=letter
+        idx=next_match()
+    end
+    if idx then
+        p.selected=idx
+        ensure_scroll(p)
+        marquee_offset=0
+        render_menus()
     end
 end
 
@@ -780,9 +1012,14 @@ local function same_row(a,b)
 end
 
 local function same_layout(a,b)
-    return a and b and a.id==b.id and a.x==b.x and a.y==b.y and a.w==b.w
+    if not (a and b and a.id==b.id and a.x==b.x and a.y==b.y and a.w==b.w
         and a.h==b.h and a.scroll==b.scroll and a.row_h==b.row_h
-        and a.pad==b.pad and a.header_h==b.header_h
+        and a.pad==b.pad and a.header_h==b.header_h and a.max_rows==b.max_rows) then return false end
+    for i=a.scroll,math.min(#a.items,a.scroll+a.max_rows-1) do
+        local left,right=R.panel_row_rect(a,i),R.panel_row_rect(b,i)
+        if not right or left.y~=right.y or left.h~=right.h then return false end
+    end
+    return true
 end
 
 local function valid_hover(pending)
@@ -873,7 +1110,7 @@ local function rebuild_panels(reason)
                 end
             end
             fresh.selected = sel or 0
-            fresh.scroll = math.max(1, math.min(old.scroll, math.max(1, #fresh.items - fresh.max_rows + 1)))
+            R.panel_scroll(fresh,old.scroll)
             ensure_scroll(fresh)
             local hov = old.hovered
             if hov and same_layout(old,fresh) and same_row(old.items[hov],fresh.items[hov]) then
@@ -941,18 +1178,11 @@ local function activate_selected(from_pointer,key,ev)
 end
 
 local function row_at(panel, mx, my)
-    if not R.point_in_rect(mx, my, panel) then
-        return nil
+    if not R.point_in_rect(mx,my,panel) then return nil end
+    for i=panel.scroll,math.min(#panel.items,panel.scroll+panel.max_rows-1) do
+        local rect=R.panel_row_rect(panel,i)
+        if my>=rect.y and my<rect.y+rect.h then return i end
     end
-    local rel_y = my - (panel.y + panel.pad + panel.header_h)
-    if rel_y < 0 or rel_y >= panel.row_h * panel.max_rows then
-        return nil
-    end
-    local row = math.floor(rel_y / panel.row_h) + panel.scroll
-    if row < 1 or row > #panel.items then
-        return nil
-    end
-    return row
 end
 
 local function apply_slider(panel, item, mx)
@@ -1106,6 +1336,7 @@ end
 
 local function open_menu(page_id, at_mouse)
     if locked then return end
+    if not modal_fits() then enlarge_notice(); return end
     cancel_pointer()
     clear_esc_swallow()
     clear_activation_guard()
@@ -1125,6 +1356,7 @@ local function open_menu(page_id, at_mouse)
         note_keyboard_input()
     end
     menu_open = true
+    idle_root_open = (page_id or "root")=="root" and mp.get_property_bool("idle-active")
     marquee_offset = 0
     typeahead_buffer, typeahead_until = "", 0
     guard_modal("neon-menu-guard-", {"TAB","BS","Ctrl+ENTER","Shift+ENTER","Ctrl+MBTN_LEFT","Shift+MBTN_LEFT"})
@@ -1200,7 +1432,10 @@ local function open_menu(page_id, at_mouse)
         if row and p.items[row] and p.items[row].queue_id then
             p.selected=row
             open_child_submenu(#panels,row,"pointer")
-        else close_menu() end
+        else
+            rclick_suppress_until=mp.get_time()+doubleclick_window()
+            close_menu()
+        end
     end)
     local function wheel_scroll(delta)
         cancel_hover_switch()
@@ -1293,27 +1528,102 @@ local function subtitle_identity(slot)
     end
 end
 
-local function request_search()
-    search_id = mp.get_property_number(search_slot, 0)
-    search_identity = subtitle_identity(search_slot)
-    search_ticket = search_ticket + 1
-    search_state = { status = "loading", results = {} }
+local function search_media()
+    local position=mp.get_property_number("playlist-playing-pos",-1)
+    if position<0 then position=mp.get_property_number("playlist-pos",-1) end
+    local entry_id=position>=0 and mp.get_property_native("playlist/"..position.."/id") or nil
+    return mp.get_property("path",""),entry_id
+end
+
+local function search_same_media(context)
+    local path,entry_id=search_media()
+    return context and context.path==path and context.entry_id==entry_id
+end
+
+local function search_live_state()
+    local live=parse_json_prop(mp.get_property_native("user-data/neon/state"))
+    if live and live.schema==2 then
+        if type(live.generation)~="number" or live.generation<=0 or live.generation%1~=0 then
+            return nil,true
+        end
+        local catalog=parse_json_prop(mp.get_property_native("user-data/neon/catalog"))
+        if not catalog or catalog.generation~=live.generation then return nil,true end
+        return live,true
+    end
+    if telemetry and telemetry.schema==2 then return nil,true end
+    return telemetry,false
+end
+
+local function search_generation_current(context,live)
+    if not live or live.generation~=context.generation then return false end
+    return context.seek_epoch==nil or type(live.seek_epoch)=="number" and live.seek_epoch>=context.seek_epoch
+end
+
+local function search_timeout(ticket,seconds)
     if search_wait_timer then search_wait_timer:kill() end
-    local ticket = search_ticket
-    search_wait_timer = mp.add_timeout(telemetry and not telemetry.config_error and 65 or 3, function()
-        search_wait_timer = nil
-        if search_open and search_ticket == ticket and search_state.status == "loading" then
-            search_state = {status=T("Subtitle search did not respond"),results={}}
+    search_wait_timer=mp.add_timeout(seconds,function()
+        search_wait_timer=nil
+        if search_open and search_ticket==ticket and search_state.status=="loading" then
+            if search_context then search_context.pending=false end
+            search_state={status=T("Subtitle search did not respond"),results={}}
             render_widgets()
         end
     end)
-    if telemetry and type(telemetry.generation)=="number" then
-        mp.commandv("script-message", "neon-sub-search", search_query, search_slot,
-            string.format("%.0f", telemetry.generation), tostring(search_id > 0 and search_id or -1),
+end
+
+local function send_search(context,live)
+    if not search_open or not search_same_media(context) then return end
+    context.pending=false
+    context.generation=live and live.generation
+    context.seek_epoch=live and live.seek_epoch
+    search_id=mp.get_property_number(search_slot,0)
+    search_identity=subtitle_identity(search_slot)
+    search_timeout(search_ticket,live and not live.config_error and 65 or 3)
+    if type(context.generation)=="number" then
+        mp.commandv("script-message","neon-sub-search",search_query,search_slot,
+            string.format("%.0f",context.generation),tostring(search_id>0 and search_id or -1),
             tostring(search_ticket))
     else
-        mp.commandv("script-message", "neon-sub-search", search_query, search_slot)
+        mp.commandv("script-message","neon-sub-search",search_query,search_slot)
     end
+end
+
+local function resume_pending_search()
+    if not search_open or not search_context or not search_context.pending then return end
+    if not search_same_media(search_context) then close_search(); return end
+    local live,versioned=search_live_state()
+    if not versioned or not live then return end
+    if search_context.preferred then search_slot=Pages.preferred_search_slot(live) end
+    send_search(search_context,live)
+    render_widgets()
+end
+
+local function request_search(preferred)
+    local path,entry_id=search_media()
+    local live,versioned=search_live_state()
+    local prefer=preferred==true or (preferred==nil and search_context and search_context.pending and search_context.preferred)
+    if prefer and live then search_slot=Pages.preferred_search_slot(live) end
+    search_ticket=search_ticket+1
+    search_state={status="loading",results={}}
+    search_context={path=path,entry_id=entry_id,versioned=versioned,
+        pending=versioned and not live,preferred=prefer==true}
+    search_id=mp.get_property_number(search_slot,0)
+    search_identity=subtitle_identity(search_slot)
+    if search_context.pending then
+        search_timeout(search_ticket,telemetry and not telemetry.config_error and 65 or 3)
+    else
+        send_search(search_context,live)
+    end
+end
+
+local function search_source_current()
+    if not search_context then return false end
+    if not search_same_media(search_context) then return false end
+    if search_context.versioned then
+        local live=parse_json_prop(mp.get_property_native("user-data/neon/state"))
+        if not search_generation_current(search_context,live) then return false end
+    end
+    return search_identity and subtitle_identity(search_slot)==search_identity
 end
 
 local function cue_time(hit)
@@ -1321,8 +1631,7 @@ local function cue_time(hit)
 end
 
 local function seek_result(hit)
-    if mp.get_property_number(search_slot, 0) ~= search_id or not search_identity
-        or subtitle_identity(search_slot) ~= search_identity
+    if mp.get_property_number(search_slot, 0) ~= search_id or not search_source_current()
         or mp.get_property_number("sub-fps",0) ~= 0 or not mp.get_property_bool("seekable") then
         R.notice(T("Subtitle jump unavailable"), 1.4)
         return false
@@ -1339,6 +1648,7 @@ end
 
 local function open_search()
     if locked then return end
+    if not modal_fits() then enlarge_notice(); return end
     cancel_pointer()
     clear_esc_swallow()
     clear_activation_guard()
@@ -1353,13 +1663,13 @@ local function open_search()
     guard_modal("neon-search-guard-", {"LEFT","RIGHT","MBTN_RIGHT"})
     search_query = ""
     search_selected = 1
-    search_slot = Pages.preferred_search_slot(telemetry)
-    request_search()
+    local live=search_live_state()
+    search_slot=Pages.preferred_search_slot(live or telemetry)
     mp.add_forced_key_binding("TAB", "neon-search-slot", function()
         local other = search_slot == "sid" and "secondary-sid" or "sid"
         if mp.get_property_number(other, 0) <= 0 then return end
         search_slot, search_state, search_hits, search_selected = other, nil, {}, 1
-        request_search()
+        request_search(false)
         render_widgets()
     end)
 
@@ -1453,7 +1763,7 @@ local function open_search()
     end, { complex = true })
     local function mark(hit)
         if not hit or not search_state or not mp.get_property_bool("pause")
-            or not search_identity or subtitle_identity(search_slot) ~= search_identity then
+            or not search_source_current() then
             R.notice(T("Sync point unavailable"),1.4)
             return
         end
@@ -1475,8 +1785,7 @@ local function open_search()
     local function align(hit)
         local pos = mp.get_property_number("time-pos")
         if not hit or not pos or not mp.get_property_bool("pause") or mp.get_property_bool("seeking")
-            or mp.get_property_number("sub-fps",0)~=0 or not search_identity
-            or subtitle_identity(search_slot) ~= search_identity then
+            or mp.get_property_number("sub-fps",0)~=0 or not search_source_current() then
             R.notice(T("Sync point unavailable"),1.4)
             return
         end
@@ -1522,6 +1831,8 @@ local function open_search()
         end
     end, { complex = true, repeatable = true })
 
+    mp.flush_keybindings()
+    request_search(true)
     render_widgets()
 end
 
@@ -1613,6 +1924,21 @@ mp.register_script_message("neon-potplayer-rclick", function()
     end)
 end)
 
+mp.register_script_message("neon-skip-confirmed",function(generation,position)
+    local state=parse_json_prop(mp.get_property_native("user-data/neon/state"))
+    local target=tonumber(position)
+    local current=mp.get_property_number("time-pos")
+    if type(state)~="table" or state.generation~=tonumber(generation)
+        or not display_path or display_path~=mp.get_property("path","") or mp.get_property_bool("idle-active")
+        or mp.get_property_bool("seeking") or not target or not current or math.abs(current-target)>.75 then return end
+    local shortcut
+    if not locked and not menu_open and not search_open and not Pages.input_active() then
+        shortcut=Pages.shortcut_hint("neon-skip-undo",mp.get_property_native("input-bindings"),"Ctrl+z")
+    end
+    R.notice(shortcut and string.format(T("Skipped · %s to undo"),shortcut) or T("Skipped"),1.7)
+end)
+mp.set_property_bool("user-data/neon/skip-notice-ui-ready",false)
+
 mp.register_script_message("neon-primary-click", function(mode)
     if locked or menu_open or search_open or Pages.input_active() or mp.get_time()<pointer_suppress_until then
         return
@@ -1620,7 +1946,10 @@ mp.register_script_message("neon-primary-click", function(mode)
     local mx, my = mp.get_mouse_pos()
     if skip_rect and R.point_in_rect(mx, my, skip_rect) then
         pointer_suppress_until = mp.get_time() + doubleclick_window()
-        mp.commandv("script-message", "neon-skip-accept")
+        if skip_state and skip_state.active and telemetry and skip_state.generation==telemetry.generation then
+            mp.commandv("script-message", "neon-skip-accept", tostring(skip_state.generation),
+                tostring(skip_state.revision),skip_state.token)
+        end
         return
     end
     for _, hit in ipairs(hub_hits) do
@@ -1739,6 +2068,14 @@ mp.observe_property("user-data/neon/state", "native", function(_, val)
     local generation_changed=(telemetry and telemetry.generation)~=(next_t and next_t.generation)
     local accent_before=current_accent()
     telemetry = next_t
+    if search_open and search_context then
+        if not search_same_media(search_context) or (search_context.generation and next_t
+            and type(next_t.generation)=="number" and next_t.generation>search_context.generation) then
+            close_search()
+        else
+            resume_pending_search()
+        end
+    end
     restore_pending_sub_timing()
     if menu_open then
         if rebuild_panels(generation_changed and "generation" or "telemetry") or accent_before~=current_accent() then
@@ -1762,8 +2099,13 @@ end)
 
 mp.observe_property("user-data/neon/skip", "native", function(_, val)
     local next_skip=parse_json_prop(val)
+    if type(next_skip)~="table" then next_skip=nil end
+    if next_skip and (type(next_skip.generation)~="number" or type(next_skip.revision)~="number"
+        or (next_skip.active and type(next_skip.token)~="string")) then next_skip=nil end
+    if next_skip and telemetry and type(telemetry.generation)=="number"
+        and next_skip.generation<telemetry.generation then return end
     local same_segment=skip_state and skip_state.active and next_skip and next_skip.active
-        and skip_state.label==next_skip.label and skip_state.end_time==next_skip.end_time
+        and skip_state.generation==next_skip.generation and skip_state.token==next_skip.token
     if not same_segment then
         reset_skip_budget()
         if next_skip and next_skip.active then skip_remaining=6 end
@@ -1788,7 +2130,15 @@ mp.observe_property("user-data/neon/search_results", "native", function(_, val)
     if (next_state.slot or "sid") ~= search_slot then return end
     if next_state.request ~= nil and next_state.request ~= search_ticket then return end
     if next_state.track_id ~= nil and next_state.track_id ~= (search_id > 0 and search_id or -1) then return end
-    if next_state.generation ~= nil and (not telemetry or next_state.generation ~= telemetry.generation) then return end
+    if not search_context or search_context.pending or not search_same_media(search_context) then return end
+    if next_state.generation~=nil and next_state.generation~=search_context.generation then return end
+    if search_context.versioned then
+        local live=parse_json_prop(mp.get_property_native("user-data/neon/state"))
+        if next_state.generation~=search_context.generation or next_state.request~=search_ticket
+            or next_state.track_id~=(search_id>0 and search_id or -1)
+            or not search_generation_current(search_context,live)
+            or subtitle_identity(search_slot)~=search_identity then return end
+    end
     if next_state.status ~= "loading" and search_wait_timer then
         search_wait_timer:kill()
         search_wait_timer = nil
@@ -1804,7 +2154,7 @@ for _, prop in ipairs({
     "pause", "secondary-sub-delay", "chapter", "playlist-pos", "playlist-playing-pos", "loop-file", "loop-playlist",
     "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay", "sub-speed",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
-    "audio-device", "video-aspect-override", "video-rotate",
+    "audio-device", "audio-params/format", "audio-out-params/format", "video-aspect-override", "video-rotate",
     "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid", "current-tracks/video", "duration",
     "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "ab-loop-count", "remaining-ab-loops", "remaining-file-loops", "keep-open", "keep-open-pause", "media-title",
     "af", "interpolation", "video-sync", "tscale",
@@ -1812,6 +2162,8 @@ for _, prop in ipairs({
     "user-data/neon/lookup", "user-data/neon/skipdb-lookup", "user-data/neon/anilist", "user-data/neon/anilist-title-hint",
 }) do
     mp.observe_property(prop, "native", function()
+        if prop=="user-data/neon/catalog" then resume_pending_search() end
+        if prop=="path" or prop=="media-title" then sync_display_title() end
         if prop=="pause" and pause_timer and mp.get_property_bool("pause")~=pause_at_click then
             cancel_pause()
         end
@@ -1834,6 +2186,19 @@ end
 Widgets.update_available = os.getenv("NEON_UPDATE_AVAILABLE") == "1" and os.getenv("NEON_PRIVATE") ~= "1"
 
 mp.observe_property("osd-dimensions", "native", function()
+    if not modal_fits() then
+        if menu_open or search_open or Pages.input_active() then
+            cancel_pointer()
+            Pages.cancel_input()
+            Pages.cancel_find()
+            close_search()
+            close_menu()
+            enlarge_notice()
+        end
+        render_widgets()
+        return
+    end
+    if enlarge_timer then enlarge_timer:kill(); enlarge_timer=nil end
     if menu_open then
         rebuild_panels()
         render_menus()
@@ -1841,7 +2206,10 @@ mp.observe_property("osd-dimensions", "native", function()
     render_widgets()
 end)
 
-local function reset_file_ui()
+local function reset_file_ui(ending)
+    local keep_idle_root=ending and idle_root_open and menu_open and #panels==1
+        and panels[1].id=="root" and mp.get_property_bool("idle-active")
+    mp.set_property_bool("user-data/neon/skip-notice-ui-ready",false)
     hub_selected,hub_focus_key,hub_hits=1,nil,{}
     cancel_pending_sub_timing()
     Pages.cancel_input()
@@ -1857,7 +2225,14 @@ local function reset_file_ui()
     skip_state, skip_rect, search_state = nil, nil, nil
     search_query, search_hits, search_selected = "", {}, 1
     close_search()
-    close_menu()
+    if keep_idle_root then
+        cancel_hover_switch()
+        clear_hover()
+        rebuild_panels()
+        render_menus()
+    else
+        close_menu()
+    end
     render_widgets()
 end
 
@@ -1880,14 +2255,16 @@ local function release_lock()
     for _, name in ipairs(lock_bindings) do mp.remove_key_binding(name) end
     lock_bindings = {}
     mp.remove_key_binding("neon-release-lock")
-    if mp.get_property_native("user-data/osc/visibility") == "never" then
-        mp.commandv("script-message", "osc-visibility", old_visibility, "no-osd")
-    end
     R.notice("Unlocked", 0.85)
 end
 
 mp.observe_property("idle-active", "bool", function(_, idle)
-    if idle then release_lock() end
+    if idle then
+        clear_display_title()
+        release_lock()
+    else
+        sync_display_title()
+    end
     if menu_open then rebuild_panels("idle"); render_menus() end
     render_widgets()
 end)
@@ -1895,34 +2272,44 @@ end)
 mp.register_script_message("neon-lock-controls", function()
     if locked then return release_lock() end
     if mp.get_property_bool("idle-active") then return end
+    locked = true
     Pages.cancel_input()
     Pages.cancel_find()
     clear_esc_swallow()
     close_search()
     close_menu()
     end_compare()
-    locked = true
     ui_generation = ui_generation + 1
     cancel_pointer()
     render_widgets()
-    old_visibility = mp.get_property_native("user-data/osc/visibility", "auto")
-    if old_visibility ~= "auto" and old_visibility ~= "always" and old_visibility ~= "never" then old_visibility = "auto" end
-    mp.commandv("script-message", "osc-visibility", "never", "no-osd")
     local function hint() R.notice("Locked   ·   Hold Esc", 1.4) end
+    local bindings = mp.get_property_native("input-bindings") or {}
+    local effective = {}
+    for _, binding in ipairs(bindings) do
+        if type(binding.key) == "string" and type(binding.priority) == "number" and binding.priority >= 0 then
+            local previous = effective[binding.key]
+            if not previous or binding.priority > previous.priority
+                or (binding.priority == previous.priority and previous.is_weak and not binding.is_weak) then
+                effective[binding.key] = binding
+            end
+        end
+    end
     local seen = {}
     local function guard(key)
         if type(key) ~= "string" or key == "" or seen[key] then return end
         local upper = key:upper()
-        if upper == "ESC" or upper == "CTRL+SHIFT+L" or upper == "CLOSE_WIN"
+        if upper == "ESC" or upper == "CLOSE_WIN"
             or upper == "MOUSE_MOVE" or upper == "MOUSE_ENTER" or upper == "MOUSE_LEAVE" then return end
         seen[key] = true
         local name = "neon-guard-" .. (#lock_bindings + 1)
-        if pcall(mp.add_forced_key_binding, key, name, hint) then
+        local binding = effective[key]
+        local action = binding and binding.cmd == "script-message neon-lock-controls" and release_lock or hint
+        if pcall(mp.add_forced_key_binding, key, name, action) then
             lock_bindings[#lock_bindings + 1] = name
         end
     end
     for _, key in ipairs(guarded) do guard(key) end
-    for _, binding in ipairs(mp.get_property_native("input-bindings") or {}) do
+    for _, binding in ipairs(bindings) do
         guard(binding.key)
     end
     mp.add_forced_key_binding("ESC", "neon-release-lock", function(e)
@@ -1974,15 +2361,46 @@ local function hold_queue(s, hold)
 end
 
 local function stop_status(s)
-    if s.listening then
-        s.listening = false
-        mp.enable_messages("no")
+    s.listening = false
+end
+
+function open_failure.stop()
+    open_failure.listening = false
+    open_failure.opening = false
+end
+
+function open_failure.clear()
+    open_failure.stop()
+    if open_failure.timer then open_failure.timer:kill(); open_failure.timer=nil end
+    if open_failure.late_timer then open_failure.late_timer:kill(); open_failure.late_timer=nil end
+    open_failure.reason, open_failure.message = nil, nil
+end
+
+function open_failure.update()
+    open_failure.message = T("Could not open file")
+    if open_failure.reason then
+        open_failure.message = open_failure.message .. " · " .. open_failure.reason
     end
+    render_widgets()
+end
+
+function open_failure.show()
+    open_failure.update()
+    open_failure.listening = true
+    open_failure.late_timer = mp.add_timeout(.5,function()
+        open_failure.late_timer=nil
+        open_failure.listening=false
+    end)
+    if open_failure.timer then open_failure.timer:kill() end
+    open_failure.timer = mp.add_timeout(4.5,function()
+        open_failure.timer,open_failure.message,open_failure.reason=nil,nil,nil
+        render_widgets()
+    end)
 end
 
 mp.register_event("log-message", function(e)
     local s = stream
-    if not s or not s.listening then return end
+    if not open_failure.listening and (not s or not s.listening) then return end
     local text = e.text or ""
     local code
     if e.prefix == "ffmpeg" then
@@ -1992,10 +2410,20 @@ mp.register_event("log-message", function(e)
     else
         return
     end
-    if code == 401 or code == 403 then s.failure = T("Access denied")
-    elseif code == 404 or code == 410 then s.failure = T("File unavailable")
-    elseif code == 429 then s.failure = T("Rate limited") end
+    local reason
+    if code == 401 or code == 403 then reason = T("Access denied")
+    elseif code == 404 or code == 410 then reason = T("File unavailable")
+    elseif code == 429 then reason = T("Rate limited") end
+    if reason then
+        if open_failure.listening then
+            open_failure.reason = reason
+            if open_failure.message then open_failure.update() end
+        elseif s and s.listening then
+            s.failure = {message=reason,hint=code==429 and T("Try again later") or T("Open a fresh link")}
+        end
+    end
 end)
+if mp.enable_messages then mp.enable_messages("warn") end
 
 mp.observe_property("user-data/neon/disk", "native", function(_,raw)
     if not stream or not raw or raw == "" then return end
@@ -2003,7 +2431,9 @@ mp.observe_property("user-data/neon/disk", "native", function(_,raw)
     if type(disk) ~= "table" or not disk.failed then return end
     local messages = {denied=T("Access denied"), gone=T("File unavailable"),
         limited=T("Rate limited"), identity=T("File unavailable")}
-    if messages[disk.reason] then stream.failure = messages[disk.reason] end
+    if messages[disk.reason] then
+        stream.failure = {message=messages[disk.reason],hint=disk.reason=="limited" and T("Try again later") or T("Open a fresh link")}
+    end
 end)
 
 local function set_recovery(value)
@@ -2031,6 +2461,7 @@ local function clear_stream()
     stream = nil
     set_recovery(nil)
     mp.set_property_bool("user-data/neon/retrying", false)
+    mp.set_property("user-data/neon/retry-position","")
     if s.timer then s.timer:kill() end
     if s.watch then s.watch:kill() end
     if s.idle and mp.get_property("idle") == "yes" then mp.set_property("idle", s.idle) end
@@ -2065,7 +2496,7 @@ local function interrupted(s,manual)
     })
     if s.failure and not manual then
         s.attempt = #delays + 1
-        R.notice(s.failure .. "   ·   Ctrl+Shift+R", 4.5)
+        R.notice(s.failure.message .. " · " .. s.failure.hint, 4.5)
         return
     end
     s.failure = nil
@@ -2115,15 +2546,15 @@ local function interrupted(s,manual)
         s.recovering,s.wait_pause=false,nil
         s.loading = true
         set_recovery(nil)
-        if mp.enable_messages then
-            s.listening = {}
-            mp.enable_messages("warn")
-        end
+        s.listening = {}
         mp.set_property_bool("user-data/neon/retrying", true)
+        if type(s.pos)=="number" then mp.set_property_number("user-data/neon/retry-position",s.pos)
+        else mp.set_property("user-data/neon/retry-position","") end
         mp.set_property_bool("pause",true)
         if not mp.commandv("playlist-play-index", tostring(index)) then
             s.loading=false
             mp.set_property_bool("user-data/neon/retrying",false)
+            mp.set_property("user-data/neon/retry-position","")
             stop_status(s)
             if entry()==s.id then interrupted(s) else clear_stream() end
         end
@@ -2502,10 +2933,19 @@ mp.register_script_message("neon-reload-current", function()
     mp.set_property_bool("pause",true)
     if not mp.get_property_bool("pause") then R.notice(T("Resume unavailable"),1.5);return end
     reload = s
-    mp.set_property("user-data/neon/reload-entry",tostring(id))
+    if not mp.set_property("user-data/neon/reload-entry",tostring(id))
+        or not mp.set_property_number("user-data/neon/reload-position",s.pos) then
+        reload=nil
+        mp.set_property("user-data/neon/reload-entry","")
+        mp.set_property("user-data/neon/reload-position","")
+        mp.set_property_bool("pause",s.paused)
+        R.notice(T("Resume unavailable"),1.5)
+        return
+    end
     if not mp.commandv("playlist-play-index", tostring(index), "yes") then
         reload = nil
         mp.set_property("user-data/neon/reload-entry","")
+        mp.set_property("user-data/neon/reload-position","")
         mp.set_property_bool("pause",s.paused)
         R.notice(T("Resume unavailable"), 1.5)
     end
@@ -2622,10 +3062,14 @@ mp.register_script_message("neon-retry",function()
 end)
 
 mp.register_event("end-file", function(e)
-    reset_file_ui()
+    clear_display_title()
+    local failed_open = open_failure.opening and e and e.reason == "error"
+    open_failure.stop()
+    reset_file_ui(true)
     if reload and reload.started then
         reload = nil
         mp.set_property("user-data/neon/reload-entry","")
+        mp.set_property("user-data/neon/reload-position","")
     end
     Pages.stop_after, Pages.held = nil, nil
     local s = stream
@@ -2642,6 +3086,7 @@ mp.register_event("end-file", function(e)
         interrupted(s)
     else
         clear_stream()
+        if failed_open then open_failure.show() end
     end
 end)
 if mp.add_hook then
@@ -2680,12 +3125,15 @@ if mp.add_hook then
     end)
 end
 mp.register_event("start-file", function(e)
+    clear_display_title()
+    open_failure.clear()
     reset_file_ui()
     if reload then
         if e and e.playlist_entry_id == reload.id then reload.started = true
         else
             reload = nil
             mp.set_property("user-data/neon/reload-entry","")
+            mp.set_property("user-data/neon/reload-position","")
         end
     end
     if stream and stream.loading and e and e.playlist_entry_id == stream.id then
@@ -2693,10 +3141,24 @@ mp.register_event("start-file", function(e)
         stream.held_index = nil
     else
         clear_stream()
+        open_failure.opening = true
+        open_failure.listening = true
     end
 end)
 mp.register_event("file-loaded", function()
-    close_search()
+    display_path = mp.get_property("path", "")
+    mp.set_property_bool("user-data/neon/skip-notice-ui-ready",true)
+    sync_display_title()
+    open_failure.clear()
+    if search_open then
+        local live=search_live_state()
+        if search_context and search_context.versioned and search_same_media(search_context)
+            and (search_context.pending or search_generation_current(search_context,live)) then
+            resume_pending_search()
+        else
+            close_search()
+        end
+    end
     close_menu()
     local id = entry()
     local duration = mp.get_property_number("duration", 0)
@@ -2750,4 +3212,7 @@ mp.register_event("playback-restart", function()
     end
     if stream and stream.watch and not mp.get_property_bool("eof-reached") then checkpoint(stream) end
 end)
-mp.register_event("shutdown", clear_stream)
+mp.register_event("shutdown", function()
+    mp.set_property_bool("user-data/neon/skip-notice-ui-ready",false)
+    clear_stream()
+end)

@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from e2e_smoke import BAD_OUTPUT_MARKERS, ROOT, locate_binaries
+from e2e_smoke import BAD_OUTPUT_MARKERS, ROOT, config_root, locate_binaries
 
 HELPER = """
 local mp = require "mp"
@@ -33,6 +33,9 @@ mp.register_event("playback-restart",function()
     ready = mp.add_periodic_timer(0.05,function()
         if not mp.get_property_number("audio-out-params/samplerate") or
             not mp.get_property("video-params/gamma") or not mp.get_property("current-ao") then return end
+        local state=require("mp.utils").parse_json(mp.get_property_native("user-data/neon/state","") or "")
+        if type(state)~="table" or not state.generation or state.generation==0
+            or type(state.picture)~="table" or state.picture.applied~="no_shaders_configured" then return end
         ready:kill()
         local v = values("video_signal")
         local a = values("audio_signal")
@@ -91,8 +94,54 @@ mp.add_timeout(5,function() mp.commandv("quit","1") end)
 """
 
 
+HDR_OVERRIDE_HELPER = """
+local mp=require "mp"
+local function fail(reason)
+    print("HDR_OVERRIDE_FAIL: "..reason)
+    mp.commandv("quit","1")
+end
+mp.register_event("file-loaded",function()
+    mp.add_timeout(.1,function()
+        if mp.get_property("video-params/gamma")~=os.getenv("EXPECT_TRC") then return fail("Unexpected source transfer") end
+        if mp.get_property("hdr-compute-peak")~=os.getenv("EXPECT_PEAK") then return fail("HDR preference overridden") end
+        local profiles=mp.get_property_native("profile-list")
+        if type(profiles)~="table" then return fail("Profile list unavailable") end
+        for _,profile in ipairs(profiles) do
+            if profile.name=="dolby-vision" then return fail("Redundant generated profile can override user HDR preference") end
+        end
+        print("HDR_OVERRIDE_OK")
+        mp.commandv("quit")
+    end)
+end)
+mp.add_timeout(5,function() fail("timeout") end)
+"""
+
+
+def hdr_override_journey(cli, root):
+    install = root / "hdr-settings"
+    cfg = config_root(install)
+    cfg.mkdir(parents=True)
+    (cfg / "neon.toml").write_text("schema_version=2\n", encoding="utf-8")
+    result = subprocess.run([str(cli), "--dir", str(install), "apply"],
+                            capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        raise RuntimeError(result.stdout + result.stderr)
+    helper = root / "hdr_override.lua"
+    helper.write_text(HDR_OVERRIDE_HELPER, encoding="utf-8")
+    for rate, gamma, value in ((44100, "bt.1886", "auto"), (48000, "pq", "no"), (96000, "hlg", "yes")):
+        user = "" if value == "auto" else f"hdr-compute-peak={value}\n"
+        (cfg / "user.conf").write_text(user, encoding="utf-8")
+        result = subprocess.run([
+            "mpv", f"--config-dir={cfg}", "--load-scripts=no", f"--script={helper}",
+            "--vo=null", "--ao=null", "--hwdec=no", "--pause", str(root / f"{rate}.mkv"),
+        ], env=dict(os.environ, EXPECT_TRC=gamma, EXPECT_PEAK=value),
+            capture_output=True, text=True, timeout=10)
+        if result.returncode or "HDR_OVERRIDE_OK" not in result.stdout:
+            raise RuntimeError(result.stdout + result.stderr)
+    print("Generated HDR default and explicit user overrides preserved across SDR, PQ and HLG")
+
 def main():
-    _, plugin = locate_binaries()
+    cli, plugin = locate_binaries()
     with tempfile.TemporaryDirectory(prefix="neon-signal-") as td:
         root = Path(td)
         helper = root / "test.lua"
@@ -131,6 +180,8 @@ def main():
             if result.returncode or "SIGNAL_OK" not in out or any(m in out for m in BAD_OUTPUT_MARKERS):
                 raise RuntimeError(out[-4000:])
             print("Signal OK", rate, layout, expected)
+
+        hdr_override_journey(cli, root)
 
         (root / "neon.toml").write_text(
             "schema_version=2\n[video]\nsmooth_pans=true\n[hardware]\nbattery_guard=false\n", encoding="utf8"

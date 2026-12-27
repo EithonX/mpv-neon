@@ -32,6 +32,10 @@ pub struct Report {
     pub available_checksum: Option<String>,
     pub managed_files_verified: bool,
     pub configuration_matches: bool,
+    pub runtime_checked: bool,
+    pub runtime_alternates: Vec<provision::RuntimeAlternate>,
+    pub generated_receipt_pending: bool,
+    pub quality_profiles_ready: bool,
     pub quality_profile: String,
     pub quality_profile_source: &'static str,
     pub remote_error: Option<String>,
@@ -75,8 +79,22 @@ fn classify(
 
 impl Report {
     pub fn title(&self) -> &'static str {
+        if self.generated_receipt_pending
+            && matches!(self.status, State::LocalAttention | State::RepairNeeded)
+        {
+            return "One more step to finish the update.";
+        }
+        if !self.runtime_alternates.is_empty() {
+            match self.status {
+                State::LocalVerified => {
+                    return "Installed release verified; alternate runtime in use.";
+                }
+                State::Current => return "Release up to date; alternate runtime in use.",
+                _ => {}
+            }
+        }
         match self.status {
-            State::LocalVerified => "Neon is ready.",
+            State::LocalVerified => "Installed release verified.",
             State::LocalAttention => "Neon needs attention.",
             State::Current => "You're up to date.",
             State::RepairNeeded => "You're on the latest release, but files need repair.",
@@ -91,6 +109,8 @@ impl Report {
     fn text(&self, verbose: bool) -> String {
         let mut out = format!("{}\n", self.title());
         let installed = self.installed.as_deref().unwrap_or("unknown release");
+        let additional_profiles = self.installed.is_some() && !self.quality_profiles_ready;
+        let alternate_runtime = !self.runtime_alternates.is_empty();
         if matches!(self.status, State::NewRelease | State::OlderRelease) {
             out.push_str(&format!(
                 "Neon {installed} {} {} · {}\n",
@@ -105,10 +125,12 @@ impl Report {
             if self.status == State::ReleaseChecksumMismatch {
                 out.push_str("Installed files match the local receipt.\n");
             } else {
-                out.push_str("Installation verified.\n");
+                out.push_str("Managed files and configuration verified.\n");
             }
         } else {
-            if !self.managed_files_verified {
+            if self.generated_receipt_pending {
+                out.push_str("Upgrade files match the verified installation.\n");
+            } else if !self.managed_files_verified {
                 out.push_str("Managed files are missing, modified or unverified.\n");
             }
             if !self.configuration_matches {
@@ -128,8 +150,26 @@ impl Report {
                     out.push_str(&ui::sanitize_text(error));
                 }
                 out.push('\n');
+                if self.generated_receipt_pending {
+                    out.push_str("Open Neon once to complete the local upgrade step. Check again when online.\n");
+                }
             }
-            State::ConfigDrift => out.push_str("\nRun neon apply to rebuild configuration.\n"),
+            State::ConfigDrift => {
+                if additional_profiles || alternate_runtime {
+                    out.push_str("\nRun neon update to rebuild configuration and review runtime and picture profiles.\n");
+                } else {
+                    out.push_str("\nRun neon apply to rebuild configuration.\n");
+                }
+            }
+            _ if self.generated_receipt_pending => {
+                if self.quality_profiles_ready && !alternate_runtime {
+                    out.push_str("\nOpen Neon once to finish the upgrade.\n");
+                } else if alternate_runtime {
+                    out.push_str("\nRun neon update once more to finish setup and retry the preferred runtime.\n");
+                } else {
+                    out.push_str("\nRun neon update once more to finish setup and prepare all picture profiles.\n");
+                }
+            }
             _ if !self.managed_files_verified || self.status == State::UnverifiedBuild => {
                 out.push_str("\nRun neon doctor to inspect installation health, or neon repair to restore a verified release.\n")
             }
@@ -140,9 +180,31 @@ impl Report {
         }
         if self.status == State::LocalVerified || self.status == State::LocalAttention {
             out.push_str(&format!(
-                "Quality profile: {} ({})\nRemote release: not checked.\n",
+                "Quality profile: {} ({})\nRemote release: not checked.\nPlayback runtime: not checked (neon doctor).\n",
                 self.quality_profile, self.quality_profile_source
             ));
+        }
+        if additional_profiles
+            && !(self.generated_receipt_pending
+                && !alternate_runtime
+                && matches!(self.status, State::LocalAttention | State::RepairNeeded))
+        {
+            out.push_str("Additional picture profiles are not ready.\n");
+        }
+        if alternate_runtime {
+            for alternate in &self.runtime_alternates {
+                out.push_str(&alternate.detail());
+                out.push('\n');
+            }
+        }
+        if matches!(self.status, State::Current | State::LocalVerified) {
+            if additional_profiles && alternate_runtime {
+                out.push_str("Run neon update to prepare all picture profiles and retry the preferred runtime.\n");
+            } else if additional_profiles {
+                out.push_str("Run neon update to prepare them.\n");
+            } else if alternate_runtime {
+                out.push_str("Run neon update to retry the preferred runtime.\n");
+            }
         }
         if verbose {
             out.push_str(&format!("\nManager          {}\nInstalled hash   {}\nAvailable hash   {}\nQuality profile  {}\n", self.manager_version, self.installed_checksum.as_deref().unwrap_or("missing or invalid"), self.available_checksum.as_deref().unwrap_or("unknown"), self.quality_profile));
@@ -175,9 +237,19 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         UpdateChannel::Stable => "stable",
         UpdateChannel::Beta => "beta",
     };
-    let files = install_files_complete(paths)
-        && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
-            .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()));
+    let manifest =
+        Manifest::from_json_str(provision::EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
+    let structurally_complete = install_files_complete(paths);
+    let files = structurally_complete && versions.intact(paths, &manifest, cfg.effective_tier());
+    let generated_receipt_pending = !files
+        && structurally_complete
+        && provision::pending_generated_adapter_receipts(
+            paths,
+            &manifest,
+            cfg.effective_tier(),
+            versions,
+        );
+    let quality_profiles_ready = versions.all_profile_shaders_ready(paths, &manifest);
     let config = launch::generated_matches(paths, &cfg)?;
     let identity_verified =
         versions.release_tag().is_some() && verified_hash(versions.source("neon")).is_some();
@@ -197,6 +269,15 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         available_checksum: None,
         managed_files_verified: files,
         configuration_matches: config,
+        runtime_checked: false,
+        runtime_alternates: provision::runtime_alternates(
+            versions,
+            paths,
+            &manifest,
+            crate::hardware::detect_avx2(),
+        ),
+        generated_receipt_pending,
+        quality_profiles_ready,
         quality_profile: cfg.effective_tier().as_str().to_owned(),
         quality_profile_source: if cfg.hardware.tier != neon_core::config::TierSetting::Auto {
             "manual"
@@ -380,7 +461,7 @@ mod tests {
 
     #[test]
     fn same_tag_checksum_mismatch_is_a_warning_and_nonzero_exit_even_when_local_files_match() {
-        let report = Report {
+        let mut report = Report {
             status: State::ReleaseChecksumMismatch,
             manager_version: "test",
             channel: "beta",
@@ -390,6 +471,10 @@ mod tests {
             available_checksum: Some("b".repeat(64)),
             managed_files_verified: true,
             configuration_matches: true,
+            runtime_checked: false,
+            runtime_alternates: Vec::new(),
+            generated_receipt_pending: false,
+            quality_profiles_ready: true,
             quality_profile: "lite".into(),
             quality_profile_source: "manual",
             remote_error: None,
@@ -400,6 +485,62 @@ mod tests {
         assert!(text.contains("Update and repair of this release are blocked"));
         assert!(!text.contains("Run neon update"));
         assert!(!text.contains("Installation verified"));
+        report.quality_profiles_ready = false;
+        let text = report.text(false);
+        assert!(text.contains("Additional picture profiles are not ready."));
+        assert!(!text.contains("Run neon update"));
+        report.status = State::RemoteUnavailable;
+        assert!(!report.text(false).contains("Run neon update"));
+        report.status = State::Current;
+        let text = report.text(false);
+        assert!(text.starts_with("You're up to date."));
+        assert_eq!(text.matches("Run neon update").count(), 1);
+        report.status = State::RepairNeeded;
+        report.generated_receipt_pending = true;
+        report.managed_files_verified = false;
+        let text = report.text(false);
+        assert!(text.starts_with("One more step to finish the update."));
+        assert_eq!(text.matches("Run neon update").count(), 1);
+        assert!(!text.contains("need repair"));
+        report.quality_profiles_ready = true;
+        assert!(report.text(false).contains("Open Neon once"));
+        report.generated_receipt_pending = false;
+        report.managed_files_verified = true;
+        report.status = State::LocalVerified;
+        let text = report.text(false);
+        assert!(text.contains("Installed release verified."));
+        assert!(text.contains("Playback runtime: not checked (neon doctor)."));
+        assert!(!text.contains("Neon is ready."));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["runtime_checked"],
+            false
+        );
+        report.runtime_alternates.push(provision::RuntimeAlternate {
+            component: "mpv.exe".into(),
+            selected_version: "v1".into(),
+            preferred_version: "v2".into(),
+        });
+        assert!(report.text(false).contains("alternate runtime in use"));
+        assert!(
+            report
+                .text(false)
+                .contains("mpv.exe: verified alternate v1 (preferred v2)")
+        );
+        assert!(report.text(false).contains("Run neon update to retry"));
+        report.quality_profiles_ready = false;
+        let text = report.text(false);
+        assert_eq!(text.matches("Run neon update").count(), 1);
+        assert!(text.contains("prepare all picture profiles and retry the preferred runtime"));
+        report.status = State::NewRelease;
+        assert_eq!(report.text(false).matches("Run neon update").count(), 1);
+        report.status = State::RemoteUnavailable;
+        assert!(!report.text(false).contains("Run neon update"));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["runtime_alternates"][0]["selected_version"],
+            "v1"
+        );
+        report.status = State::ReleaseChecksumMismatch;
+        assert!(!report.text(false).contains("Run neon update"));
     }
 
     #[test]

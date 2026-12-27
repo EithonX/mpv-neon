@@ -17,6 +17,7 @@ pub const MPV_FORMAT_NODE_MAP: c_int = 8;
 
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_CLIENT_MESSAGE: c_int = 16;
@@ -31,7 +32,9 @@ pub enum OwnedMpvEvent {
     Timeout,
     Shutdown,
     FileLoaded,
+    StartFile(Option<i64>),
     LoadHook(u64),
+    AfterEndHook(u64),
     EndFile,
     VideoReconfig,
     AudioReconfig,
@@ -98,6 +101,55 @@ type FnGetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mu
 type FnObserveProperty = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int;
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnFreeNodeContents = unsafe extern "C" fn(*mut MpvNode);
+
+type FnHookAdd = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int;
+type FnHookContinue = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
+
+#[unsafe(no_mangle)]
+pub static pfn_mpv_hook_add: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+#[unsafe(no_mangle)]
+pub static pfn_mpv_hook_continue: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+const AFTER_END_HOOK: u64 = 1;
+
+pub struct FileHook {
+    handle: *mut c_void,
+    resume: FnHookContinue,
+}
+
+impl FileHook {
+    fn register(handle: *mut c_void, tag: u64, name: &CStr, priority: c_int) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let add = pfn_mpv_hook_add.load(Ordering::Acquire);
+        let resume = pfn_mpv_hook_continue.load(Ordering::Acquire);
+        if add.is_null() || resume.is_null() {
+            return None;
+        }
+        // SAFETY: mpv initializes the exported API pointers before plugin entry.
+        unsafe {
+            let add: FnHookAdd = core::mem::transmute(add);
+            let resume: FnHookContinue = core::mem::transmute(resume);
+            (add(handle, tag, name.as_ptr(), priority) >= 0).then_some(Self { handle, resume })
+        }
+    }
+
+    pub fn load(handle: *mut c_void) -> Option<Self> {
+        Self::register(handle, 0, c"on_load", 30)
+    }
+
+    pub fn after_end(handle: *mut c_void) -> Option<Self> {
+        Self::register(handle, AFTER_END_HOOK, c"on_after_end_file", 30)
+    }
+
+    pub fn resume(&self, id: u64) {
+        // SAFETY: invoked from the host event loop with the live hook ID.
+        if unsafe { (self.resume)(self.handle, id) } < 0 {
+            eprintln!("neon: could not continue mpv file hook");
+        }
+    }
+}
 
 // Windows mpv cplugins loader patches exported pfn_mpv_* globals before calling mpv_open_cplugin.
 // AtomicPtr prevents LLVM/LTO from folding these globals to null or stripping them from exports.
@@ -462,10 +514,20 @@ unsafe fn decode_event(ev: Option<&MpvEvent>) -> Result<OwnedMpvEvent, ()> {
                 id: u64,
             }
             // SAFETY: MPV_EVENT_HOOK carries a borrowed mpv_event_hook.
-            OwnedMpvEvent::LoadHook(unsafe { (*ev.data.cast::<Hook>()).id })
+            let id = unsafe { (*ev.data.cast::<Hook>()).id };
+            if ev.reply_userdata == AFTER_END_HOOK {
+                OwnedMpvEvent::AfterEndHook(id)
+            } else {
+                OwnedMpvEvent::LoadHook(id)
+            }
         }
         MPV_EVENT_NONE => OwnedMpvEvent::Timeout,
         MPV_EVENT_SHUTDOWN => OwnedMpvEvent::Shutdown,
+        MPV_EVENT_START_FILE => {
+            // SAFETY: mpv_event_start_file carries the signed playlist entry ID.
+            let entry = (!ev.data.is_null()).then(|| unsafe { *ev.data.cast::<i64>() });
+            OwnedMpvEvent::StartFile(entry.filter(|id| *id > 0))
+        }
         MPV_EVENT_FILE_LOADED => OwnedMpvEvent::FileLoaded,
         MPV_EVENT_END_FILE => OwnedMpvEvent::EndFile,
         MPV_EVENT_VIDEO_RECONFIG => OwnedMpvEvent::VideoReconfig,
@@ -942,6 +1004,7 @@ pub(crate) mod test_support {
         pub(crate) fail_key: Option<String>,
         pub(crate) ignore_key: Option<String>,
         pub(crate) writes: usize,
+        pub(crate) shader_writes: Vec<String>,
     }
 
     pub(crate) struct MockMpv {
@@ -961,6 +1024,7 @@ pub(crate) mod test_support {
                 fail_key: None,
                 ignore_key: None,
                 writes: 0,
+                shader_writes: Vec::new(),
             });
             let handle = MpvHandle {
                 raw: (&raw mut *host).cast::<c_void>(),
@@ -996,6 +1060,10 @@ pub(crate) mod test_support {
         pub(crate) fn set_prop(&mut self, key: &str, value: &str) {
             self.host.props.insert(key.to_string(), value.to_string());
         }
+        pub(crate) fn remove_prop(&mut self, key: &str) {
+            self.host.props.remove(key);
+        }
+
         pub(crate) fn mark_local_option(&mut self, key: &str) {
             self.host
                 .props
@@ -1003,6 +1071,10 @@ pub(crate) mod test_support {
         }
         pub(crate) fn write_count(&self) -> usize {
             self.host.writes
+        }
+
+        pub(crate) fn shader_writes(&self) -> &[String] {
+            &self.host.shader_writes
         }
         pub(crate) fn set_track_list(
             &mut self,
@@ -1067,6 +1139,9 @@ pub(crate) mod test_support {
             let _ = handle.property_failures();
         }
         if let (Ok(k), Ok(v)) = (key.to_str(), value.to_str()) {
+            if k == "glsl-shaders" {
+                host.shader_writes.push(v.into());
+            }
             if host.fail_rc != 0 && host.fail_key.as_deref().is_none_or(|name| name == k) {
                 return host.fail_rc;
             }
@@ -1140,6 +1215,7 @@ pub(crate) mod test_support {
                 }
                 if items.as_slice() == ["change-list", "glsl-shaders", "clr", ""] {
                     let host = &mut *(raw.cast::<MockHost>());
+                    host.shader_writes.push(String::new());
                     if host.fail_rc != 0
                         && host
                             .fail_key
@@ -1536,6 +1612,60 @@ mod tests {
     }
 
     #[test]
+    fn hook_events_keep_load_and_after_end_ids_distinct() {
+        #[repr(C)]
+        struct Hook {
+            name: *const c_char,
+            id: u64,
+        }
+        let mut hook = Hook {
+            name: c"on_after_end_file".as_ptr(),
+            id: 47,
+        };
+        let mut event = MpvEvent {
+            event_id: 25,
+            error: 0,
+            reply_userdata: AFTER_END_HOOK,
+            data: (&raw mut hook).cast(),
+        };
+        assert_eq!(
+            unsafe { decode_event(Some(&event)) },
+            Ok(OwnedMpvEvent::AfterEndHook(47))
+        );
+        event.reply_userdata = 0;
+        assert_eq!(
+            unsafe { decode_event(Some(&event)) },
+            Ok(OwnedMpvEvent::LoadHook(47))
+        );
+    }
+
+    #[test]
+    fn start_file_event_copies_valid_playlist_entry_identity() {
+        let mut entry = 17_i64;
+        let mut event = MpvEvent {
+            event_id: MPV_EVENT_START_FILE,
+            error: 0,
+            reply_userdata: 0,
+            data: (&raw mut entry).cast(),
+        };
+        assert_eq!(
+            unsafe { decode_event(Some(&event)) },
+            Ok(OwnedMpvEvent::StartFile(Some(17)))
+        );
+        let mut invalid = -1_i64;
+        event.data = (&raw mut invalid).cast();
+        assert_eq!(
+            unsafe { decode_event(Some(&event)) },
+            Ok(OwnedMpvEvent::StartFile(None))
+        );
+        event.data = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { decode_event(Some(&event)) },
+            Ok(OwnedMpvEvent::StartFile(None))
+        );
+    }
+
+    #[test]
     fn restore_initial_properties_does_not_reborrow_tracked() {
         let mut host = Box::new(MockHost {
             props: HashMap::from([
@@ -1547,6 +1677,7 @@ mod tests {
             fail_key: None,
             ignore_key: None,
             writes: 0,
+            shader_writes: Vec::new(),
         });
         let handle = MpvHandle {
             raw: (&raw mut *host).cast::<c_void>(),

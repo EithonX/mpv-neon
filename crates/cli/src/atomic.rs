@@ -484,8 +484,11 @@ pub fn known_managed_files(config_dir: &Path) -> Vec<String> {
     for name in KNOWN_SCRIPT_OPTS {
         known.insert(format!("script-opts/{name}"));
     }
-    for name in ["neon.dll", "libneon.so", "libneon.dylib", "thumbfast.lua"] {
+    for name in ["neon.dll", "libneon.so", "libneon.dylib"] {
         known.insert(format!("scripts/{name}"));
+    }
+    for &(_, adapter, _) in crate::provision::SCRIPT_ADAPTERS {
+        known.insert(adapter.into());
     }
     if let Ok(manifest) =
         neon_core::manifest::Manifest::from_json_str(crate::provision::EMBEDDED_MANIFEST)

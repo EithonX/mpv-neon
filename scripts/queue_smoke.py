@@ -38,7 +38,7 @@ local function check()
         local count=0
         for _,label in ipairs(labels) do
             if label:find("Toggle Picture HUD",1,true) then
-                assert(label:find("F8",1,true) and label:find("Ctrl+i overridden",1,true),label)
+                assert(label=="Toggle Picture HUD    F8   ·   Ctrl+I overridden by input.conf",label)
                 count=count+1
             end
         end

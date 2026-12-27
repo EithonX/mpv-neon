@@ -8,6 +8,7 @@ pub mod history;
 pub mod manifest;
 pub mod moments;
 pub mod quality;
+pub mod shader_assets;
 pub mod skip;
 pub mod subs;
 pub mod title;

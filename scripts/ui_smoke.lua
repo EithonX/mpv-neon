@@ -60,12 +60,14 @@ package.loaded["mp"] = {
     observe_property = function(n, _, f) observers[n] = f end,
     add_forced_key_binding = function(k, n, f) keys[n] = f end,
     remove_key_binding = function(n) keys[n] = nil end,
+    flush_keybindings = function() end,
     get_osd_size = function() return osd_width, osd_height end,
-    get_property_bool = function() return false end,
+    get_property_bool = function(k) return props[k] == true end,
     get_property_number = function(k, def) return props[k] or def or 0 end,
     get_property_native = function(k) return props[k] end,
     get_property = function(k, def) return props[k] or def or "" end,
     set_property = function(k, v) props[k] = v end,
+    set_property_bool = function(k, v) props[k] = v; return true end,
     osd_message = noop,
     get_time = function() return 5 end,
     get_mouse_pos = function() return mouse_x, mouse_y end,
@@ -265,17 +267,28 @@ Pages.build_page = function()
         },
     }
 end
+local click_render, clicked_panel = R.render_panel, nil
+R.render_panel=function(panel,...)
+    clicked_panel=panel
+    return click_render(panel,...)
+end
 mouse_x, mouse_y = 20, 25
 handlers["neon-menu-open-here"]()
-mouse_x, mouse_y = 40, 85
-keys["neon-menu-click"]()
+local function click_row(index)
+    local rect=R.panel_row_rect(clicked_panel,index)
+    assert(rect and rect.h>0,"test row not rendered")
+    mouse_x,mouse_y=rect.x+rect.w/2,rect.y+rect.h/2
+    keys["neon-menu-click"]()
+end
+click_row(1)
 assert(keys["neon-menu-click"] ~= nil, "clicking separator closed menu")
 assert(not disabled_ran, "separator click ran disabled action")
-mouse_x, mouse_y = 40, 125
-keys["neon-menu-click"]()
+click_row(2)
 assert(keys["neon-menu-click"] ~= nil, "clicking disabled row closed menu")
 assert(not disabled_ran, "clicking disabled row ran its action")
-keys["neon-menu-esc"]()
+click_row(3)
+assert(last[1]=="active" and not keys["neon-menu-click"],"clicking active row after short separator did not activate it")
+R.render_panel=click_render
 Pages.build_page = orig_build_2
 
 -- open_search preserves loading status across keystrokes.

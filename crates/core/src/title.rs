@@ -13,7 +13,7 @@ pub fn title_from_url(url: &str) -> Option<String> {
     let sanitized = sanitize_filename(&decoded);
     let has_ext = sanitized.rsplit_once('.').is_some_and(|(stem, ext)| {
         !stem.is_empty()
-            && !opaque(stem)
+            && !opaque_url_stem(stem)
             && (1..=8).contains(&ext.len())
             && ext.chars().all(|c| c.is_ascii_alphanumeric())
     });
@@ -61,6 +61,11 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn opaque_url_stem(stem: &str) -> bool {
+    stem.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|part| part.len() >= 24)
+}
+
 pub(crate) fn opaque(s: &str) -> bool {
     s.split([' ', '.', '[', ']']).any(|part| {
         part.len() >= 24
@@ -89,6 +94,18 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_display_labels_match_shared_ui_cases() {
+        for line in include_str!("../tests/fixtures/url-title-cases.tsv").lines() {
+            let (url, expected) = line.split_once('\t').unwrap();
+            assert_eq!(
+                title_from_url(url).as_deref(),
+                (expected != "-").then_some(expected),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn url_labels_are_single_segments() {

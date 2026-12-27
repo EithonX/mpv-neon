@@ -19,6 +19,7 @@ mod power_source;
 mod prefs;
 mod quality_ctrl;
 mod search_state;
+mod shader_assets;
 mod skip_state;
 mod state;
 mod state_io;
@@ -51,8 +52,8 @@ use neon_core::title::clean_local_basename;
 
 use crate::audio_ctrl::{Acoustics, AudioPath};
 use crate::continuity::{
-    AudioCandidate, Continuity, Resolution as TrackResolution, SUB_SLOTS, Scope as TrackScope,
-    Status as TrackStatus, audio_candidates, explicit_option, observed_slot,
+    AudioCandidate, Continuity, LiveMediaIdentity, Resolution as TrackResolution, SUB_SLOTS,
+    Scope as TrackScope, Status as TrackStatus, audio_candidates, explicit_option, observed_slot,
 };
 use crate::history::{HistoryState, ResumeRequest, TrackedMedia};
 use crate::mpv_abi::{
@@ -78,7 +79,6 @@ enum SkipProvider {
 struct SkipRequest {
     id: u64,
     provider: SkipProvider,
-    manual: bool,
     duration: f64,
     started: Instant,
 }
@@ -107,6 +107,7 @@ struct PluginRuntime {
     last_gov_sample: Instant,
     last_power_poll: Instant,
     file_loaded_at: Option<Instant>,
+    live_media: Option<LiveMediaIdentity>,
     pending_resize_at: Option<Instant>,
     last_quality_inputs: Option<quality_ctrl::QualityInputs>,
     peak_fps: f64,
@@ -115,7 +116,6 @@ struct PluginRuntime {
     finder: discovery::Finder,
     gen_id: u64,
     skip_request: Option<SkipRequest>,
-    skip_lookup_started: bool,
     allow_online_segments: bool,
     aniskip_status: Option<&'static str>,
     anilist: anilist::Session,
@@ -157,6 +157,8 @@ struct PluginRuntime {
     plan_since: Instant,
 
     active_plan: Option<QualityPlan>,
+    shader_inventory: shader_assets::ShaderInventory,
+    shader_issues: Vec<state::ShaderIssue>,
     active_cache: CacheDecision,
     skip: SkipState,
     system_ram_mib: u64,
@@ -315,6 +317,7 @@ impl PluginRuntime {
             last_gov_sample: now,
             last_power_poll: now,
             file_loaded_at: None,
+            live_media: None,
             pending_resize_at: None,
             last_quality_inputs: None,
             peak_fps: 0.,
@@ -322,7 +325,6 @@ impl PluginRuntime {
             cache_readjust: cache_ctrl::CacheController::default(),
             gen_id: 0,
             skip_request: None,
-            skip_lookup_started: false,
             allow_online_segments,
             aniskip_status: None,
             anilist: anilist::Session::default(),
@@ -341,6 +343,8 @@ impl PluginRuntime {
             comparison: None,
             plan_since: now,
             active_plan: None,
+            shader_inventory: shader_assets::ShaderInventory::default(),
+            shader_issues: Vec::new(),
             active_cache: CacheDecision::inactive(),
             skip: SkipState::default(),
             system_ram_mib,
@@ -349,7 +353,7 @@ impl PluginRuntime {
         publish(
             mpv,
             "user-data/neon/actions",
-            &neon_core::actions::BASE_ACTIONS,
+            &neon_core::actions::actions_for_preset(rt.cfg.input.preset),
         );
         rt.refresh_history(mpv);
         rt.moments.clear(mpv, rt.gen_id);
@@ -361,7 +365,29 @@ impl PluginRuntime {
         self.started_at.elapsed().as_secs_f64()
     }
 
-    fn on_file_loaded(&mut self, mpv: &MpvHandle) {
+    fn media_current(&self, mpv: &MpvHandle) -> bool {
+        self.file_loaded_at.is_some()
+            && self
+                .live_media
+                .as_ref()
+                .is_some_and(|media| media.matches(mpv))
+    }
+
+    fn media_transitioning(&self, mpv: &MpvHandle) -> bool {
+        self.file_loaded_at.is_some() && !self.media_current(mpv)
+    }
+
+    fn on_file_loaded(&mut self, mpv: &MpvHandle, expected_entry: Option<i64>) {
+        let identity = LiveMediaIdentity::capture(mpv);
+        if identity
+            .as_ref()
+            .and_then(LiveMediaIdentity::entry)
+            .zip(expected_entry)
+            .is_some_and(|(live, expected)| live != expected)
+        {
+            return;
+        }
+        self.live_media = identity.map(|identity| identity.with_expected_entry(expected_entry));
         self.subs_ready_for_file = false;
         let transition = self.continuity.begin(mpv);
         let previous_external = std::mem::take(&mut self.external_timing);
@@ -395,12 +421,12 @@ impl PluginRuntime {
         self.gen_id = self.epochs.next_load();
         self.worker.advance_load(self.gen_id);
         self.skip_request = None;
-        self.skip_lookup_started = false;
         self.aniskip_status = None;
         self.anilist.clear(mpv);
         self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", "");
+        let _ = mpv.set_property_string("user-data/neon/anilist-title-hint", "");
         let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
         self.sub_observed = [None; 2];
@@ -412,7 +438,11 @@ impl PluginRuntime {
         self.search.invalidate();
         self.worker.cancel_subtitle_search();
         self.pressure = quality_ctrl::PlaybackPressure::default();
-        self.pressure_label = "Settling";
+        self.pressure_label = if quality_ctrl::picture_media(mpv) == state::PictureMedia::Moving {
+            "Settling"
+        } else {
+            ""
+        };
         let _ = mpv.set_property_string("user-data/neon/pressure", self.pressure_label);
         if !transition.reload {
             self.manual_deband = None;
@@ -421,11 +451,37 @@ impl PluginRuntime {
         self.comparison = None;
 
         self.file_loaded_at = Some(Instant::now());
+        self.shader_inventory.clear();
+        self.shader_issues.clear();
         self.moments
             .loaded(mpv, self.config_dir.as_deref(), self.gen_id);
         self.pending_resize_at = None;
         self.last_quality_inputs = None;
-        self.skip.reset_for_file(transition.reload);
+        let reload_entry = mpv
+            .get_property_json("user-data/neon/reload-entry")
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| id.parse::<i64>().ok());
+        let resume_target = if reload_entry.is_some()
+            && self.live_media.as_ref().and_then(LiveMediaIdentity::entry) == reload_entry
+        {
+            mpv.get_property_f64("user-data/neon/reload-position")
+        } else if transition.reload
+            && mpv.get_property_flag("user-data/neon/retrying") == Some(true)
+        {
+            mpv.get_property_f64("user-data/neon/retry-position")
+        } else {
+            None
+        }
+        .filter(|pos| {
+            pos.is_finite()
+                && *pos >= 0.
+                && mpv
+                    .get_property_f64("duration")
+                    .is_some_and(|duration| *pos < duration)
+        });
+        self.skip
+            .reset_for_file(transition.reload, self.gen_id, resume_target);
 
         let drops = mpv.frame_drops();
         self.governor.on_file_loaded(self.elapsed_secs(), drops);
@@ -573,6 +629,8 @@ impl PluginRuntime {
             let _ = mpv.set_property_string("user-data/neon/retrying", "no");
         }
         let _ = mpv.set_property_string("user-data/neon/reload-entry", "");
+        let _ = mpv.set_property_string("user-data/neon/reload-position", "");
+        let _ = mpv.set_property_string("user-data/neon/retry-position", "");
         self.reconcile_subtitle_choices(mpv);
         self.apply_smart_subtitles(mpv);
         self.external_timing.observe(mpv, [false; 2]);
@@ -775,16 +833,8 @@ impl PluginRuntime {
         }
     }
 
-    fn on_end_file(&mut self, mpv: &MpvHandle) {
+    fn restore_file_properties(&mut self, mpv: &MpvHandle) {
         self.acoustics.end_file(mpv);
-        self.pending_history_resume = None;
-        let retained = self
-            .retry_selection
-            .as_ref()
-            .map_or_else(Vec::new, |saved| saved.retained_paths(mpv));
-        self.finder.reset(mpv, &retained);
-        self.history.finish();
-        self.persist_pending_history(mpv);
         mpv.restore_initial_properties(&[
             "glsl-shaders",
             "scale",
@@ -796,18 +846,32 @@ impl PluginRuntime {
             "secondary-sub-visibility",
             "force-media-title",
         ]);
+        self.rebuffer.finish(mpv);
+        cache_ctrl::restore_cache_properties(mpv);
+    }
+
+    fn on_end_file(&mut self, mpv: &MpvHandle) {
+        self.live_media = None;
+        self.pending_history_resume = None;
+        let retained = self
+            .retry_selection
+            .as_ref()
+            .map_or_else(Vec::new, |saved| saved.retained_paths(mpv));
+        self.finder.reset(mpv, &retained);
+        self.history.finish();
+        self.persist_pending_history(mpv);
         self.file_loaded_at = None;
         let _ = mpv.set_property_string("user-data/neon/resume", "");
         self.gen_id = self.epochs.next_load();
         self.worker.advance_load(self.gen_id);
         self.moments.clear(mpv, self.gen_id);
         self.skip_request = None;
-        self.skip_lookup_started = false;
         self.aniskip_status = None;
         self.anilist.clear(mpv);
         self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", "");
+        let _ = mpv.set_property_string("user-data/neon/anilist-title-hint", "");
         let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
         self.sub_observed = [None; 2];
@@ -825,6 +889,7 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/search_results", "");
         self.played = None;
         self.active_plan = None;
+        self.shader_issues.clear();
         self.workload_evidence = None;
         let _ = mpv.set_property_string("user-data/neon/workload", "");
         self.pending_resize_at = None;
@@ -836,13 +901,14 @@ impl PluginRuntime {
             mpv,
             "user-data/neon/skip",
             &SkipTelemetry {
+                generation: self.gen_id,
+                revision: 0,
                 active: false,
                 label: String::new(),
                 end_time: 0.0,
+                token: None,
             },
         );
-        self.rebuffer.finish(mpv);
-        cache_ctrl::restore_cache_properties(mpv);
         self.active_cache = CacheDecision::inactive();
         self.refresh_history(mpv);
         self.publish_telemetry(mpv);
@@ -910,7 +976,9 @@ impl PluginRuntime {
     }
 
     fn workload_hz(&mut self, mpv: &MpvHandle) -> Option<f64> {
-        if self.workload.is_none() && self.battery_workload.is_none() {
+        if quality_ctrl::picture_media(mpv) != state::PictureMedia::Moving
+            || (self.workload.is_none() && self.battery_workload.is_none())
+        {
             return None;
         }
         // The measured VF estimate can fluctuate. Retain the highest observed source cadence
@@ -927,7 +995,9 @@ impl PluginRuntime {
         }
         let hz = self.workload_hz(mpv);
         let inputs = quality_ctrl::QualityInputs::read(mpv, hz);
-        if self.last_quality_inputs.as_ref() != Some(&inputs) {
+        if self.last_quality_inputs.as_ref() != Some(&inputs)
+            || self.shader_inventory.changed(self.config_dir.as_deref())
+        {
             self.pressure = quality_ctrl::PlaybackPressure::default();
             self.governor
                 .on_seek(self.elapsed_secs(), mpv.frame_drops());
@@ -937,12 +1007,16 @@ impl PluginRuntime {
         }
     }
 
+    fn quality_recovery_allowed(&self) -> bool {
+        self.cfg.hardware.tier == TierSetting::Auto && self.shader_mode != ShaderMode::Purist
+    }
+
     fn apply_quality_plan(&mut self, mpv: &MpvHandle) {
         let input = quality_ctrl::renderer_source_size(mpv);
         let output = quality_ctrl::image_size(mpv);
         let hz = self.workload_hz(mpv);
         self.last_quality_inputs = Some(quality_ctrl::QualityInputs::read(mpv, hz));
-        let auto = self.shader_mode == ShaderMode::Auto;
+        let auto = self.quality_recovery_allowed();
         let dc = self.governor.power_source() == neon_core::governor::PowerSource::Battery
             && self.cfg.hardware.battery_guard;
         let profile = if dc {
@@ -950,66 +1024,95 @@ impl PluginRuntime {
         } else {
             self.workload.as_ref()
         }
-        .filter(|_| auto && self.cfg.hardware.tier == TierSetting::Auto);
+        .filter(|_| auto);
         let measure = |w: &neon_core::workload::Workload| {
             if mpv.get_property_string("current-vo").as_deref() != Some("gpu-next")
                 || !quality_ctrl::calibration_renderer_matches(mpv, w)
             {
                 return None;
             }
-            if w.mode != neon_core::workload::WorkloadMode::Standard
-                && (quality_ctrl::observed_renderer_source_size(mpv) != Some(input)
-                    || !matches!(
-                        quality_ctrl::observed_renderer_pixel_format(mpv).as_str(),
-                        "yuv420p" | "nv12"
-                    ))
+            if quality_ctrl::observed_renderer_source_size(mpv) != Some(input)
+                || !w
+                    .bit_depth
+                    .renderer_formats()
+                    .contains(&quality_ctrl::observed_renderer_pixel_format(mpv).as_str())
             {
                 return None;
             }
             w.limit(input, output, hz?, &mpv.get_property_string("gpu-api")?)
         };
-        let build = |tier| {
-            quality_ctrl::build_plan(
+        let desired = |tier| {
+            quality_ctrl::build_plan_with_assets(
                 mpv,
-                self.config_dir.as_deref(),
                 tier,
                 self.shader_mode,
                 self.cfg.video.deband_mode,
                 self.manual_deband,
+                |_| true,
+            )
+        };
+        let status = |asset: &str| {
+            self.shader_inventory
+                .status(self.config_dir.as_deref(), asset)
+        };
+        let build = |tier| {
+            quality_ctrl::build_plan_with_assets(
+                mpv,
+                tier,
+                self.shader_mode,
+                self.cfg.video.deband_mode,
+                self.manual_deband,
+                |asset| status(asset) == neon_core::shader_assets::ShaderStatus::Verified,
             )
         };
         let requested_tier = self.cfg.effective_tier();
         let requested = build(requested_tier);
-        let no_optional_work = profile.is_some()
+        let no_optional_work = auto
             && !dc
-            && !input.contains(&0)
-            && !output.contains(&0)
-            && hz.is_some()
-            && requested.shaders.is_empty();
-        let selected = if no_optional_work {
-            None
-        } else {
-            profile
-                .into_iter()
-                .flat_map(neon_core::workload::Workload::measurements)
-                .filter_map(|record| {
-                    let tier = measure(record)?;
-                    let plan = build(tier);
-                    let supported = plan
-                        .shaders
-                        .iter()
-                        .filter(|shader| record.qualified_shader(tier, shader))
-                        .count();
-                    let complete = supported == plan.shaders.len();
-                    (tier <= neon_core::config::HardwareTier::Lite
-                        || (supported > 0
-                            && (record.mode == neon_core::workload::WorkloadMode::Standard
-                                || complete)))
-                        .then_some((record, tier, complete, supported))
-                })
-                .max_by_key(|(_, tier, complete, supported)| (*tier, *complete, *supported))
+            && requested.shaders.is_empty()
+            && quality_ctrl::optional_shader_work(mpv, self.shader_mode) == Some(false);
+        let select = |available: bool| {
+            if no_optional_work {
+                None
+            } else {
+                profile
+                    .into_iter()
+                    .flat_map(neon_core::workload::Workload::measurements)
+                    .filter_map(|record| {
+                        let tier = measure(record)?;
+                        let plan = if available {
+                            build(tier)
+                        } else {
+                            desired(tier)
+                        };
+                        let supported = plan
+                            .shaders
+                            .iter()
+                            .filter(|shader| record.qualified_shader(tier, shader))
+                            .count();
+                        let complete = supported == desired(tier).shaders.len();
+                        (tier <= neon_core::config::HardwareTier::Lite
+                            || (supported > 0 && (record.mode.allows_subset() || complete)))
+                            .then_some((record, tier, complete, supported))
+                    })
+                    .max_by_key(|(_, tier, complete, supported)| {
+                        (*supported > 0, *complete, *supported, *tier)
+                    })
+            }
         };
-        let mut evidence = if no_optional_work {
+        let ideal = select(false);
+        let selected = select(true);
+        let custom_filters = auto
+            && !dc
+            && !mpv.automatic_allowed("glsl-shaders")
+            && (mpv.explicit_option("glsl-shaders")
+                || mpv.get_property_string("glsl-shaders").is_some());
+        let mut evidence = if custom_filters {
+            WorkloadEvidence {
+                limit: None,
+                source: state::WorkloadSource::CustomFilters,
+            }
+        } else if no_optional_work {
             WorkloadEvidence {
                 limit: None,
                 source: state::WorkloadSource::NoShaderWork,
@@ -1019,7 +1122,7 @@ impl PluginRuntime {
                 selected.as_ref().map(|(_, tier, _, _)| *tier),
                 profile.is_some(),
                 dc,
-                !auto || self.cfg.hardware.tier != TierSetting::Auto,
+                !auto,
             )
         };
         self.governor
@@ -1030,6 +1133,32 @@ impl PluginRuntime {
         self.governor
             .set_workload(if dc { None } else { evidence.limit });
         let actual_tier = self.governor.current_tier();
+        let desired_tier = if selected
+            .as_ref()
+            .is_some_and(|(_, tier, _, _)| actual_tier < *tier)
+        {
+            actual_tier
+        } else {
+            ideal
+                .as_ref()
+                .map_or(actual_tier, |(_, tier, _, _)| (*tier).min(requested_tier))
+        };
+        self.shader_issues = desired(desired_tier)
+            .shaders
+            .into_iter()
+            .filter_map(|asset| {
+                let status = status(&asset);
+                (status != neon_core::shader_assets::ShaderStatus::Verified).then(|| {
+                    state::ShaderIssue {
+                        asset: asset.rsplit('/').next().unwrap_or(&asset).into(),
+                        status,
+                    }
+                })
+            })
+            .collect();
+        if !self.shader_issues.is_empty() && evidence.source == state::WorkloadSource::Calibrated {
+            evidence.source = state::WorkloadSource::MeasuredSubset;
+        }
         let mut plan = if actual_tier == requested_tier {
             requested
         } else {
@@ -1260,48 +1389,33 @@ impl PluginRuntime {
                 }
             }
         }
-        let can_lookup = self.allow_online_segments
-            && self.skip.chapters_available()
-            && duration.is_finite()
-            && duration > 0.
-            && mpv.get_property_i64("editions").unwrap_or(0) <= 1;
-        let available = can_lookup && self.cfg.skip.aniskip;
-        let skipdb_capability = if available {
-            self.gen_id.to_string()
-        } else {
-            String::new()
-        };
-        if mpv
-            .get_property_json("user-data/neon/skipdb-lookup")
-            .as_ref()
-            .and_then(serde_json::Value::as_str)
-            != Some(skipdb_capability.as_str())
-        {
-            let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", &skipdb_capability);
-        }
+        let available = self.can_lookup_segments(mpv);
         let capability = if available {
             self.gen_id.to_string()
         } else {
             String::new()
         };
-        if mpv
-            .get_property_json("user-data/neon/lookup")
-            .as_ref()
-            .and_then(serde_json::Value::as_str)
-            != Some(capability.as_str())
-        {
-            let _ = mpv.set_property_string("user-data/neon/lookup", &capability);
+        for property in ["user-data/neon/skipdb-lookup", "user-data/neon/lookup"] {
+            if mpv
+                .get_property_json(property)
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                != Some(capability.as_str())
+            {
+                let _ = mpv.set_property_string(property, &capability);
+            }
         }
-        let episode_hint = if available {
+        let episode = if available {
             mpv.get_property_string("path")
                 .filter(|path| !cache_ctrl::is_network_path(path) && !path.contains("://"))
                 .and_then(|path| parse_anime_episode(&path))
-                .filter(|item| (1..=4999).contains(&item.episode))
-                .map(|item| format!("{}:{}", self.gen_id, item.episode))
-                .unwrap_or_default()
         } else {
-            String::new()
+            None
         };
+        let episode_hint = episode
+            .as_ref()
+            .map(|item| format!("{}:{}", self.gen_id, item.episode))
+            .unwrap_or_default();
         if mpv
             .get_property_string("user-data/neon/aniskip-episode-hint")
             .as_deref()
@@ -1309,19 +1423,13 @@ impl PluginRuntime {
         {
             let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", &episode_hint);
         }
-        let title_hint = if available {
-            mpv.get_property_string("path")
-                .filter(|path| !cache_ctrl::is_network_path(path) && !path.contains("://"))
-                .and_then(|path| parse_anime_episode(&path))
-                .and_then(|item| {
-                    anilist::query_title(&item.season.map_or(item.title.clone(), |season| {
-                        format!("{} Season {}", item.title, season)
-                    }))
-                })
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let title_hint = episode
+            .and_then(|item| {
+                anilist::query_title(&item.season.map_or(item.title.clone(), |season| {
+                    format!("{} Season {}", item.title, season)
+                }))
+            })
+            .unwrap_or_default();
         if mpv
             .get_property_string("user-data/neon/anilist-title-hint")
             .as_deref()
@@ -1329,86 +1437,54 @@ impl PluginRuntime {
         {
             let _ = mpv.set_property_string("user-data/neon/anilist-title-hint", &title_hint);
         }
-        if !available || self.skip_lookup_started {
-            return;
-        }
-        self.skip_lookup_started = true;
-        if self.skip.missing_theme()
+        if available
+            && self.aniskip_status.is_none()
+            && self.skip_request.is_none()
+            && self.skip.community_summary().is_none()
+            && self.skip.missing_theme()
             && self
                 .active_plan
                 .as_ref()
                 .is_some_and(|p| p.content_kind == ContentKind::Anime)
         {
-            if let (Some(mal_id), Some(ep)) = (
-                mpv.get_property_i64("user-data/neon/mal_id")
-                    .and_then(|v| u64::try_from(v).ok()),
-                mpv.get_property_i64("user-data/neon/episode")
-                    .and_then(|v| u32::try_from(v).ok()),
-            ) {
-                self.lookup_themes(mpv, mal_id, ep, false);
-            } else {
-                self.set_aniskip_status(mpv, "Find title on AniList or enter MAL ID", false);
-            }
+            self.set_aniskip_status(mpv, "Find title on AniList or enter MAL ID", false);
         }
     }
 
-    fn can_search_anilist(&self, mpv: &MpvHandle) -> bool {
+    fn verified_single_edition(mpv: &MpvHandle) -> bool {
+        mpv.get_property_json("edition-list")
+            .is_some_and(|list| list.as_array().is_some_and(|editions| editions.len() <= 1))
+            && mpv.get_property_i64("editions").is_none_or(|n| n <= 1)
+    }
+
+    fn can_lookup_segments(&self, mpv: &MpvHandle) -> bool {
         self.allow_online_segments
             && self.cfg.skip.enabled
             && self.cfg.skip.aniskip
             && self.file_loaded_at.is_some()
             && self.skip.chapters_available()
-            && mpv.get_property_i64("editions").unwrap_or(0) <= 1
+            && Self::verified_single_edition(mpv)
             && mpv
                 .get_property_f64("duration")
                 .is_some_and(|duration| duration.is_finite() && duration > 0.)
     }
 
-    fn lookup_themes(&mut self, mpv: &MpvHandle, mal_id: u64, episode: u32, manual: bool) {
+    fn lookup_themes(&mut self, mpv: &MpvHandle, mal_id: u64, episode: u32) {
         let duration_secs = mpv.get_property_f64("duration").unwrap_or_default();
-        if !self.allow_online_segments
-            || !self.cfg.skip.enabled
-            || !self.cfg.skip.aniskip
-            || !self.skip.chapters_available()
-            || self.file_loaded_at.is_none()
-            || !mpv
-                .get_property_json("edition-list")
-                .is_some_and(|list| list.as_array().is_some_and(|editions| editions.len() <= 1))
-            || !duration_secs.is_finite()
-            || duration_secs <= 0.
+        if !self.can_lookup_segments(mpv)
             || !(1..=4999).contains(&episode)
             || !(1..=99_999_999).contains(&mal_id)
         {
-            if manual {
-                mpv.show_text("AniSkip unavailable for this file", 1500);
-            }
+            mpv.show_text("AniSkip unavailable for this file", 1500);
             return;
         }
-        if manual
-            && self
-                .skip_request
-                .as_ref()
-                .is_some_and(|request| request.manual && request.provider == SkipProvider::AniSkip)
+        if self
+            .skip_request
+            .as_ref()
+            .is_some_and(|request| request.provider == SkipProvider::AniSkip)
         {
             mpv.show_text("AniSkip lookup already running", 1500);
             return;
-        }
-        if !manual {
-            if self
-                .skip_request
-                .as_ref()
-                .is_some_and(|request| request.manual)
-            {
-                return;
-            }
-            if self
-                .skip
-                .community_summary()
-                .is_some_and(|(source, _)| source == SegmentSource::SkipDb)
-            {
-                self.set_aniskip_status(mpv, "SkipDB markers retained", false);
-                return;
-            }
         }
         let gen_id = self.epochs.next_request();
         if self.worker.send(WorkerTask::LookupAniSkip {
@@ -1422,15 +1498,14 @@ impl PluginRuntime {
                 SkipRequest {
                     id: gen_id,
                     provider: SkipProvider::AniSkip,
-                    manual,
                     duration: duration_secs,
                     started: Instant::now(),
                 },
             );
-            self.set_aniskip_status(mpv, "Checking AniSkip", manual);
+            self.set_aniskip_status(mpv, "Checking AniSkip", true);
         } else if self.skip_request.is_none() {
-            self.set_aniskip_status(mpv, "AniSkip lookup busy", manual);
-        } else if manual {
+            self.set_aniskip_status(mpv, "AniSkip lookup busy", true);
+        } else {
             mpv.show_text("AniSkip lookup busy", 1400);
         }
     }
@@ -1453,15 +1528,7 @@ impl PluginRuntime {
 
     fn lookup_skipdb(&mut self, mpv: &MpvHandle, title: neon_core::skip::skipdb::Title) {
         let duration = mpv.get_property_f64("duration").unwrap_or_default();
-        if !self.allow_online_segments
-            || !self.cfg.skip.aniskip
-            || !self.cfg.skip.enabled
-            || self.file_loaded_at.is_none()
-            || !self.skip.chapters_available()
-            || !duration.is_finite()
-            || duration <= 0.
-            || mpv.get_property_i64("editions").unwrap_or(0) > 1
-        {
+        if !self.can_lookup_segments(mpv) {
             mpv.show_text("SkipDB unavailable for this file", 1500);
             return;
         }
@@ -1484,7 +1551,6 @@ impl PluginRuntime {
                 SkipRequest {
                     id,
                     provider: SkipProvider::SkipDb,
-                    manual: true,
                     duration,
                     started: Instant::now(),
                 },
@@ -1513,7 +1579,10 @@ impl PluginRuntime {
             Err(error) => error,
             Ok(report) => {
                 let duration = mpv.get_property_f64("duration").unwrap_or_default();
-                if !duration.is_finite() || (duration - request.duration).abs() > 1. {
+                if !duration.is_finite()
+                    || (duration - request.duration).abs() > 1.
+                    || !Self::verified_single_edition(mpv)
+                {
                     "Media changed; SkipDB lookup discarded"
                 } else if let Some(chapters) = quality_ctrl::parse_chapters(mpv)
                     .filter(|c| neon_core::skip::valid_chapter_timeline(c, duration))
@@ -1568,7 +1637,10 @@ impl PluginRuntime {
             }
             Ok(intervals) => {
                 let duration = mpv.get_property_f64("duration").unwrap_or_default();
-                if !duration.is_finite() || (duration - request.duration).abs() > 1. {
+                if !duration.is_finite()
+                    || (duration - request.duration).abs() > 1.
+                    || !Self::verified_single_edition(mpv)
+                {
                     "Media changed; AniSkip lookup discarded"
                 } else {
                     let chapters = quality_ctrl::parse_chapters(mpv);
@@ -1576,21 +1648,7 @@ impl PluginRuntime {
                         neon_core::skip::valid_chapter_timeline(chapters, duration)
                     }) {
                         self.skip.refresh_chapters(Some(&chapters), duration);
-                        if !request.manual
-                            && self
-                                .skip
-                                .community_summary()
-                                .is_some_and(|(source, _)| source == SegmentSource::SkipDb)
-                        {
-                            self.skip.publish_catalog(mpv, self.gen_id);
-                            self.set_aniskip_status(mpv, "SkipDB markers retained", false);
-                            return;
-                        }
-                        let updated = if request.manual {
-                            self.skip.replace_remote(intervals, duration, &chapters)
-                        } else {
-                            self.skip.merge(intervals, duration, &chapters)
-                        };
+                        let updated = self.skip.replace_remote(intervals, duration, &chapters);
                         self.skip.publish_catalog(mpv, self.gen_id);
                         if updated {
                             "Skip times updated"
@@ -1605,7 +1663,7 @@ impl PluginRuntime {
                 }
             }
         };
-        self.set_aniskip_status(mpv, status, request.manual);
+        self.set_aniskip_status(mpv, status, true);
     }
 
     fn select_sub(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
@@ -1614,7 +1672,51 @@ impl PluginRuntime {
         self.apply_sub_selection(mpv, slot, id);
     }
 
-    fn apply_sub_selection(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
+    fn remove_external_sub(&mut self, mpv: &MpvHandle, id: i64, identity: &str) {
+        if !subs_ctrl::selection_identity_matches(mpv, "sub", id, identity)
+            || !subs_ctrl::parse_track_list(mpv)
+                .2
+                .iter()
+                .any(|track| track.id == id && track.external)
+        {
+            mpv.show_text("Subtitle track changed", 1600);
+            return;
+        }
+        let before = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+        if before.contains(&None) {
+            mpv.show_text("Could not verify current track selection", 1600);
+            return;
+        }
+        if mpv.command(&["sub-remove", &id.to_string()]) < 0
+            || mpv.get_property_json("track-list").is_none_or(|inventory| {
+                inventory.as_array().is_none_or(|tracks| {
+                    tracks.iter().any(|track| {
+                        track["type"].as_str() == Some("sub") && track["id"].as_i64() == Some(id)
+                    })
+                })
+            })
+        {
+            mpv.show_text("Could not remove subtitle track", 1600);
+            return;
+        }
+        let mut applied = true;
+        for (slot, old) in before.into_iter().enumerate() {
+            if old.flatten() == Some(id) {
+                self.finder
+                    .cancel_active(mpv, self.gen_id, "Subtitle selection changed");
+                self.worker.cancel_discovery();
+                applied &= self.apply_sub_selection(mpv, slot, 0);
+            }
+        }
+        self.finder.catalog(mpv, self.gen_id);
+        self.on_sub_inventory_change(mpv);
+        self.publish_telemetry(mpv);
+        if applied {
+            mpv.show_text("Subtitle removed from this file", 1400);
+        }
+    }
+
+    fn apply_sub_selection(&mut self, mpv: &MpvHandle, slot: usize, id: i64) -> bool {
         let before = SUB_SLOTS.map(|key| observed_slot(mpv, key));
         let visibility = ["sub-visibility", "secondary-sub-visibility"];
         let before_visible = visibility.map(|key| mpv.get_property_flag(key));
@@ -1682,7 +1784,9 @@ impl PluginRuntime {
             self.sub_write = Some(write);
             self.sub_observed = observed;
             self.publish_telemetry(mpv);
+            return verified;
         }
+        false
     }
 
     fn fixed_track_option(value: &str) -> bool {
@@ -2047,6 +2151,48 @@ impl PluginRuntime {
         Ok(())
     }
 
+    fn dispatch_client_message(&mut self, mpv: &MpvHandle, args: &[String], stale: bool) {
+        if stale
+            && args.first().is_some_and(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "neon-moment"
+                        | "neon-history-seek"
+                        | "neon-speed-toggle"
+                        | "neon-speed-step"
+                        | "neon-speed-set"
+                        | "neon-deband-toggle"
+                        | "neon-select-audio"
+                        | "neon-track-scope"
+                        | "neon-track-defaults"
+                        | "neon-select-sub"
+                        | "neon-remove-sub"
+                        | "neon-find"
+                        | "neon-toggle-full-dialogue"
+                        | "neon-sub-mode-cycle"
+                        | "neon-set-sub-mode"
+                        | "neon-set-shader-mode"
+                        | "neon-set-acoustics"
+                        | "neon-toggle-smooth-pans"
+                        | "neon-anilist-search"
+                        | "neon-anilist-choose"
+                        | "neon-lookup-episode"
+                        | "neon-lookup-skipdb"
+                        | "neon-skip-accept"
+                        | "neon-skip-undo"
+                        | "neon-segment-jump"
+                        | "neon-ab-bypass"
+                        | "neon-export-ab-clip"
+                        | "neon-sub-search"
+                )
+            })
+        {
+            mpv.show_text("Playback changed", 1500);
+            return;
+        }
+        self.handle_client_message(mpv, args);
+    }
+
     fn handle_client_message(&mut self, mpv: &MpvHandle, args: &[String]) {
         let Some(cmd) = args.first().map(String::as_str) else {
             return;
@@ -2161,6 +2307,8 @@ impl PluginRuntime {
                 {
                     if mpv.command(&["seek", &entry.time_pos.to_string(), "absolute+exact"]) < 0 {
                         mpv.show_text("Could not resume saved position", 1800);
+                    } else {
+                        self.skip.on_seek();
                     }
                 }
                 Ok(position) => {
@@ -2236,19 +2384,42 @@ impl PluginRuntime {
         }
         self.last_action_id =
             neon_core::actions::find_action_by_message(cmd).map(|a| a.id.to_owned());
-        if cmd == "neon-speed-toggle" && AudioPath::detect(mpv) == AudioPath::Passthrough {
-            mpv.show_text("Unavailable during passthrough", 1500);
-            return;
-        }
         match cmd {
-            "neon-speed-toggle" => {
-                let cur = mpv.get_property_f64("speed").unwrap_or(1.0);
-                let next = self.prefs.planned_speed(cur);
+            "neon-speed-toggle" | "neon-speed-step" | "neon-speed-set" => {
+                let Some(cur) = mpv
+                    .get_property_f64("speed")
+                    .filter(|value| value.is_finite() && (0.01..=100.0).contains(value))
+                else {
+                    mpv.show_text("Speed change unavailable", 1500);
+                    return;
+                };
+                let argument = args.get(1).and_then(|arg| arg.parse::<f64>().ok());
+                let next = match cmd {
+                    "neon-speed-toggle" => Some(self.prefs.planned_speed(cur)),
+                    "neon-speed-step" => argument
+                        .filter(|step| step.is_finite() && step.abs() <= 1.0)
+                        .map(|step| (cur + step).clamp(0.01, 100.0)),
+                    _ => {
+                        argument.filter(|value| value.is_finite() && (0.01..=100.0).contains(value))
+                    }
+                };
+                let Some(next) = next else {
+                    mpv.show_text("Speed change unavailable", 1500);
+                    return;
+                };
+                if AudioPath::detect(mpv) == AudioPath::Passthrough
+                    && (cmd == "neon-speed-toggle" || next != 1.0)
+                {
+                    mpv.show_text("Unavailable during passthrough", 1500);
+                    return;
+                }
                 if mpv.set_property_string("speed", &next.to_string()) >= 0
                     && let Some(observed) = mpv.get_property_f64("speed")
                     && (observed - next).abs() < 0.001
                 {
-                    self.prefs.remember_applied_reset(cur, observed);
+                    if cmd == "neon-speed-toggle" {
+                        self.prefs.remember_applied_reset(cur, observed);
+                    }
                     mpv.show_text(&format!("Speed: {observed:.2}x"), 1200);
                 } else {
                     mpv.show_text("Speed change unavailable", 1500);
@@ -2361,6 +2532,15 @@ impl PluginRuntime {
                 }
                 self.select_sub(mpv, slot, id);
             }
+            "neon-remove-sub" if self.subs_ready_for_file => {
+                if let [_, id, generation, identity] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                    && let Ok(id) = id.parse::<i64>()
+                    && id > 0
+                {
+                    self.remove_external_sub(mpv, id, identity);
+                }
+            }
             "neon-find-cancel" => {
                 if let Some(ticket) = args.get(1)
                     && self.finder.cancel_ui(ticket)
@@ -2422,7 +2602,12 @@ impl PluginRuntime {
                         _ => None,
                     }
                 {
-                    self.shader_mode = mode;
+                    if self.shader_mode != mode {
+                        self.pressure = quality_ctrl::PlaybackPressure::default();
+                        self.governor
+                            .on_seek(self.elapsed_secs(), mpv.frame_drops());
+                        self.shader_mode = mode;
+                    }
                     self.apply_quality_plan(mpv);
                     mpv.show_text(&format!("Shader Mode: {m}"), 1200);
                     self.publish_telemetry(mpv);
@@ -2493,7 +2678,7 @@ impl PluginRuntime {
                 if let [_, generation, title] = args {
                     if generation.parse::<u64>() != Ok(self.gen_id) {
                         mpv.show_text("AniList results changed", 1500);
-                    } else if !self.can_search_anilist(mpv) {
+                    } else if !self.can_lookup_segments(mpv) {
                         mpv.show_text("AniList unavailable for this file", 1500);
                     } else if let Some(title) = anilist::query_title(title) {
                         let request = self.epochs.next_request();
@@ -2517,7 +2702,7 @@ impl PluginRuntime {
             "neon-anilist-choose" => {
                 if let [_, generation, request, id, episode] = args
                     && generation.parse::<u64>() == Ok(self.gen_id)
-                    && self.can_search_anilist(mpv)
+                    && self.can_lookup_segments(mpv)
                     && let (Ok(request), Ok(id), Ok(episode)) = (
                         request.parse::<u64>(),
                         id.parse::<u32>(),
@@ -2525,7 +2710,7 @@ impl PluginRuntime {
                     )
                 {
                     match self.anilist.choose(self.gen_id, request, id, episode) {
-                        Ok(mal_id) => self.lookup_themes(mpv, mal_id, episode, true),
+                        Ok(mal_id) => self.lookup_themes(mpv, mal_id, episode),
                         Err(reason) => mpv.show_text(reason, 1800),
                     }
                 }
@@ -2536,7 +2721,7 @@ impl PluginRuntime {
                     && let Ok(id @ 1..=99999999) = id.parse::<u64>()
                     && let Ok(episode @ 1..=4999) = episode.parse::<u32>()
                 {
-                    self.lookup_themes(mpv, id, episode, true);
+                    self.lookup_themes(mpv, id, episode);
                 }
             }
             "neon-lookup-skipdb" => {
@@ -2564,7 +2749,18 @@ impl PluginRuntime {
             }
             "neon-skip-accept" if self.cfg.skip.enabled && self.file_loaded_at.is_some() => {
                 self.refresh_skip_intervals(mpv);
-                self.skip.accept(mpv);
+                match args {
+                    [_] => self.skip.accept(mpv),
+                    [_, generation, revision, token] => {
+                        match (generation.parse::<u64>(), revision.parse::<u64>()) {
+                            (Ok(generation), Ok(revision)) if generation == self.gen_id => {
+                                self.skip.accept_expected(mpv, revision, token);
+                            }
+                            _ => mpv.show_text("Skip segments changed", 1500),
+                        }
+                    }
+                    _ => mpv.show_text("Skip segments changed", 1500),
+                }
             }
             "neon-skip-undo" => self.skip.undo(mpv),
             "neon-segment-jump" => {
@@ -2854,127 +3050,191 @@ impl PluginRuntime {
 
     fn drain_worker_results(&mut self, mpv: &MpvHandle) {
         while let Some(res) = self.worker.try_recv() {
-            match res {
-                WorkerResult::Discovered { request, result } => {
-                    match self.finder.finish(mpv, self.gen_id, request, result) {
-                        Ok(Some((slot, id))) => {
-                            self.apply_sub_selection(mpv, slot, id);
-                            self.finder.refresh_completed_selection(mpv);
-                        }
-                        Err(e) => {
-                            mpv.show_text(e, 1800);
-                        }
-                        _ => {}
+            self.commit_worker_result(mpv, res);
+        }
+    }
+
+    fn commit_worker_result(&mut self, mpv: &MpvHandle, res: WorkerResult) {
+        if !matches!(&res, WorkerResult::ClipExported { .. }) && !self.media_current(mpv) {
+            if self.file_loaded_at.is_some() {
+                self.reject_unverified_worker_result(mpv, &res);
+            }
+            return;
+        }
+        match res {
+            WorkerResult::Discovered { request, result } => {
+                match self.finder.finish(mpv, self.gen_id, request, result) {
+                    Ok(Some((slot, id))) => {
+                        self.apply_sub_selection(mpv, slot, id);
+                        self.finder.refresh_completed_selection(mpv);
                     }
-                }
-                WorkerResult::HttpTitle { gen_id, title } if gen_id == self.gen_id => {
-                    let _ = mpv.set_property_string("force-media-title", &title);
-                    self.history.retitle(&title);
-                }
-                WorkerResult::AniList { request, result } => {
-                    self.anilist.finish(mpv, self.gen_id, request, result);
-                }
-                WorkerResult::AniSkip { gen_id, result }
-                    if self.skip_request.as_ref().is_some_and(|request| {
-                        request.id == gen_id && request.provider == SkipProvider::AniSkip
-                    }) =>
-                {
-                    if let Some(request) = self.skip_request.take() {
-                        self.finish_aniskip(mpv, &request, result);
+                    Err(e) => {
+                        mpv.show_text(e, 1800);
                     }
+                    _ => {}
                 }
-                WorkerResult::SkipDb { gen_id, result }
-                    if self.skip_request.as_ref().is_some_and(|request| {
-                        request.id == gen_id && request.provider == SkipProvider::SkipDb
-                    }) =>
-                {
-                    if let Some(request) = self.skip_request.take() {
-                        self.finish_skipdb(mpv, &request, result);
-                    }
+            }
+            WorkerResult::HttpTitle { gen_id, title } if gen_id == self.gen_id => {
+                let _ = mpv.set_property_string("force-media-title", &title);
+                self.history.retitle(&title);
+            }
+            WorkerResult::AniList { request, result } => {
+                self.anilist.finish(mpv, self.gen_id, request, result);
+            }
+            WorkerResult::AniSkip { gen_id, result }
+                if self.skip_request.as_ref().is_some_and(|request| {
+                    request.id == gen_id && request.provider == SkipProvider::AniSkip
+                }) =>
+            {
+                if let Some(request) = self.skip_request.take() {
+                    self.finish_aniskip(mpv, &request, result);
                 }
-                WorkerResult::SubtitlesReady { gen_id, cues }
-                    if gen_id == self.search.generation() =>
-                {
-                    let (q, ticket) = self.search.take_pending_request();
-                    let track_id = self.search.track_id();
-                    let slot = self.search.slot();
-                    let current_id = mpv.get_property_i64(slot);
-                    if !self.search.matches_identity(
-                        current_id,
-                        current_id
-                            .and_then(|id| search_state::SourceIdentity::capture(mpv, id))
-                            .as_ref(),
-                    ) {
-                        self.search.invalidate();
-                        self.worker.cancel_subtitle_search();
+            }
+            WorkerResult::SkipDb { gen_id, result }
+                if self.skip_request.as_ref().is_some_and(|request| {
+                    request.id == gen_id && request.provider == SkipProvider::SkipDb
+                }) =>
+            {
+                if let Some(request) = self.skip_request.take() {
+                    self.finish_skipdb(mpv, &request, result);
+                }
+            }
+            WorkerResult::SubtitlesReady { gen_id, cues } if gen_id == self.search.generation() => {
+                let (q, ticket) = self.search.take_pending_request();
+                let track_id = self.search.track_id();
+                let slot = self.search.slot();
+                let current_id = mpv.get_property_i64(slot);
+                if !self.search.matches_identity(
+                    current_id,
+                    current_id
+                        .and_then(|id| search_state::SourceIdentity::capture(mpv, id))
+                        .as_ref(),
+                ) {
+                    self.search.invalidate();
+                    self.worker.cancel_subtitle_search();
+                    publish(
+                        mpv,
+                        "user-data/neon/search_results",
+                        &SearchTelemetry {
+                            generation: self.gen_id,
+                            request: ticket,
+                            track_id,
+                            slot,
+                            query: q,
+                            status: "Subtitle file changed · Search again".into(),
+                            results: Vec::new(),
+                        },
+                    );
+                    return;
+                }
+                match cues {
+                    Ok(parsed) => {
+                        let results = search_cues(&parsed, &q, 12);
+                        self.search.store_cues(parsed);
                         publish(
                             mpv,
                             "user-data/neon/search_results",
                             &SearchTelemetry {
                                 generation: self.gen_id,
                                 request: ticket,
-                                track_id,
-                                slot,
+                                track_id: self.search.track_id(),
+                                slot: self.search.slot(),
                                 query: q,
-                                status: "Subtitle file changed · Search again".into(),
+                                status: "ready".to_string(),
+                                results,
+                            },
+                        );
+                    }
+                    Err(msg) => {
+                        publish(
+                            mpv,
+                            "user-data/neon/search_results",
+                            &SearchTelemetry {
+                                generation: self.gen_id,
+                                request: ticket,
+                                track_id: self.search.track_id(),
+                                slot: self.search.slot(),
+                                query: q,
+                                status: msg,
                                 results: Vec::new(),
                             },
                         );
-                        continue;
-                    }
-                    match cues {
-                        Ok(parsed) => {
-                            let results = search_cues(&parsed, &q, 12);
-                            self.search.store_cues(parsed);
-                            publish(
-                                mpv,
-                                "user-data/neon/search_results",
-                                &SearchTelemetry {
-                                    generation: self.gen_id,
-                                    request: ticket,
-                                    track_id: self.search.track_id(),
-                                    slot: self.search.slot(),
-                                    query: q,
-                                    status: "ready".to_string(),
-                                    results,
-                                },
-                            );
-                        }
-                        Err(msg) => {
-                            publish(
-                                mpv,
-                                "user-data/neon/search_results",
-                                &SearchTelemetry {
-                                    generation: self.gen_id,
-                                    request: ticket,
-                                    track_id: self.search.track_id(),
-                                    slot: self.search.slot(),
-                                    query: q,
-                                    status: msg,
-                                    results: Vec::new(),
-                                },
-                            );
-                        }
                     }
                 }
-                WorkerResult::ClipExported { request, result } => {
-                    if self.clip_export.is_some_and(|(id, _)| id == request) {
-                        self.clip_export = None;
-                    }
-                    match result {
-                        Ok(path) => {
-                            let name = path.file_name().map_or_else(
-                                || path.to_string_lossy().into_owned(),
-                                |n| n.to_string_lossy().into_owned(),
-                            );
-                            mpv.show_text(&format!("Saved keyframe clip: {name}"), 2500);
-                        }
-                        Err(e) => mpv.show_text(&e, 2500),
-                    }
-                    self.publish_telemetry(mpv);
-                }
-                _ => {}
             }
+            WorkerResult::ClipExported { request, result } => {
+                if self.clip_export.is_some_and(|(id, _)| id == request) {
+                    self.clip_export = None;
+                }
+                match result {
+                    Ok(path) => {
+                        let name = path.file_name().map_or_else(
+                            || path.to_string_lossy().into_owned(),
+                            |n| n.to_string_lossy().into_owned(),
+                        );
+                        mpv.show_text(&format!("Saved keyframe clip: {name}"), 2500);
+                    }
+                    Err(e) => mpv.show_text(&e, 2500),
+                }
+                self.publish_telemetry(mpv);
+            }
+            _ => {}
+        }
+    }
+
+    fn reject_unverified_worker_result(&mut self, mpv: &MpvHandle, res: &WorkerResult) {
+        match res {
+            WorkerResult::Discovered { request, .. } => {
+                if self.finder.reject_stale_result(mpv, self.gen_id, *request) {
+                    self.worker.cancel_discovery();
+                    mpv.show_text("Playback changed", 1500);
+                }
+            }
+            WorkerResult::AniList { request, .. } => {
+                self.anilist.finish(
+                    mpv,
+                    self.gen_id,
+                    *request,
+                    Err(anilist::Failure::new("AniList request failed")),
+                );
+            }
+            WorkerResult::AniSkip { gen_id, .. }
+                if self.skip_request.as_ref().is_some_and(|request| {
+                    request.id == *gen_id && request.provider == SkipProvider::AniSkip
+                }) =>
+            {
+                self.skip_request = None;
+                self.set_aniskip_status(mpv, "Media changed; AniSkip lookup discarded", true);
+            }
+            WorkerResult::SkipDb { gen_id, .. }
+                if self.skip_request.as_ref().is_some_and(|request| {
+                    request.id == *gen_id && request.provider == SkipProvider::SkipDb
+                }) =>
+            {
+                self.skip_request = None;
+                self.set_skipdb_status(mpv, "Media changed; SkipDB lookup discarded", true);
+            }
+            WorkerResult::SubtitlesReady { gen_id, .. } if *gen_id == self.search.generation() => {
+                let (query, ticket) = self.search.take_pending_request();
+                let track_id = self.search.track_id();
+                let slot = self.search.slot();
+                self.search.invalidate();
+                self.worker.cancel_subtitle_search();
+                publish(
+                    mpv,
+                    "user-data/neon/search_results",
+                    &SearchTelemetry {
+                        generation: self.gen_id,
+                        request: ticket,
+                        track_id,
+                        slot,
+                        query,
+                        status: "Playback changed · Search again".into(),
+                        results: Vec::new(),
+                    },
+                );
+            }
+            _ => {}
         }
     }
 
@@ -2990,10 +3250,18 @@ impl PluginRuntime {
         if !state.due(now) {
             return;
         }
-        let restored = state.restore(mpv, now);
+        if self.file_loaded_at.is_some()
+            && self.shader_inventory.changed(self.config_dir.as_deref())
+        {
+            self.apply_quality_plan(mpv);
+        }
+        let Some(state) = self.comparison.as_mut() else {
+            return;
+        };
+        let changed = state.plan_changed(self.active_plan.as_ref());
+        let restored = state.restore(mpv, now, self.active_plan.as_ref());
         let exhausted = state.exhausted();
         let incomplete = state.incomplete();
-        let changed = state.plan_changed(self.active_plan.as_ref());
         if restored || exhausted {
             self.comparison = None;
             self.plan_since = now;
@@ -3018,6 +3286,21 @@ impl PluginRuntime {
         {
             self.settings_child = None;
         }
+        if self
+            .clip_export
+            .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(190))
+        {
+            self.clip_export = None;
+            mpv.show_text(
+                "Clip export status unavailable: check Videos/neon-clips",
+                2500,
+            );
+            self.publish_telemetry(mpv);
+        }
+        if self.media_transitioning(mpv) {
+            self.prefs.flush_if_due();
+            return;
+        }
         self.service_comparison(mpv);
         if self.anilist.timed_out() {
             self.worker.cancel_anilist();
@@ -3036,23 +3319,12 @@ impl PluginRuntime {
             self.worker.cancel_skip_lookup();
             match request.provider {
                 SkipProvider::AniSkip => {
-                    self.set_aniskip_status(mpv, "AniSkip lookup timed out", request.manual)
+                    self.set_aniskip_status(mpv, "AniSkip lookup timed out", true)
                 }
                 SkipProvider::SkipDb => {
                     self.set_skipdb_status(mpv, "SkipDB lookup timed out", true)
                 }
             }
-        }
-        if self
-            .clip_export
-            .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(190))
-        {
-            self.clip_export = None;
-            mpv.show_text(
-                "Clip export status unavailable: check Videos/neon-clips",
-                2500,
-            );
-            self.publish_telemetry(mpv);
         }
         if let Some((query, ticket)) = self.search.expire_request(Instant::now()) {
             publish(
@@ -3142,6 +3414,9 @@ impl PluginRuntime {
             }
             let pressure = if idle || self.file_loaded_at.is_none() {
                 "Idle"
+            } else if quality_ctrl::picture_media(mpv) != state::PictureMedia::Moving {
+                self.pressure = quality_ctrl::PlaybackPressure::default();
+                ""
             } else if paused {
                 self.pressure = quality_ctrl::PlaybackPressure::default();
                 "Waiting"
@@ -3156,7 +3431,7 @@ impl PluginRuntime {
             if self.governor.needs_headroom_sample() {
                 let stable = pressure == "Stable"
                     && self.comparison.is_none()
-                    && self.shader_mode == ShaderMode::Auto
+                    && self.quality_recovery_allowed()
                     && quality_ctrl::has_headroom(mpv);
                 self.governor.record_headroom(self.elapsed_secs(), stable);
             }
@@ -3376,7 +3651,17 @@ impl PluginRuntime {
     }
 
     fn publish_telemetry(&self, mpv: &MpvHandle) {
-        let drops = mpv.observed_frame_drops();
+        let media = if self.file_loaded_at.is_some() {
+            quality_ctrl::picture_media(mpv)
+        } else {
+            state::PictureMedia::None
+        };
+        let moving = media == state::PictureMedia::Moving;
+        let visual = matches!(
+            media,
+            state::PictureMedia::Moving | state::PictureMedia::Still | state::PictureMedia::Artwork
+        );
+        let drops = moving.then(|| mpv.observed_frame_drops()).flatten();
         let hwdec = mpv
             .get_property_string("hwdec-current")
             .filter(|s| !s.is_empty())
@@ -3386,8 +3671,19 @@ impl PluginRuntime {
             );
         let vw = mpv.get_property_i64("video-params/w").unwrap_or(0);
         let vh = mpv.get_property_i64("video-params/h").unwrap_or(0);
-        let [dw, dh] = quality_ctrl::image_size(mpv).map(i64::from);
-        let resolution = resolution_label(vw, vh, dw, dh);
+        let source_ready = visual && vw > 0 && vh > 0;
+        let [dw, dh] = if source_ready {
+            quality_ctrl::image_size(mpv).map(i64::from)
+        } else {
+            [0, 0]
+        };
+        let resolution = if moving && source_ready {
+            resolution_label(vw, vh, dw, dh)
+        } else if source_ready {
+            format!("{vw}×{vh}")
+        } else {
+            "–".into()
+        };
         let power_str = power_label(self.observed_power);
         let (content_kind, planned_shaders, effective_bpp) = match &self.active_plan {
             Some(p) => (
@@ -3534,9 +3830,12 @@ impl PluginRuntime {
                 status: status.into(),
             },
             picture: PictureProtocolState {
+                media,
                 requested: shader_mode_str.clone(),
                 decided: tier_str.clone(),
-                applied: if bypass_confirmed {
+                applied: if !visual {
+                    "inactive"
+                } else if bypass_confirmed {
                     "bypassed"
                 } else if self.comparison.as_ref().is_some_and(|state| !state.held) {
                     "bypass_restoring"
@@ -3547,6 +3846,8 @@ impl PluginRuntime {
                     && mpv.get_property_flag("deband") == Some(false)
                 {
                     "purist_configured"
+                } else if !self.shader_issues.is_empty() {
+                    "unverified"
                 } else if self.shader_mode != ShaderMode::Purist
                     && self.active_plan.is_some()
                     && planned_shaders.is_empty()
@@ -3563,23 +3864,32 @@ impl PluginRuntime {
                 luma,
                 chroma,
                 downscale,
-                pressure: self.pressure_label.into(),
+                pressure: if moving { self.pressure_label } else { "" }.into(),
                 pending_ac: self.pending_ac.is_some(),
                 power: power_str.to_string(),
-                workload: self.workload_evidence,
+                workload: if moving { self.workload_evidence } else { None },
+                shader_issues: if moving {
+                    self.shader_issues.clone()
+                } else {
+                    Vec::new()
+                },
             },
             capabilities: CapabilityFlags {
                 seekable,
                 dual_subtitles: self.dual_available,
-                shaders: shaders.as_ref().is_some_and(|chain| !chain.is_empty()),
-                hwdec: !matches!(hwdec.as_str(), "sw" | "unknown"),
+                shaders: visual && shaders.as_ref().is_some_and(|chain| !chain.is_empty()),
+                hwdec: visual && !matches!(hwdec.as_str(), "sw" | "unknown"),
             },
             tier: tier_str,
             shader_mode: shader_mode_str,
-            content_kind,
+            content_kind: if moving {
+                content_kind
+            } else {
+                ContentKind::Unknown.as_str().into()
+            },
             shaders,
             deband,
-            effective_bpp,
+            effective_bpp: if moving { effective_bpp } else { None },
             drops,
             power: power_str.to_string(),
             acoustics: format!("{:?}", self.acoustics.requested).to_ascii_lowercase(),
@@ -3785,6 +4095,17 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         }
     };
 
+    let Some(after_end_hook) = mpv_abi::FileHook::after_end(handle) else {
+        eprintln!("neon: could not register mpv after-end hook; plugin disabled");
+        publish(
+            &mpv,
+            "user-data/neon/state",
+            &serde_json::json!({"schema": 1, "config_error": "File restoration unavailable"}),
+        );
+        mpv.show_text("File restoration unavailable; Neon disabled", 6000);
+        return -1;
+    };
+
     mpv.observe_property(17, "chapter-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(18, "duration", MPV_FORMAT_DOUBLE);
     mpv.observe_property(16, "af", mpv_abi::MPV_FORMAT_NONE);
@@ -3807,6 +4128,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(11, "sub-text", mpv_abi::MPV_FORMAT_STRING);
     mpv.observe_property(12, "secondary-sub-text", mpv_abi::MPV_FORMAT_STRING);
     mpv.observe_property(13, "paused-for-cache", MPV_FORMAT_FLAG);
+    mpv.observe_property(31, "cache", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(6, "display-fps", mpv_abi::MPV_FORMAT_NONE);
 
@@ -3841,8 +4163,12 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         buffer::Reader::install(handle, rt.cfg.cache.enabled, rt.cfg.cache.disk_buffer);
 
     let mut wait_failed = false;
-    loop {
-        let timeout = if reader.as_ref().is_some_and(buffer::Reader::loading) {
+    let mut start_entry = None;
+    let mut drain_remaining = 0;
+    'event_loop: loop {
+        let timeout = if drain_remaining > 0 {
+            0.
+        } else if reader.as_ref().is_some_and(buffer::Reader::loading) {
             0.02
         } else {
             0.25
@@ -3852,23 +4178,48 @@ fn run_plugin(handle: *mut c_void) -> i32 {
             Err(()) => {
                 eprintln!("neon: mpv_wait_event returned null; plugin exiting with error");
                 wait_failed = true;
-                break;
+                break 'event_loop;
             }
         };
+        let timed_out = matches!(ev, OwnedMpvEvent::Timeout);
+        let stale = rt.media_transitioning(&mpv);
         match ev {
-            OwnedMpvEvent::Shutdown => break,
-            OwnedMpvEvent::FileLoaded => rt.on_file_loaded(&mpv),
+            OwnedMpvEvent::Shutdown => break 'event_loop,
+            OwnedMpvEvent::StartFile(entry) => {
+                start_entry = entry;
+                rt.live_media = None;
+            }
+            OwnedMpvEvent::FileLoaded => {
+                if start_entry
+                    .zip(continuity::playing_entry(&mpv))
+                    .is_none_or(|(expected, live)| expected == live)
+                {
+                    rt.on_file_loaded(&mpv, start_entry.take());
+                }
+            }
             OwnedMpvEvent::LoadHook(id) => {
                 if let Some(reader) = reader.as_mut() {
                     reader.begin(&mpv, id);
                 }
             }
             OwnedMpvEvent::EndFile => {
+                rt.live_media = None;
+            }
+            OwnedMpvEvent::AfterEndHook(id) => {
+                rt.restore_file_properties(&mpv);
+                after_end_hook.resume(id);
                 if let Some(reader) = reader.as_mut() {
                     reader.end_file(&mpv);
                 }
                 rt.on_end_file(&mpv);
             }
+            OwnedMpvEvent::Seek
+            | OwnedMpvEvent::PlaybackRestart
+            | OwnedMpvEvent::AudioReconfig
+            | OwnedMpvEvent::VideoReconfig
+            | OwnedMpvEvent::HistoryPosition(_)
+                if stale => {}
+            OwnedMpvEvent::PropertyChange(ref name) if stale && name != "volume" => {}
             OwnedMpvEvent::VideoReconfig if rt.file_loaded_at.is_some() => {
                 rt.pending_resize_at = Some(Instant::now());
             }
@@ -3880,7 +4231,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 let drops = mpv.frame_drops();
                 if rt.file_loaded_at.is_some()
                     && rt.comparison.is_none()
-                    && rt.shader_mode == ShaderMode::Auto
+                    && rt.quality_recovery_allowed()
                     && mpv.get_property_flag("pause") == Some(true)
                     && mpv.get_property_flag("paused-for-cache") != Some(true)
                     && rt.governor.on_paused_seek(rt.elapsed_secs())
@@ -3931,7 +4282,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     rt.pressure = quality_ctrl::PlaybackPressure::default();
                     rt.governor.on_seek(rt.elapsed_secs(), mpv.frame_drops());
                 }
-                name if cache_ctrl::CACHE_PROPERTIES.contains(&name) => {
+                name if name == "cache" || cache_ctrl::CACHE_PROPERTIES.contains(&name) => {
                     rt.check_cache_ownership(&mpv);
                 }
                 "volume" => {
@@ -4023,13 +4374,23 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                 _ => {}
             },
             OwnedMpvEvent::ClientMessage(args) => {
-                rt.handle_client_message(&mpv, &args);
+                rt.dispatch_client_message(&mpv, &args, stale);
             }
             OwnedMpvEvent::Timeout | OwnedMpvEvent::VideoReconfig | OwnedMpvEvent::Other(_) => {}
         }
-
         if let Some(reader) = reader.as_mut() {
             reader.tick(&mpv);
+        }
+        if timed_out {
+            drain_remaining = 0;
+        } else if drain_remaining == 0 {
+            drain_remaining = 31;
+            continue;
+        } else {
+            drain_remaining -= 1;
+            if drain_remaining > 0 {
+                continue;
+            }
         }
         rt.drain_worker_results(&mpv);
         rt.periodic_tick(&mpv);
@@ -4062,6 +4423,115 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_worker_completion_cannot_commit_to_new_live_media_before_lifecycle_event() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("path", "/episode-a.mkv"),
+            ("playlist-playing-pos", "0"),
+            ("playlist/0/id", "17"),
+            ("edition-list", "[]"),
+            ("duration", "90"),
+            ("chapter-list", "[]"),
+            ("force-media-title", "Current episode"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
+        rt.live_media = LiveMediaIdentity::capture(mock.handle());
+        rt.gen_id = 7;
+        rt.skip.refresh_chapters(Some(&[]), 90.);
+        rt.skip_request = Some(SkipRequest {
+            id: 42,
+            provider: SkipProvider::AniSkip,
+            duration: 90.,
+            started: Instant::now(),
+        });
+        // mpv properties already describe B; the plugin has not consumed EndFile yet.
+        mock.set_prop("path", "/episode-b.mkv");
+        mock.set_prop("playlist-playing-pos", "1");
+        mock.set_prop("playlist/1/id", "18");
+        assert!(rt.media_transitioning(mock.handle()));
+        rt.commit_worker_result(
+            mock.handle(),
+            WorkerResult::HttpTitle {
+                gen_id: 7,
+                title: "Late episode A".into(),
+            },
+        );
+        assert_eq!(
+            mock.prop("force-media-title").as_deref(),
+            Some("Current episode")
+        );
+        rt.commit_worker_result(
+            mock.handle(),
+            WorkerResult::AniSkip {
+                gen_id: 42,
+                result: Ok(vec![neon_core::skip::SkipInterval {
+                    label: "Skip Opening".into(),
+                    start_secs: 5.,
+                    end_secs: 25.,
+                }]),
+            },
+        );
+        assert!(rt.skip.active_at(10.).is_none());
+    }
+
+    #[test]
+    fn queued_file_loaded_for_old_entry_does_not_initialize_live_new_entry() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("path", "/episode-b.mkv"),
+            ("playlist-playing-pos", "1"),
+            ("playlist/1/id", "18"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.on_file_loaded(mock.handle(), Some(17));
+        assert!(rt.file_loaded_at.is_none());
+        assert!(rt.live_media.is_none());
+        assert_eq!(rt.epochs.load, 0);
+    }
+
+    #[test]
+    fn old_file_periodic_tick_and_skip_command_cannot_seek_new_live_entry() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("path", "/episode-a.mkv"),
+            ("playlist-playing-pos", "0"),
+            ("playlist/0/id", "17"),
+            ("seekable", "yes"),
+            ("seeking", "no"),
+            ("paused-for-cache", "no"),
+            ("pause", "no"),
+            ("time-pos", "5"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.skip.enabled = true;
+        rt.cfg.skip.auto_skip = true;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.live_media = LiveMediaIdentity::capture(mock.handle());
+        rt.skip.set_intervals(vec![neon_core::skip::SkipInterval {
+            label: "Skip Opening".into(),
+            start_secs: 0.,
+            end_secs: 20.,
+        }]);
+        mock.set_prop("path", "/episode-b.mkv");
+        mock.set_prop("playlist-playing-pos", "1");
+        mock.set_prop("playlist/1/id", "18");
+        rt.periodic_tick(mock.handle());
+        let stale = rt.media_transitioning(mock.handle());
+        rt.dispatch_client_message(mock.handle(), &["neon-skip-accept".into()], stale);
+        assert!(matches!(
+            rt.skip.poll(5., true),
+            skip_state::SkipAction::Seek { .. }
+        ));
+        rt.clip_export = Some((9, Instant::now()));
+        rt.commit_worker_result(
+            mock.handle(),
+            WorkerResult::ClipExported {
+                request: 9,
+                result: Ok(PathBuf::from("clip.mkv")),
+            },
+        );
+        assert!(rt.clip_export.is_none());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4115,19 +4585,21 @@ mod tests {
         ]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.cfg.video.deband_mode = neon_core::config::DebandMode::Off;
-        rt.on_file_loaded(mock.handle());
+        rt.on_file_loaded(mock.handle(), None);
         rt.handle_client_message(mock.handle(), &["neon-deband-toggle".into()]);
         assert_eq!(rt.manual_deband, Some(true));
         assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         mock.set_prop("user-data/neon/reload-entry", "10");
-        rt.on_file_loaded(mock.handle());
+        rt.on_file_loaded(mock.handle(), None);
         assert_eq!(rt.manual_deband, Some(true));
         assert_eq!(mock.prop("deband").as_deref(), Some("yes"));
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         mock.set_prop("file-size", "6000");
         mock.set_prop("user-data/neon/reload-entry", "10");
-        rt.on_file_loaded(mock.handle());
+        rt.on_file_loaded(mock.handle(), None);
         assert_eq!(rt.manual_deband, None);
         assert_eq!(mock.prop("deband").as_deref(), Some("no"));
     }
@@ -4195,6 +4667,7 @@ mod tests {
             ),
         ]);
         let mut rt = PluginRuntime::new(mock.handle());
+        rt.file_loaded_at = Some(Instant::now());
         rt.cfg.video.deband_mode = neon_core::config::DebandMode::On;
         mock.fail_writes(-4);
         rt.apply_quality_plan(mock.handle());
@@ -4462,6 +4935,7 @@ mod tests {
         rt.search.select("sid", 1);
         let stale_gen = rt.search.generation();
         assert!(rt.search.begin("hero".into(), Instant::now()));
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         rt.search.select("sid", 1);
         assert_ne!(rt.search.generation(), stale_gen);
@@ -4858,6 +5332,49 @@ mod tests {
     }
 
     #[test]
+    fn runtime_cache_off_releases_adaptive_limit_and_rebuffer_ownership() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("cache", "auto"),
+            ("cache-on-disk", "no"),
+            ("demuxer-max-bytes", "33554432"),
+            ("demuxer-max-back-bytes", "8388608"),
+            ("cache-secs", "20"),
+            ("cache-pause-wait", "1"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.active_cache = cache_ctrl::apply_decision(
+            mock.handle(),
+            &rt.cfg.cache,
+            8192,
+            CacheDecision {
+                active: true,
+                forward_mib: 128,
+                back_mib: 32,
+                cache_secs: 60,
+                bitrate_mbps: 16.0,
+            },
+        );
+        assert!(rt.active_cache.active);
+        rt.rebuffer.configure(mock.handle(), true);
+        rt.rebuffer.adjust(mock.handle(), 10.0, true, 60);
+        assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("4.0000"));
+        mock.set_prop("cache", "no");
+        rt.check_cache_ownership(mock.handle());
+        assert!(!rt.active_cache.active);
+        assert_eq!(mock.prop("cache").as_deref(), Some("no"));
+        assert_eq!(mock.prop("demuxer-max-bytes").as_deref(), Some("33554432"));
+        assert_eq!(
+            mock.prop("demuxer-max-back-bytes").as_deref(),
+            Some("8388608")
+        );
+        assert_eq!(mock.prop("cache-secs").as_deref(), Some("20"));
+        assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("1"));
+        mock.set_prop("cache", "yes");
+        rt.check_cache_ownership(mock.handle());
+        assert!(!rt.active_cache.active);
+    }
+
+    #[test]
     fn end_file_restores_user_cache_after_network_stall() {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("cache-on-disk", "no"),
@@ -4881,6 +5398,7 @@ mod tests {
         );
         rt.rebuffer.configure(mock.handle(), true);
         rt.rebuffer.adjust(mock.handle(), 10.0, true, 60);
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         assert!(!rt.active_cache.active);
         assert_eq!(mock.prop("demuxer-max-bytes").as_deref(), Some("33554432"));
@@ -4890,6 +5408,123 @@ mod tests {
         );
         assert_eq!(mock.prop("cache-secs").as_deref(), Some("20"));
         assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("1"));
+    }
+
+    fn fixture_shader_inventory(dir: &Path) -> shader_assets::ShaderInventory {
+        use sha2::{Digest, Sha256};
+        let mut manifest =
+            neon_core::manifest::Manifest::from_json_str(include_str!("../../../manifest.json"))
+                .unwrap();
+        for asset in &mut manifest.assets {
+            if let Ok(bytes) = std::fs::read(dir.join(&asset.dest)) {
+                asset.sha256 = Sha256::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+            }
+        }
+        shader_assets::ShaderInventory::new(neon_core::shader_assets::ShaderPins::from_manifest(
+            &manifest,
+        ))
+    }
+
+    #[test]
+    fn wanted_missing_or_modified_shader_is_never_automatically_applied() {
+        use neon_core::config::HardwareTier;
+        use neon_core::shader_assets::ShaderStatus;
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("glsl-shaders", ""),
+            ("video-params/gamma", "srgb"),
+            ("video-params/primaries", "bt.709"),
+            ("video-params/w", "1280"),
+            ("video-params/h", "720"),
+            ("video-params/pixelformat", "yuv420p"),
+            ("video-out-params/w", "1280"),
+            ("video-out-params/h", "720"),
+            ("video-out-params/pixelformat", "yuv420p"),
+            (
+                "osd-dimensions",
+                r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+            ),
+            ("container-fps", "24"),
+            ("speed", "1"),
+            ("current-vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("vulkan-device", ""),
+            ("duration", "5400"),
+            ("filename", "Film.mkv"),
+        ]);
+        let dir =
+            std::env::temp_dir().join(format!("neon-shader-integrity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        let chroma = dir.join("shaders/CfL_Prediction.glsl");
+        let luma = dir.join("shaders/FSRCNNX_x2_8-0-4-1.glsl");
+        std::fs::write(&chroma, b"chroma fixture").unwrap();
+        std::fs::write(&luma, b"luma fixture").unwrap();
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.config_dir = Some(dir.clone());
+        rt.shader_inventory = fixture_shader_inventory(&dir);
+        rt.cfg.hardware.tier = TierSetting::High;
+        rt.shader_mode = ShaderMode::Cinema;
+        rt.governor = Governor::new(HardwareTier::High, true, false);
+        rt.file_loaded_at = Some(Instant::now());
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.active_plan.as_ref().unwrap().shaders.len(), 2);
+        assert!(rt.shader_issues.is_empty());
+
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(rt.comparison.is_some());
+        let before = mock.shader_writes().len();
+        std::fs::remove_file(&chroma).unwrap();
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "off".into()]);
+        assert!(rt.comparison.is_none());
+        let valid_chain = "~~/shaders/FSRCNNX_x2_8-0-4-1.glsl";
+        assert_eq!(mock.prop("glsl-shaders").as_deref(), Some(valid_chain));
+        assert_eq!(&mock.shader_writes()[before..], [valid_chain]);
+
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "on".into()]);
+        assert!(rt.comparison.is_some());
+        let before = mock.shader_writes().len();
+        std::fs::write(&luma, b"modified longer fixture").unwrap();
+        rt.refresh_quality_inputs(mock.handle());
+        rt.handle_client_message(mock.handle(), &["neon-ab-bypass".into(), "off".into()]);
+        assert!(rt.comparison.is_none());
+        assert_eq!(&mock.shader_writes()[before..], &[] as &[String]);
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        assert_eq!(
+            rt.shader_issues
+                .iter()
+                .map(|issue| issue.status)
+                .collect::<Vec<_>>(),
+            [ShaderStatus::Missing, ShaderStatus::Modified]
+        );
+        assert_eq!(mock.prop("glsl-shaders").as_deref(), Some(""));
+        let json: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
+        assert_eq!(json["picture"]["applied"], "unverified");
+        assert_eq!(json["picture"]["shader_issues"][1]["status"], "modified");
+
+        std::fs::write(&chroma, b"chroma fixture").unwrap();
+        std::fs::write(&luma, b"luma fixture").unwrap();
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(rt.active_plan.as_ref().unwrap().shaders.len(), 2);
+        assert!(rt.shader_issues.is_empty());
+
+        std::fs::remove_file(&chroma).unwrap();
+        mock.mark_local_option("glsl-shaders");
+        let custom = "~~/shaders/advanced-custom.glsl";
+        mock.set_prop("glsl-shaders", custom);
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(mock.prop("glsl-shaders").as_deref(), Some(custom));
+        assert!(rt.shader_issues.is_empty());
+        assert!(rt.shader_inventory.changed(Some(&dir)));
+        assert!(
+            !rt.shader_inventory.changed(Some(&dir)),
+            "unused changed assets invalidate once, not every periodic sample"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4904,6 +5539,11 @@ mod tests {
             ("video-params/w", "1280"),
             ("video-params/h", "720"),
             ("video-params/pixelformat", "yuv420p"),
+            ("video-out-params/w", "1280"),
+            ("video-out-params/h", "720"),
+            ("video-out-params/pixelformat", "yuv420p"),
+            ("video-out-params/gamma", "bt.1886"),
+            ("video-out-params/primaries", "bt.709"),
             (
                 "osd-dimensions",
                 r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
@@ -4936,6 +5576,7 @@ mod tests {
         let profile = neon_core::workload::Workload {
             matrix_version: 0,
             mode: neon_core::workload::WorkloadMode::Standard,
+            bit_depth: neon_core::workload::SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: [1280, 720],
@@ -4952,6 +5593,7 @@ mod tests {
         };
         let mut rt = PluginRuntime::new(mock.handle());
         rt.config_dir = Some(dir.clone());
+        rt.shader_inventory = fixture_shader_inventory(&dir);
         rt.cfg.hardware.tier = TierSetting::Auto;
         rt.cfg.hardware.calibrated_tier = HardwareTier::High;
         rt.governor = Governor::new(HardwareTier::High, true, true);
@@ -4965,11 +5607,252 @@ mod tests {
             rt.workload_evidence.unwrap().source,
             WorkloadSource::MeasuredSubset
         );
+        assert!(rt.quality_recovery_allowed());
         assert_eq!(
             rt.active_plan.as_ref().unwrap().shaders,
             ["~~/shaders/CfL_Prediction.glsl"]
         );
         assert_eq!(rt.governor.current_tier(), HardwareTier::High);
+
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "cinema".into()],
+        );
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+        assert!(rt.quality_recovery_allowed());
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            ["~~/shaders/CfL_Prediction.glsl"]
+        );
+
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "anime".into()],
+        );
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Calibrated
+        );
+        assert!(rt.quality_recovery_allowed());
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction.glsl",
+                "~~/shaders/ArtCNN_C4F32.glsl",
+            ]
+        );
+
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "purist".into()],
+        );
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        assert!(!rt.quality_recovery_allowed());
+        assert_eq!(rt.workload_evidence.unwrap().source, WorkloadSource::Manual);
+
+        rt.cfg.hardware.tier = TierSetting::High;
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "cinema".into()],
+        );
+        assert_eq!(rt.workload_evidence.unwrap().source, WorkloadSource::Manual);
+        assert!(!rt.quality_recovery_allowed());
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction.glsl",
+                "~~/shaders/FSRCNNX_x2_8-0-4-1.glsl",
+            ]
+        );
+
+        rt.cfg.hardware.battery_guard = true;
+        rt.governor.on_power_update(PowerSource::Battery, false);
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::BatteryGuard
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        rt.governor.on_power_update(PowerSource::Ac, false);
+        rt.cfg.hardware.battery_guard = false;
+
+        rt.cfg.hardware.tier = TierSetting::Auto;
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "auto".into()],
+        );
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+
+        for (gamma, primaries) in [
+            (None, Some("bt.709")),
+            (Some("bt.1886"), None),
+            (Some("srgb"), Some("bt.709")),
+        ] {
+            for (key, value) in [
+                ("video-out-params/gamma", gamma),
+                ("video-out-params/primaries", primaries),
+            ] {
+                if let Some(value) = value {
+                    mock.set_prop(key, value);
+                } else {
+                    mock.remove_prop(key);
+                }
+            }
+            rt.refresh_quality_inputs(mock.handle());
+            assert_eq!(
+                rt.workload_evidence.unwrap().source,
+                WorkloadSource::Unmatched,
+                "post-filter color must match the actual benchmark: {gamma:?}/{primaries:?}"
+            );
+            assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+            assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        }
+        mock.set_prop("video-out-params/gamma", "bt.1886");
+        mock.set_prop("video-out-params/primaries", "bt.709");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+
+        mock.remove_prop("video-params/gamma");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched,
+            "missing source color cannot masquerade as intentional no shader work"
+        );
+        mock.set_prop("video-params/gamma", "srgb");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+
+        let managed = mock.prop("glsl-shaders").unwrap();
+        mock.mark_local_option("glsl-shaders");
+        let custom = "~~/shaders/custom.glsl";
+        mock.set_prop("glsl-shaders", custom);
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::CustomFilters
+        );
+        assert_eq!(rt.workload_evidence.unwrap().limit, None);
+        assert_eq!(mock.prop("glsl-shaders").as_deref(), Some(custom));
+        mock.set_prop("option-info/glsl-shaders/set-locally", "no");
+        mock.set_prop("glsl-shaders", &managed);
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::High);
+
+        mock.set_prop("vulkan-device", "Other adapter");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        mock.set_prop("vulkan-device", "");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+
+        mock.set_prop("video-out-params/pixelformat", "p010");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched,
+            "8-bit calibration does not measure 10-bit renderer input"
+        );
+        assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+
+        mock.set_prop("video-out-params/pixelformat", "nv12");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(rt.governor.current_tier(), HardwareTier::High);
+
+        mock.set_prop("video-out-params/w", "0");
+        mock.set_prop("video-out-params/h", "0");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched,
+            "coded geometry cannot stand in for renderer geometry"
+        );
+
+        mock.set_prop("video-out-params/w", "1280");
+        mock.set_prop("video-out-params/h", "720");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.governor.current_tier(),
+            HardwareTier::High,
+            "observed geometry promotes when it matches the stored workload"
+        );
+        let measured_high = rt.workload.take().unwrap();
+        let mut measured_lite = measured_high.clone();
+        measured_lite.cinema = HardwareTier::Lite;
+        measured_lite.fast = HardwareTier::Lite;
+        rt.workload = Some(measured_lite);
+        rt.cfg.hardware.calibrated_tier = HardwareTier::Lite;
+        rt.governor = Governor::new(HardwareTier::Lite, true, true);
+        rt.governor.on_power_update(PowerSource::Ac, false);
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Calibrated,
+            "a measured Lite cap must not disappear behind no-shader-work status"
+        );
+        assert_eq!(
+            rt.workload_evidence.unwrap().limit,
+            Some(HardwareTier::Lite)
+        );
+
+        mock.set_prop("video-out-params/pixelformat", "p010");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched
+        );
+
+        mock.set_prop("video-params/gamma", "pq");
+        mock.set_prop("video-params/primaries", "bt.2020");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::NoShaderWork,
+            "HDR safety is independent from Lite calibration"
+        );
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        rt.workload = None;
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::NoShaderWork,
+            "a known HDR exclusion is not a hardware estimate without calibration"
+        );
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+
+        mock.set_prop("video-params/gamma", "srgb");
+        mock.set_prop("video-params/primaries", "bt.709");
+        mock.set_prop("video-out-params/pixelformat", "nv12");
+        rt.workload = Some(measured_high);
+        rt.cfg.hardware.calibrated_tier = HardwareTier::High;
+        rt.governor = Governor::new(HardwareTier::High, true, true);
+        rt.governor.on_power_update(PowerSource::Ac, false);
+        rt.apply_quality_plan(mock.handle());
 
         mock.set_prop("estimated-vf-fps", "59.94");
         rt.refresh_quality_inputs(mock.handle());
@@ -5005,6 +5888,7 @@ mod tests {
             assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
         }
         mock.set_prop("video-params/pixelformat", "yuv444p");
+        mock.set_prop("video-out-params/pixelformat", "yuv444p");
         rt.apply_quality_plan(mock.handle());
         assert_eq!(
             rt.workload_evidence.unwrap().source,
@@ -5013,6 +5897,7 @@ mod tests {
         assert_eq!(rt.workload_evidence.unwrap().limit, None);
         assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
         mock.set_prop("video-params/pixelformat", "yuv420p");
+        mock.set_prop("video-out-params/pixelformat", "yuv420p");
         mock.set_prop("video-params/w", "3840");
         mock.set_prop("video-params/h", "2160");
         mock.set_prop("container-fps", "24");
@@ -5057,7 +5942,7 @@ mod tests {
         mock.set_prop("filename", "Next Film.mkv");
         mock.set_prop("container-fps", "24");
         mock.set_prop("estimated-vf-fps", "24");
-        rt.on_file_loaded(mock.handle());
+        rt.on_file_loaded(mock.handle(), None);
         assert_eq!(rt.peak_fps, 24.);
         rt.apply_quality_plan(mock.handle());
         assert_eq!(rt.governor.current_tier(), HardwareTier::High);
@@ -5096,14 +5981,277 @@ mod tests {
     }
 
     #[test]
+    fn calibrated_ladder_prefers_complete_chain_and_separates_sdr_depths() {
+        use neon_core::config::HardwareTier::{self, *};
+        use neon_core::governor::PowerSource;
+        use neon_core::workload::{SampleDepth, Workload, WorkloadMode};
+        use state::WorkloadSource;
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("glsl-shaders", ""),
+            ("video-params/gamma", "bt.1886"),
+            ("video-params/primaries", "bt.709"),
+            ("video-params/w", "1280"),
+            ("video-params/h", "720"),
+            ("video-params/pixelformat", "yuv420p"),
+            ("video-out-params/w", "1280"),
+            ("video-out-params/h", "720"),
+            ("video-out-params/pixelformat", "yuv420p"),
+            ("video-out-params/gamma", "bt.1886"),
+            ("video-out-params/primaries", "bt.709"),
+            (
+                "osd-dimensions",
+                r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+            ),
+            ("container-fps", "24"),
+            ("speed", "1"),
+            ("current-vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("vulkan-device", ""),
+            ("duration", "1440"),
+            ("filename", "[SubsPlease] Show.mkv"),
+            (
+                "track-list",
+                r#"[{"type":"audio","id":1,"lang":"jpn"},{"type":"sub","id":2,"codec":"ass"}]"#,
+            ),
+        ]);
+        let dir = std::env::temp_dir().join(format!("neon-ladder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        for shader in [
+            "CfL_Prediction.glsl",
+            "CfL_Prediction_Lite.glsl",
+            "ArtCNN_C4F16.glsl",
+            "ArtCNN_C4F32.glsl",
+            "FSRCNNX_x2_8-0-4-1.glsl",
+            "SSimDownscaler.glsl",
+        ] {
+            std::fs::write(dir.join("shaders").join(shader), b"fixture").unwrap();
+        }
+        let record = |mode: WorkloadMode, bit_depth: SampleDepth, cinema: HardwareTier| Workload {
+            matrix_version: u8::from(mode != WorkloadMode::Standard),
+            mode,
+            bit_depth,
+            additional: vec![],
+            matrix_issue: None,
+            source: mode.source(),
+            cinema,
+            fast: Lite,
+            cinema_tight: false,
+            fast_qualified: Some(true),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: String::new(),
+            gpu: None,
+            driver: None,
+        };
+        let mut base = record(WorkloadMode::Standard, SampleDepth::Eight, Balanced);
+        base.merge_measurement(record(
+            WorkloadMode::ChromaUpscale720p,
+            SampleDepth::Eight,
+            High,
+        ))
+        .unwrap();
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.config_dir = Some(dir.clone());
+        rt.shader_inventory = fixture_shader_inventory(&dir);
+        rt.cfg.hardware.tier = TierSetting::Auto;
+        rt.cfg.hardware.calibrated_tier = High;
+        rt.governor = Governor::new(High, true, true);
+        rt.governor.on_power_update(PowerSource::Ac, false);
+        rt.file_loaded_at = Some(Instant::now());
+        rt.workload = Some(base);
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(
+            rt.governor.current_tier(),
+            Balanced,
+            "complete measured anime pair must beat High chroma subset"
+        );
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction_Lite.glsl",
+                "~~/shaders/ArtCNN_C4F16.glsl"
+            ]
+        );
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Calibrated
+        );
+
+        rt.workload.as_mut().unwrap().cinema = Lite;
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.governor.current_tier(), High);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            ["~~/shaders/CfL_Prediction.glsl"]
+        );
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::MeasuredSubset
+        );
+
+        mock.set_prop("video-out-params/pixelformat", "p010");
+        rt.refresh_quality_inputs(mock.handle());
+        assert_eq!(rt.governor.current_tier(), Lite);
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Unmatched
+        );
+        rt.workload
+            .as_mut()
+            .unwrap()
+            .merge_measurement(record(
+                WorkloadMode::AnimeUpscale720p,
+                SampleDepth::Ten,
+                Balanced,
+            ))
+            .unwrap();
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.governor.current_tier(), Balanced);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction_Lite.glsl",
+                "~~/shaders/ArtCNN_C4F16.glsl"
+            ]
+        );
+
+        mock.set_prop("filename", "Film.mkv");
+        mock.set_prop("duration", "7200");
+        mock.set_prop("track-list", r#"[{"type":"audio","id":1,"lang":"eng"}]"#);
+        rt.workload
+            .as_mut()
+            .unwrap()
+            .merge_measurement(record(
+                WorkloadMode::CinemaUpscale720p,
+                SampleDepth::Ten,
+                High,
+            ))
+            .unwrap();
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.governor.current_tier(), High);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction.glsl",
+                "~~/shaders/FSRCNNX_x2_8-0-4-1.glsl"
+            ]
+        );
+
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "anime".into()],
+        );
+        assert_eq!(rt.governor.current_tier(), Balanced);
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::Calibrated
+        );
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction_Lite.glsl",
+                "~~/shaders/ArtCNN_C4F16.glsl",
+            ]
+        );
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "cinema".into()],
+        );
+        assert_eq!(rt.governor.current_tier(), High);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction.glsl",
+                "~~/shaders/FSRCNNX_x2_8-0-4-1.glsl",
+            ]
+        );
+        rt.handle_client_message(
+            mock.handle(),
+            &["neon-set-shader-mode".into(), "auto".into()],
+        );
+
+        mock.set_prop("filename", "[SubsPlease] Show.mkv");
+        mock.set_prop("duration", "1440");
+        mock.set_prop(
+            "track-list",
+            r#"[{"type":"audio","id":1,"lang":"jpn"},{"type":"sub","id":2,"codec":"ass"}]"#,
+        );
+        mock.set_prop("video-params/w", "716");
+        mock.set_prop("video-out-params/w", "716");
+        mock.set_prop("video-params/h", "428");
+        mock.set_prop("video-out-params/h", "428");
+        mock.set_prop("video-out-params/pixelformat", "yuv420p");
+        mock.set_prop(
+            "osd-dimensions",
+            r#"{"w":1920,"h":1080,"ml":57,"mr":57,"mt":0,"mb":0}"#,
+        );
+        rt.workload
+            .as_mut()
+            .unwrap()
+            .merge_measurement(record(
+                WorkloadMode::SdAnimeUpscale,
+                SampleDepth::Eight,
+                Balanced,
+            ))
+            .unwrap();
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.governor.current_tier(), Balanced);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            [
+                "~~/shaders/CfL_Prediction_Lite.glsl",
+                "~~/shaders/ArtCNN_C4F16.glsl"
+            ]
+        );
+
+        mock.set_prop("video-params/w", "1920");
+        mock.set_prop("video-out-params/w", "1920");
+        mock.set_prop("video-params/h", "1080");
+        mock.set_prop("video-out-params/h", "1080");
+        mock.set_prop("video-out-params/pixelformat", "p010");
+        mock.set_prop(
+            "osd-dimensions",
+            r#"{"w":1920,"h":1080,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+        );
+        rt.workload
+            .as_mut()
+            .unwrap()
+            .merge_measurement(record(
+                WorkloadMode::Native1080p,
+                SampleDepth::Ten,
+                Balanced,
+            ))
+            .unwrap();
+        rt.apply_quality_plan(mock.handle());
+        assert_eq!(rt.governor.current_tier(), Balanced);
+        assert_eq!(
+            rt.active_plan.as_ref().unwrap().shaders,
+            ["~~/shaders/CfL_Prediction_Lite.glsl"]
+        );
+
+        mock.set_prop("video-params/gamma", "pq");
+        mock.set_prop("video-params/primaries", "bt.2020");
+        rt.refresh_quality_inputs(mock.handle());
+        assert!(rt.active_plan.as_ref().unwrap().shaders.is_empty());
+        assert_eq!(
+            rt.workload_evidence.unwrap().source,
+            WorkloadSource::NoShaderWork
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn unmatched_calibration_reports_lite_as_safety_cap_until_file_ends() {
         use neon_core::config::HardwareTier;
-        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mock = mpv_abi::test_support::MockMpv::new(&[("vid", "1")]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.file_loaded_at = Some(Instant::now());
         rt.workload = Some(neon_core::workload::Workload {
             matrix_version: 0,
             mode: neon_core::workload::WorkloadMode::Standard,
+            bit_depth: neon_core::workload::SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: [1280, 720],
@@ -5131,6 +6279,7 @@ mod tests {
             })
         );
         assert_eq!(rt.governor.current_tier(), HardwareTier::Lite);
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         assert!(read()["picture"]["workload"].is_null());
     }
@@ -5150,56 +6299,49 @@ mod tests {
     }
 
     #[test]
-    fn background_aniskip_cannot_supersede_manual_skipdb_or_claim_its_markers_invalid() {
-        let mock =
-            mpv_abi::test_support::MockMpv::new(&[("duration", "1440"), ("chapter-list", "[]")]);
+    fn persistent_metadata_cannot_start_a_lookup_or_supersede_skipdb() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("duration", "1440"),
+            ("chapter-list", "[]"),
+            ("edition-list", "[]"),
+            ("user-data/neon/mal_id", "1"),
+            ("user-data/neon/episode", "1"),
+        ]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.cfg.skip.aniskip = true;
+        rt.allow_online_segments = true;
         rt.file_loaded_at = Some(Instant::now());
+        rt.active_plan = Some(QualityPlan {
+            content_kind: ContentKind::Anime,
+            effective_bpp: None,
+            deband: false,
+            shaders: Vec::new(),
+            scale: "bilinear",
+            cscale: "bilinear",
+            dscale: "bilinear",
+            linear_downscaling: false,
+            upscaling: false,
+            downscaling: false,
+        });
         rt.skip.refresh_chapters(Some(&[]), 1440.);
         rt.skip_request = Some(SkipRequest {
             id: 42,
             provider: SkipProvider::SkipDb,
-            manual: true,
             duration: 1440.,
             started: Instant::now(),
         });
-        rt.lookup_themes(mock.handle(), 1, 1, false);
+        rt.refresh_skip_intervals(mock.handle());
         assert_eq!(rt.skip_request.as_ref().map(|r| r.id), Some(42));
-        let previous = neon_core::skip::SkipInterval {
-            label: "Skip Opening".into(),
-            start_secs: 10.,
-            end_secs: 90.,
-        };
-        assert_eq!(
-            rt.skip.replace_skipdb(
-                vec![neon_core::skip::skipdb::Marker {
-                    interval: previous.clone(),
-                    confidence: 1.
-                }],
-                1440.,
-                &[]
-            ),
-            1
-        );
+        assert_eq!(rt.epochs.request, 0);
+        assert!(rt.aniskip_status.is_none());
         rt.skip_request = None;
-        rt.finish_aniskip(
-            mock.handle(),
-            &SkipRequest {
-                id: 10,
-                provider: SkipProvider::AniSkip,
-                manual: false,
-                duration: 1440.,
-                started: Instant::now(),
-            },
-            Ok(vec![neon_core::skip::SkipInterval {
-                label: "Skip Opening".into(),
-                start_secs: 20.,
-                end_secs: 100.,
-            }]),
+        rt.refresh_skip_intervals(mock.handle());
+        assert!(rt.skip_request.is_none());
+        assert_eq!(rt.epochs.request, 0);
+        assert_eq!(
+            rt.aniskip_status,
+            Some("Find title on AniList or enter MAL ID")
         );
-        assert_eq!(rt.aniskip_status, Some("SkipDB markers retained"));
-        assert_eq!(rt.skip.active_at(15.), Some(previous));
     }
 
     #[test]
@@ -5217,7 +6359,6 @@ mod tests {
             &SkipRequest {
                 id: 1,
                 provider: SkipProvider::AniSkip,
-                manual: false,
                 duration: 1440.,
                 started: Instant::now(),
             },
@@ -5227,6 +6368,7 @@ mod tests {
             serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
         assert_eq!(telemetry["aniskip_status"], "AniSkip unavailable");
         assert_eq!(rt.skip.active_at(20.), Some(chapter));
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         assert!(rt.aniskip_status.is_none());
     }
@@ -5236,6 +6378,7 @@ mod tests {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("duration", "1440"),
             ("chapter-list", "[]"),
+            ("edition-list", "[]"),
             ("path", "Example.S02E03.mkv"),
         ]);
         let mut rt = PluginRuntime::new(mock.handle());
@@ -5270,6 +6413,42 @@ mod tests {
     }
 
     #[test]
+    fn online_segment_capability_requires_verified_single_edition() {
+        let mut mock =
+            mpv_abi::test_support::MockMpv::new(&[("duration", "1440"), ("chapter-list", "[]")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.skip.enabled = true;
+        rt.cfg.skip.aniskip = true;
+        rt.allow_online_segments = true;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.gen_id = 7;
+        rt.refresh_skip_intervals(mock.handle());
+        assert!(!rt.can_lookup_segments(mock.handle()));
+        assert_eq!(mock.prop("user-data/neon/lookup").as_deref(), Some(""));
+        mock.set_prop("edition-list", "[{},{}]");
+        rt.refresh_skip_intervals(mock.handle());
+        assert!(!rt.can_lookup_segments(mock.handle()));
+        rt.lookup_themes(mock.handle(), 1, 1);
+        rt.lookup_skipdb(
+            mock.handle(),
+            neon_core::skip::skipdb::Title::new("tt0000001", None).unwrap(),
+        );
+        assert!(rt.skip_request.is_none());
+        assert_eq!(rt.epochs.request, 0);
+        mock.set_prop("edition-list", "[]");
+        mock.set_prop("editions", "2");
+        assert!(!rt.can_lookup_segments(mock.handle()));
+        mock.set_prop("editions", "0");
+        rt.refresh_skip_intervals(mock.handle());
+        assert!(rt.can_lookup_segments(mock.handle()));
+        assert_eq!(mock.prop("user-data/neon/lookup").as_deref(), Some("7"));
+        assert_eq!(
+            mock.prop("user-data/neon/skipdb-lookup").as_deref(),
+            Some("7")
+        );
+    }
+
+    #[test]
     fn explicit_mal_lookup_cannot_bypass_private_or_offline_gate() {
         let mock = mpv_abi::test_support::MockMpv::new(&[("duration", "1440")]);
         let mut rt = PluginRuntime::new(mock.handle());
@@ -5299,7 +6478,8 @@ mod tests {
 
     #[test]
     fn duplicate_manual_aniskip_lookup_does_not_replace_active_request() {
-        let mock = mpv_abi::test_support::MockMpv::new(&[("duration", "1440")]);
+        let mock =
+            mpv_abi::test_support::MockMpv::new(&[("duration", "1440"), ("edition-list", "[]")]);
         let mut rt = PluginRuntime::new(mock.handle());
         rt.cfg.skip.enabled = true;
         rt.cfg.skip.aniskip = true;
@@ -5310,11 +6490,10 @@ mod tests {
         rt.skip_request = Some(SkipRequest {
             id: 15,
             provider: SkipProvider::AniSkip,
-            manual: true,
             duration: 1440.,
             started: Instant::now(),
         });
-        rt.lookup_themes(mock.handle(), 52991, 2, true);
+        rt.lookup_themes(mock.handle(), 52991, 2);
         assert_eq!(rt.skip_request.as_ref().map(|r| r.id), Some(15));
         assert_eq!(rt.epochs.request, 0);
     }
@@ -5337,10 +6516,10 @@ mod tests {
         rt.skip_request = Some(SkipRequest {
             id: 5,
             provider: SkipProvider::AniSkip,
-            manual: true,
             duration: 1440.,
             started: Instant::now(),
         });
+        rt.restore_file_properties(mock.handle());
         rt.on_end_file(mock.handle());
         assert!(rt.skip_request.is_none());
         assert_ne!(rt.gen_id, 5);
@@ -5410,6 +6589,41 @@ mod tests {
         assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
         assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
         assert_eq!(mock.prop("tscale").as_deref(), Some("linear"));
+    }
+
+    #[test]
+    fn speed_controls_preserve_bitstream_and_allow_neutral_reset_and_pcm() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("speed", "1"),
+            ("audio-params/format", "spdif-ac3"),
+            ("audio-out-params/format", "spdif-ac3"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        for args in [
+            vec!["neon-speed-toggle".into()],
+            vec!["neon-speed-step".into(), "0.1".into()],
+            vec!["neon-speed-step".into(), "-0.1".into()],
+            vec!["neon-speed-set".into(), "0.25".into()],
+        ] {
+            rt.handle_client_message(mock.handle(), &args);
+            assert_eq!(mock.handle().get_property_f64("speed"), Some(1.0));
+        }
+        mock.set_prop("speed", "1.25");
+        rt.handle_client_message(mock.handle(), &["neon-speed-set".into(), "1".into()]);
+        assert_eq!(mock.handle().get_property_f64("speed"), Some(1.0));
+        mock.set_prop("audio-params/format", "floatp");
+        mock.set_prop("audio-out-params/format", "floatp");
+        rt.handle_client_message(mock.handle(), &["neon-speed-step".into(), "0.1".into()]);
+        assert_eq!(mock.handle().get_property_f64("speed"), Some(1.1));
+        rt.handle_client_message(mock.handle(), &["neon-speed-toggle".into()]);
+        assert_eq!(mock.handle().get_property_f64("speed"), Some(1.0));
+        rt.handle_client_message(mock.handle(), &["neon-speed-toggle".into()]);
+        assert_eq!(mock.handle().get_property_f64("speed"), Some(1.1));
+        mock.set_prop("speed", "100");
+        rt.handle_client_message(mock.handle(), &["neon-speed-step".into(), "0.1".into()]);
+        assert_eq!(mock.handle().get_property_f64("speed"), Some(100.0));
+        rt.handle_client_message(mock.handle(), &["neon-speed-set".into(), "NaN".into()]);
+        assert_eq!(mock.handle().get_property_f64("speed"), Some(100.0));
     }
 
     #[test]

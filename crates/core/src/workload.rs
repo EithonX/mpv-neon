@@ -11,6 +11,34 @@ pub const SHADER_FINGERPRINT_FILES: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum SampleDepth {
+    #[default]
+    Eight,
+    Ten,
+}
+
+impl SampleDepth {
+    pub fn renderer_formats(self) -> &'static [&'static str] {
+        match self {
+            Self::Eight => &["yuv420p", "nv12"],
+            Self::Ten => &["yuv420p10", "yuv420p10le", "p010", "p010le"],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eight => "8-bit SDR",
+            Self::Ten => "10-bit SDR",
+        }
+    }
+}
+
+fn eight_bit(depth: &SampleDepth) -> bool {
+    *depth == SampleDepth::Eight
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum WorkloadMode {
     #[default]
     Standard,
@@ -18,12 +46,20 @@ pub enum WorkloadMode {
     AnimeUpscale1080p,
     CinemaUpscale1080p,
     Downscale4k,
+    AnimeUpscale720p,
+    CinemaUpscale720p,
+    ChromaUpscale720p,
+    SdAnimeUpscale,
 }
 
 impl WorkloadMode {
     pub fn source(self) -> [u64; 2] {
         match self {
-            Self::Standard => [1280, 720],
+            Self::Standard
+            | Self::AnimeUpscale720p
+            | Self::CinemaUpscale720p
+            | Self::ChromaUpscale720p => [1280, 720],
+            Self::SdAnimeUpscale => [854, 480],
             Self::Native1080p | Self::AnimeUpscale1080p | Self::CinemaUpscale1080p => [1920, 1080],
             Self::Downscale4k => [3840, 2160],
         }
@@ -31,12 +67,27 @@ impl WorkloadMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Standard => "720p anime upscale",
+            Self::Standard => "Standard anime upscale",
             Self::Native1080p => "1080p native",
             Self::AnimeUpscale1080p => "1080p anime upscale",
             Self::CinemaUpscale1080p => "1080p cinema upscale",
             Self::Downscale4k => "4K downscale",
+            Self::AnimeUpscale720p => "720p anime upscale",
+            Self::CinemaUpscale720p => "720p cinema upscale",
+            Self::ChromaUpscale720p => "720p chroma only",
+            Self::SdAnimeUpscale => "SD anime upscale",
         }
+    }
+
+    pub fn allows_subset(self) -> bool {
+        matches!(
+            self,
+            Self::Standard | Self::ChromaUpscale720p | Self::SdAnimeUpscale
+        )
+    }
+
+    pub fn bounds_smaller(self) -> bool {
+        matches!(self, Self::Standard | Self::SdAnimeUpscale)
     }
 
     pub fn geometry_matches(self, source: [u64; 2], output: [u64; 2]) -> bool {
@@ -55,9 +106,12 @@ impl WorkloadMode {
                         output[i] * 100 >= source[i] * 96 && output[i] * 100 <= source[i] * 105
                     })
             }
-            Self::AnimeUpscale1080p | Self::CinemaUpscale1080p => {
-                source == self.source() && upscale
-            }
+            Self::AnimeUpscale1080p
+            | Self::CinemaUpscale1080p
+            | Self::AnimeUpscale720p
+            | Self::CinemaUpscale720p
+            | Self::ChromaUpscale720p
+            | Self::SdAnimeUpscale => source == self.source() && upscale,
             Self::Downscale4k => {
                 source == self.source()
                     && (0..2)
@@ -68,15 +122,25 @@ impl WorkloadMode {
 
     pub fn shader_chain(self, tier: HardwareTier) -> &'static [&'static str] {
         match (self, tier) {
-            (Self::Standard | Self::AnimeUpscale1080p, HardwareTier::Balanced) => {
-                &["CfL_Prediction_Lite.glsl", "ArtCNN_C4F16.glsl"]
-            }
-            (Self::Standard | Self::AnimeUpscale1080p, HardwareTier::High) => {
-                &["CfL_Prediction.glsl", "ArtCNN_C4F32.glsl"]
-            }
+            (
+                Self::Standard
+                | Self::AnimeUpscale1080p
+                | Self::AnimeUpscale720p
+                | Self::SdAnimeUpscale,
+                HardwareTier::Balanced,
+            ) => &["CfL_Prediction_Lite.glsl", "ArtCNN_C4F16.glsl"],
+            (
+                Self::Standard
+                | Self::AnimeUpscale1080p
+                | Self::AnimeUpscale720p
+                | Self::SdAnimeUpscale,
+                HardwareTier::High,
+            ) => &["CfL_Prediction.glsl", "ArtCNN_C4F32.glsl"],
             (_, HardwareTier::Balanced) => &["CfL_Prediction_Lite.glsl"],
-            (Self::Native1080p, HardwareTier::High) => &["CfL_Prediction.glsl"],
-            (Self::CinemaUpscale1080p, HardwareTier::High) => {
+            (Self::Native1080p | Self::ChromaUpscale720p, HardwareTier::High) => {
+                &["CfL_Prediction.glsl"]
+            }
+            (Self::CinemaUpscale1080p | Self::CinemaUpscale720p, HardwareTier::High) => {
                 &["CfL_Prediction.glsl", "FSRCNNX_x2_8-0-4-1.glsl"]
             }
             (Self::Downscale4k, HardwareTier::High) => {
@@ -216,6 +280,8 @@ pub struct Workload {
     pub matrix_version: u8,
     #[serde(default, skip_serializing_if = "standard_mode")]
     pub mode: WorkloadMode,
+    #[serde(default, skip_serializing_if = "eight_bit")]
+    pub bit_depth: SampleDepth,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional: Vec<Workload>,
     #[serde(skip)]
@@ -285,6 +351,7 @@ impl Workload {
         let mut data: Self = serde_json::from_slice(&base).ok()?;
         if data.mode != WorkloadMode::Standard
             || data.matrix_version != 0
+            || data.bit_depth != SampleDepth::Eight
             || !data.valid(fingerprints)
             || !data.additional.is_empty()
         {
@@ -306,7 +373,7 @@ impl Workload {
         let record = meta
             .is_file()
             .then_some(meta.len())
-            .filter(|&size| size <= 8192)
+            .filter(|&size| size <= 32768)
             .and_then(|_| std::fs::read(&matrix).ok())
             .and_then(|bytes| serde_json::from_slice::<MatrixRecord>(&bytes).ok());
         let Some(record) = record else {
@@ -317,7 +384,7 @@ impl Workload {
         use sha2::{Digest, Sha256};
         if record.version != 1
             || record.base_sha256 != hex::encode(Sha256::digest(&base))
-            || record.records.len() > 4
+            || record.records.len() > 16
         {
             data.matrix_issue = Some("Supplemental calibration does not match the base receipt; base measurement retained.".into());
             return Some(data);
@@ -331,7 +398,7 @@ impl Workload {
                 && candidate.api == data.api
                 && candidate.gpu == data.gpu
                 && candidate.driver == data.driver
-                && seen.insert(candidate.mode)
+                && seen.insert((candidate.mode, candidate.bit_depth))
             {
                 data.additional.push(candidate);
             } else {
@@ -342,9 +409,13 @@ impl Workload {
     }
 
     pub fn base_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        if self.mode != WorkloadMode::Standard || self.bit_depth != SampleDepth::Eight {
+            return Err(serde::ser::Error::custom(
+                "Only an 8-bit standard measurement can be a base receipt",
+            ));
+        }
         let mut base = self.clone();
         base.matrix_version = 0;
-        base.mode = WorkloadMode::Standard;
         base.additional.clear();
         serde_json::to_vec(&base)
     }
@@ -370,6 +441,36 @@ impl Workload {
             && (self.fast_qualified != Some(false) || self.fast == HardwareTier::Lite)
             && fingerprints.fingerprint(self.mode).as_ref() == Some(&self.shaders)
             && matches!(self.api.as_str(), "vulkan" | "d3d11" | "opengl")
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} · {} · {}×{} → {}×{} · 24 fps {} · 60 fps {}{}",
+            self.mode.label(),
+            self.bit_depth.label(),
+            self.source[0],
+            self.source[1],
+            self.width,
+            self.height,
+            self.cinema.as_str(),
+            self.fast.as_str(),
+            if self.fast_qualified == Some(false) {
+                " (deadline missed)"
+            } else {
+                ""
+            }
+        )
+    }
+
+    pub fn chroma_followup(&self) -> Option<&'static str> {
+        let mode = WorkloadMode::ChromaUpscale720p;
+        ((self.cinema == HardwareTier::Lite || self.source == [854, 480])
+            && mode.geometry_matches(mode.source(), [self.width.into(), self.height.into()])
+            && !self
+                .additional
+                .iter()
+                .any(|record| record.mode == mode && record.bit_depth == SampleDepth::Eight))
+        .then_some("neon calibrate --workload chroma-upscale-720p")
     }
 
     pub fn maximum_tier(&self) -> HardwareTier {
@@ -400,9 +501,11 @@ impl Workload {
                 "Renderer or device differs from stored calibration; run standard calibration first",
             );
         }
-        self.additional.retain(|old| old.mode != record.mode);
+        self.additional
+            .retain(|old| (old.mode, old.bit_depth) != (record.mode, record.bit_depth));
         self.additional.push(record);
-        self.additional.sort_by_key(|record| record.mode);
+        self.additional
+            .sort_by_key(|record| (record.mode, record.bit_depth));
         self.matrix_issue = None;
         Ok(())
     }
@@ -447,7 +550,7 @@ impl Workload {
         {
             return None;
         }
-        if self.mode == WorkloadMode::Standard {
+        if self.mode.bounds_smaller() {
             if u64::from(input[0]) > self.source[0]
                 || u64::from(input[1]) > self.source[1]
                 || output[0] > self.width
@@ -477,6 +580,132 @@ impl Workload {
 mod tests {
     use super::*;
     use HardwareTier::*;
+    #[test]
+    fn additional_measurements_distinguish_same_workload_at_two_depths() {
+        let dir = std::env::temp_dir().join(format!("neon-depth-matrix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        for name in SHADER_FINGERPRINT_FILES
+            .iter()
+            .copied()
+            .chain(["FSRCNNX_x2_8-0-4-1.glsl", "SSimDownscaler.glsl"])
+        {
+            std::fs::write(dir.join("shaders").join(name), name.as_bytes()).unwrap();
+        }
+        let mut base = Workload {
+            matrix_version: 0,
+            mode: WorkloadMode::Standard,
+            bit_depth: SampleDepth::Eight,
+            additional: vec![],
+            matrix_issue: None,
+            source: [1280, 720],
+            cinema: Lite,
+            fast: Lite,
+            cinema_tight: false,
+            fast_qualified: Some(true),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: Workload::fingerprint(&dir).unwrap(),
+            gpu: None,
+            driver: None,
+        };
+        assert_eq!(
+            base.chroma_followup(),
+            Some("neon calibrate --workload chroma-upscale-720p")
+        );
+        let mut small = base.clone();
+        small.source = [854, 480];
+        small.width = 1366;
+        small.height = 768;
+        assert!(
+            small.chroma_followup().is_none(),
+            "a small display must not be offered a geometry it cannot measure"
+        );
+        let mut target = base.clone();
+        target.mode = WorkloadMode::ChromaUpscale720p;
+        target.matrix_version = 1;
+        target.cinema = Balanced;
+        target.shaders = Workload::fingerprint_for(&dir, target.mode).unwrap();
+        base.merge_measurement(target.clone()).unwrap();
+        target.bit_depth = SampleDepth::Ten;
+        target.cinema = High;
+        assert!(target.base_bytes().is_err());
+        base.merge_measurement(target.clone()).unwrap();
+        assert_eq!(base.additional.len(), 2);
+        target.cinema = Balanced;
+        base.merge_measurement(target).unwrap();
+        assert_eq!(base.additional.len(), 2);
+        assert!(base.chroma_followup().is_none());
+        let bytes = base.base_bytes().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(json.get("bit_depth").is_none());
+        std::fs::write(dir.join("neon-calibration.json"), &bytes).unwrap();
+        std::fs::write(
+            dir.join(CALIBRATION_MATRIX),
+            base.matrix_bytes(&bytes).unwrap(),
+        )
+        .unwrap();
+        let loaded = Workload::load(&dir).unwrap();
+        assert_eq!(loaded.additional.len(), 2);
+        assert_eq!(loaded.additional[0].bit_depth, SampleDepth::Eight);
+        assert_eq!(loaded.additional[1].bit_depth, SampleDepth::Ten);
+        assert_eq!(loaded.additional[1].cinema, Balanced);
+        assert!(SampleDepth::Ten.renderer_formats().contains(&"p010"));
+        assert!(!SampleDepth::Eight.renderer_formats().contains(&"p010"));
+        assert!(!SampleDepth::Ten.renderer_formats().contains(&"yuv444p10"));
+        assert!(WorkloadMode::CinemaUpscale720p.geometry_matches([1280, 720], [1920, 1080]));
+        assert!(!WorkloadMode::CinemaUpscale1080p.geometry_matches([1280, 720], [1920, 1080]));
+
+        let mut sd = loaded.additional[0].clone();
+        sd.mode = WorkloadMode::SdAnimeUpscale;
+        sd.source = sd.mode.source();
+        assert_eq!(
+            sd.limit([716, 428], [1806, 1080], 24., "vulkan"),
+            Some(Balanced)
+        );
+        assert_eq!(sd.limit([1280, 720], [1920, 1080], 24., "vulkan"), None);
+        assert_eq!(sd.limit([716, 428], [2560, 1440], 24., "vulkan"), None);
+
+        let mut expanded = loaded.clone();
+        for mode in [
+            WorkloadMode::Native1080p,
+            WorkloadMode::AnimeUpscale1080p,
+            WorkloadMode::CinemaUpscale1080p,
+            WorkloadMode::Downscale4k,
+            WorkloadMode::AnimeUpscale720p,
+            WorkloadMode::CinemaUpscale720p,
+            WorkloadMode::ChromaUpscale720p,
+            WorkloadMode::SdAnimeUpscale,
+        ] {
+            for bit_depth in [SampleDepth::Eight, SampleDepth::Ten] {
+                let mut record = loaded.additional[0].clone();
+                record.mode = mode;
+                record.bit_depth = bit_depth;
+                record.source = mode.source();
+                if matches!(
+                    mode,
+                    WorkloadMode::AnimeUpscale1080p | WorkloadMode::CinemaUpscale1080p
+                ) {
+                    record.width = 3840;
+                    record.height = 2160;
+                }
+                record.shaders = Workload::fingerprint_for(&dir, mode).unwrap();
+                expanded.merge_measurement(record).unwrap();
+            }
+        }
+        assert_eq!(expanded.additional.len(), 16);
+        std::fs::write(
+            dir.join(CALIBRATION_MATRIX),
+            expanded.matrix_bytes(&bytes).unwrap(),
+        )
+        .unwrap();
+        let loaded = Workload::load(&dir).unwrap();
+        assert_eq!(loaded.additional.len(), 16);
+        assert!(loaded.matrix_issue.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn startup_fingerprints_share_shader_bytes_only_within_one_snapshot() {
         let dir =
@@ -533,6 +762,7 @@ mod tests {
         let record = |mode: WorkloadMode, width, height| Workload {
             matrix_version: 1,
             mode,
+            bit_depth: SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: mode.source(),
@@ -572,7 +802,13 @@ mod tests {
         let exact_base = std::fs::read(&path).unwrap();
         let serialized = base.base_bytes().unwrap();
         let base_json: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
-        for name in ["matrix_version", "mode", "additional", "matrix_issue"] {
+        for name in [
+            "matrix_version",
+            "mode",
+            "bit_depth",
+            "additional",
+            "matrix_issue",
+        ] {
             assert!(
                 base_json.get(name).is_none(),
                 "old manager would reject {name}"
@@ -611,6 +847,7 @@ mod tests {
         let w = Workload {
             matrix_version: 0,
             mode: WorkloadMode::Standard,
+            bit_depth: SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: [1280, 720],
@@ -647,6 +884,7 @@ mod tests {
         let w = Workload {
             matrix_version: 0,
             mode: WorkloadMode::Standard,
+            bit_depth: SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: [1280, 720],
@@ -681,6 +919,7 @@ mod tests {
         let w = Workload {
             matrix_version: 0,
             mode: WorkloadMode::Standard,
+            bit_depth: SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: [1280, 720],

@@ -117,6 +117,8 @@ pub struct Reader {
     validator: Option<String>,
     cost_checked: Option<Instant>,
     constrained: bool,
+    release_disk: bool,
+    disk_released: bool,
 }
 impl Reader {
     pub fn install(handle: *mut c_void, enabled: bool, configured: bool) -> Option<Self> {
@@ -136,6 +138,8 @@ impl Reader {
             validator: None,
             cost_checked: None,
             constrained: false,
+            release_disk: false,
+            disk_released: false,
         })
     }
     pub fn loading(&self) -> bool {
@@ -175,7 +179,7 @@ impl Reader {
                     self.pending = Some(p);
                     return;
                 }
-                Ok(Some(prepared)) => {
+                Ok(Some(prepared)) if mpv.get_property_string("cache").as_deref() != Some("no") => {
                     let tag = prepared.validator().map(str::to_owned);
                     let changed = self.validator.is_some() && self.validator != tag;
                     let shared = prepared.shared.clone();
@@ -200,11 +204,23 @@ impl Reader {
                 "user-data/neon/disk-mode",
                 if self.active.is_some() {
                     "active"
+                } else if mpv.get_property_string("cache").as_deref() == Some("no") {
+                    "bypass"
                 } else {
                     "fallback"
                 },
             );
             self.api.resume(p.hook);
+        }
+        let Some(shared) = self.active.as_ref() else {
+            return;
+        };
+        if !self.release_disk && mpv.get_property_string("cache").as_deref() == Some("no") {
+            self.release_disk = true;
+        }
+        if self.release_disk && !self.disk_released && shared.release_disk() {
+            self.disk_released = true;
+            self.last = None;
         }
         if self
             .last
@@ -212,15 +228,9 @@ impl Reader {
         {
             return;
         }
-        let Some(shared) = self.active.as_ref() else {
-            return;
-        };
-        let Some(duration) = mpv
+        let duration = mpv
             .get_property_f64("duration")
-            .filter(|v| v.is_finite() && *v > 0.)
-        else {
-            return;
-        };
+            .filter(|v| v.is_finite() && *v > 0.);
         let speed = mpv.get_property_f64("speed").unwrap_or(1.);
         let paused = mpv.get_property_flag("pause") == Some(true)
             && mpv.get_property_flag("paused-for-cache") != Some(true);
@@ -232,15 +242,17 @@ impl Reader {
             self.constrained = std::env::var("NEON_METERED").as_deref() != Ok("0")
                 && crate::connectivity::constrained();
         }
-        let ahead = if paused || self.constrained {
+        let ahead = if self.release_disk || paused || self.constrained {
             0
         } else {
-            target(
-                shared.size,
-                duration,
-                speed,
-                mpv.get_property_f64("demuxer-cache-duration").unwrap_or(0.),
-            )
+            duration.map_or(0, |duration| {
+                target(
+                    shared.size,
+                    duration,
+                    speed,
+                    mpv.get_property_f64("demuxer-cache-duration").unwrap_or(0.),
+                )
+            })
         };
         if let Some(status) = shared.update(ahead, self.constrained) {
             let _ = mpv.set_property_string(STATUS, &status);
@@ -272,6 +284,8 @@ impl Reader {
         self.api.clear();
         self.last = None;
         self.cost_checked = None;
+        self.release_disk = false;
+        self.disk_released = false;
     }
 }
 impl Drop for Reader {

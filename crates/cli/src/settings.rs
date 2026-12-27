@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Subcommand)]
 pub enum Action {
+    /// Preview or migrate legacy preferences to the current settings format.
     Migrate {
+        /// Apply the reviewed migration.
         #[arg(long)]
         apply: bool,
         /// Let values matching the old generated template follow current and future defaults.
@@ -21,57 +23,79 @@ pub enum Action {
     },
     /// Print the resolved path of a configuration file.
     Path {
+        /// Configuration file to locate.
         #[arg(value_enum, default_value = "neon.toml")]
         file: ConfigFile,
     },
     /// Open a configuration file in your preferred editor.
     Edit {
+        /// Configuration file to open.
         #[arg(value_enum, default_value = "neon.toml")]
         file: ConfigFile,
         /// Confirm editing generated output noninteractively.
         #[arg(long)]
         yes: bool,
     },
+    /// List settings, accepted values and release defaults.
     Reference,
     /// Show effective settings and where they came from without changing files.
     Preview {
         /// Preview a replacement settings file.
         file: Option<PathBuf>,
+        /// Emit structured setting values and their sources.
         #[arg(long)]
         json: bool,
     },
+    /// Print the effective configuration as TOML.
     Show,
     /// Preview the last settings edit or swap back with --apply.
     Undo {
+        /// Restore the previous preferences instead of only previewing them.
         #[arg(long)]
         apply: bool,
     },
+    /// Explain one setting and whether it follows a default.
     Explain {
+        /// Setting name, such as subtitles.always_dialogue.
         key: String,
     },
+    /// Set a personal preference and rebuild the configuration.
     Set {
+        /// Setting name in section.key form.
         key: String,
+        /// New value (TOML literal or plain string).
         value: String,
     },
+    /// Remove a personal override and follow the release default.
     Reset {
+        /// Setting name in section.key form.
         key: String,
     },
+    /// Export portable preferences without machine-specific measurements.
     Export {
+        /// Destination preferences file.
         file: PathBuf,
+        /// Let legacy default values follow current and future releases.
         #[arg(long, conflicts_with = "preserve_legacy_values")]
         inherit_legacy_defaults: bool,
+        /// Keep all existing explicit legacy values.
         #[arg(long, conflicts_with = "inherit_legacy_defaults")]
         preserve_legacy_values: bool,
     },
+    /// Preview or replace personal preferences from a file.
     Import {
+        /// Portable preferences file.
         file: PathBuf,
+        /// Review and apply the replacement.
         #[arg(long)]
         apply: bool,
         /// Confirm the replacement without an interactive prompt.
         #[arg(long, requires = "apply")]
         yes: bool,
+        /// Let legacy default values follow current and future releases.
         #[arg(long, conflicts_with = "preserve_legacy_values")]
         inherit_legacy_defaults: bool,
+        /// Keep all existing explicit legacy values.
         #[arg(long, conflicts_with = "inherit_legacy_defaults")]
         preserve_legacy_values: bool,
     },
@@ -322,7 +346,8 @@ pub fn check_missing_config(paths: &InstallPaths) -> Result<(), String> {
         options.push(format!("run neon rollback {}", latest.to_string_lossy()));
     }
     let hint = if options.is_empty() {
-        "restore your backup or run neon install to recreate it".to_string()
+        "restore your backup, or review neon uninstall before reinstalling with new preferences"
+            .to_string()
     } else {
         options.join(", or ")
     };
@@ -362,11 +387,18 @@ fn commit_reviewed(
     if original == updated {
         return Ok(());
     }
+    if migrating {
+        cfg.hardware.calibrated_tier = load_existing_config(paths)?.hardware.calibrated_tier;
+    }
+    if atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+        && load_existing_config(paths)?.effective_tier() != cfg.effective_tier()
+    {
+        provision::require_profile_shaders(paths, cfg.effective_tier())?;
+    }
     let stage = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(stage.clone());
     fs::write(stage.join("neon.toml"), updated).map_err(|e| e.to_string())?;
     if migrating {
-        cfg.hardware.calibrated_tier = load_existing_config(paths)?.hardware.calibrated_tier;
         save_machine(&stage, &cfg)?;
     }
     compile_stage(&cfg, paths, &stage)?;
@@ -904,6 +936,7 @@ impl CalibrationCache {
 pub struct Draft {
     baseline: Revision,
     raw: String,
+    replacement: bool,
     baseline_resolved: ResolvedConfig,
     current_resolved: ResolvedConfig,
     calibration: CalibrationCache,
@@ -919,6 +952,7 @@ impl Draft {
         let resolved = Self::resolve(&baseline.raw, &calibration.value)?;
         Ok(Self {
             raw: baseline.raw.clone(),
+            replacement: false,
             baseline_resolved: resolved.clone(),
             current_resolved: resolved,
             baseline,
@@ -968,6 +1002,9 @@ impl Draft {
         .map_err(|e| e.to_string())?;
         self.current_resolved = Self::resolve(&candidate, &self.calibration.value)?;
         self.raw = candidate;
+        if !self.dirty() {
+            self.replacement = false;
+        }
         Ok(())
     }
 
@@ -978,6 +1015,7 @@ impl Draft {
     pub fn discard(&mut self) {
         self.raw.clone_from(&self.baseline.raw);
         self.current_resolved.clone_from(&self.baseline_resolved);
+        self.replacement = false;
     }
 
     pub fn changes(&self) -> Result<Vec<Change>, String> {
@@ -1002,9 +1040,30 @@ impl Draft {
     /// Rebase only non-conflicting leaf edits onto the latest source document.
     /// Same-field edits are surfaced for explicit review instead of overwritten.
     pub fn reload_preserving_changes(&mut self) -> Result<(), String> {
-        let next = Self::open(&self.paths)?;
-        let current = next.resolved()?;
+        let mut next = Self::open(&self.paths)?;
+        if !self.dirty() || next.baseline.raw == self.raw {
+            *self = next;
+            return Ok(());
+        }
+        if next.baseline.raw == self.baseline.raw {
+            next.current_resolved = Self::resolve(&self.raw, &next.calibration.value)?;
+            next.raw.clone_from(&self.raw);
+            next.replacement = self.replacement;
+            *self = next;
+            return Ok(());
+        }
+        if self.replacement {
+            return Err(
+                "Saved preferences changed. This replacement draft cannot be merged. Export it to keep a copy, or discard and reload before selecting preferences again.".into(),
+            );
+        }
         let changes = self.changes()?;
+        if changes.is_empty() {
+            return Err(
+                "Saved preferences changed while your draft document differs. Export or discard the draft before reloading.".into(),
+            );
+        }
+        let current = next.resolved()?;
         let mut rebased = next;
         for change in changes {
             let key = &change.from.key;
@@ -1061,6 +1120,7 @@ impl Draft {
         let previous = read(&self.paths.config_dir.join("neon.previous.toml"))?;
         self.current_resolved = Self::resolve(&previous, &self.calibration.value)?;
         self.raw = previous;
+        self.replacement = self.dirty();
         Ok(())
     }
 
@@ -1069,6 +1129,7 @@ impl Draft {
         let candidate = transfer_preferences(&read(file)?, false, false, false, false)?;
         self.current_resolved = Self::resolve(&candidate, &self.calibration.value)?;
         self.raw = candidate;
+        self.replacement = self.dirty();
         Ok(())
     }
 
@@ -1118,6 +1179,7 @@ mod draft_tests {
         let mut record = Workload {
             matrix_version: 0,
             mode: neon_core::workload::WorkloadMode::Standard,
+            bit_depth: neon_core::workload::SampleDepth::Eight,
             additional: Vec::new(),
             matrix_issue: None,
             source: [1280, 720],
@@ -1320,6 +1382,72 @@ mod draft_tests {
         );
         assert!(!target.exists());
         assert_eq!(read(&paths.neon_toml_path()).unwrap(), raw);
+    }
+
+    #[test]
+    fn replacement_reload_preserves_document_bytes_and_never_merges_external_source() {
+        let (paths, _cleanup) = fixture("replacement-reload");
+        let imported = paths.root_dir.join("portable.toml");
+        fs::write(&imported, "schema_version=2\n").unwrap();
+        let mut draft = Draft::open(&paths).unwrap();
+        draft.import(&imported).unwrap();
+        assert!(draft.dirty());
+        assert!(draft.changes().unwrap().is_empty());
+        let replacement = draft.raw.clone();
+        fs::write(
+            paths.config_dir.join("user.conf"),
+            "# external personal edit\n",
+        )
+        .unwrap();
+        draft.reload_preserving_changes().unwrap();
+        assert_eq!(draft.raw, replacement);
+        assert!(draft.dirty() && draft.replacement);
+        let external = "schema_version = 2\n# Changed externally\n[ui]\nhub_history = false\n";
+        fs::write(paths.neon_toml_path(), external).unwrap();
+        assert!(
+            draft
+                .reload_preserving_changes()
+                .unwrap_err()
+                .contains("replacement")
+        );
+        assert_eq!(draft.raw, replacement);
+        assert_eq!(read(&paths.neon_toml_path()).unwrap(), external);
+
+        draft.discard();
+        draft.reload_preserving_changes().unwrap();
+        assert_eq!(draft.raw, external);
+        assert!(!draft.dirty() && !draft.replacement);
+        draft.import(&imported).unwrap();
+        draft.apply().unwrap();
+        assert_eq!(read(&paths.neon_toml_path()).unwrap(), replacement);
+        assert!(!draft.dirty() && !draft.replacement);
+        draft.undo().unwrap();
+        assert!(draft.replacement && draft.dirty());
+        assert_eq!(draft.raw, external);
+        fs::write(
+            paths.config_dir.join("user.conf"),
+            "# later personal edit\n",
+        )
+        .unwrap();
+        draft.reload_preserving_changes().unwrap();
+        assert_eq!(draft.raw, external);
+        fs::write(
+            paths.neon_toml_path(),
+            "schema_version=2\n# newer saved source\n",
+        )
+        .unwrap();
+        assert!(
+            draft
+                .reload_preserving_changes()
+                .unwrap_err()
+                .contains("replacement")
+        );
+        assert_eq!(draft.raw, external);
+
+        fs::write(paths.neon_toml_path(), external).unwrap();
+        draft.reload_preserving_changes().unwrap();
+        assert!(!draft.dirty() && !draft.replacement);
+        assert_eq!(draft.raw, external);
     }
 
     #[test]

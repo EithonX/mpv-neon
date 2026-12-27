@@ -19,8 +19,37 @@ def unique(pairs):
     return result
 
 
+def language_catalog():
+    setup = (ROOT / "crates/cli/src/setup.rs").read_text(encoding="utf8")
+    listing = setup.split("pub const LANGUAGES:", 1)[1].split("];", 1)[0]
+    entries = re.findall(r'\("([a-z]+)"\s*,\s*"([^"]+)"\)', listing)
+    names = dict(entries)
+    if len(names) != len(entries):
+        raise ValueError("Duplicate selector language code")
+    scorer = (ROOT / "crates/core/src/subs/scorer.rs").read_text(encoding="utf8")
+    canonical = scorer.split("fn canonical_lang_base(", 1)[1].split("pub(crate) fn canonical_lang", 1)[0]
+    aliases = {}
+    unknown = set()
+    arms = re.findall(r'((?:"[a-z]*"\s*\|\s*)*"[a-z]*")\s*=>\s*(?:Some\("([a-z]+)"\)|None)\s*,', canonical)
+    if len(arms) != len(re.findall(r'=>\s*(?:Some\("[a-z]+"\)|None)', canonical)):
+        raise ValueError("Cannot read every canonical language alias")
+    for literals, base in arms:
+        codes = re.findall(r'"([a-z]*)"', literals)
+        if not base:
+            unknown.update(codes)
+        else:
+            for code in codes:
+                if code in aliases and aliases[code] != base:
+                    raise ValueError(f"Conflicting canonical language alias: {code}")
+                aliases[code] = base
+    if not aliases or set(aliases.values()) != set(names) or any(aliases.get(base) != base for base in names):
+        raise ValueError("Canonical language names and selector catalog differ")
+    return names, aliases, unknown
+
+
 def build():
-    keys = ROLES | {"Skip", "Skip Opening", "Skip Ending", "Skip Recap", "Skip Preview", "Skip to post-credits scene"}
+    names, aliases, unknown = language_catalog()
+    keys = ROLES | set(names.values()) | {"Skip", "Skip Opening", "Skip Ending", "Skip Recap", "Skip Preview", "Skip to post-credits scene"}
     actions = (ROOT / "crates/core/src/actions.rs").read_text(encoding="utf8")
     keys.update(re.findall(r'default_label: "([^"]+)"', actions))
     for file in UI.glob("*.lua"):
@@ -41,6 +70,12 @@ def build():
                 raise ValueError(f"{path.name}: invalid translation of {key}")
             lines.append(f'        [{json.dumps(key, ensure_ascii=False)}] = {json.dumps(value, ensure_ascii=False)},')
         lines.append("    },")
+    lines += ["}", "local language_names = {"]
+    lines.extend(f'    ["{code}"] = {json.dumps(name, ensure_ascii=False)},' for code, name in sorted(names.items()))
+    lines += ["}", "local aliases = {"]
+    lines.extend(f'    ["{code}"] = "{base}",' for code, base in sorted(aliases.items()) if code != base)
+    lines += ["}", "local unspecified = {"]
+    lines.extend(f'    ["{code}"] = true,' for code in sorted(unknown))
     lines += ['}', 'local locale',
               'for _, key in ipairs({"NEON_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"}) do',
               '    local value = os.getenv(key)',
@@ -48,7 +83,8 @@ def build():
               'end',
               'local code = (locale or "en"):lower():gsub("[._@%-].*$", "")',
               'local active = catalogs[code] or {}',
-              'return function(key) return active[key] or key end', '']
+              'return setmetatable({language_names=language_names,aliases=aliases,unspecified=unspecified},',
+              '    {__call=function(_,key) return active[key] or key end})','']
     return "\n".join(lines)
 
 

@@ -262,6 +262,7 @@ pub fn still_applied(mpv: &MpvHandle, decision: &CacheDecision) -> bool {
         .get_property_string("cache-secs")
         .and_then(|s| s.parse::<f64>().ok());
     decision.active
+        && mpv.get_property_string("cache").as_deref() != Some("no")
         && CACHE_PROPERTIES
             .iter()
             .all(|name| mpv.automatic_allowed(name))

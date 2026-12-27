@@ -595,7 +595,7 @@ fn format_macos_launcher_for(paths: &InstallPaths, manager: &str) -> String {
     )
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", test))]
 fn record_registration(failures: &mut Vec<String>, result: Result<(), String>) {
     if let Err(error) = result {
         failures.push(error);
@@ -1489,13 +1489,63 @@ fn windows_registry_owned(paths: &InstallPaths) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_registry_operation(
-    paths: &InstallPaths,
-    prefix: &str,
-    mode: &str,
-) -> Result<RegistryState, String> {
-    const SCRIPT: &str = r#"
+const WINDOWS_REGISTRY_SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
+function EnsureMarkerProbe {
+    if ('NeonRegistryMarker' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class NeonRegistryMarker {
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    private static extern int RegQueryValueExW(
+        SafeRegistryHandle key, string name, IntPtr reserved,
+        out uint type, [Out] byte[] data, ref uint size);
+
+    public static bool IsEmpty(uint type, uint size, byte[] data) {
+        return (type == 0 && size == 0)
+            || ((type == 0 || type == 1) && size == 2 && data != null
+                && data.Length == 2 && data[0] == 0 && data[1] == 0);
+    }
+
+    public static string Check(SafeRegistryHandle key, string name) {
+        uint type, size = 0;
+        int status = RegQueryValueExW(key, name, IntPtr.Zero, out type, null, ref size);
+        if (status != 0) return "win32=" + status;
+        if (IsEmpty(type, size, null)) return null;
+        if ((type == 0 || type == 1) && size == 2) {
+            byte[] data = new byte[2];
+            uint actualType, actualSize = 2;
+            status = RegQueryValueExW(key, name, IntPtr.Zero, out actualType, data, ref actualSize);
+            if (status != 0) return "win32=" + status;
+            if (actualType != type || actualSize != size)
+                return "changed type=" + actualType + " bytes=" + actualSize;
+            if (IsEmpty(actualType, actualSize, data)) return null;
+        }
+        return "type=" + type + " bytes=" + size;
+    }
+}
+'@
+}
+if ($env:NEON_REG_MODE -eq 'marker-test') {
+    EnsureMarkerProbe
+    $empty=[byte[]]@(0,0)
+    $nonempty=[byte[]]@(0,1)
+    if (![NeonRegistryMarker]::IsEmpty(0,0,$null) -or
+        ![NeonRegistryMarker]::IsEmpty(0,2,$empty) -or
+        ![NeonRegistryMarker]::IsEmpty(1,2,$empty) -or
+        [NeonRegistryMarker]::IsEmpty(3,0,$null) -or
+        [NeonRegistryMarker]::IsEmpty(1,0,$null) -or
+        [NeonRegistryMarker]::IsEmpty(0,2,$nonempty) -or
+        [NeonRegistryMarker]::IsEmpty(1,2,$nonempty) -or
+        [NeonRegistryMarker]::IsEmpty(0,4,[byte[]]@(0,0,0,0))) {
+        throw 'Registry marker classification failed'
+    }
+    [Console]::Out.Write('marker-ok')
+    return
+}
 $root=[Microsoft.Win32.Registry]::CurrentUser
 $remove=$env:NEON_REG_MODE -eq 'remove'
 if ($env:NEON_REG_PREFIX) {
@@ -1506,6 +1556,7 @@ $found=$false
 $owned=$false
 $foreign=$false
 $conflict=$false
+$markerIssue=$null
 $verified=@()
 $dedicated=@()
 $manager=$env:NEON_REG_EXE
@@ -1515,11 +1566,17 @@ $open='"'+$manager+'" --dir "'+$install+'" open -- "%1"'
 $uninstall='"'+$manager+'" --dir "'+$install+'" uninstall'
 function Matches($key,$name,$expected) {
     if ($key.GetValueNames() -notcontains $name) { return $false }
+    if ($null -eq $expected) {
+        EnsureMarkerProbe
+        $issue=[NeonRegistryMarker]::Check($key.Handle,$name)
+        if ($null -ne $issue) {
+            $script:markerIssue=$issue
+            return $false
+        }
+        return $true
+    }
     $kind=$key.GetValueKind($name).ToString()
     $actual=$key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    if ($null -eq $expected) {
-        return (($kind -eq 'None' -or $kind -eq 'Unknown') -and ($null -eq $actual -or ($actual -is [byte[]] -and $actual.Length -eq 0)))
-    }
     if ($expected -is [int]) { return ($kind -eq 'DWord' -and $actual -eq $expected) }
     if ($name -eq 'DisplayVersion') {
         return ($kind -eq 'String' -and $actual -match '^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$')
@@ -1582,7 +1639,13 @@ if (!$owned) {
     return
 }
 if (!$remove) {
-    if ($env:NEON_REG_MODE -eq 'register' -and $conflict) { throw 'Existing Neon registration has modified values' }
+    if ($env:NEON_REG_MODE -eq 'register' -and $conflict) {
+        if ($markerIssue) {
+            [Console]::Out.Write('marker-conflict '+$markerIssue)
+            return
+        }
+        throw 'Existing Neon registration has modified values'
+    }
     [Console]::Out.Write('owned')
     return
 }
@@ -1610,8 +1673,20 @@ foreach ($path in ($dedicated | Sort-Object { $_.Length } -Descending)) {
 if ($foreign -or $conflict) { [Console]::Out.Write('removed-kept') }
 else { [Console]::Out.Write('removed') }
 "#;
+
+#[cfg(target_os = "windows")]
+fn windows_registry_operation(
+    paths: &InstallPaths,
+    prefix: &str,
+    mode: &str,
+) -> Result<RegistryState, String> {
     let out = system_command("WindowsPowerShell/v1.0/powershell.exe")?
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_REGISTRY_SCRIPT,
+        ])
         .env("NEON_REG_PREFIX", prefix)
         .env("NEON_REG_MODE", mode)
         .env(
@@ -1629,7 +1704,18 @@ else { [Console]::Out.Write('removed') }
     if !out.status.success() {
         return Err("Existing Windows registration could not be verified for this installation; kept unchanged.".into());
     }
-    match String::from_utf8_lossy(&out.stdout).trim() {
+    let result = String::from_utf8_lossy(&out.stdout);
+    if let Some(detail) = result.trim().strip_prefix("marker-conflict ")
+        && detail.len() <= 80
+        && detail
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" =-".contains(&b))
+    {
+        return Err(format!(
+            "Open With registration has unverified marker data ({detail}); kept unchanged."
+        ));
+    }
+    match result.trim() {
         "owned" => Ok(RegistryState::Owned),
         "absent" => Ok(RegistryState::Absent),
         "unverified" => Ok(RegistryState::Unverified),
@@ -1922,6 +2008,28 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn registry_marker_representation_is_exact() {
+        let out = system_command("WindowsPowerShell/v1.0/powershell.exe")
+            .unwrap()
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_REGISTRY_SCRIPT,
+            ])
+            .env("NEON_REG_MODE", "marker-test")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "marker-ok");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn registry_ownership_requires_positive_location_and_no_foreign_values() {
         let prefix = format!(
             r"Software\NeonRegistrationTest-{}-{}",
@@ -1985,16 +2093,79 @@ mod tests {
             windows_registry_operation(&paths, &prefix, "register").unwrap(),
             RegistryState::Owned
         );
+        let write_marker = |ext: &str, fixture_type: &str| {
+            const SET_FIXTURE: &str = r#"
+$ErrorActionPreference='Stop'
+$key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($env:NEON_TEST_KEY)
+try {
+    $name='Neon.Media'
+    switch ($env:NEON_TEST_MARKER) {
+        'none-empty' { $key.SetValue($name,[byte[]]@(),[Microsoft.Win32.RegistryValueKind]::None) }
+        'string-empty' { $key.SetValue($name,'',[Microsoft.Win32.RegistryValueKind]::String) }
+        'binary-empty' { $key.SetValue($name,[byte[]]@(),[Microsoft.Win32.RegistryValueKind]::Binary) }
+        'none-data' { $key.SetValue($name,[byte[]]@(1,2),[Microsoft.Win32.RegistryValueKind]::None) }
+        default { throw 'Unknown fixture' }
+    }
+} finally { $key.Dispose() }
+"#;
+            let out = system_command("WindowsPowerShell/v1.0/powershell.exe")
+                .unwrap()
+                .args(["-NoProfile", "-NonInteractive", "-Command", SET_FIXTURE])
+                .env(
+                    "NEON_TEST_KEY",
+                    format!(r"{prefix}\Software\Classes\{ext}\OpenWithProgids"),
+                )
+                .env("NEON_TEST_MARKER", fixture_type)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        write_marker(".mp4", "none-empty");
+        write_marker(".mov", "string-empty");
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "register").unwrap(),
+            RegistryState::Owned
+        );
         reg_add(&uninstall, &["/v", "Foreign", "/t", "REG_SZ", "/d", "keep"]).unwrap();
         assert_eq!(
             windows_registry_operation(&paths, &prefix, "register").unwrap(),
             RegistryState::Owned
         );
+        write_marker(".webm", "binary-empty");
+        let error = windows_registry_operation(&paths, &prefix, "register").unwrap_err();
+        assert!(error.contains("type=3 bytes=0"), "{error}");
+        write_marker(".webm", "none-data");
+        let error = windows_registry_operation(&paths, &prefix, "register").unwrap_err();
+        assert!(error.contains("type=0 bytes=2"), "{error}");
+        let foreign_marker = format!(r"{fixture}\Software\Classes\.webm\OpenWithProgids");
+        let read_marker = |key: &str| {
+            system_command("reg.exe")
+                .unwrap()
+                .args(["query", key, "/v", "Neon.Media"])
+                .output()
+                .unwrap()
+        };
+        let original_marker = read_marker(&foreign_marker);
+        assert!(original_marker.status.success());
         assert_eq!(
             windows_registry_operation(&paths, &prefix, "remove").unwrap(),
             RegistryState::RemovedWithForeign
         );
         assert!(windows_registry_operation(&paths, &prefix, "register").is_err());
+        let kept_marker = read_marker(&foreign_marker);
+        assert!(kept_marker.status.success());
+        assert_eq!(kept_marker.stdout, original_marker.stdout);
+        for ext in [".mkv", ".mp4", ".mov"] {
+            let key = format!(r"{fixture}\Software\Classes\{ext}\OpenWithProgids");
+            assert!(
+                !read_marker(&key).status.success(),
+                "Owned empty marker was not removed: {ext}"
+            );
+        }
         let query = system_command("reg.exe")
             .unwrap()
             .args(["query", &uninstall, "/v", "Foreign"])

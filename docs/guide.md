@@ -9,12 +9,12 @@ If an interrupted update cannot be recovered normally, `neon recover journal` re
 
 | Command | Description |
 | :--- | :--- |
-| `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Install plugin, UI, pinned assets, and Windows runtime binaries, then register desktop launchers |
+| `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Create a new installation with plugin, UI, pinned assets and Windows runtime binaries, then register desktop launchers. Existing installations use `update` or `repair`. |
 | `neon update [--channel <stable\|beta>] [--offline\|--force] [--yes]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
 | `neon check` | Compare the selected channel with the installed release; inspect managed files and generated settings without installing anything |
-| `neon open [--private] [--safe] [--disk-buffer] [--online-previews] [paths...]` | Start the player. Private suppresses Neon history, saved moments, preferences, chapter lookups and title requests. Safe also bypasses scripts and user configuration |
+| `neon open [--private] [--safe] [--disk-buffer] [--online-previews] [paths...]` | Start the installed player after verifying its core playback files. Private suppresses Neon history, saved moments, preferences, chapter lookups and title requests. Safe explicitly opens mpv without Neon scripts or user configuration |
 | `neon rollback [snapshot] [--yes]` | Restore the latest or named snapshot without touching user overrides |
-| `neon calibrate [--workload <mode>]` | Measure the selected render workload and save verified limits |
+| `neon calibrate [--workload <mode>] [--bit-depth 8\|10]` | Measure the selected SDR render workload and save verified limits |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown\|--share]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
@@ -42,23 +42,23 @@ Switch to PotPlayer-style bindings (`a` audio menu, `l` subtitles menu, `h` chap
 | `Alt+Left` / `Alt+Right` | Seek -1s / +1s exact |
 | `z` / `x` / `c` | Toggle saved fast speed (`z`), speed -0.1x (`x`), speed +0.1x (`c`), `Backspace` resets to 1.0x |
 | `Tab` | Jump past an active Intro/Outro/Recap skip pill |
-| `Ctrl+F` | Search dialogue. With two tracks selected, start on secondary and use Tab to switch |
+| `Ctrl+F` | Search dialogue. With two tracks selected, Tab switches the search track |
 | `b` | Toggle debanding override for the current file |
 | `\` (hold) | Hold for live A/B shader comparison (original vs. active stack) |
 | `Ctrl+i` | Toggle the Render Telemetry HUD |
 | `Ctrl+l` | Cycle Smart Subtitle mode (Primary, Dual, Off) |
 | `Ctrl+Shift+C` | Export the local A-B loop to MKV without re-encoding via `ffmpeg` |
-| `Ctrl+Z` | Undo a skip within five seconds |
+| `Ctrl+Z` | Undo a verified skip within five seconds, until the next seek |
 | `Ctrl+Shift+L` | Lock common playback controls across playlist entries. Hold Esc for 750 ms or use the shortcut again to release; unlocks when playback returns to idle |
 | `Ctrl+Shift+R` | Retry an interrupted direct stream after automatic attempts run out |
 
-Short status notices use bounded durations and expire even while playback is paused. The optional Render HUD is a deliberate persistent overlay until toggled off.
+Short status notices use bounded durations and expire even while playback is paused. Skip prompts and undo notices display the assigned playback shortcut when one is available. The optional Render HUD is a deliberate persistent overlay until toggled off.
 
 The player menus support English, Spanish, Bengali and Hindi. They follow `LC_ALL`, `LC_MESSAGES` or `LANG` when supplied by the launch environment; otherwise English is used. To choose a different language, set `NEON_LANGUAGE` to `en`, `es`, `bn` or `hi` before opening the player. For example, `$env:NEON_LANGUAGE = "bn"; neon open` in PowerShell, or `NEON_LANGUAGE=bn neon open` on Linux/macOS. This changes the in-player menu language, not subtitle/audio preferences or the English manager and Settings window.
 
 ## Returning to a video
 
-On the home screen, **Open file** accepts one path or URL (including paths with spaces), without requiring mpv command syntax. **Open Clipboard** accepts one path or URL. The file and subtitle pickers own their input until submitted or dismissed; file changes invalidate unsubmitted actions.
+On the home screen, **Open file** accepts one path or URL, including paths with spaces, without requiring mpv command syntax. **Open Clipboard** accepts one local path or HTTP(S) URL. Absolute local file URIs (`file:///…`, `file://localhost/…` or `file:/…`) work in the player, `neon open`, and local `neon inspect`; relative file URIs and remote file authorities are rejected. Enter network paths explicitly in their native form. For a literal name beginning `file:`, use a path such as `./file:movie.mkv`. The file and subtitle pickers own their input until submitted or dismissed; file changes invalidate unsubmitted actions.
 
 Select a recent file to continue. Right-click it, click the ellipsis or press Shift+Enter to restart, remove one entry or clear saved positions. Clearing affects only Neon history. A running Neon session cannot restore a position another session removed. An already-open file without a saved record also waits until the next open to record again if history was cleared or an item was removed while it played.
 
@@ -73,7 +73,7 @@ To keep saved positions off the home screen, set `show_recent = false` in `[ui]`
 - **Playback > Go to time…** accepts seconds, `m:ss` or `h:mm:ss`, including up to three fractional digits. It preserves the current play/pause state.
 - **Playback > Go live** appears for network streams with a moving seek range and no known duration.
 - **Video > Editions** selects a cut when the file offers several. Neon uses local chapters and skips shared resume and external timing for these files.
-- **Tools > Keyboard and mouse** searches Neon actions and their current shortcuts. The source shown for an override is the owner or section mpv reports. **Keybinds** opens mpv's full list.
+- **Tools > Keyboard and mouse** searches Neon actions and their effective playback shortcuts, excluding temporary menu and text-input bindings. Overrides identify the binding owner or input configuration. **Keybinds** opens mpv's full list.
 
 ## Track selection and search
 
@@ -85,7 +85,7 @@ Select an occupied subtitle track to swap the two slots. Choosing None pins that
 
 Right-click the subtitle button for the second track, audio for output devices, or playlist for chapters. Each subtitle slot has its own visibility and timing controls. Neon timing corrections and generated timing shortcuts affect the current file rather than the next episode. Changing the selected subtitle restores a still-owned adjustment; explicit mpv properties or user configuration can set their own baseline. **Load subtitle file** accepts an absolute path to an SRT, ASS, SSA or VTT file.
 
-Choose **Find subtitles** in either subtitle slot. The public sources work without an account or API key. Correct the suggested title and language before searching. Title selection, release candidates, download progress, and errors appear in the same track menu. Close it without interrupting playback or reopen it to continue. Cancel lookup stops the current selection; a completed download appears with its source among the regular tracks. Available candidates remain until you clear results, change the selected track or load another file.
+Choose **Find subtitles** in either subtitle slot. The public sources work without an account or API key. Correct the suggested title and language before searching. Title selection, release candidates, download progress, and errors appear in the same track menu. Close it without interrupting playback or reopen it to continue. Cancel lookup stops the current selection; a completed download appears with its source among the regular tracks. Available candidates remain until you clear results, change the selected track or load another file. **Remove external subtitle** unloads a downloaded or local subtitle from this file without deleting a local user-owned file. Removing a selected track leaves that slot off; removing an unselected track leaves both selections unchanged.
 
 | Source | Try | What gets sent |
 | --- | --- | --- |
@@ -94,7 +94,11 @@ Choose **Find subtitles** in either subtitle slot. The public sources work witho
 | OpenSubtitles API | `Interstellar \| en` | OpenSubtitles gets the title, language and any episode numbers. Requires `NEON_OPENSUBTITLES_KEY`. Downloads can use `NEON_OPENSUBTITLES_TOKEN` and count against quota |
 | SubDL API | `Interstellar \| en` | SubDL gets the title, then the confirmed ID, season, episode and language. Requires your own `NEON_SUBDL_KEY` under [SubDL's terms](https://subdl.com/terms). Only individual raw SRT downloads; access or quota errors are reported without anonymous fallback |
 
-Check the suggested title before submitting. For a show, include the season. Pick a release to load its temporary SRT without replacing the current track until the download is validated and attached. Results distinguish matching episode metadata from missing episode metadata. OpenSubtitles explicitly marks missing film/series titles as unverified and excludes contradictory titles; Gestdown checks the returned show name against the selected show. Unverified candidates require your selection. Gestdown regular individual files are supported, not composite season-pack downloads. Release hints are not proof of timing compatibility; compare the actual dialogue. Release matching stays local. With matching audio and subtitle languages, Primary favors signs or forced tracks and Dual favors explicit dub captions. For full subtitles even when you understand the spoken audio, set `neon config set subtitles.always_dialogue true`. When spoken audio differs from your preferred subtitle language, a complete CC/SDH track in that language is usable when no better dialogue translation exists; `subtitles.prefer_accessibility` favors eligible CC/SDH. Commentary audio uses a matching, unambiguous commentary subtitle rather than movie dialogue. `subtitles.dubtitles_only` requires explicit dub wording for captions matching spoken language; `subtitles.allow_translation_second` opts into translation fallback. An empty `slang` delegates automatic language selection to mpv. Ctrl+L then switches between mpv automatic selection and Off; Dual requires preferred languages. CC or SDH alone does not establish a dub match. Unlabeled tracks show **Type unknown**.
+Check the suggested title before submitting. For a show, include the season. Pick a release to load its temporary SRT without replacing the current track until the download is validated and attached. Results distinguish matching episode metadata from missing episode metadata. OpenSubtitles explicitly marks missing film/series titles as unverified and excludes contradictory titles; Gestdown checks the returned show name against the selected show. Unverified candidates require your selection. Gestdown supports individual episode downloads, including verified single-episode entries from season packs. Neon does not download an entire season archive. Release hints are not proof of timing compatibility; compare the actual dialogue. Release matching stays local.
+
+Primary selects full dialogue in your preferred language by default, even when it matches the spoken audio. It prefers regular subtitle tracks over CC/SDH unless you enable `subtitles.prefer_accessibility`; eligible CC/SDH remains usable when no ordinary dialogue track exists. Explicit dub captions are preferred for matching spoken language. For signs-only playback when audio already matches your preferred language, turn **Full dialogue** off in the player or set `neon config set subtitles.always_dialogue false`. Dual still favors complementary signs and explicit dub captions.
+
+Explicit mpv track selections, including `--sid=no`, take priority over automatic selection. Commentary audio uses a matching, unambiguous commentary subtitle rather than movie dialogue. `subtitles.dubtitles_only` requires explicit dub wording for captions matching spoken language; `subtitles.allow_translation_second` opts into translation fallback. An empty `slang` delegates automatic language selection to mpv. Ctrl+L then switches between mpv automatic selection and Off; Dual requires preferred languages. CC or SDH alone does not establish a dub match. Unlabeled tracks show **Type unknown**.
 
 For networks using a private certificate authority, `NEON_SUBTITLE_CA_BUNDLE` accepts an absolute path to a trusted PEM bundle for online subtitle requests only. It replaces the default roots for those requests. Certificate and hostname verification stay enabled.
 
@@ -111,6 +115,10 @@ Moving to another menu cancels an unfinished online search or release chooser; a
 Clip export keeps audio, video, subtitles and attachments when compatible with Matroska. It starts near a keyframe. Publishing requires a filesystem with hard links. If a filename is taken, Neon appends a number.
 
 ## Configuration and Overrides
+
+Online installation, update and repair keep all pinned quality-profile assets, regardless of the current profile. Offline installation requires the selected profile's assets and also records optional verified shader files you provide. If an incomplete installation lacks shaders for a newly selected profile, run `neon update` online before selecting it. Regular and private playback refuse missing or modified core files rather than silently launching stock mpv; `neon open --safe` remains available.
+
+An update performed by the beta.11 manager may leave the new generated pause-indicator receipt incomplete and provision only the active quality profile. Neon verifies the installed manager, exact embedded generated script, owned pinned upstream and all other required managed files before completing missing generated script records on the next normal launch. Run `neon update` with the new manager to prepare any remaining quality profiles; `neon status` reports both conditions without changing files.
 
 Generated player configuration is verified against typed settings when `neon open` runs; detected drift is regenerated with a backup. Keep persistent advanced edits in `user.conf` and `user-input.conf`. Run `neon config preview --json` for the effective settings and their sources. Use `neon config undo` to inspect the previous settings from a CLI edit, then `neon config undo --apply` to swap them back. These edits use one small backup file, `neon.previous.toml`. The last three release snapshots stay available for `neon rollback`.
 
@@ -135,16 +143,16 @@ The Playlist and Chapters menus open at the current item. Lists of 12 or more en
 
 **Chapters > Skip segments** lists recognized intervals, their time ranges and sources. Open a segment to see its start/end and choose where to jump. Changed chapter lists update immediately; unavailable or stale entries cannot seek. A marker ending near the end of the file is navigation-only, not an automatic jump to EOF.
 
-- **Find on AniSkip**: enter a MyAnimeList ID and episode, e.g. `52991 3`. Requires the online skip lookups preference. Use **Find title on AniList** to explicitly send an edited title to AniList, choose the matching season or media entry, and confirm that entry’s episode for AniSkip. [AniList](https://anilist.co/) supplies the MAL identity, not skip timestamps. No title is transmitted automatically, and results are held only for the current file. If its rate limit is reached, Neon waits before another explicit search; there is no automatic retry or alternate provider. The direct MAL ID route remains available. For a recognizable local episode filename, the prompt shows the detected episode; enter the ID alone to use that number or enter both the ID and an episode to correct it.
+- **Find on AniSkip**: enter a MyAnimeList ID and episode, e.g. `52991 3`. Requires the online skip lookups preference. Use **Find title on AniList** to explicitly send an edited title to AniList, choose the matching season or media entry, and confirm that entry’s episode for AniSkip. [AniList](https://anilist.co/) supplies the MAL identity, not skip timestamps. No title or episode is transmitted automatically, and results are held only for the current file. If its rate limit is reached, Neon waits before another explicit search; there is no automatic retry or alternate provider. The direct MAL ID route remains available. For a recognizable local episode filename, the prompt shows the detected episode; enter the ID alone to use that number or enter both the ID and an episode to correct it.
 - **Find on SkipDB**: enter an IMDb title ID (movie), or title ID, season, and episode (series), e.g. `tt0903747 1 1`. Requires the online skip lookups preference. This makes one read-only request to [SkipDB](https://skipdb.tv/) with that identity and the media duration. Neon uses exact-duration, unshifted markers with provider confidence of at least 70%; estimates and uncertain matches are not offered. Attribution and the provider's confidence appear in the segment details. [SkipDB data terms](https://skipdb.tv/terms).
 
-Both lookups apply only to the current load and are unavailable in private/offline sessions. If your network uses a private certificate authority, set `NEON_METADATA_CA_BUNDLE` to an absolute path to a trusted PEM certificate bundle for AniList, AniSkip and SkipDB requests. This replaces the default trust roots for those requests without disabling TLS verification. Local chapter boundaries take priority. A successful manual lookup replaces the prior community source; failures keep previously validated markers and report what happened. Community timings always require an explicit click or Tab, even with automatic local skipping enabled. Automatic chapter skips wait for playback, yield to an active A-B loop, and do not override a seek into the segment. Manual skipping remains available. An ending that leads directly to an explicitly named post-credits scene shows **Skip to post-credits scene**.
+These lookups are always explicit, apply only to the current load, and are unavailable in private/offline sessions or when the media edition cannot be confirmed. If your network uses a private certificate authority, set `NEON_METADATA_CA_BUNDLE` to an absolute path to a trusted PEM certificate bundle for AniList, AniSkip and SkipDB requests. This replaces the default trust roots for those requests without disabling TLS verification. Local chapter boundaries take priority. A successful manual lookup replaces the prior community source; failures keep previously validated markers and report what happened. Community timings always require an explicit click or the assigned skip shortcut (Tab by default), even with automatic local skipping enabled. Automatic chapter skips wait for playback, yield to an active A-B loop, and do not override a seek into the segment. Manual skipping remains available. An ending that leads directly to an explicitly named post-credits scene shows **Skip to post-credits scene**.
 
 Seekable HTTP(S) MKV and MP4 files with a known duration can retry after a premature ending, including in a playlist. With the default keep-open setting, Neon holds the current entry until the last 12 seconds. Up to three attempts use the same playlist entry after 2, 6 and 15 seconds. If Windows reports a lost connection or Linux loses a previously observed default IPv4 route, Neon can wait up to ten minutes without spending retries. No ping is sent. A reported HTTP 401, 403, 404, 410 or 429 during a failed reconnect stops automatic retries. When the status is unavailable, the normal retry limit applies. A new playlist entry cancels recovery. Expired links need a fresh URL. If the reported duration changes by a second or more, or a known file size changes, Neon pauses and cancels the resume seek. Neon can restore embedded subtitle selections made in its menu when the entry, known size, duration and track metadata still match. Fixed choices such as `--sid=no` apply unless a later manual choice is verified for the same entry.
 
 During a reconnect, **Tools** offers **Retry now** and **Cancel reconnect**. For matching files of known size, Neon restores verified subtitle timing and checks embedded audio track identity before restoring its delay. The last confirmed track or timing adjustment, remaining repeats, loop markers, and stop-after intent follow a verified reconnect. Seeking back into available cache cancels the pending reload without disabling future recovery or spending an attempt. Changes to pause and speed during the retry wait are retained. If a sleep timer expires during interruption, reconnect stays paused.
 
-**Tools > Buffer** shows playable seconds at the current speed, incoming throughput, estimated demand, packet data and cache limits. Memory pressure reduces the RAM allowance. Growth requires three consecutive checks with enough headroom. Repeated stalls can raise mpv's rebuffer target to 4, 8 and 12 seconds of playback, capped by the estimated cache window. The target returns to normal after 90 seconds without a stall. Explicit command-line cache limits disable automatic sizing. A manual edit to the active cache settings releases Neon’s remaining owned cache properties and suspends automatic sizing for that file.
+**Tools > Buffer** shows playable seconds at the current speed, incoming throughput, estimated demand, packet data and cache limits. Memory pressure reduces the RAM allowance. Growth requires three consecutive checks with enough headroom. Repeated stalls can raise mpv's rebuffer target to 4, 8 and 12 seconds of playback, capped by the estimated cache window. The target returns to normal after 90 seconds without a stall. Explicit command-line cache limits disable automatic sizing. A manual edit to the active cache settings releases Neon’s remaining owned cache properties and suspends automatic sizing for that file. Turning mpv cache off during playback also releases any Neon disk buffer; required stream reads continue without disk read-ahead until the next file.
 
 ### Large direct files (experimental)
 Run `neon open --online-previews "https://example.org/movie.mkv"` for repeatable public links. This enables the disk reader and lets FFmpeg fetch a frame after a 150 ms hover while playback is healthy. Signed links and private sessions are excluded.
@@ -160,20 +168,21 @@ Leave this off for single-use links. A failed range check can cause mpv to open 
 
 ### Checking the signal
 
-- **Video > Signal** shows the decoder, transfer, primaries, frame budget, pass timings and separate decoder and output drops. Two consecutive windows of output drops are required before reducing optional shaders. A low buffer or decoder drops suspend that decision. In Auto, a paused seek can restore one tier after 90 seconds of measured headroom on AC. Renewed rendering pressure cancels the trial. Neon allows one trial per file.
+- **Video > Signal** shows coded size and color, post-filter input, actual rendered image size, VO target transfer and primaries, configured scalers and tone mapping, effective frame budget, pass timings and separate decoder and output drops. Still images and album artwork report image properties without motion-performance estimates; audio-only playback and idle have no video signal or Render HUD. Two consecutive windows of output drops are required before reducing optional shaders. A low buffer or decoder drops suspend that decision. With the Auto quality profile and a non-Purist picture style, a paused seek can restore one tier after 90 seconds of measured headroom on AC. Renewed rendering pressure cancels the trial. Neon allows one trial per file.
 - Switching to battery keeps automatic quality active. Set `hardware.battery_guard` to `true` to cap the player at Lite and suspend smoothing on battery.
 - **Audio > Signal** shows input and output rates, channel counts, configured filters and sync. **Audio > Fine sync** adjusts delay in 10, 25 or 100 ms steps. Reset returns to zero. Neon-owned adjustments are scoped to the selected audio track and return to the prior delay when you switch tracks; outside timing overrides are left intact.
 - **Audio > Output device > Request exclusive output** is available for PCM on WASAPI, CoreAudio, AudioUnit and PipeWire. Confirm to pause and request the device for this file. Other apps may go silent. Choose **Return to shared output** to release it. An invalid route at the follow-up check cancels the request. A request cannot prove bit-perfect output.
-- Switching devices pauses active audio. Neon also pauses if an explicitly selected device disappears from mpv's list. Automatic OS routing can change without notice. Check the output before resuming. Saved volume is restored within mpv’s configured volume limit. A lower session cap does not overwrite the saved preference. Portable launches retain preferences; two running players merge independently changed volume and speed preferences.
+- Switching devices pauses active audio. Neon also pauses if an explicitly selected device disappears from mpv's list. Automatic OS routing can change without notice. Check the output before resuming. Neon’s speed controls refuse non-neutral changes while audio is actually using bitstream passthrough; resetting to 1.0x remains available. Custom mpv commands are not intercepted. Saved volume is restored within mpv’s configured volume limit. A lower session cap does not overwrite the saved preference. Portable launches retain preferences; two running players merge independently changed volume and speed preferences.
 - **Audio > Acoustics** waits for a PCM audio path before configuring Night Cinema or Headphone Crossfeed. **Filter initialized** means mpv confirms that the matching filter instance exists, not that the physical output is verified. Neon suspends its own filter and Smooth Pans during bitstream passthrough or a compatible passthrough request, then restores the requested profile on PCM. User filters are left intact; if a custom chain controls startup audio, explicitly select a profile to append it when the Neon label is available.
 - Neon leaves its custom shaders off for unrecognized transfer functions, PQ, HLG, wide-gamut sources, quarter-turn rotation and still images. A configured shader list describes the request. The display and driver determine the final output.
+- Debanding is off by default: bitrate and bit depth alone cannot establish visible banding. Toggle **Video > Deband** or press `b` for the current file, or enable it by default in preferences. Purist leaves optional processing off. Existing `video.deband_mode = "auto"` preferences mean Off; new choices are On and Off.
 
 `mpv.conf`, `input.conf` and the built-in `script-opts/*.conf` are generated deterministically from `neon.toml`. Put personal overrides in:
 
-- `user.conf` (included before conditional profiles in `mpv.conf`)
+- `user.conf` (included after the generated defaults in `mpv.conf`)
 - `user-input.conf` (appended to the end of `input.conf`)
 
-Explicit scaler, shader-list, deband, interpolation, video-sync, and subtitle visibility options in `user.conf` take priority over Neon automation. Local includes and applied profile references are respected; options in automatic profiles are reserved for the session because mpv does not expose which profile owns an individual option. Unreadable or ambiguous configuration conservatively reserves those controls. Other automation remains available. Restart mpv after editing. Session diagnostics list the reserved options.
+Explicit HDR peak detection, scaler, shader-list, deband, interpolation, video-sync, and subtitle visibility options in `user.conf` take priority over Neon automation. Local includes and applied profile references are respected; options in automatic profiles are reserved for the session because mpv does not expose which profile owns an individual option. Unreadable or ambiguous configuration conservatively reserves those controls. Other automation remains available. Restart mpv after editing. Session diagnostics list the reserved options.
 
 Open any of these files with `neon config edit user.conf`, `neon config edit user-input.conf`, or `neon config edit mpv.conf`. Generated output editing requires confirmation; add `--yes` only for intentional unattended access. `neon config path mpv.conf` prints the resolved file path.
 
@@ -199,7 +208,7 @@ Keep the top-level `schema_version`. Open `neon config edit` or use your own edi
 
 ## Calibration and cache testing
 
-The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced normally requires median below 31.25 ms and p95 below 37.5 ms, with at most one renderer drop. A tight Balanced pass can qualify when median and p95 are below the actual 24 fps deadline (about 41.7 ms), playback is paced correctly, and both renderer and decoder report zero drops. Tight passes are limited to the measured 24 fps workload; a 40 ms render is not extrapolated to faster or larger unmeasured content. Missing drop telemetry or unpaced playback cannot qualify. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A compact result never promotes larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. The profile records both tiers and explicitly marks whether the fast workload met the deadline. If even Lite misses the fast deadline, Lite remains a safety cap, not a claim of smooth playback. Profile limits outside measured workload report unmatched instead of pretending the safe cap was measured. Auto checks the actual shader plan against the measured source and output dimensions and playback rate, without extrapolating to larger axes. A plan with no optional shaders needs no measured limit. The standard workload measures CfL and ArtCNN; other shader chains require their own targeted measurement. Explicitly selected GPU adapters and different rendering backends cannot reuse the stored result. mpv does not expose the active GPU name and driver as properties; run `neon doctor` after hardware or driver changes and recalibrate if needed. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
+The 1280×720 benchmark requires a rendered image above 1664×936 on both axes. Smaller or unstable images leave the existing tier unchanged. New measurements use both median and 95th-percentile render time. At 24 fps each frame has about 41.7 ms. High requires median below 29.2 ms and p95 below 34.2 ms; Balanced normally requires median below 31.25 ms and p95 below 37.5 ms, with at most one renderer drop. A tight Balanced pass can qualify when median and p95 are below the actual 24 fps deadline (about 41.7 ms), playback is paced correctly, and both renderer and decoder report zero drops. Tight passes are limited to the measured 24 fps workload; a 40 ms render is not extrapolated to faster or larger unmeasured content. Missing drop telemetry or unpaced playback cannot qualify. Neon reports the failed thresholds and may measure a smaller source within the remaining time. A measured 720p result is never replaced by a compact result; compact records never promote larger unmeasured source/output dimensions. A second pass targets 60 fps by playing the same sample at 2.5×. The profile records both tiers and explicitly marks whether the fast workload met the deadline. If even Lite misses the fast deadline, Lite remains a safety cap, not a claim of smooth playback. Profile limits outside measured workload report unmatched instead of pretending the safe cap was measured. The Auto quality profile checks the actual shader plan against observed post-filter dimensions, measured output and playback rate, even when Anime or Cinema is selected manually. Purist disables optional processing. Fixed quality profiles explicitly bypass measurement limits, but retain enabled drop and battery protection. Measurements distinguish 8-bit SDR 4:2:0 (yuv420p or NV12) from 10-bit SDR 4:2:0 (yuv420p10 or P010). Missing renderer evidence, HDR and different surface classes do not inherit those measurements. A plan with no optional shaders needs no measured limit. The standard workload measures CfL and ArtCNN; other shader chains require their own targeted measurement. Explicitly selected GPU adapters and different rendering backends cannot reuse the stored result. mpv does not expose the active GPU name and driver as properties; run `neon doctor` after hardware or driver changes and recalibrate if needed. Run `neon calibrate` while plugged in and again on battery for separate limits. Battery measurements use `neon-battery.json`. With battery guard enabled, unmeasured battery workloads use at most Lite. Returning to AC defers the quality increase until a pause or the next file. Changing the benchmark shader files invalidates the measurements. Check `neon doctor` after a shader update.
 
 **Tools > Session** shows the selected filters. **Configured** means mpv read back the expected asset. **Timed pass** means a matching render pass reported positive timing in the fresh frame data. Some backends omit pass labels.
 
@@ -221,15 +230,34 @@ Click the ellipsis, right-click a row or press Right to open its actions. Choose
 
 With up to 8 GiB of detected RAM and at least six available logical processors, Neon sets five software decoder threads for a single 4K HEVC video at 20–30.1 fps including playback speed at open. A positive thread count in `user.conf` or an explicit command-line value takes priority. Use `--vd-lavc-threads=0` to test mpv's automatic choice. Calibration can use an 854×480 pattern on smaller displays.
 
-After a standard calibration, run `neon calibrate --workload native-1080p`,
-`--workload anime-upscale-1080p`, `--workload cinema-upscale-1080p` or
-`--workload downscale-4k` to measure another exact shader chain on the current
-display. Each targeted test runs fullscreen for up to 60 seconds; use a 1080p
-display for native 1080p or 4K downscale, and a larger display for 1080p upscale.
+Start with `neon calibrate` (8-bit SDR). If the 720p neural chain qualifies only
+for Lite, Neon keeps that measurement and tests lighter 720p chroma and SD anime
+workloads separately when the 60-second budget permits. A skipped or failed
+optional phase is reported and never saved as a measurement. Cancellation
+leaves all existing measurements unchanged. You can also run
+`neon calibrate --workload chroma-upscale-720p` independently; other targeted
+measurements are optional:
+
+| Media | Workload |
+| :--- | :--- |
+| SD anime (up to 854×480) | `sd-anime-upscale` |
+| 720p anime or cinema upscaled | `anime-upscale-720p` or `cinema-upscale-720p` |
+| 1080p on a 1080p display | `native-1080p` |
+| 1080p upscaled to a larger display | `anime-upscale-1080p` or `cinema-upscale-1080p` |
+| 4K SDR downscaled | `downscale-4k` |
+
+For 10-bit SDR content add `--bit-depth 10` to a matching targeted command
+after the standard calibration. The benchmark uses an actual HEVC 10-bit
+sample; it cannot substitute an 8-bit measurement. Each targeted test runs
+fullscreen for up to 60 seconds. Use a display appropriate for the requested
+geometry; these are not HDR shader benchmarks.
 Esc cancels without replacing existing records. Normal and battery workload
 records are independent. The standard profile remains active for its workload;
-additional records apply only to their measured source and rendered image size,
-renderer API and qualifying cadence, with untested shader chains excluded.
+additional records apply only to their measured source, rendered image size,
+SDR bit-depth class, renderer API and qualifying cadence, with untested shader
+chains excluded. SD anime records bound smaller source/output axes like the
+standard workload; all other targeted geometries are exact. A complete
+measured chain takes precedence over a higher-labelled incomplete subset.
 Supplemental files bind to the exact base receipt, so older managers can still read the standard measurement after rollback. Reinstall and update preserve both; if the base changes or supplemental evidence is stale, Neon reports the mismatch and does not reuse it. Changed standard shader files require redoing the standard calibration. These are synthetic test
 patterns, not guarantees for every codec, driver, clip or render size.
 
@@ -262,8 +290,12 @@ reader uses null audio/video output and a forced local media demuxer.
 The quality planner and subtitle selector are shared with the player.
 Container stream indexes are not mpv track IDs; the audio estimate can be
 overridden with `--audio-stream INDEX`. No remote provider lookup, visible playback,
-audio output or GPU benchmark is performed. Actual output size, color qualification,
-external subtitles, load and launch overrides are not known until playback.
+audio output or GPU benchmark is performed. The source transfer, primaries and
+rotation are reported when known. HDR, unsupported color spaces, and quarter-turn
+rotation exclude optional shader candidates; missing signal metadata is reported
+as unknown. SDR candidates are geometric estimates only: actual renderer size,
+output color, calibrated headroom, external subtitles and launch overrides are
+not known until playback.
 
 If the bootstrap installer refuses an unverified existing manager, download the
 recorded release archive and its `SHA256SUMS.txt` from [GitHub Releases](https://github.com/EithonX/mpv-neon/releases).
@@ -272,7 +304,7 @@ extracted manager with `--dir <installation-path> repair`. Do not execute the
 unverified manager. If the installed receipt is missing or corrupt, preserve
 your personal files and recover a verified backup or install into a new directory.
 
-`neon status` is offline; `neon check` compares with the selected channel.
+`neon status` is offline; `neon check` compares with the selected channel. Both inspect the installed release and configuration, not runtime compatibility. Normal playback requires a verified mpv 0.42 or newer; run `neon doctor` to diagnose the runtime. On Windows, a verified alternate runtime is reported by `status` and `doctor`; `update` retries the preferred pinned build, including when the Neon release is already current.
 Both return a failure exit status for unverified local integrity or configuration
 drift. A network error is not reported as a current release.
 `neon repair` uses the exact recorded release tag and archive checksum rather

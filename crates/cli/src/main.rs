@@ -1,6 +1,8 @@
 mod approval;
 mod atomic;
 mod calibrate;
+#[cfg(all(test, unix))]
+mod calibration_journeys;
 mod check;
 mod doctor;
 mod hardware;
@@ -28,9 +30,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use neon_core::config::{
-    HardwareTier, InputPreset, NeonConfig, TargetOs, TierSetting, UpdateChannel, compiler,
-};
+#[cfg(test)]
+use neon_core::config::HardwareTier;
+use neon_core::config::{InputPreset, NeonConfig, TargetOs, TierSetting, UpdateChannel, compiler};
 use neon_core::manifest::{AssetKind, Manifest};
 
 use crate::hardware::HardwareProfile;
@@ -57,7 +59,7 @@ const BUILD_VERSION: &str = match (
     name = "neon",
     version = BUILD_TAG,
     long_version = BUILD_VERSION,
-    about = "mpv, configured properly and kept intact.",
+    about = "mpv, made personal.",
     help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  recover     Review damaged installation records\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
     disable_help_subcommand = true
 )]
@@ -119,11 +121,13 @@ struct InstallOpts {
 enum RecoveryAction {
     /// Archive an invalid transaction journal without changing its backups.
     Journal {
+        /// Confirm archiving the journal without prompting.
         #[arg(long)]
         yes: bool,
     },
     /// Reconstruct missing ownership using only verified evidence.
     Ownership {
+        /// Confirm the reviewed ownership recovery without prompting.
         #[arg(long)]
         yes: bool,
     },
@@ -131,23 +135,27 @@ enum RecoveryAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Install Neon config, plugin, UI, shaders, scripts, fonts, and Windows runtime binaries.
+    /// Install Neon and prepare playback.
     Install {
+        /// Automatic hardware recommendation or a fixed picture-processing limit.
         #[arg(long, value_enum)]
         tier: Option<CliTier>,
+        /// Choose the default keyboard and mouse controls.
         #[arg(long, value_enum)]
         preset: Option<CliPreset>,
+        /// Choose a release channel.
         #[arg(long, value_enum)]
         channel: Option<CliChannel>,
-        /// Directory containing extracted release bundle (plugin + ui/neon_ui).
+        /// Use an extracted Neon release bundle.
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
+        /// Install using locally available, verified files only.
         #[arg(long)]
         offline: bool,
-        /// Skip downloading Windows runtime binaries (mpv, ffmpeg, yt-dlp, deno).
+        /// Skip runtime provisioning and verification (advanced).
         #[arg(long)]
         skip_binaries: bool,
-        /// Skip staging higher calibration tiers and any requested install benchmark.
+        /// Skip the requested install benchmark.
         #[arg(long)]
         skip_calibrate: bool,
         #[arg(long, hide = true)]
@@ -161,18 +169,22 @@ enum Commands {
     },
     /// Inspect the local installation without contacting release servers.
     Status {
+        /// Emit a structured local installation report.
         #[arg(long)]
         json: bool,
     },
-    /// Update Neon binary, plugin, UI, assets, and recompile configs.
+    /// Install the selected release, preserving personal files.
     Update {
+        /// Switch release channel after reviewing the target.
         #[arg(long, value_enum, conflicts_with = "offline")]
         channel: Option<CliChannel>,
+        /// Refresh verified managed files even if the release is current.
         #[arg(long, conflicts_with = "offline")]
         force: bool,
         /// Confirm a channel change, downgrade, or unknown installed release.
         #[arg(long)]
         yes: bool,
+        /// Rebuild local configuration without contacting release servers.
         #[arg(long)]
         offline: bool,
         #[arg(long, hide = true)]
@@ -186,8 +198,10 @@ enum Commands {
     },
     /// Launch Neon in GUI mode with optional files or URLs.
     Open {
+        /// Play without saving watch history or using online discovery.
         #[arg(long)]
         private: bool,
+        /// Start mpv without Neon scripts or configuration.
         #[arg(long)]
         safe: bool,
         /// Enable bounded disk read-ahead for compatible direct files.
@@ -196,10 +210,12 @@ enum Commands {
         /// Request isolated hover previews for eligible buffered direct links (implies --disk-buffer).
         #[arg(long, conflicts_with_all = ["safe", "private"])]
         online_previews: bool,
+        /// Files or URLs to add to playback.
         paths: Vec<String>,
     },
     /// Preview media treatment using local container metadata.
     Inspect {
+        /// Local media file to inspect.
         file: PathBuf,
         /// Hypothetical display dimensions, e.g. 1920x1080.
         #[arg(long, value_parser = inspect::parse_display)]
@@ -210,6 +226,7 @@ enum Commands {
         /// Choose a local metadata reader (default: mpv on Windows, FFprobe elsewhere).
         #[arg(long, value_enum, default_value_t)]
         metadata_source: inspect::MetadataSource,
+        /// Emit a structured media-treatment report.
         #[arg(long)]
         json: bool,
     },
@@ -218,6 +235,7 @@ enum Commands {
         /// Filter by title or path.
         #[arg(long)]
         search: Option<String>,
+        /// Emit structured local history records.
         #[arg(long)]
         json: bool,
         #[command(subcommand)]
@@ -230,6 +248,7 @@ enum Commands {
     },
     /// Inspect managed cache storage.
     Cache {
+        /// Emit a structured cache report.
         #[arg(long)]
         json: bool,
         #[command(subcommand)]
@@ -240,6 +259,7 @@ enum Commands {
         /// Edit preferences in the terminal instead.
         #[arg(long, conflicts_with = "page")]
         terminal: bool,
+        /// Open a particular preferences page.
         #[arg(long, value_enum)]
         page: Option<settings_window::Page>,
     },
@@ -270,18 +290,24 @@ enum Commands {
         /// Measure a specific playback workload without replacing other valid measurements.
         #[arg(long, value_enum, default_value = "standard")]
         workload: calibrate::CalibrationWorkload,
+        /// SDR sample depth. Ten-bit measurements require a targeted workload.
+        #[arg(long, value_enum, default_value = "8")]
+        bit_depth: calibrate::CalibrationBitDepth,
     },
     /// Compile neon.toml into mpv.conf, input.conf, and script-opts/*.conf.
     Apply,
     /// Switch input preset (default or potplayer) and re-apply.
     Preset {
+        /// Control preset to apply.
         #[arg(value_enum)]
         name: CliPreset,
     },
     /// Run system, mpv, plugin, shader, and font diagnostics.
     Doctor {
+        /// Format the local diagnostic report as Markdown.
         #[arg(long)]
         markdown: bool,
+        /// Emit structured local diagnostics.
         #[arg(long, conflicts_with = "markdown")]
         json: bool,
         /// Only include safe, structured fields for an issue report.
@@ -290,8 +316,9 @@ enum Commands {
     },
     #[command(about = "Register Neon with the desktop app launcher and file associations.")]
     Register,
-    /// Remove Neon-managed files while keeping user overrides optional.
+    /// Remove Neon, preserving personal files by default.
     Uninstall {
+        /// Also remove personal preferences, local history, and saved moments.
         #[arg(long)]
         purge_user: bool,
         /// Confirm removal without an interactive prompt.
@@ -301,7 +328,10 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
-    let mut cli = Cli::parse();
+    run_cli(Cli::parse())
+}
+
+fn run_cli(mut cli: Cli) -> ExitCode {
     ui::configure(ui::Options {
         color: cli.color,
         no_progress: cli.no_progress,
@@ -325,7 +355,7 @@ fn main() -> ExitCode {
             .map_err(|e| e.to_string())
             .and_then(|s| NeonConfig::from_install(&s, stage).map_err(|e| e.to_string()))
             .and_then(|cfg| compile_into_dir(&cfg, stage))
-            .and_then(|()| stage_preview_adapter(stage));
+            .and_then(|()| stage_script_adapters(stage));
         return match result {
             Ok(()) => {
                 println!("neon-compiled-v1");
@@ -402,6 +432,9 @@ fn main() -> ExitCode {
     }
     let is_install = matches!(cli.command, Commands::Install { .. });
     let is_uninstall = matches!(cli.command, Commands::Uninstall { .. });
+    if is_install && let Err(error) = ensure_fresh_install(&paths) {
+        return ui::command_error(&error);
+    }
     if !is_install
         && !atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
         && !paths.neon_toml_path().is_file()
@@ -452,9 +485,16 @@ fn main() -> ExitCode {
         json,
     } = &cli.command
     {
+        let file = match file.to_str() {
+            Some(value) => match normalize_media_path(value, cfg!(windows)) {
+                Ok(value) => PathBuf::from(value),
+                Err(error) => return ui::command_error(&error),
+            },
+            None => file.clone(),
+        };
         return match inspect::run(
             &paths,
-            file,
+            &file,
             *display,
             *audio_stream,
             *metadata_source,
@@ -596,6 +636,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if is_install && let Err(error) = ensure_fresh_install(&paths) {
+        return ui::command_error(&error);
+    }
     if install_setup.is_some()
         && (atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
             || atomic::has_transaction_journal(&paths.root_dir)
@@ -685,7 +728,10 @@ fn main() -> ExitCode {
             unreachable!()
         }
         Commands::Rollback { snapshot, .. } => cmd_rollback(&paths, snapshot.as_deref()),
-        Commands::Calibrate { workload } => match cmd_calibrate(&paths, workload.mode()) {
+        Commands::Calibrate {
+            workload,
+            bit_depth,
+        } => match cmd_calibrate(&paths, workload.mode(), bit_depth.depth()) {
             Ok(code) => return code,
             Err(e) => Err(e),
         },
@@ -992,6 +1038,61 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_media_path(value: &str, windows: bool) -> Result<String, String> {
+    const INVALID: &str = "Invalid local file URI. Use an absolute file URI or a raw local path.";
+    if !value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return Ok(value.to_owned());
+    }
+    let rest = &value[5..];
+    let path = if let Some(rest) = rest.strip_prefix("//") {
+        let slash = rest.find('/').ok_or(INVALID)?;
+        let authority = &rest[..slash];
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return Err(
+                "Remote file URI unsupported. Enter a native network path explicitly.".into(),
+            );
+        }
+        &rest[slash..]
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return Err(INVALID.into());
+    };
+    if path.contains(['?', '#']) {
+        return Err(INVALID.into());
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let mut byte = [0];
+            hex::decode_to_slice(bytes.get(i + 1..i + 3).ok_or(INVALID)?, &mut byte)
+                .map_err(|_| INVALID)?;
+            decoded.push(byte[0]);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).map_err(|_| INVALID)?;
+    if path.chars().any(char::is_control) || path.starts_with("//") || path.starts_with("/\\") {
+        return Err(INVALID.into());
+    }
+    if windows {
+        let bytes = path.as_bytes();
+        if !matches!(bytes, [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return Err(INVALID.into());
+        }
+        return Ok(path[1..].to_owned());
+    }
+    Ok(path)
+}
+
 fn open_args(
     paths: &InstallPaths,
     explicit_dir: bool,
@@ -1013,6 +1114,7 @@ fn open_args(
             "--load-scripts=no".to_string(),
             "--no-osc".to_string(),
             "--no-resume-playback".to_string(),
+            "--title=Neon".to_string(),
         ]);
     }
     if safe {
@@ -1058,21 +1160,32 @@ fn cmd_open(
         online_previews,
         history_resume,
     } = request;
+    let media_paths = media_paths
+        .iter()
+        .map(|path| normalize_media_path(path, cfg!(windows)))
+        .collect::<Result<Vec<_>, _>>()?;
     let private = private || std::env::var("NEON_PRIVATE").as_deref() == Ok("1");
     if history_resume.is_some() && (private || safe) {
         return Err("Saved history is unavailable during private or safe playback.".into());
     }
-    if !safe
-        && (atomic::has_transaction_journal(&paths.root_dir)
-            || atomic::has_install_marker(&paths.root_dir, &paths.config_dir))
-    {
-        launch::sync(paths).map_err(|error| match error {
+    let launch_guard = if !safe {
+        if !atomic::has_transaction_journal(&paths.root_dir)
+            && !atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+        {
+            return Err(format!(
+                "No Neon installation found at {}. Run neon install, or use neon open --safe to play without Neon.",
+                paths.root_dir.display()
+            ));
+        }
+        Some(launch::prepare_open(paths).map_err(|error| match error {
             launch::SyncError::InvalidSettings(message) => {
                 format!("{message} Use neon open --safe to play without Neon.")
             }
             launch::SyncError::Update(message) => message,
-        })?;
-    }
+        })?)
+    } else {
+        None
+    };
     let mut cmd = Command::new(&paths.mpv_bin);
     neon_core::child_env::strip_secrets(
         &mut cmd,
@@ -1097,7 +1210,7 @@ fn cmd_open(
             explicit_dir
                 || atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
                 || paths.neon_toml_path().is_file(),
-            media_paths,
+            &media_paths,
             private,
             safe,
         ));
@@ -1137,6 +1250,7 @@ fn cmd_open(
     }
     cmd.spawn()
         .map_err(|e| format!("Launch mpv ({}): {e}", paths.mpv_bin.display()))?;
+    drop(launch_guard);
     if state.is_none() && media_paths.is_empty() {
         notice::schedule(paths)
     }
@@ -1144,7 +1258,7 @@ fn cmd_open(
 }
 
 fn format_runtime_summary(summary: &provision::ProvisionSummary) -> String {
-    if summary.downloaded_count > 0 {
+    let mut text = if summary.downloaded_count > 0 {
         format!(
             "{} binaries ({} in {:.1}s)",
             summary.count,
@@ -1152,23 +1266,26 @@ fn format_runtime_summary(summary: &provision::ProvisionSummary) -> String {
             summary.elapsed_secs
         )
     } else if cfg!(windows) {
-        format!("{} binaries (up to date)", summary.count)
+        format!("{} binaries verified", summary.count)
     } else {
         "system mpv ready".to_string()
+    };
+    if summary.alternate_runtime_count > 0 {
+        text.push_str(&format!(" · {} alternate", summary.alternate_runtime_count));
     }
+    text
 }
 
-fn format_assets_summary(tier: HardwareTier, summary: &provision::ProvisionSummary) -> String {
+fn format_assets_summary(summary: &provision::ProvisionSummary) -> String {
     if summary.downloaded_count > 0 {
         format!(
-            "{} assets ({}, {} in {:.1}s)",
+            "{} assets (all profiles, {} in {:.1}s)",
             summary.count,
-            tier.as_str(),
             provision::format_size(summary.total_bytes),
             summary.elapsed_secs
         )
     } else {
-        format!("{} assets ({}, up to date)", summary.count, tier.as_str())
+        format!("{} assets (all profiles, up to date)", summary.count)
     }
 }
 
@@ -1185,18 +1302,6 @@ fn executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|meta| {
         meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0
-    })
-}
-
-#[cfg(not(target_os = "windows"))]
-fn tool_available(root_dir: &Path, name: &str) -> bool {
-    if executable_file(&root_dir.join(name)) {
-        return true;
-    }
-    std::env::var_os("PATH").is_some_and(|raw| {
-        std::env::split_paths(&raw)
-            .filter(|dir| dir.is_absolute())
-            .any(|dir| executable_file(&dir.join(name)))
     })
 }
 
@@ -1289,7 +1394,9 @@ fn missing_offline_requirements(
     let mut missing = Vec::new();
     for asset in manifest.assets_for_tier(cfg.effective_tier()) {
         let dest = paths.config_dir.join(&asset.dest);
-        if !offline_asset_ok(asset, &dest) {
+        if atomic::validate_destination_ancestors(&paths.root_dir, &dest).is_err()
+            || !offline_asset_ok(asset, &dest)
+        {
             missing.push(asset.dest.clone());
         }
     }
@@ -1299,10 +1406,6 @@ fn missing_offline_requirements(
             if !windows_tool_ok(&paths.root_dir.join(name)) {
                 missing.push(name.to_string());
             }
-        }
-        #[cfg(not(target_os = "windows"))]
-        if !tool_available(&paths.root_dir, "mpv") {
-            missing.push("mpv on PATH".to_string());
         }
     }
     missing
@@ -1335,6 +1438,22 @@ fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
     let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST)
         .map_err(|e| format!("parse embedded manifest: {e}"))?;
     cmd_install_with_manifest(paths, opts, &manifest)
+}
+
+fn ensure_fresh_install(paths: &InstallPaths) -> Result<(), String> {
+    if atomic::has_transaction_journal(&paths.root_dir) {
+        return Err("An incomplete installation transaction exists. Run neon doctor and recover it before installing. No installation files were changed.".into());
+    }
+    if atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        if !paths.neon_toml_path().is_file() {
+            return Err("An existing installation is missing neon.toml. Restore your settings backup, or review neon uninstall before reinstalling. No installation files were changed.".into());
+        }
+        return Err(format!(
+            "Neon is already installed at {}. Run neon update to change releases or neon repair to restore the installed release. No installation files were changed.",
+            paths.root_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn foreign_mpv_install(paths: &InstallPaths, opts: &InstallOpts) -> bool {
@@ -1405,11 +1524,15 @@ fn cmd_install_with_manifest(
     opts: &InstallOpts,
     manifest: &Manifest,
 ) -> Result<(), String> {
+    ensure_fresh_install(paths)?;
     if foreign_mpv_install(paths, opts) {
         return Err(format!(
             "Existing non-Neon files found at {}; choose another directory with --dir. Nothing was changed.",
             paths.root_dir.display()
         ));
+    }
+    if opts.offline && !opts.skip_binaries {
+        provision::require_supported_mpv(&paths.mpv_bin)?;
     }
     std::fs::create_dir_all(&paths.config_dir)
         .map_err(|e| format!("Cannot create configuration directory: {e}"))?;
@@ -1461,9 +1584,6 @@ fn cmd_install_with_manifest(
     if std::env::var("NEON_BOOTSTRAP_PATH_MANAGER").as_deref() == Ok("1") {
         atomic::write_atomic(&staging.join(".publish-path-manager"), b"1")?;
     }
-    if opts.offline && atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
-        return Err("Use update --offline to preserve installed assets".into());
-    }
     if opts.offline {
         let missing = missing_offline_requirements(paths, &cfg, opts.skip_binaries, manifest);
         if !missing.is_empty() {
@@ -1496,19 +1616,14 @@ fn cmd_install_with_manifest(
 
     let explicit_fixed_tier = opts.tier.is_some_and(|t| !matches!(t, CliTier::Auto));
 
-    if manifest
-        .assets
-        .iter()
-        .any(|a| a.dest == "scripts/.thumbfast-upstream.inc")
-    {
-        std::fs::write(
-            staging.join("scripts/thumbfast.lua"),
-            include_bytes!("thumbfast.lua"),
-        )
-        .map_err(|e| e.to_string())?;
+    for &(upstream, adapter, bytes) in provision::SCRIPT_ADAPTERS {
+        if manifest.assets.iter().any(|a| a.dest == upstream) {
+            std::fs::write(staging.join(adapter), bytes).map_err(|e| e.to_string())?;
+        }
     }
     if opts.offline {
-        for asset in manifest.assets_for_tier(cfg.effective_tier()) {
+        let required = manifest.assets_for_tier(cfg.effective_tier());
+        for asset in manifest.distribution_assets() {
             if !atomic::is_safe_relative_path(&asset.dest)
                 || !["scripts/", "fonts/", "shaders/"]
                     .iter()
@@ -1518,6 +1633,11 @@ fn cmd_install_with_manifest(
             }
             let source = paths.config_dir.join(&asset.dest);
             atomic::validate_destination_ancestors(&paths.root_dir, &source)?;
+            if !required.contains(&asset)
+                && (asset.archive_member.is_some() || !offline_asset_ok(asset, &source))
+            {
+                continue;
+            }
             if source.is_symlink() {
                 return Err(format!(
                     "Refusing linked offline asset: {}",
@@ -1558,22 +1678,9 @@ fn cmd_install_with_manifest(
                 ui::phase_done("Runtime", &format_runtime_summary(&rt));
             }
         }
-        let provision_tier = if cfg.hardware.tier == TierSetting::Auto
-            && !opts.skip_calibrate
-            && !explicit_fixed_tier
-        {
-            HardwareTier::High
-        } else {
-            cfg.effective_tier()
-        };
-        let assets = provision::provision_manifest_assets(
-            manifest,
-            provision_tier,
-            &staging,
-            paths,
-            &mut versions,
-        )?;
-        ui::phase_done("Assets", &format_assets_summary(provision_tier, &assets));
+        let assets =
+            provision::provision_manifest_assets(manifest, &staging, paths, &mut versions)?;
+        ui::phase_done("Assets", &format_assets_summary(&assets));
     }
     versions.record_install(&staging.join("manager"), install_identity)?;
     versions.record_bundle(&staging, paths.plugin_filename)?;
@@ -1582,6 +1689,7 @@ fn cmd_install_with_manifest(
     ui::status_live("Config", "compiling configuration...");
     compile_stage(&cfg, paths, &staging)?;
     let validate = || -> Result<(), String> {
+        ensure_fresh_install(paths)?;
         let current = match atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? {
             Some(_) => Some(settings::read(&path)?),
             None => None,
@@ -1590,12 +1698,6 @@ fn cmd_install_with_manifest(
             return Err("Settings changed during install. Retry.".into());
         }
         Ok(())
-    };
-    validate()?;
-    let snapshot = if atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
-        Some(atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?)
-    } else {
-        None
     };
     validate()?;
     let expected = initial
@@ -1608,9 +1710,6 @@ fn cmd_install_with_manifest(
         &paths.config_dir,
         Some(&expected),
     )?;
-    if let Some(snapshot) = snapshot {
-        atomic::prune_after_snapshot(&paths.root_dir, &snapshot)?;
-    }
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
     drop(player_guard);
 
@@ -1620,7 +1719,12 @@ fn cmd_install_with_manifest(
         && !explicit_fixed_tier
         && std::env::var("NEON_CALIBRATE").as_deref() == Ok("1")
     {
-        match apply_calibration(paths, &hw, neon_core::workload::WorkloadMode::Standard) {
+        match apply_calibration(
+            paths,
+            &hw,
+            neon_core::workload::WorkloadMode::Standard,
+            neon_core::workload::SampleDepth::Eight,
+        ) {
             Ok(CalibrationApply::Terminated) => {
                 return Err(
                     "Calibration terminated; install stopped before desktop registration"
@@ -1655,9 +1759,15 @@ fn cmd_install_with_manifest(
                 missing.join(", ")
             ));
         }
-        ui::outro("Ready. Run `neon open` to launch Neon.");
+        if opts.skip_binaries {
+            ui::outro("Installation files ready. Runtime verification was skipped.");
+        } else {
+            ui::outro("Ready. Run `neon open` to launch Neon.");
+        }
     } else if std::env::var("NEON_BOOTSTRAP_HANDOFF").as_deref() == Ok("1") {
         ui::outro("Neon installed. Finishing launcher setup.");
+    } else if opts.skip_binaries {
+        ui::outro("Installation files ready. Runtime verification was skipped.");
     } else if desktop_ready {
         ui::outro("Ready. Open \"Neon\" from your app launcher or run `neon open`.");
     } else {
@@ -1686,12 +1796,11 @@ fn compile_stage(cfg: &NeonConfig, paths: &InstallPaths, stage: &Path) -> Result
     compile_into_dir(cfg, stage)
 }
 
-fn stage_preview_adapter(stage: &Path) -> Result<(), String> {
-    if stage.join("scripts/.thumbfast-upstream.inc").is_file() {
-        atomic::write_atomic(
-            &stage.join("scripts/thumbfast.lua"),
-            include_bytes!("thumbfast.lua"),
-        )?;
+fn stage_script_adapters(stage: &Path) -> Result<(), String> {
+    for &(upstream, adapter, bytes) in provision::SCRIPT_ADAPTERS {
+        if stage.join(upstream).is_file() {
+            atomic::write_atomic(&stage.join(adapter), bytes)?;
+        }
     }
     Ok(())
 }
@@ -1814,6 +1923,8 @@ fn cmd_update_reviewed(
     if !suppress_header(no_header) {
         ui::header(if repair {
             "Repairing Neon"
+        } else if offline {
+            "Applying local configuration"
         } else {
             "Updating Neon"
         });
@@ -1857,31 +1968,59 @@ fn cmd_update_reviewed(
             return Err("This release change requires confirmation. Run neon update again to review the exact target.".into());
         }
     }
-    if let Some(release) = &resolved
-        && !force
-        && !repair
-        && channel.is_none()
-        && previous.release_tag() == Some(release.tag.as_str())
-        && previous
-            .source("neon")
-            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.expected_hash))
-        && install_files_complete(paths)
-        && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
-            .is_ok_and(|manifest| previous.intact(paths, &manifest, cfg.effective_tier()))
-        && launch::script_opts_intact(&paths.config_dir)
-        && launch::script_opts_match(&paths.config_dir, &cfg)
-        && !launch::drifted(&paths.config_dir.join("mpv.conf"))
-        && !launch::drifted(&paths.config_dir.join("input.conf"))
-    {
-        ui::phase_done("Release", &format!("{ch_label} (up to date)"));
-        if launch::sync_locked(paths)? {
-            ui::phase_done("Config", "applied local edits");
-        }
-        ui::outro("Already up to date.");
-        return Ok(());
-    }
+    let same_release_intact = resolved.as_ref().is_some_and(|release| {
+        !force
+            && !repair
+            && channel.is_none()
+            && BUILD_TAG == release.tag
+            && previous.release_tag() == Some(release.tag.as_str())
+            && previous
+                .source("neon")
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.expected_hash))
+            && install_files_complete(paths)
+            && Manifest::from_json_str(provision::EMBEDDED_MANIFEST).is_ok_and(|manifest| {
+                previous.distribution_intact(paths, &manifest, cfg.effective_tier())
+            })
+            && launch::script_opts_intact(&paths.config_dir)
+            && launch::script_opts_match(&paths.config_dir, &cfg)
+            && !launch::drifted(&paths.config_dir.join("mpv.conf"))
+            && !launch::drifted(&paths.config_dir.join("input.conf"))
+    });
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
+    let mut runtime_review = None;
+    if same_release_intact {
+        let manifest =
+            Manifest::from_json_str(provision::EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
+        let mut versions = previous.clone();
+        let rt = provision::provision_runtime_binaries(
+            &manifest,
+            hardware::detect_avx2(),
+            paths,
+            &staging,
+            &mut versions,
+        )?;
+        if rt.downloaded_count == 0 {
+            validate()?;
+            if rt.alternate_runtime_count > 0
+                && !previous.distribution_intact(paths, &manifest, cfg.effective_tier())
+            {
+                return Err("Managed files changed during runtime review. Retry.".into());
+            }
+            ui::phase_done("Release", &format!("{ch_label} (up to date)"));
+            ui::phase_done("Runtime", &format_runtime_summary(&rt));
+            if launch::sync_locked(paths)? {
+                ui::phase_done("Config", "applied local edits");
+            }
+            ui::outro(if rt.alternate_runtime_count == 0 {
+                "Already up to date."
+            } else {
+                "Release up to date. Verified alternate runtime retained."
+            });
+            return Ok(());
+        }
+        runtime_review = Some((versions, rt));
+    }
     let mut pending_receipt = None;
     if !offline {
         for dir in ["fonts", "shaders"] {
@@ -1889,7 +2028,11 @@ fn cmd_update_reviewed(
                 .map_err(|e| format!("mkdir {}: {e}", staging.join(dir).display()))?;
         }
         let release = staging.join("bundle");
-        let mut versions = provision::Versions::load(paths, force)?;
+        let (mut versions, reviewed_runtime) = if let Some((versions, rt)) = runtime_review {
+            (versions, Some(rt))
+        } else {
+            (provision::Versions::load(paths, force)?, None)
+        };
         let rel = provision::fetch_and_stage_neon_release(
             resolved.as_ref().expect("resolved when online"),
             &release,
@@ -1911,20 +2054,22 @@ fn cmd_update_reviewed(
             .map_err(|e| format!("Missing release manifest: {e}"))?;
         let manifest = Manifest::from_json_str(&raw)
             .map_err(|e| format!("parse {}: {e}", release.join("manifest.json").display()))?;
-        let rt = provision::provision_runtime_binaries(
-            &manifest,
-            hardware::detect_avx2(),
-            paths,
-            &staging,
-            &mut versions,
-        )?;
+        let rt = match reviewed_runtime {
+            Some(rt) => rt,
+            None => provision::provision_runtime_binaries(
+                &manifest,
+                hardware::detect_avx2(),
+                paths,
+                &staging,
+                &mut versions,
+            )?,
+        };
         if rt.count > 0 {
             ui::phase_done("Runtime", &format_runtime_summary(&rt));
         }
-        let tier = cfg.effective_tier();
         let assets =
-            provision::provision_manifest_assets(&manifest, tier, &staging, paths, &mut versions)?;
-        ui::phase_done("Assets", &format_assets_summary(tier, &assets));
+            provision::provision_manifest_assets(&manifest, &staging, paths, &mut versions)?;
+        ui::phase_done("Assets", &format_assets_summary(&assets));
         pending_receipt = Some(versions);
         let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
         std::fs::rename(release.join(bin), staging.join("manager"))
@@ -1935,6 +2080,9 @@ fn cmd_update_reviewed(
         settings::stage(paths, &staging, &cfg, &["updates.channel"])?;
     }
     if offline {
+        if let Err(error) = provision::require_profile_shaders(paths, cfg.effective_tier()) {
+            ui::phase_warn("Quality profile", &error);
+        }
         compile_stage(&cfg, paths, &staging)?;
     } else {
         validate()?;
@@ -1970,6 +2118,8 @@ fn cmd_update_reviewed(
 
     ui::outro(if repair {
         "Neon repaired. Your preferences are intact."
+    } else if offline {
+        "Configuration updated. Installed release unchanged."
     } else {
         "Update complete."
     });
@@ -2108,6 +2258,7 @@ fn apply_calibration(
     paths: &InstallPaths,
     hw: &HardwareProfile,
     mode: neon_core::workload::WorkloadMode,
+    depth: neon_core::workload::SampleDepth,
 ) -> Result<CalibrationApply, String> {
     validate_existing_config(paths)?;
     let current = || {
@@ -2121,6 +2272,9 @@ fn apply_calibration(
         .map_err(|e| e.to_string())?
         .schema_version;
     let standard = mode == neon_core::workload::WorkloadMode::Standard;
+    if standard && depth != neon_core::workload::SampleDepth::Eight {
+        return Err("Run standard 8-bit calibration first; choose --workload anime-upscale-720p --bit-depth 10 or another matching targeted workload.".into());
+    }
     if !standard {
         if schema != 2 {
             return Err(
@@ -2140,7 +2294,7 @@ fn apply_calibration(
             );
         }
     }
-    let mut result = match calibrate::run_calibration(paths, hw, mode)? {
+    let mut result = match calibrate::run_calibration(paths, hw, mode, depth, schema == 2)? {
         calibrate::CalibrationOutcome::Completed(result) => result,
         calibrate::CalibrationOutcome::Cancelled => {
             ui::phase_info("Calibration", "cancelled; settings unchanged");
@@ -2191,10 +2345,24 @@ fn apply_calibration(
         if standard {
             let mut base = measurement;
             if let Some(previous) = previous {
+                let mut retained = 0;
                 for record in previous.additional {
+                    if base.additional.iter().any(|fresh| {
+                        fresh.mode == record.mode && fresh.bit_depth == record.bit_depth
+                    }) {
+                        continue;
+                    }
                     if base.merge_measurement(record).is_err() {
                         ui::phase_info("Calibration", "Incompatible prior measurement not reused.");
+                    } else {
+                        retained += 1;
                     }
+                }
+                if retained > 0 {
+                    ui::phase_info(
+                        "Retained",
+                        &format!("{retained} previous compatible workload records"),
+                    );
                 }
             }
             result.profile = Some(base);
@@ -2213,30 +2381,26 @@ fn apply_calibration(
         let measured = matrix
             .additional
             .iter()
-            .find(|record| record.mode == mode)
+            .find(|record| record.mode == mode && record.bit_depth == depth)
             .ok_or("Targeted measurement missing")?;
-        ui::phase_info(
-            "Measured",
-            &format!(
-                "{} · {} × {} · 24 fps {} · 60 fps {}{}",
-                mode.label(),
-                measured.width,
-                measured.height,
-                measured.cinema.as_str(),
-                measured.fast.as_str(),
-                if measured.fast_qualified == Some(false) {
-                    " (deadline missed)"
-                } else {
-                    ""
-                }
-            ),
-        );
+        ui::phase_info("Measured", &measured.summary());
         ui::phase_info(
             "Calibration",
             &format!(
                 "{} workload records retained for this power mode.",
                 matrix.additional.len() + 1
             ),
+        );
+    }
+    if standard
+        && let Some(command) = result
+            .profile
+            .as_ref()
+            .and_then(neon_core::workload::Workload::chroma_followup)
+    {
+        ui::phase_info(
+            "Lighter 720p",
+            &format!("Measure chroma separately: {command}"),
         );
     }
     if result.battery {
@@ -2261,6 +2425,16 @@ fn apply_calibration(
                 }
             ),
         );
+        if standard && !profile.additional.is_empty() {
+            ui::phase_info(
+                "Workloads",
+                &format!(
+                    "{} records · peak {}",
+                    profile.additional.len() + 1,
+                    profile.maximum_tier().as_str()
+                ),
+            );
+        }
         return Ok(CalibrationApply::Applied);
     }
     let prev_tier = cfg.hardware.calibrated_tier;
@@ -2269,7 +2443,7 @@ fn apply_calibration(
         neon_core::workload::Workload::maximum_tier,
     );
     apply_config_transaction(paths, &cfg, true, result.profile.as_ref(), standard)?;
-    if standard && let Some(profile) = result.profile {
+    if standard && let Some(profile) = result.profile.as_ref() {
         if profile.fast_qualified == Some(false) {
             ui::phase_warn("60 fps", "Lite safety cap · benchmark missed deadline");
         } else {
@@ -2286,14 +2460,21 @@ fn apply_calibration(
         }
     }
 
-    ui::phase_done(
-        "Calibration",
-        &format!(
+    let summary = match result.profile.as_ref() {
+        Some(profile) if standard && !profile.additional.is_empty() => format!(
+            "{} workload records · standard {} · peak {} ({})",
+            profile.additional.len() + 1,
+            profile.cinema.as_str(),
+            profile.maximum_tier().as_str(),
+            result.summary_detail,
+        ),
+        _ => format!(
             "{} ({})",
             result.chosen_tier.as_str(),
             result.summary_detail
         ),
-    );
+    };
+    ui::phase_done("Calibration", &summary);
 
     if result.chosen_tier != prev_tier
         && let Ok(manifest) = Manifest::from_json_str(EMBEDDED_MANIFEST)
@@ -2322,11 +2503,12 @@ fn apply_calibration(
 fn cmd_calibrate(
     paths: &InstallPaths,
     mode: neon_core::workload::WorkloadMode,
+    depth: neon_core::workload::SampleDepth,
 ) -> Result<ExitCode, String> {
     load_existing_config(paths)?;
     ui::header("Neon Calibrate");
     let hw = HardwareProfile::detect();
-    match apply_calibration(paths, &hw, mode)? {
+    match apply_calibration(paths, &hw, mode, depth)? {
         CalibrationApply::Applied => {
             ui::outro("Calibration applied.");
             Ok(ExitCode::SUCCESS)
@@ -2420,6 +2602,11 @@ fn apply_config_transaction(
 fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
     let cfg = load_existing_config(paths)?;
     ui::header("Neon Apply");
+    if atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
+        && let Err(error) = provision::require_profile_shaders(paths, cfg.effective_tier())
+    {
+        ui::phase_warn("Quality profile", &error);
+    }
     apply_config_transaction(paths, &cfg, false, None, true)?;
     ui::phase_done(
         "Config",
@@ -2932,16 +3119,15 @@ fn mutation_review(
                 "Remove: managed components, installation records and verified snapshots".into(),
             ];
             if *purge_user {
-                lines.push(
-                    "Remove permanently: preferences, overrides, viewing history and saved moments"
-                        .into(),
-                );
+                lines.push("Remove permanently: preferences, calibration and overrides".into());
+                lines.push("Remove permanently: viewing history and saved moments".into());
                 lines.push("Keep: media files and unverified or unrelated data".into());
             } else {
                 lines.push(
-                    "Keep: preferences, calibration, overrides, viewing history, saved moments, media files and unverified data"
+                    "Keep: preferences, calibration, overrides, viewing history, saved moments"
                         .into(),
                 );
+                lines.push("Keep: media files and unverified data".into());
             }
             if let MutationPlan::Uninstall { host: true, .. } = &plan {
                 lines.push("Remove Neon-owned desktop and PATH integration where present".into());
@@ -3725,6 +3911,43 @@ fn cmd_uninstall(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_cli_help_explains_commands_and_arguments() {
+        use clap::CommandFactory;
+
+        fn validate(command: &clap::Command) {
+            assert!(command.get_about().is_some(), "{}", command.get_name());
+            for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                assert!(
+                    arg.get_help().is_some(),
+                    "{}: {} has no help",
+                    command.get_name(),
+                    arg.get_id()
+                );
+            }
+            for child in command
+                .get_subcommands()
+                .filter(|child| !child.is_hide_set())
+            {
+                validate(child);
+            }
+        }
+
+        let mut command = Cli::command();
+        command.build();
+        validate(&command);
+        for value in ["audio", "sound"] {
+            let cli = Cli::try_parse_from(["neon", "settings", "--page", value]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Settings {
+                    page: Some(settings_window::Page::Sound),
+                    ..
+                }
+            ));
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4668,18 +4891,45 @@ echo neon-compiled-v1
     #[cfg(windows)]
     #[test]
     fn deferred_windows_cleanup_obeys_same_lock_and_generation() {
+        use std::io::Read;
+
         let base = atomic::staging(&std::env::temp_dir()).unwrap();
         let paths = InstallPaths::resolve(Some(&base));
         let manager = paths.root_dir.join("neon.exe");
         std::fs::write(&manager, "manager").unwrap();
         let digest = provision::digest(&manager).unwrap();
         let system = platform::env_absolute_path("SystemRoot").unwrap();
-        let mut parent = std::process::Command::new(system.join("System32/cmd.exe"))
-            .args(["/C", "exit", "0"])
+        let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--list",
+                "--exact",
+                "tests::deferred_windows_cleanup_obeys_same_lock_and_generation",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let parent_id = parent.id().to_string();
-        assert!(parent.wait().unwrap().success());
+        let status = parent.wait().unwrap();
+        let mut listed = String::new();
+        let mut error = String::new();
+        parent
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut listed)
+            .unwrap();
+        parent
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        assert!(status.success(), "parent fixture failed: {status}: {error}");
+        assert!(
+            listed.contains("tests::deferred_windows_cleanup_obeys_same_lock_and_generation: test"),
+            "parent fixture did not list expected test: {listed}"
+        );
         let powershell = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let run = |token: &str| {
             std::process::Command::new(&powershell)
@@ -4729,6 +4979,7 @@ echo neon-compiled-v1
         );
         assert!(!manager.exists());
         assert!(base.join(atomic::ROOT_MANAGER_LOCK).is_file());
+        drop(parent);
         drop(atomic::lock(&base).unwrap());
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -4987,6 +5238,64 @@ echo neon-compiled-v1
     }
 
     #[test]
+    fn open_local_file_uris_preserve_exact_identity() {
+        for value in [
+            "file:///tmp/Film%20%C3%A9%20%23%2525.mkv",
+            "file:/tmp/Film%20%C3%A9%20%23%2525.mkv",
+            "file://localhost/tmp/Film%20%C3%A9%20%23%2525.mkv",
+            "FILE://LOCALHOST/tmp/Film%20%C3%A9%20%23%2525.mkv",
+        ] {
+            assert_eq!(
+                normalize_media_path(value, false).unwrap(),
+                "/tmp/Film é #%25.mkv"
+            );
+        }
+        assert_eq!(
+            normalize_media_path("file://localhost/C%3A/Movies/a%20b.mkv", true).unwrap(),
+            "C:/Movies/a b.mkv"
+        );
+        assert_eq!(
+            normalize_media_path("file:///C:%5CMovies/a.mkv", true).unwrap(),
+            "C:\\Movies/a.mkv"
+        );
+        for raw in [
+            "--no-pause",
+            "বাংলা Film #100%.mkv",
+            "trailing.mkv ",
+            "./file:relative.mkv",
+            r"\\server\share\a.mkv",
+        ] {
+            assert_eq!(normalize_media_path(raw, true).unwrap(), raw);
+            assert_eq!(normalize_media_path(raw, false).unwrap(), raw);
+        }
+        for value in [
+            "file://server/share/a.mkv",
+            "file://user@localhost/a.mkv",
+            "file://localhost",
+            "file:relative.mkv",
+            "file:",
+            "file:///tmp/a%ZZ.mkv",
+            "file:///tmp/a%2",
+            "file:///tmp/a%.mkv",
+            "file:///tmp/a%FF.mkv",
+            "file:///tmp/a%00.mkv",
+            "file:///tmp/a%0A.mkv",
+            "file:///tmp/a%C2%85.mkv",
+            "file:///tmp/a#fragment",
+            "file:///tmp/a?query",
+            "file:////server/share/a.mkv",
+            "file://localhost/%2fserver/share/a.mkv",
+            "file://localhost/%5cserver/share/a.mkv",
+        ] {
+            assert!(normalize_media_path(value, false).is_err(), "{value}");
+            assert!(normalize_media_path(value, true).is_err(), "{value}");
+        }
+        assert!(normalize_media_path("file:///relative/drive.mkv", true).is_err());
+        assert!(normalize_media_path("file:///C:drive.mkv", true).is_err());
+        assert!(normalize_media_path("file:///C:/a%2523.mkv", true).is_ok());
+    }
+
+    #[test]
     fn j01_custom_path_with_spaces_keeps_single_file_and_config_dir() {
         let base = std::env::temp_dir().join("Neon Test Café");
         let paths = InstallPaths::resolve(Some(&base));
@@ -5012,6 +5321,7 @@ echo neon-compiled-v1
             "--load-scripts=no",
             "--no-osc",
             "--no-resume-playback",
+            "--title=Neon",
             "--save-watch-history=no",
             "--save-position-on-quit=no",
             "--autocreate-playlist=no",

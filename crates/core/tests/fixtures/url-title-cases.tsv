@@ -1,0 +1,13 @@
+https://user:synthetic@example.invalid/LongOpaqueDirectoryABCDEFGHIJKLMNOPQRSTUV/Film.D@bbe.2006.DVDRip.x264.mkv?token=SYNTHETIC	Film.D@bbe.2006.DVDRip.x264.mkv
+https://example.invalid/Film.D%40bbe.2006.DVDRip.x264.mkv?signature=SYNTHETIC	Film.D@bbe.2006.DVDRip.x264.mkv
+https://example.invalid/LongOpaqueDirectoryABCDEFGHIJKLMNOPQRSTUV/Show%20One.mkv?token=SYNTHETIC	Show One.mkv
+https://user:synthetic@example.invalid/Folder/Film.mkv#fragment	Film.mkv
+https://example.invalid/0123456789abcdef0123456789abcdef.mkv	-
+https://example.invalid/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef.mkv	-
+https://example.invalid/Release.ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef.mkv	-
+https://example.invalid/Display%2Fprivate.mkv	-
+https://example.invalid/Display%5Cprivate.mkv	-
+https://example.invalid/Display%3Ftoken%3DSYNTHETIC.mkv	-
+https://example.invalid/Display%3ASYNTHETIC.mkv	-
+https://example.invalid/Display%26token%3DSYNTHETIC.mkv	-
+https://example.invalid/Display%23token.mkv	-

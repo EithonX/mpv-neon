@@ -298,3 +298,23 @@ fn bounded_track_specific_history() {
     assert!(lines.cues(1).is_empty());
     assert_eq!(lines.cues(2).len(), 1);
 }
+
+#[test]
+fn played_dialogue_search_reveals_late_match_on_selected_track() {
+    let mut lines = PlayedLines::default();
+    lines.record(
+        4,
+        6.0,
+        format!("{}Café at the end", "Earlier context. ".repeat(45)),
+    );
+    let hits = neon_core::subs::search::search_cues(lines.cues(4), "café", 12);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].start_sec, 6.0);
+    let hit = &hits[0];
+    assert_eq!(
+        &hit.snippet[hit.match_start_byte..hit.match_end_byte],
+        "Café"
+    );
+    assert!(neon_core::subs::search::search_cues(lines.cues(5), "café", 12).is_empty());
+    assert!(neon_core::subs::search::search_cues(lines.cues(4), "not present", 12).is_empty());
+}

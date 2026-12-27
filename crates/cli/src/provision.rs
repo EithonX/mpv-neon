@@ -6,13 +6,25 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use neon_core::config::{HardwareTier, UpdateChannel};
-use neon_core::manifest::{Manifest, ManifestAsset};
+use neon_core::manifest::{AssetKind, Manifest, ManifestAsset};
 use sha2::{Digest, Sha256};
 
 use crate::platform::InstallPaths;
 use crate::ui;
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
+pub(crate) const SCRIPT_ADAPTERS: &[(&str, &str, &[u8])] = &[
+    (
+        "scripts/.thumbfast-upstream.inc",
+        "scripts/thumbfast.lua",
+        include_bytes!("thumbfast.lua"),
+    ),
+    (
+        "scripts/.pause-indicator-upstream.inc",
+        "scripts/pause_indicator_lite.lua",
+        include_bytes!("pause_indicator_lite.lua"),
+    ),
+];
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/mpv-neon/releases";
@@ -37,6 +49,71 @@ pub fn resolve_tool(root_dir: &Path, name: &str) -> PathBuf {
         return local;
     }
     PathBuf::from(bin_name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MpvVersionStatus {
+    Supported,
+    TooOld,
+    Unverified,
+}
+
+pub(crate) fn mpv_version_status(line: &str) -> MpvVersionStatus {
+    let mut words = line.split_whitespace();
+    if words.next() != Some("mpv") {
+        return MpvVersionStatus::Unverified;
+    }
+    let token = words.next().unwrap_or("");
+    let token = token.strip_prefix('v').unwrap_or(token);
+    let clean = token.split('-').next().unwrap_or(token);
+    let mut parts = clean.split('.');
+    match (
+        parts.next().and_then(|part| part.parse::<u32>().ok()),
+        parts.next().and_then(|part| part.parse::<u32>().ok()),
+    ) {
+        (Some(major), Some(minor)) if parts.all(|part| part.parse::<u32>().is_ok()) => {
+            if (major, minor) >= (0, 42) {
+                MpvVersionStatus::Supported
+            } else {
+                MpvVersionStatus::TooOld
+            }
+        }
+        _ => MpvVersionStatus::Unverified,
+    }
+}
+
+pub(crate) fn inspect_mpv(mpv_bin: &Path) -> Result<(String, MpvVersionStatus), String> {
+    let mut command = std::process::Command::new(mpv_bin);
+    command.arg("--version");
+    let output =
+        crate::proc::run_output_timeout_limited(&mut command, Duration::from_secs(10), 64 * 1024)
+            .map_err(|e| format!("Cannot run mpv --version ({}): {e}", mpv_bin.display()))?;
+    if !output.status.success() {
+        return Err(format!("mpv --version failed ({})", output.status));
+    }
+    let version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(512)
+        .collect::<String>();
+    let status = mpv_version_status(&version);
+    Ok((version, status))
+}
+
+pub(crate) fn require_supported_mpv(mpv_bin: &Path) -> Result<(), String> {
+    match inspect_mpv(mpv_bin) {
+        Ok((_, MpvVersionStatus::Supported)) => Ok(()),
+        Ok((version, MpvVersionStatus::TooOld)) => Err(format!(
+            "{version} is unsupported. Neon requires mpv 0.42 or newer."
+        )),
+        Ok((version, MpvVersionStatus::Unverified)) => Err(format!(
+            "Cannot verify mpv version ({version}). Neon requires mpv 0.42 or newer."
+        )),
+        Err(error) => Err(format!("{error}. Neon requires mpv 0.42 or newer.")),
+    }
 }
 
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
@@ -339,6 +416,7 @@ pub struct ProvisionSummary {
     pub downloaded_count: usize,
     pub total_bytes: u64,
     pub elapsed_secs: f64,
+    pub alternate_runtime_count: usize,
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -593,7 +671,7 @@ pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     download_bytes_labeled(url, None, None)
 }
 
-#[derive(Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Versions {
     files: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -831,9 +909,10 @@ impl Versions {
         for key in files {
             self.record(&key, source.clone(), &stage.join(&key))?;
         }
-        let adapter = "scripts/thumbfast.lua";
-        if stage.join(adapter).is_file() {
-            self.record(adapter, source.clone(), &stage.join(adapter))?;
+        for &(_, adapter, _) in SCRIPT_ADAPTERS {
+            if stage.join(adapter).is_file() {
+                self.record(adapter, source.clone(), &stage.join(adapter))?;
+            }
         }
         let key = format!("scripts/{plugin}");
         self.record(&key, source, &stage.join(&key))
@@ -858,12 +937,10 @@ impl Versions {
         ] {
             required.insert(format!("scripts/neon_ui/{name}"));
         }
-        if manifest
-            .assets
-            .iter()
-            .any(|a| a.dest == "scripts/.thumbfast-upstream.inc")
-        {
-            required.insert("scripts/thumbfast.lua".into());
+        for &(upstream, adapter, _) in SCRIPT_ADAPTERS {
+            if manifest.assets.iter().any(|a| a.dest == upstream) {
+                required.insert(adapter.into());
+            }
         }
         for asset in manifest.assets_for_tier(tier) {
             required.insert(asset.dest.clone());
@@ -908,6 +985,42 @@ impl Versions {
         self.missing_coverage(paths, manifest, tier).is_empty()
             && self.pinned_mismatches(manifest, tier).is_empty()
             && self.mismatched(paths).is_empty()
+    }
+
+    pub fn distribution_intact(
+        &self,
+        paths: &InstallPaths,
+        manifest: &Manifest,
+        tier: HardwareTier,
+    ) -> bool {
+        let Ok(Some(ownership)) = crate::atomic::load_ownership(&paths.config_dir) else {
+            return false;
+        };
+        self.missing_coverage(paths, manifest, tier).is_empty()
+            && manifest.distribution_assets().into_iter().all(|asset| {
+                ownership.config_files.contains(&asset.dest)
+                    && self.files.get(&asset.dest).is_some_and(|(source, hash)| {
+                        source == &format!("{}:{:?}", asset.sha256, asset.archive_member)
+                            && (asset.archive_member.is_some()
+                                || hash.eq_ignore_ascii_case(&asset.sha256))
+                    })
+            })
+            && self.mismatched(paths).is_empty()
+    }
+
+    pub(crate) fn all_profile_shaders_ready(
+        &self,
+        paths: &InstallPaths,
+        manifest: &Manifest,
+    ) -> bool {
+        let Ok(Some(ownership)) = crate::atomic::load_ownership(&paths.config_dir) else {
+            return false;
+        };
+        manifest
+            .distribution_assets()
+            .into_iter()
+            .filter(|asset| asset.kind == AssetKind::Shader)
+            .all(|asset| verified_shader_asset(paths, asset, Some(&ownership), Some(self)))
     }
 
     pub fn mismatched(&self, paths: &InstallPaths) -> Vec<String> {
@@ -1000,16 +1113,293 @@ impl Versions {
     }
 }
 
-pub fn provision_manifest_assets(
+fn verify_file_digest(root: &Path, file: &Path, expected: &str) -> bool {
+    crate::atomic::validate_destination_ancestors(root, file).is_ok()
+        && digest(file).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+fn verified_shader_asset(
+    paths: &InstallPaths,
+    asset: &ManifestAsset,
+    ownership: Option<&crate::atomic::OwnershipReceipt>,
+    versions: Option<&Versions>,
+) -> bool {
+    ownership.is_some_and(|receipt| receipt.config_files.contains(&asset.dest))
+        && versions.is_some_and(|versions| {
+            versions
+                .recorded_digest(&asset.dest)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
+        })
+        && verify_file_digest(
+            &paths.root_dir,
+            &paths.config_dir.join(&asset.dest),
+            &asset.sha256,
+        )
+}
+
+struct GeneratedAdapterRecord {
+    adapter: &'static str,
+    upstream: &'static str,
+    adapter_digest: String,
+    upstream_digest: String,
+}
+
+struct GeneratedReceiptCompletion {
+    receipt: Versions,
+    ownership: crate::atomic::OwnershipReceipt,
+    additions: Vec<GeneratedAdapterRecord>,
+}
+
+fn generated_receipt_completion_for(
+    paths: &InstallPaths,
     manifest: &Manifest,
     tier: HardwareTier,
+    versions: &Versions,
+    running_tag: &str,
+    running_binary: &Path,
+) -> Option<GeneratedReceiptCompletion> {
+    if versions.release_tag() != Some(running_tag)
+        || !SCRIPT_ADAPTERS.iter().any(|(upstream, adapter, _)| {
+            versions.recorded_digest(adapter).is_none()
+                && manifest.assets.iter().any(|asset| asset.dest == *upstream)
+        })
+    {
+        return None;
+    }
+    let source = versions.source("neon")?;
+    if source.len() != 64 || !source.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let manager = versions.recorded_digest("neon")?;
+    if !verify_file_digest(
+        &paths.root_dir,
+        &paths.root_dir.join(crate::atomic::manager_filename()),
+        manager,
+    ) || !digest(running_binary).is_ok_and(|actual| actual.eq_ignore_ascii_case(manager))
+    {
+        return None;
+    }
+    let ownership = crate::atomic::load_ownership(&paths.config_dir)
+        .ok()
+        .flatten()?;
+    let mut receipt = versions.clone();
+    let mut additions = Vec::new();
+    for &(upstream, adapter, bytes) in SCRIPT_ADAPTERS {
+        let Some(asset) = manifest.assets.iter().find(|asset| asset.dest == upstream) else {
+            continue;
+        };
+        let expected = hex::encode(Sha256::digest(bytes));
+        if asset.archive_member.is_some()
+            || !ownership.config_files.iter().any(|path| path == upstream)
+            || !ownership.config_files.iter().any(|path| path == adapter)
+            || versions.source(upstream) != Some(format!("{}:None", asset.sha256).as_str())
+            || !versions
+                .recorded_digest(upstream)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
+            || !verify_file_digest(
+                &paths.root_dir,
+                &paths.config_dir.join(upstream),
+                &asset.sha256,
+            )
+            || !verify_file_digest(&paths.root_dir, &paths.config_dir.join(adapter), &expected)
+        {
+            return None;
+        }
+        if let Some(recorded) = versions.recorded_digest(adapter) {
+            if !recorded.eq_ignore_ascii_case(&expected) || versions.source(adapter) != Some(source)
+            {
+                return None;
+            }
+            continue;
+        }
+        receipt
+            .files
+            .insert(adapter.into(), (source.to_owned(), expected.clone()));
+        additions.push(GeneratedAdapterRecord {
+            adapter,
+            upstream,
+            adapter_digest: expected,
+            upstream_digest: asset.sha256.clone(),
+        });
+    }
+    if additions.is_empty() || !receipt.intact(paths, manifest, tier) {
+        return None;
+    }
+    Some(GeneratedReceiptCompletion {
+        receipt,
+        ownership,
+        additions,
+    })
+}
+
+pub(crate) fn pending_generated_adapter_receipts(
+    paths: &InstallPaths,
+    manifest: &Manifest,
+    tier: HardwareTier,
+    versions: &Versions,
+) -> bool {
+    std::env::current_exe().ok().is_some_and(|running| {
+        generated_receipt_completion_for(
+            paths,
+            manifest,
+            tier,
+            versions,
+            crate::BUILD_TAG,
+            &running,
+        )
+        .is_some()
+    })
+}
+
+fn complete_generated_adapter_receipts_for(
+    paths: &InstallPaths,
+    _lock: &crate::atomic::ManagerLock,
+    manifest: &Manifest,
+    tier: HardwareTier,
+    running_tag: &str,
+    running_binary: &Path,
+) -> Result<bool, String> {
+    let Some(versions) = Versions::read_receipt(paths)? else {
+        return Ok(false);
+    };
+    let Some(completion) = generated_receipt_completion_for(
+        paths,
+        manifest,
+        tier,
+        &versions,
+        running_tag,
+        running_binary,
+    ) else {
+        return Ok(false);
+    };
+    if Versions::read_receipt(paths)?.as_ref() != Some(&versions)
+        || crate::atomic::load_ownership(&paths.config_dir)?.as_ref() != Some(&completion.ownership)
+        || completion.additions.iter().any(|record| {
+            !verify_file_digest(
+                &paths.root_dir,
+                &paths.config_dir.join(record.adapter),
+                &record.adapter_digest,
+            ) || !verify_file_digest(
+                &paths.root_dir,
+                &paths.config_dir.join(record.upstream),
+                &record.upstream_digest,
+            )
+        })
+    {
+        return Err(
+            "Installation changed during generated script receipt verification. Retry.".into(),
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(&completion.receipt).map_err(|e| e.to_string())?;
+    crate::atomic::write_atomic_in(
+        &paths.root_dir,
+        &paths.config_dir.join("installed-versions.json"),
+        &bytes,
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn complete_generated_adapter_receipts(
+    paths: &InstallPaths,
+    lock: &crate::atomic::ManagerLock,
+    tier: HardwareTier,
+) -> Result<bool, String> {
+    let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
+    let running = std::env::current_exe().map_err(|e| e.to_string())?;
+    complete_generated_adapter_receipts_for(
+        paths,
+        lock,
+        &manifest,
+        tier,
+        crate::BUILD_TAG,
+        &running,
+    )
+}
+
+pub(crate) fn verify_playback_adapters(paths: &InstallPaths) -> Result<(), String> {
+    let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
+    let ownership =
+        crate::atomic::load_ownership(&paths.config_dir)?.ok_or("Missing ownership receipt")?;
+    let versions = Versions::read_receipt(paths)?.ok_or("Missing versions receipt")?;
+    for &(upstream, adapter, bytes) in SCRIPT_ADAPTERS {
+        let Some(asset) = manifest.assets.iter().find(|asset| asset.dest == upstream) else {
+            continue;
+        };
+        if versions.release_tag().is_none()
+            && !ownership
+                .config_files
+                .iter()
+                .any(|path| path == adapter || path == upstream)
+            && versions.recorded_digest(adapter).is_none()
+            && versions.recorded_digest(upstream).is_none()
+        {
+            continue;
+        }
+        let upstream_ok = ownership.config_files.iter().any(|path| path == upstream)
+            && versions
+                .recorded_digest(upstream)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
+            && verify_file_digest(
+                &paths.root_dir,
+                &paths.config_dir.join(upstream),
+                &asset.sha256,
+            );
+        let adapter_ok = ownership.config_files.iter().any(|path| path == adapter)
+            && versions.source(adapter) == versions.source("neon")
+            && versions.recorded_digest(adapter).is_some_and(|hash| {
+                (versions.release_tag() != Some(crate::BUILD_TAG)
+                    || hash.eq_ignore_ascii_case(&hex::encode(Sha256::digest(bytes))))
+                    && verify_file_digest(&paths.root_dir, &paths.config_dir.join(adapter), hash)
+            });
+        if !upstream_ok || !adapter_ok {
+            return Err(format!(
+                "{adapter} or its pinned upstream script is missing, modified or unverified. Run neon repair."
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn require_profile_shaders(
+    paths: &InstallPaths,
+    tier: HardwareTier,
+) -> Result<(), String> {
+    let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).map_err(|e| e.to_string())?;
+    let shaders: Vec<_> = manifest
+        .assets_for_tier(tier)
+        .into_iter()
+        .filter(|asset| asset.kind == AssetKind::Shader)
+        .collect();
+    if shaders.is_empty() {
+        return Ok(());
+    }
+    let ownership = crate::atomic::load_ownership(&paths.config_dir)?;
+    let versions = Versions::read_receipt(paths)?;
+    let missing: Vec<_> = shaders
+        .into_iter()
+        .filter(|asset| !verified_shader_asset(paths, asset, ownership.as_ref(), versions.as_ref()))
+        .map(|asset| asset.dest.as_str())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} profile requires verified shader assets: {}. Run neon update online, then retry.",
+            tier.as_str(),
+            missing.join(", ")
+        ))
+    }
+}
+
+pub fn provision_manifest_assets(
+    manifest: &Manifest,
     stage: &Path,
     paths: &InstallPaths,
     versions: &mut Versions,
 ) -> Result<ProvisionSummary, String> {
     let started = Instant::now();
     ui::status_live("Assets", "checking manifest...");
-    let assets = manifest.assets_for_tier(tier);
+    let assets = manifest.distribution_assets();
     for asset in &assets {
         let supported = crate::atomic::is_safe_relative_path(&asset.dest)
             && ["scripts/", "fonts/", "shaders/"]
@@ -1077,6 +1467,7 @@ pub fn provision_manifest_assets(
         downloaded_count,
         total_bytes,
         elapsed_secs: started.elapsed().as_secs_f64(),
+        ..ProvisionSummary::default()
     })
 }
 
@@ -1093,36 +1484,149 @@ pub fn provision_runtime_binaries(
     }
     #[cfg(not(windows))]
     {
-        let _ = (manifest, avx2, paths, stage, versions);
-        Ok(check_unix_system_binaries())
+        let _ = (manifest, avx2, stage, versions);
+        require_supported_mpv(&paths.mpv_bin)?;
+        Ok(ProvisionSummary {
+            count: 1,
+            ..ProvisionSummary::default()
+        })
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn check_unix_system_binaries() -> ProvisionSummary {
-    let mpv_ok = neon_core::child_env::command("mpv")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !mpv_ok {
-        let hint = if cfg!(target_os = "macos") {
-            "brew install mpv ffmpeg yt-dlp deno"
-        } else if Path::new("/usr/bin/pacman").is_file() {
-            "sudo pacman -S mpv ffmpeg yt-dlp deno"
-        } else if Path::new("/usr/bin/dnf").is_file() {
-            "sudo dnf install mpv ffmpeg yt-dlp"
-        } else {
-            "sudo apt-get install mpv ffmpeg yt-dlp"
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct RuntimeAlternate {
+    pub component: String,
+    pub selected_version: String,
+    pub preferred_version: String,
+}
+
+impl RuntimeAlternate {
+    pub(crate) fn detail(&self) -> String {
+        format!(
+            "{}: verified alternate {} (preferred {}).",
+            self.component, self.selected_version, self.preferred_version
+        )
+    }
+}
+
+#[cfg(any(windows, test))]
+const RUNTIME_NAMES: [&str; 4] = ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"];
+
+#[cfg(any(windows, test))]
+fn runtime_pin_matches(
+    versions: &Versions,
+    paths: &InstallPaths,
+    name: &str,
+    pin: &neon_core::manifest::PinnedBinary,
+) -> bool {
+    versions.files.get(name).is_some_and(|(source, digest)| {
+        source == &format!("{}#{}", pin.url, pin.sha256)
+            && (name != "yt-dlp.exe" || digest.eq_ignore_ascii_case(&pin.sha256))
+            && verify_file_digest(&paths.root_dir, &paths.root_dir.join(name), digest)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn runtime_alternates_for(
+    versions: &Versions,
+    paths: &InstallPaths,
+    manifest: &Manifest,
+    avx2: bool,
+    owned_runtime: &[String],
+) -> Vec<RuntimeAlternate> {
+    let Some(bins) = &manifest.upstream_binaries else {
+        return Vec::new();
+    };
+    RUNTIME_NAMES
+        .into_iter()
+        .filter_map(|name| {
+            if !owned_runtime.iter().any(|owned| owned == name) {
+                return None;
+            }
+            let pins = bins.windows_pins(name, avx2);
+            let preferred = *pins.first()?;
+            let selected = pins
+                .iter()
+                .skip(1)
+                .find(|pin| runtime_pin_matches(versions, paths, name, pin))?;
+            Some(RuntimeAlternate {
+                component: name.into(),
+                selected_version: selected.version.clone(),
+                preferred_version: preferred.version.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn runtime_alternates(
+    versions: &Versions,
+    paths: &InstallPaths,
+    manifest: &Manifest,
+    avx2: bool,
+) -> Vec<RuntimeAlternate> {
+    #[cfg(windows)]
+    {
+        let Ok(Some(ownership)) = crate::atomic::load_ownership(&paths.config_dir) else {
+            return Vec::new();
         };
-        ui::phase_warn("Runtime", &format!("mpv not on PATH; run: {hint}"));
-        return ProvisionSummary::default();
+        runtime_alternates_for(versions, paths, manifest, avx2, &ownership.runtime_files)
     }
-    ProvisionSummary {
-        count: 1,
-        downloaded_count: 0,
-        total_bytes: 0,
-        elapsed_secs: 0.0,
+    #[cfg(not(windows))]
+    {
+        let _ = (versions, paths, manifest, avx2);
+        Vec::new()
     }
+}
+
+#[cfg(any(windows, test))]
+struct RuntimeSelection<'a> {
+    pin: &'a neon_core::manifest::PinnedBinary,
+    bytes: Option<Vec<u8>>,
+    failures: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+fn select_runtime_pin<'a>(
+    name: &str,
+    pins: &[&'a neon_core::manifest::PinnedBinary],
+    force_preferred: bool,
+    mut current: impl FnMut(&neon_core::manifest::PinnedBinary) -> bool,
+    mut download: impl FnMut(&neon_core::manifest::PinnedBinary) -> Result<Vec<u8>, String>,
+) -> Result<RuntimeSelection<'a>, String> {
+    if pins.is_empty() {
+        return Err(format!(
+            "manifest.json does not pin {name}; refusing to download an unpinned runtime"
+        ));
+    }
+    let mut failures = Vec::new();
+    for (index, &pin) in pins.iter().enumerate() {
+        let verified = current(pin);
+        let refresh_verified_preferred = verified && index == 0 && force_preferred;
+        if verified && !refresh_verified_preferred {
+            return Ok(RuntimeSelection {
+                pin,
+                bytes: None,
+                failures,
+            });
+        }
+        match download(pin).and_then(|bytes| verify_sha256(&bytes, &pin.sha256).map(|()| bytes)) {
+            Ok(bytes) => {
+                return Ok(RuntimeSelection {
+                    pin,
+                    bytes: Some(bytes),
+                    failures,
+                });
+            }
+            Err(error) if refresh_verified_preferred => {
+                return Err(format!(
+                    "{name} {} refresh failed: {error}. The verified installed preferred build was kept; no older alternate was installed.",
+                    pin.version
+                ));
+            }
+            Err(error) => failures.push(format!("{name} {}: {error}", pin.version)),
+        }
+    }
+    Err(failures.join("; "))
 }
 
 #[cfg(target_os = "windows")]
@@ -1140,44 +1644,48 @@ fn provision_windows_binaries(
         .ok_or("Missing runtime sources")?;
     let runtime = stage.join("runtime");
     std::fs::create_dir(&runtime).map_err(|e| format!("mkdir {}: {e}", runtime.display()))?;
-    let names = ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"];
     let mut downloaded_count = 0usize;
     let mut total_bytes = 0u64;
-    for name in names {
+    let mut alternate_runtime_count = 0usize;
+    let owned_runtime = crate::atomic::load_ownership(&paths.config_dir)?
+        .map(|receipt| receipt.runtime_files)
+        .unwrap_or_default();
+    for name in RUNTIME_NAMES {
         let pins = bins.windows_pins(name, avx2);
-        if pins.is_empty() {
-            return Err(format!(
-                "manifest.json does not pin {name}; refusing to download an unpinned runtime"
-            ));
+        let selected = select_runtime_pin(
+            name,
+            &pins,
+            versions.force,
+            |pin| {
+                owned_runtime.iter().any(|owned| owned == name)
+                    && runtime_pin_matches(versions, paths, name, pin)
+            },
+            |pin| download_bytes_labeled(&pin.url, Some("Runtime"), Some(name)),
+        )?;
+        if !selected.failures.is_empty() {
+            alternate_runtime_count += 1;
+            ui::phase_warn(
+                "Runtime",
+                &format!(
+                    "{}; {} verified alternate {}. The preferred build will be retried on neon update.",
+                    selected.failures.join("; "),
+                    if selected.bytes.is_some() {
+                        "using"
+                    } else {
+                        "keeping"
+                    },
+                    selected.pin.version
+                ),
+            );
         }
-        if pins.iter().any(|pin| {
-            versions.current(
-                name,
-                &format!("{}#{}", pin.url, pin.sha256),
-                &paths.root_dir.join(name),
-            ) && (name != "yt-dlp.exe"
-                || versions
-                    .files
-                    .get(name)
-                    .is_some_and(|(_, hash)| hash.eq_ignore_ascii_case(&pin.sha256)))
-        }) {
-            ui::status_live("Runtime", &format!("{name} (up to date)"));
+        let Some(bytes) = selected.bytes else {
+            ui::status_live(
+                "Runtime",
+                &format!("{name} {} (verified)", selected.pin.version),
+            );
             continue;
-        }
-        let mut fetched: Option<(Vec<u8>, String)> = None;
-        let mut failures = Vec::new();
-        for pin in &pins {
-            match download_bytes_labeled(&pin.url, Some("Runtime"), Some(name))
-                .and_then(|bytes| verify_sha256(&bytes, &pin.sha256).map(|()| bytes))
-            {
-                Ok(bytes) => {
-                    fetched = Some((bytes, format!("{}#{}", pin.url, pin.sha256)));
-                    break;
-                }
-                Err(e) => failures.push(format!("{} {}: {e}", name, pin.version)),
-            }
-        }
-        let (bytes, source) = fetched.ok_or_else(|| failures.join("; "))?;
+        };
+        let source = format!("{}#{}", selected.pin.url, selected.pin.sha256);
         downloaded_count += 1;
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         let dest = runtime.join(name);
@@ -1207,10 +1715,11 @@ fn provision_windows_binaries(
     }
     ui::clear_live();
     Ok(ProvisionSummary {
-        count: names.len(),
+        count: RUNTIME_NAMES.len(),
         downloaded_count,
         total_bytes,
         elapsed_secs: started.elapsed().as_secs_f64(),
+        alternate_runtime_count,
     })
 }
 
@@ -1497,6 +2006,7 @@ pub fn fetch_and_stage_neon_release(
         downloaded_count,
         total_bytes,
         elapsed_secs: started.elapsed().as_secs_f64(),
+        ..ProvisionSummary::default()
     })
 }
 
@@ -1645,6 +2155,234 @@ pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preferred_runtime_is_retried_before_verified_alternate() {
+        use neon_core::manifest::PinnedBinary;
+        let pin = |version: &str, bytes: &[u8]| PinnedBinary {
+            version: version.into(),
+            url: format!("https://github.com/test/runtime/releases/download/{version}/mpv.7z"),
+            sha256: hex::encode(Sha256::digest(bytes)),
+        };
+        let preferred = pin("v2", b"preferred");
+        let alternate = pin("v1", b"alternate");
+        let pins = [&preferred, &alternate];
+        let mut attempts = Vec::new();
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            false,
+            |pin| pin == &alternate,
+            |pin| {
+                attempts.push(pin.version.clone());
+                Ok(b"preferred".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, ["v2"]);
+        assert_eq!(selected.pin, &preferred);
+        assert_eq!(selected.bytes.as_deref(), Some(&b"preferred"[..]));
+        assert!(selected.failures.is_empty());
+
+        let mut attempts = Vec::new();
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            false,
+            |pin| pin == &alternate,
+            |pin| {
+                attempts.push(pin.version.clone());
+                Ok(b"corrupt preferred".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            attempts,
+            ["v2"],
+            "verified alternate must not be redownloaded"
+        );
+        assert_eq!(selected.pin, &alternate);
+        assert!(selected.bytes.is_none());
+        assert!(selected.failures[0].contains("SHA-256 mismatch"));
+
+        let mut attempts = Vec::new();
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            false,
+            |_| false,
+            |pin| {
+                attempts.push(pin.version.clone());
+                if pin == &preferred {
+                    Err("network unavailable".into())
+                } else {
+                    Ok(b"alternate".to_vec())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, ["v2", "v1"]);
+        assert_eq!(selected.pin, &alternate);
+        assert_eq!(selected.bytes.as_deref(), Some(&b"alternate"[..]));
+        assert!(selected.failures[0].contains("network unavailable"));
+        let failure =
+            select_runtime_pin("mpv.exe", &pins, false, |_| false, |_| Err("outage".into()))
+                .err()
+                .unwrap();
+        assert!(failure.contains("mpv.exe v2: outage") && failure.contains("mpv.exe v1: outage"));
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            false,
+            |pin| pin == &preferred,
+            |_| panic!("verified preferred was re-downloaded"),
+        )
+        .unwrap();
+        assert_eq!(selected.pin, &preferred);
+        assert!(selected.bytes.is_none() && selected.failures.is_empty());
+    }
+
+    #[test]
+    fn forced_refresh_preserves_verified_preferred_on_download_failure() {
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        let pins = manifest
+            .upstream_binaries
+            .as_ref()
+            .unwrap()
+            .windows_pins("mpv.exe", true);
+        let mut preferred = (*pins[0]).clone();
+        let mut alternate = (*pins[1]).clone();
+        preferred.sha256 = hex::encode(Sha256::digest(b"preferred payload"));
+        alternate.sha256 = hex::encode(Sha256::digest(b"alternate payload"));
+        let pins = [&preferred, &alternate];
+        for failure in ["network unavailable", "invalid checksum"] {
+            let mut attempts = Vec::new();
+            let result = select_runtime_pin(
+                "mpv.exe",
+                &pins,
+                true,
+                |pin| pin == &preferred,
+                |pin| {
+                    attempts.push(pin.version.clone());
+                    if pin == &preferred {
+                        if failure == "invalid checksum" {
+                            Ok(b"tampered preferred".to_vec())
+                        } else {
+                            Err(failure.into())
+                        }
+                    } else {
+                        Ok(b"alternate payload".to_vec())
+                    }
+                },
+            );
+            let error = result.err().expect(
+                "forced refresh must not replace verified preferred runtime with older alternate",
+            );
+            assert!(
+                error.contains("verified installed preferred build was kept"),
+                "{error}"
+            );
+            assert!(error.contains(&preferred.version));
+            assert_eq!(attempts, [preferred.version.clone()]);
+        }
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            true,
+            |pin| pin == &preferred,
+            |pin| {
+                assert_eq!(pin, &preferred);
+                Ok(b"preferred payload".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.pin, &preferred);
+        assert_eq!(selected.bytes.as_deref(), Some(&b"preferred payload"[..]));
+        assert!(selected.failures.is_empty());
+
+        let mut attempts = Vec::new();
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            true,
+            |pin| pin == &alternate,
+            |pin| {
+                attempts.push(pin.version.clone());
+                Err("network unavailable".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [preferred.version.clone()]);
+        assert_eq!(selected.pin, &alternate);
+        assert!(selected.bytes.is_none());
+        assert!(selected.failures[0].contains("network unavailable"));
+        let selected = select_runtime_pin(
+            "mpv.exe",
+            &pins,
+            true,
+            |pin| pin == &alternate,
+            |pin| {
+                assert_eq!(pin, &preferred);
+                Ok(b"preferred payload".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.pin, &preferred);
+        assert_eq!(selected.bytes.as_deref(), Some(&b"preferred payload"[..]));
+        assert!(selected.failures.is_empty());
+    }
+
+    #[test]
+    fn runtime_alternate_requires_current_owned_digest_and_reports_exact_pins() {
+        let root = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let paths = InstallPaths::resolve(Some(&root));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let manifest = Manifest::from_json_str(EMBEDDED_MANIFEST).unwrap();
+        let pins = manifest
+            .upstream_binaries
+            .as_ref()
+            .unwrap()
+            .windows_pins("mpv.exe", true);
+        let [preferred, alternate] = pins.as_slice() else {
+            panic!("fixture requires both real pins")
+        };
+        let file = paths.root_dir.join("mpv.exe");
+        std::fs::write(&file, "fixture verified extracted runtime").unwrap();
+        let mut versions = Versions::default();
+        versions
+            .record(
+                "mpv.exe",
+                format!("{}#{}", alternate.url, alternate.sha256),
+                &file,
+            )
+            .unwrap();
+        assert!(
+            runtime_alternates_for(&versions, &paths, &manifest, true, &[]).is_empty(),
+            "unowned file cannot be reported verified"
+        );
+        let owned = vec!["mpv.exe".into()];
+        let reported = runtime_alternates_for(&versions, &paths, &manifest, true, &owned);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].selected_version, alternate.version);
+        assert_eq!(reported[0].preferred_version, preferred.version);
+        assert!(reported[0].detail().contains(&alternate.version));
+        assert!(reported[0].detail().contains(&preferred.version));
+        std::fs::write(&file, "tampered runtime").unwrap();
+        assert!(runtime_alternates_for(&versions, &paths, &manifest, true, &owned).is_empty());
+        assert!(!runtime_pin_matches(
+            &versions, &paths, "mpv.exe", alternate
+        ));
+        versions
+            .record(
+                "mpv.exe",
+                format!("{}#{}", preferred.url, preferred.sha256),
+                &file,
+            )
+            .unwrap();
+        assert!(runtime_pin_matches(&versions, &paths, "mpv.exe", preferred));
+        assert!(runtime_alternates_for(&versions, &paths, &manifest, true, &owned).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn corrupt_install_receipt_is_never_an_empty_install_even_with_force() {
         let base = std::env::temp_dir().join(format!("neon-versions-load-{}", std::process::id()));
@@ -2257,12 +2995,260 @@ mod tests {
                 &paths.config_dir.join("shaders/a.glsl"),
             )
             .unwrap();
-        let result =
-            provision_manifest_assets(&manifest, HardwareTier::High, &stage, &paths, &mut versions);
+        let result = provision_manifest_assets(&manifest, &stage, &paths, &mut versions);
         assert!(result.err().unwrap().contains("future_lut"));
         assert!(!stage.join("shaders/a.glsl").is_file());
         assert!(!stage.join("luts").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generated_adapter_completion_requires_exact_managed_release_evidence() {
+        let base = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let paths = InstallPaths::resolve(Some(&base.join("install")));
+        let config = &paths.config_dir;
+        let manager = paths.root_dir.join(crate::atomic::manager_filename());
+        let plugin = format!("scripts/{}", paths.plugin_filename);
+        let adapter = "scripts/pause_indicator_lite.lua";
+        let upstream_path = "scripts/.pause-indicator-upstream.inc";
+        std::fs::create_dir_all(config.join("scripts/neon_ui")).unwrap();
+        let native = crate::tests::native_plugin_bytes();
+        let mut manager_bytes = native.clone();
+        manager_bytes.push(1);
+        std::fs::write(&manager, &manager_bytes).unwrap();
+        std::fs::write(config.join(&plugin), &native).unwrap();
+        let mut core = vec![plugin.clone()];
+        for name in [
+            "main.lua",
+            "pages.lua",
+            "renderer.lua",
+            "widgets.lua",
+            "neon_i18n.lua",
+        ] {
+            let relative = format!("scripts/neon_ui/{name}");
+            std::fs::write(config.join(&relative), "return {}").unwrap();
+            core.push(relative);
+        }
+        let upstream = b"fixture pinned upstream";
+        let pin = hex::encode(Sha256::digest(upstream));
+        let manifest = Manifest::from_json_str(&serde_json::json!({
+            "schema_version":1,"assets":[{
+                "id":"pause_indicator_lite","kind":"script","repo":"test/fixture","version":"v1",
+                "url":"https://example.invalid/pause.lua","dest":upstream_path,
+                "tiers":["lite","balanced","high"],"sha256":pin
+            }]
+        }).to_string()).unwrap();
+        let tag = "v0.1.0-beta.12";
+        let source = "a".repeat(64);
+        let mut current = Versions {
+            release_tag: Some(tag.into()),
+            ..Versions::default()
+        };
+        current.record("neon", source.clone(), &manager).unwrap();
+        for relative in &core {
+            current
+                .record(relative, source.clone(), &config.join(relative))
+                .unwrap();
+        }
+        let runtime_files: Vec<String> = if cfg!(windows) {
+            ["mpv.exe", "ffmpeg.exe", "yt-dlp.exe", "deno.exe"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for name in &runtime_files {
+            let file = paths.root_dir.join(name);
+            std::fs::write(&file, &native).unwrap();
+            current
+                .record(name, "fixture runtime".into(), &file)
+                .unwrap();
+        }
+        let write_ownership = |files: Vec<String>| {
+            std::fs::write(
+                crate::atomic::ownership_path(config),
+                serde_json::to_vec(&crate::atomic::OwnershipReceipt {
+                    schema_version: 1,
+                    config_files: files,
+                    runtime_files: runtime_files.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        std::fs::write(config.join(upstream_path), upstream).unwrap();
+        current
+            .record(
+                upstream_path,
+                format!("{pin}:None"),
+                &config.join(upstream_path),
+            )
+            .unwrap();
+        let wrapper = include_bytes!("pause_indicator_lite.lua");
+        std::fs::write(config.join(adapter), wrapper).unwrap();
+        current.save(config).unwrap();
+        let owned = core
+            .into_iter()
+            .chain([
+                "installed-versions.json".into(),
+                adapter.into(),
+                upstream_path.into(),
+            ])
+            .collect::<Vec<_>>();
+        write_ownership(owned.clone());
+        let receipt_path = config.join("installed-versions.json");
+        let before = std::fs::read(&receipt_path).unwrap();
+        let pending = |versions: &Versions| {
+            generated_receipt_completion_for(
+                &paths,
+                &manifest,
+                HardwareTier::Lite,
+                versions,
+                tag,
+                &manager,
+            )
+        };
+        assert!(pending(&current).is_some());
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), before);
+        assert!(!paths.root_dir.join("snapshots").exists());
+        assert!(!paths.root_dir.join(".neon-release").exists());
+        assert!(
+            generated_receipt_completion_for(
+                &paths,
+                &manifest,
+                HardwareTier::Lite,
+                &current,
+                "v0.1.0-beta.13",
+                &manager
+            )
+            .is_none()
+        );
+        assert!(
+            generated_receipt_completion_for(
+                &paths,
+                &manifest,
+                HardwareTier::Lite,
+                &current,
+                tag,
+                &config.join(&plugin)
+            )
+            .is_none()
+        );
+
+        let lock = crate::atomic::lock(&paths.root_dir).unwrap();
+        assert!(crate::atomic::lock(&paths.root_dir).is_err());
+        let complete = || {
+            complete_generated_adapter_receipts_for(
+                &paths,
+                &lock,
+                &manifest,
+                HardwareTier::Lite,
+                tag,
+                &manager,
+            )
+            .unwrap()
+        };
+        std::fs::write(config.join(adapter), "modified script").unwrap();
+        assert!(pending(&current).is_none());
+        assert!(!complete());
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), before);
+        std::fs::write(config.join(adapter), wrapper).unwrap();
+        write_ownership(
+            owned
+                .iter()
+                .filter(|path| *path != adapter)
+                .cloned()
+                .collect(),
+        );
+        assert!(pending(&current).is_none());
+        assert!(!complete());
+        write_ownership(owned);
+        std::fs::write(config.join(upstream_path), "modified upstream").unwrap();
+        assert!(pending(&current).is_none());
+        assert!(!complete());
+        std::fs::write(config.join(upstream_path), upstream).unwrap();
+        let ui = config.join("scripts/neon_ui/main.lua");
+        std::fs::write(&ui, "modified core script").unwrap();
+        assert!(pending(&current).is_none());
+        assert!(!complete());
+        std::fs::write(&ui, "return {}").unwrap();
+        let mut missing = current.clone();
+        missing.files.remove("scripts/neon_ui/main.lua");
+        missing.save(config).unwrap();
+        assert!(pending(&missing).is_none());
+        assert!(!complete());
+        let mut recorded_wrong = current.clone();
+        recorded_wrong
+            .files
+            .insert(adapter.into(), (source.clone(), "0".repeat(64)));
+        recorded_wrong.save(config).unwrap();
+        assert!(pending(&recorded_wrong).is_none());
+        assert!(!complete());
+        current.save(config).unwrap();
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), before);
+        assert!(pending(&current).is_some());
+
+        assert!(complete());
+        let completed = Versions::read_receipt(&paths).unwrap().unwrap();
+        assert_eq!(
+            completed.files.get(adapter),
+            Some(&(source, hex::encode(Sha256::digest(wrapper))))
+        );
+        let completed_bytes = std::fs::read(&receipt_path).unwrap();
+        assert!(!complete());
+        assert_eq!(std::fs::read(&receipt_path).unwrap(), completed_bytes);
+        assert!(!paths.root_dir.join("snapshots").exists());
+        drop(lock);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn online_asset_staging_keeps_the_complete_profile_inventory() {
+        let base = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let paths = InstallPaths::resolve(Some(&base.join("install")));
+        let stage = base.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let mut assets = Vec::new();
+        let mut versions = Versions::default();
+        for (name, tier, bytes) in [
+            ("lite", "lite", b"lite bytes".as_slice()),
+            ("balanced", "balanced", b"balanced bytes".as_slice()),
+            ("high", "high", b"high bytes".as_slice()),
+        ] {
+            let dest = format!("shaders/{name}.glsl");
+            let file = paths.config_dir.join(&dest);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            let hash = digest(&file).unwrap();
+            assets.push(serde_json::json!({
+                "id":name,"kind":"shader","repo":"test/fixture","version":"v1",
+                "url":format!("https://example.invalid/{name}.glsl"),"dest":dest,
+                "tiers":[tier],"sha256":hash
+            }));
+            versions
+                .record(&dest, format!("{hash}:None"), &file)
+                .unwrap();
+        }
+        let manifest = Manifest::from_json_str(
+            &serde_json::json!({"schema_version":1,"assets":assets}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(manifest.assets_for_tier(HardwareTier::Lite).len(), 1);
+        let summary = provision_manifest_assets(&manifest, &stage, &paths, &mut versions).unwrap();
+        assert_eq!(summary.count, 3);
+        assert_eq!(summary.downloaded_count, 0);
+        for asset in manifest.distribution_assets() {
+            assert_eq!(
+                std::fs::read(stage.join(&asset.dest)).unwrap(),
+                std::fs::read(paths.config_dir.join(&asset.dest)).unwrap()
+            );
+            assert_eq!(
+                versions.recorded_digest(&asset.dest),
+                Some(asset.sha256.as_str())
+            );
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

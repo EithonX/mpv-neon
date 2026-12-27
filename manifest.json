@@ -189,7 +189,7 @@
       "repo": "Samillion/ModernZ",
       "version": "v0.3.3",
       "url": "https://raw.githubusercontent.com/Samillion/ModernZ/v0.3.3/extras/pause-indicator-lite/pause_indicator_lite.lua",
-      "dest": "scripts/pause_indicator_lite.lua",
+      "dest": "scripts/.pause-indicator-upstream.inc",
       "tiers": [
         "lite",
         "balanced",

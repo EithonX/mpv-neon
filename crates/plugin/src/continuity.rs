@@ -69,6 +69,60 @@ fn series(path: &str) -> Option<Series> {
     })
 }
 
+pub(crate) fn playing_entry(mpv: &MpvHandle) -> Option<i64> {
+    let position = mpv
+        .get_property_i64("playlist-playing-pos")
+        .filter(|p| *p >= 0)?;
+    mpv.get_property_i64(&format!("playlist/{position}/id"))
+        .filter(|id| *id > 0)
+}
+
+pub(crate) struct LiveMediaIdentity {
+    path: String,
+    entry: Option<i64>,
+    edition: Option<i64>,
+}
+
+impl LiveMediaIdentity {
+    pub(crate) fn capture(mpv: &MpvHandle) -> Option<Self> {
+        let path = mpv
+            .get_property_string("path")
+            .filter(|path| !path.is_empty() && path.len() <= 16_384)?;
+        let entry = playing_entry(mpv);
+        let edition = mpv.get_property_i64("current-edition");
+        if mpv.get_property_string("path").as_deref() != Some(path.as_str()) {
+            return None;
+        }
+        Some(Self {
+            path,
+            entry,
+            edition,
+        })
+    }
+
+    pub(crate) fn entry(&self) -> Option<i64> {
+        self.entry
+    }
+
+    pub(crate) fn with_expected_entry(mut self, expected: Option<i64>) -> Self {
+        if self.entry.is_none() {
+            self.entry = expected;
+        }
+        self
+    }
+
+    pub(crate) fn matches(&self, mpv: &MpvHandle) -> bool {
+        let Some(live) = Self::capture(mpv) else {
+            return false;
+        };
+        live.path == self.path
+            && self.entry.is_none_or(|entry| live.entry == Some(entry))
+            && self
+                .edition
+                .is_none_or(|edition| live.edition == Some(edition))
+    }
+}
+
 #[derive(Debug)]
 struct Anchor {
     entry: i64,
@@ -629,6 +683,31 @@ mod tests {
             codec: codec.into(),
             ..SubTrack::default()
         }
+    }
+
+    #[test]
+    fn live_media_identity_ignores_queue_reorder_but_not_new_entry_or_edition() {
+        let mut mock = MockMpv::new(&[
+            ("path", "/episode.mkv"),
+            ("playlist-playing-pos", "0"),
+            ("playlist/0/id", "17"),
+            ("current-edition", "0"),
+        ]);
+        let identity = LiveMediaIdentity::capture(mock.handle()).unwrap();
+        mock.set_prop("playlist-playing-pos", "1");
+        mock.set_prop("playlist/1/id", "17");
+        assert!(identity.matches(mock.handle()));
+        mock.set_prop("playlist/1/id", "18");
+        assert!(!identity.matches(mock.handle()));
+        mock.set_prop("playlist/1/id", "17");
+        mock.set_prop("current-edition", "1");
+        assert!(!identity.matches(mock.handle()));
+        mock.set_prop("current-edition", "0");
+        mock.set_prop("path", "/different.mkv");
+        assert!(!identity.matches(mock.handle()));
+        mock.set_prop("path", "/episode.mkv");
+        mock.set_prop("playlist/1/id", "unavailable");
+        assert!(!identity.matches(mock.handle()));
     }
 
     #[test]

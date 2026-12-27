@@ -1,7 +1,7 @@
 [
   {
     "id": "S01",
-    "story": "Default dub signs",
+    "story": "Default Primary prefers full dialogue",
     "mode": "primary",
     "audio": {
       "id": 1,
@@ -35,7 +35,7 @@
     ],
     "options": {},
     "expected": {
-      "primary": 1,
+      "primary": 2,
       "secondary": null
     }
   },
@@ -1468,7 +1468,7 @@
   },
   {
     "id": "S43",
-    "story": "Combined SDH and plain signs in Primary",
+    "story": "Combined dub captions and plain signs with full dialogue disabled",
     "mode": "primary",
     "audio": {
       "id": 1,
@@ -1493,7 +1493,9 @@
         "codec": "ass"
       }
     ],
-    "options": {},
+    "options": {
+      "always_dialogue": false
+    },
     "expected": {
       "primary": 1,
       "secondary": null

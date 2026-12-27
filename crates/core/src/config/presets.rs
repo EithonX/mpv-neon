@@ -54,10 +54,10 @@ PGDWN osd-msg add chapter -1
 Shift+PGUP osd-msg seek 300
 Shift+PGDWN osd-msg seek -300
 
-x add speed -0.1
-c add speed 0.1
+x repeatable script-message neon-speed-step -0.1
+c repeatable script-message neon-speed-step 0.1
 z script-message neon-speed-toggle
-BS set speed 1.0
+BS script-message neon-speed-set 1.0
 
 Ctrl+Alt+UP script-message neon-adjust-timing audio 0.100
 Ctrl+Alt+DOWN script-message neon-adjust-timing audio -0.100
