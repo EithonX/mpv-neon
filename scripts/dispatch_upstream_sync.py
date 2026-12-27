@@ -54,6 +54,11 @@ def verified_head(api: Callable[[str], dict], base: str, expected_hash: str) -> 
     return head
 
 
+def dispatch_command(repo: str, head: str) -> list[str]:
+    return ["gh", "workflow", "run", "ci.yml", "--repo", repo, "--ref", BRANCH,
+            "--field", f"expected_sha={commit_sha(head)}"]
+
+
 def main() -> int:
     repo = os.environ["GH_REPO"]
     base = os.environ["SYNC_BASE_SHA"]
@@ -67,7 +72,7 @@ def main() -> int:
     try:
         head = verified_head(api, base, expected)
         subprocess.run(
-            ["gh", "workflow", "run", "ci.yml", "--repo", repo, "--ref", BRANCH],
+            dispatch_command(repo, head),
             check=True,
         )
         print(f"Dispatched CI for verified sync branch {head}")

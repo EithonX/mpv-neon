@@ -62,6 +62,37 @@ impl ExternalKey {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ExternalTimingSnapshot {
+    slots: [Option<(i64, Option<ExternalKey>)>; 2],
+}
+
+impl ExternalTimingSnapshot {
+    pub fn observe(&mut self, mpv: &MpvHandle, force: [bool; 2]) {
+        for (slot, name) in crate::continuity::SUB_SLOTS.into_iter().enumerate() {
+            match crate::continuity::observed_slot(mpv, name) {
+                Some(Some(id)) => {
+                    if force[slot] || self.slots[slot].as_ref().is_none_or(|(old, _)| *old != id) {
+                        self.slots[slot] = Some((id, ExternalKey::capture(mpv, id)));
+                    }
+                }
+                Some(None) => self.slots[slot] = None,
+                None => {}
+            }
+        }
+    }
+
+    pub fn verified(&self, current: &Self) -> [Option<i64>; 2] {
+        std::array::from_fn(|slot| {
+            let (_, old) = self.slots[slot].as_ref()?;
+            let (id, new) = current.slots[slot].as_ref()?;
+            let old = old.as_ref()?;
+            let new = new.as_ref()?;
+            (old.path == new.path && old.digest == new.digest).then_some(*id)
+        })
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct TrackKey {
     id: i64,

@@ -96,7 +96,13 @@ pub fn replace_private(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> 
     drop(file);
     let result = write.and_then(|()| {
         regular_or_missing(path)?;
-        fs::rename(tmp, path)
+        fs::rename(tmp, path)?;
+        #[cfg(unix)]
+        {
+            let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     });
     if result.is_err() {
         let _ = fs::remove_file(tmp);

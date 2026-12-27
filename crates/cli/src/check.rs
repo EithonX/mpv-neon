@@ -150,6 +150,13 @@ impl Report {
     }
 }
 
+fn same_receipt(
+    paths: &InstallPaths,
+    initial: &Option<provision::Versions>,
+) -> Result<bool, String> {
+    Ok(&provision::Versions::read_receipt(paths)? == initial)
+}
+
 pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
     if crate::atomic::has_transaction_journal(&paths.root_dir) {
         return Err("An update is incomplete. Recover with neon update.".into());
@@ -157,7 +164,9 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
     let original = settings::read(&paths.neon_toml_path())?;
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let cfg = load_existing_config(paths)?;
-    let versions = provision::Versions::read_receipt(paths)?.unwrap_or_default();
+    let receipt = provision::Versions::read_receipt(paths)?;
+    let empty = provision::Versions::default();
+    let versions = receipt.as_ref().unwrap_or(&empty);
     let channel = match cfg.updates.channel {
         UpdateChannel::Stable => "stable",
         UpdateChannel::Beta => "beta",
@@ -217,7 +226,7 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         }
     }
     if crate::atomic::has_transaction_journal(&paths.root_dir)
-        || provision::Versions::load(paths, false) != versions
+        || !same_receipt(paths, &receipt)?
         || settings::read(&paths.neon_toml_path())? != original
         || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
     {
@@ -354,6 +363,25 @@ mod tests {
             ),
             State::NewRelease
         );
+    }
+
+    #[test]
+    fn inspection_detects_receipt_replacement_and_corruption() {
+        let root = std::env::temp_dir().join(format!("neon-check-receipt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let receipt = paths.config_dir.join("installed-versions.json");
+        assert!(same_receipt(&paths, &None).unwrap());
+        std::fs::write(&receipt, "{broken").unwrap();
+        assert!(same_receipt(&paths, &None).is_err());
+        std::fs::write(&receipt, r#"{"files":{}}"#).unwrap();
+        assert!(!same_receipt(&paths, &None).unwrap());
+        let initial = provision::Versions::read_receipt(&paths).unwrap();
+        assert!(same_receipt(&paths, &initial).unwrap());
+        std::fs::remove_file(receipt).unwrap();
+        assert!(!same_receipt(&paths, &initial).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

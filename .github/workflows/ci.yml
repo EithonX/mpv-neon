@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact verified commit for an upstream sync branch
+        type: string
+        required: false
   workflow_call:
 
 concurrency:
@@ -18,7 +23,24 @@ permissions:
   contents: read
 
 jobs:
+  sync_revision:
+    name: Verify upstream dispatch revision
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/chore/upstream-sync' || inputs.expected_sha != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require the verified commit
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$GITHUB_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Upstream sync revision changed or was not specified. Re-run Upstream Asset Sync." >&2
+            exit 1
+          fi
+
   linux:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     name: Linux checks, Lua, and hygiene
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -88,9 +110,13 @@ jobs:
         run: xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/settings_smoke.py target/debug/neon
 
   e2e:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     uses: ./.github/workflows/e2e.yml
 
   msrv:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     name: MSRV (Rust 1.93.0)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -108,6 +134,8 @@ jobs:
       - run: cargo +1.93.0 check --locked --workspace --all-targets
 
   windows:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     name: Windows (x86_64)
     runs-on: windows-latest
     timeout-minutes: 30
@@ -135,6 +163,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     name: macOS (arm64 + x86_64)
     runs-on: macos-latest
     timeout-minutes: 30
@@ -159,6 +189,8 @@ jobs:
         run: python3 scripts/install_edge.py
 
   installers-shell:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     name: Installer shell checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -179,6 +211,8 @@ jobs:
           python3 scripts/install_edge.py
 
   installers-pwsh:
+    needs: sync_revision
+    if: ${{ !cancelled() && (needs.sync_revision.result == 'success' || needs.sync_revision.result == 'skipped') }}
     name: Installer PowerShell checks
     runs-on: windows-latest
     timeout-minutes: 10
@@ -198,7 +232,9 @@ jobs:
           Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0
           $tokens = $null
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1), [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
-          $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Error, Warning -ExcludeRule PSAvoidUsingWriteHost
-          if ($findings) { $findings | Format-Table -AutoSize | Out-String | Write-Host; exit 1 }
+          foreach ($path in @("scripts/install.ps1", "crates/cli/src/windows_cleanup.ps1")) {
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+            $findings = Invoke-ScriptAnalyzer -Path $path -Severity Error, Warning -ExcludeRule PSAvoidUsingWriteHost
+            if ($findings) { $findings | Format-Table -AutoSize | Out-String | Write-Host; exit 1 }
+          }

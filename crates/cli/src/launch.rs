@@ -214,15 +214,11 @@ pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
     }
     for _ in 0..2 {
         let (cfg, expected) = source(paths)?;
-        if optional(&dir.join("mpv.conf"))?
-            .is_some_and(|text| text.lines().next() == Some(expected.as_str()))
-            && optional(&dir.join("input.conf"))?.is_some_and(|text| !text.is_empty())
-            && script_opts_intact(dir)
-            && atomic::regular_file_metadata(&dir.join("user.conf"))
-                .map_err(|e| SyncError::Update(e.to_string()))?
-                .is_some()
-        {
-            return Ok(false);
+        if generated_matches(paths, &cfg)? {
+            if source(paths)?.1 == expected {
+                return Ok(false);
+            }
+            continue;
         }
         let stage = atomic::staging(&paths.root_dir)?;
         let _cleanup = Cleanup(stage.clone());
@@ -260,15 +256,9 @@ mod tests {
         fs::write(&mpv, &old).unwrap();
         fs::write(&input, "manual").unwrap();
         assert!(drifted(&mpv) && drifted(&input));
-        assert!(!sync(&paths).unwrap());
         let key = hex::encode(Sha256::digest(b"manual"));
         let collision = dir.join(format!("input.conf.saved-{}", &key[..12]));
         fs::write(&collision, "mine").unwrap();
-        fs::write(
-            paths.neon_toml_path(),
-            "schema_version = 2\n[audio]\nalang=['ja']",
-        )
-        .unwrap();
         assert!(sync(&paths).is_err());
         assert_eq!(fs::read_to_string(&mpv).unwrap(), old);
         assert_eq!(fs::read_to_string(&input).unwrap(), "manual");
@@ -303,6 +293,9 @@ mod tests {
         assert!(script_opts_intact(dir));
         assert!(!script_opts_match(dir, &cfg));
         assert!(!generated_matches(&paths, &cfg).unwrap());
+        assert!(sync(&paths).unwrap());
+        assert!(generated_matches(&paths, &cfg).unwrap());
+        assert!(!sync(&paths).unwrap());
         fs::write(
             paths.neon_toml_path(),
             "schema_version = 2\n[audio]\nalang=['ja']",

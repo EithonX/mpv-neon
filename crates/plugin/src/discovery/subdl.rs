@@ -57,11 +57,25 @@ pub(super) fn start(text: &str, context: MatchContext) -> Result<Task> {
     let raw = text.rsplit_once('|').ok_or(BAD)?.0.trim();
     let episode_token = |token: &str| {
         let upper = token.to_ascii_uppercase();
-        ["S", "EP", "E"].iter().any(|prefix| {
-            upper
-                .strip_prefix(prefix)
-                .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit))
-        })
+        let digits = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+        let digit_prefix = |word: &str| word.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        upper.strip_prefix('S').is_some_and(|tail| {
+            digits(tail)
+                || tail
+                    .split_once('E')
+                    .is_some_and(|(season, episode)| digits(season) && digit_prefix(episode))
+        }) || upper
+            .strip_prefix("EP")
+            .or_else(|| upper.strip_prefix('E'))
+            .is_some_and(digit_prefix)
+            || upper
+                .split_once('X')
+                .is_some_and(|(season, episode)| digits(season) && digit_prefix(episode))
+    };
+    let contains_episode = |title: &str| {
+        title
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(episode_token)
     };
     let (title, episode) = if let Some((title, token)) = raw.rsplit_once(char::is_whitespace)
         && episode_token(token)
@@ -79,14 +93,11 @@ pub(super) fn start(text: &str, context: MatchContext) -> Result<Task> {
         let episode = number(episode)
             .filter(|n| *n > 0)
             .ok_or("Ambiguous episode · Enter one title and episode")?;
-        if title.split_whitespace().any(episode_token) {
+        if contains_episode(title) {
             return Err("Enter one episode · Title S01E03 | en");
         }
         (title.trim(), Some((season, episode)))
-    } else if query.episode.is_some()
-        || raw.split_whitespace().any(episode_token)
-        || super::has_episode_marker(raw)
-    {
+    } else if query.episode.is_some() || contains_episode(raw) {
         return Err("Specify the season and episode · Title S01E03 | en");
     } else {
         (raw, None)
@@ -553,6 +564,11 @@ mod tests {
         assert!(start("Example S01E02 S01E03 | en", MatchContext::default()).is_err());
         assert!(start("Example S01E02-03 | en", MatchContext::default()).is_err());
         assert_eq!(search("A Scene | en").kind(), "movie");
+        assert_eq!(search("S1m0ne | en").kind(), "movie");
+        assert_eq!(search("S1m0ne | en").title, "S1m0ne");
+        assert!(start("Example S01E02E03 | en", MatchContext::default()).is_err());
+        assert!(start("Example S01E02-EP03 | en", MatchContext::default()).is_err());
+        assert!(start("Example E01E02 | en", MatchContext::default()).is_err());
         assert!(start("Example | en&key=secret", MatchContext::default()).is_err());
     }
 

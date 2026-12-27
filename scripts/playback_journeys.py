@@ -198,6 +198,49 @@ mp.add_periodic_timer(.05,function()
     end
 end)
 """
+AUTO_EXTERNAL_TIMING = r"""
+local original, generation
+local reloading=false
+mp.add_hook("on_preloaded",90,function()
+    if reloading then assert(mp.set_property_number("file-local-options/sub-speed",1)) end
+end)
+local changed=os.getenv("NEON_AUTO_EXTERNAL_CHANGED")=="1"
+local function selected_external()
+    local sid=mp.get_property_number("sid")
+    for _,track in ipairs(mp.get_property_native("track-list",{})) do
+        if track.type=="sub" and track.id==sid and track.external then return track["external-filename"] end
+    end
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("automatic external timing"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and selected_external() and s.track_continuity.primary=="automatic" then
+        generation=s.generation; original=selected_external()
+        msg("neon-adjust-timing","subtitle","0.35")
+        assert(mp.set_property_number("file-local-options/sub-speed",1.025))
+        if changed then
+            local f=assert(io.open(original,"w"))
+            f:write("1\n00:00:02,000 --> 00:00:03,000\nChanged\n"); f:close()
+        end
+        mp.commandv("seek","8","absolute+exact"); next_step()
+    elseif step==2 and math.abs(mp.get_property_number("time-pos",0)-8)<.1 and not mp.get_property_bool("seeking")
+        and math.abs(mp.get_property_number("sub-delay",0)-.35)<.001 then
+        reloading=true; msg("neon-reload-current"); next_step()
+    elseif step==3 and s.generation>generation and selected_external()==original
+        and math.abs(mp.get_property_number("time-pos",0)-8)<.1 and not mp.get_property_bool("seeking") then
+        if changed then
+            if mp.get_time()-start>2.5 then
+                if math.abs(mp.get_property_number("sub-delay",0))>.001
+                    or math.abs(mp.get_property_number("sub-speed",1)-1)>.001 then fail("changed sidecar restored timing "..tostring(mp.get_property_number("sub-delay")).." "..tostring(mp.get_property_number("sub-speed")));return end
+                ok()
+            end
+        elseif math.abs(mp.get_property_number("sub-delay",0)-.35)<.001
+            and math.abs(mp.get_property_number("sub-speed",0)-1.025)<.001
+            and s.track_continuity.primary=="automatic" then ok() end
+    end
+end)
+"""
 LOCK = r"""
 local held_at
 mp.add_periodic_timer(.05,function()
@@ -309,10 +352,70 @@ mp.add_periodic_timer(.05,function()
     local s=state()
     if not s or s.generation==0 then return end
     local position=mp.get_property_number("time-pos",0)
-    if step==1 and math.abs(position-20)<.2 and not mp.get_property_bool("seeking") then
+    if step==1 and mp.get_time()-start>.6 then
+        if position>1 or not mp.get_property_bool("pause") then fail("auto skip moved a paused viewer");return end
+        next_step();mp.set_property_bool("pause",false)
+    elseif step==2 and position>=20 and position<21 and not mp.get_property_bool("seeking") then
+        mp.set_property_bool("pause",true)
         next_step(); mp.commandv("keypress","Ctrl+z")
-    elseif step==2 and position<1 and mp.get_time()-start>.8 then
-        if mp.get_property_bool("seeking") then return end
+    elseif step==3 and position<1 and mp.get_time()-start>.8 and not mp.get_property_bool("seeking") then
+        next_step();mp.set_property_bool("pause",false)
+    elseif step==4 and mp.get_time()-start>.65 then
+        if position>2 then fail("undo was followed by another automatic skip");return end
+        ok()
+    end
+end)
+"""
+AUTO_SKIP_RELOAD = r"""
+local generation
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("automatic skip exact reload");return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local pos=mp.get_property_number("time-pos",0)
+    if step==1 and pos<1 then
+        generation=s.generation
+        mp.set_property_bool("pause",false);next_step()
+    elseif step==2 and pos>=20 and pos<21 and not mp.get_property_bool("seeking") then
+        mp.set_property_bool("pause",true);mp.commandv("keypress","Ctrl+z");next_step()
+    elseif step==3 and pos<1 and not mp.get_property_bool("seeking") then
+        msg("neon-reload-current");next_step()
+    elseif step==4 and s.generation>generation and pos<1 and not mp.get_property_bool("seeking")
+        and mp.get_property_bool("pause") then
+        mp.set_property_bool("pause",false);next_step()
+    elseif step==5 and mp.get_time()-start>.75 then
+        if pos>2 then fail("consumed skip repeated after reload");return end
+        generation=s.generation
+        mp.commandv("loadfile",os.getenv("NEON_SKIP_NEXT"),"replace");next_step()
+    elseif step==6 and s.generation>generation and pos<1 and not mp.get_property_bool("seeking") then
+        mp.set_property_bool("pause",false); next_step()
+    elseif step==7 and pos>=20 and pos<21 and not mp.get_property_bool("seeking") then ok() end
+end)
+"""
+AUTO_SKIP_LOOP = r"""
+local crossed=false
+mp.add_periodic_timer(.04,function()
+    if mp.get_time()-start>6 then fail("explicit A-B loop has priority over auto skip");return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local pos=mp.get_property_number("time-pos",0)
+    if step==1 and pos<1 then
+        assert(mp.set_property("file-local-options/ab-loop-a","0.5"))
+        assert(mp.set_property("file-local-options/ab-loop-b","1.5"))
+        assert(mp.set_property("file-local-options/ab-loop-count","inf"))
+        mp.commandv("seek","0.5","absolute+exact")
+        next_step()
+    elseif step==2 and not mp.get_property_bool("seeking") and math.abs(pos-.5)<.1 then
+        mp.set_property_bool("pause",false);next_step()
+    elseif step==3 then
+        if pos>2 then fail("automatic chapter skip broke the requested loop");return end
+        if pos>1.25 then crossed=true end
+        if crossed and pos<.8 then
+            assert(mp.set_property("file-local-options/ab-loop-a","no"))
+            assert(mp.set_property("file-local-options/ab-loop-b","no"))
+            next_step()
+        end
+    elseif step==4 and pos>=20 and pos<21 and not mp.get_property_bool("seeking") then
         ok()
     end
 end)
@@ -528,6 +631,66 @@ mp.add_periodic_timer(.05,function()
 end)
 """
 
+NATIVE_CONTINUITY = r"""
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("delegated native subtitle continuity"); return end
+    local s=state()
+    if not s or not s.track_continuity or s.generation==0 then return end
+    local t=s.track_continuity
+    local position=mp.get_property_number("playlist-playing-pos")
+    if step==1 and position==0 and mp.get_property_number("sid") then
+        next_step()
+        if mp.get_property_number("sid")==2 then
+            mp.commandv("cycle","sid")
+        else
+            mp.set_property_number("sid",2)
+        end
+    elseif step==2 and position==0 and t.primary=="manual" then
+        if mp.get_property_number("sid")~=2 then
+            next_step(); mp.set_property_number("sid",2)
+        else
+            next_step()
+        end
+    elseif step==3 and position==0 and t.primary=="manual" and mp.get_property_number("sid")==2 then
+        next_step(); mp.commandv("playlist-next","force")
+    elseif step==4 and position==1 and mp.get_property_number("sid")==3 and t.primary=="carried" then
+        next_step(); mp.set_property("sid","no")
+    elseif step==5 and position==1 and mp.get_property("sid")=="no" and t.primary=="manual" then
+        next_step(); mp.commandv("playlist-prev","force")
+    elseif step==6 and position==0 and mp.get_property("sid")=="no" and t.primary=="carried" then ok() end
+end)
+"""
+EDITED_SEARCH = r"""
+local function query(s, text, ticket)
+    local sid=tostring(mp.get_property_number("sid"))
+    msg("neon-sub-search",text,"sid",tostring(s.generation),sid,tostring(ticket))
+end
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>5 then fail("edited inline subtitle search"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    local result=utils.parse_json(mp.get_property_native("user-data/neon/search_results","") or "")
+    if step==1 and mp.get_property_number("sid") then
+        next_step(); query(s,"Alpha",1)
+    elseif step==2 and result and result.request==1 and result.status=="ready" then
+        if #result.results~=1 or not result.results[1].snippet:find("Alpha") then fail("old file"); return end
+        next_step()
+        local file=assert(io.open(os.getenv("NEON_EDITED_SEARCH"),"wb"))
+        file:write("1\n00:00:01,000 --> 00:00:02,000\nBravo\n")
+        file:close()
+        mp.commandv("sub-reload")
+    elseif step==3 and mp.get_time()-start>.2 then
+        next_step(); query(s,"Bravo",2)
+    elseif step==4 and result and result.request==2 and result.status=="ready" then
+        if #result.results~=1 or not result.results[1].snippet:find("Bravo") then fail("stale cue cache"); return end
+        next_step(); query(s,"Alpha",3)
+    elseif step==5 and result and result.request==3 and result.status=="ready" then
+        if #result.results~=0 then fail("old cue retained"); return end
+        ok()
+    end
+end)
+"""
+
 HISTORY = r"""
 mp.add_periodic_timer(.05,function()
     if mp.get_time()-start>5 then fail("history"); return end
@@ -628,6 +791,13 @@ def main():
             profile("skip_changed", "[skip]\nenabled=true\naniskip=false\nauto_skip=false\n"), chapter_media, "--idle=yes")
         run("automatic_skip_undo_does_not_repeat", AUTO_SKIP,
             profile("skip_auto", "[skip]\nenabled=true\naniskip=false\nauto_skip=true\n"), chapter_media)
+        chapter_next = root / "chapters-next.mkv"
+        shutil.copyfile(chapter_media, chapter_next)
+        os.environ["NEON_SKIP_NEXT"] = str(chapter_next)
+        run("automatic_skip_consumption_survives_verified_reload_only", AUTO_SKIP_RELOAD,
+            profile("skip_reload", "[skip]\nenabled=true\naniskip=false\nauto_skip=true\n"), chapter_media, ui=True)
+        run("explicit_loop_overrides_automatic_skip", AUTO_SKIP_LOOP,
+            profile("skip_loop", "[skip]\nenabled=true\naniskip=false\nauto_skip=true\n"), chapter_media)
         next_media = root / "next.mkv"
         shutil.copyfile(clip, next_media)
         os.environ["NEON_NEXT"] = str(next_media)
@@ -674,6 +844,19 @@ def main():
         run("explicit_movie_playlist_scope", PLAYLIST_SCOPE,
             profile("movie_scope", continuity_settings), movie2, str(movie))
 
+        run("native_continuity_without_smart_scoring", NATIVE_CONTINUITY,
+            profile("native_no_smart", "[subtitles]\nsmart_subs=false\n"), episodes[1],
+            "--slang=en", str(episodes[0]))
+        run("native_continuity_with_delegated_slang", NATIVE_CONTINUITY,
+            profile("native_delegated", "[subtitles]\nslang=[]\n"), episodes[1],
+            "--slang=en", str(episodes[0]))
+        search_sub = root / "search-edit.srt"
+        search_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nAlpha\n")
+        os.environ["NEON_EDITED_SEARCH"] = str(search_sub)
+        run("search_refreshes_after_same_file_edit", EDITED_SEARCH,
+            profile("edit_search", "[subtitles]\nsmart_subs=false\n"), clip,
+            f"--sub-file={search_sub}", "--sid=4")
+
         nav_clip = root / "dialogue navigation.mkv"
         primary, secondary = root / "primary.srt", root / "secondary.srt"
         primary.write_text(
@@ -688,6 +871,19 @@ def main():
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                         "color=s=160x90:r=25:d=15", "-c:v", "mpeg4", nav_clip],
                        check=True, timeout=20)
+        auto_external_media = root / "Automatic.mkv"
+        shutil.copyfile(nav_clip, auto_external_media)
+        auto_external = auto_external_media.with_suffix(".srt")
+        auto_external.write_text("1\n00:00:02,000 --> 00:00:03,000\nOriginal\n")
+        os.environ["NEON_AUTO_EXTERNAL_CHANGED"] = "0"
+        run("automatic_sidecar_timing_survives_verified_reload", AUTO_EXTERNAL_TIMING,
+            profile("auto_sidecar", "[subtitles]\nsmart_subs=false\n"),
+            auto_external_media, "--sub-auto=exact", ui=True)
+        auto_external.write_text("1\n00:00:02,000 --> 00:00:03,000\nOriginal\n")
+        os.environ["NEON_AUTO_EXTERNAL_CHANGED"] = "1"
+        run("changed_automatic_sidecar_timing_is_not_restored", AUTO_EXTERNAL_TIMING,
+            profile("changed_auto_sidecar", "[subtitles]\nsmart_subs=false\n"),
+            auto_external_media, "--sub-auto=exact", ui=True)
         run("dialogue_navigation_and_exact_time", DIALOGUE_NAVIGATION,
             profile("dialogue_navigation", "[subtitles]\nsmart_subs=false\n"),
             nav_clip, f"--sub-file={primary}", f"--sub-file={secondary}",

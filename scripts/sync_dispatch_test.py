@@ -3,7 +3,8 @@ import base64
 import hashlib
 import unittest
 
-from dispatch_upstream_sync import DispatchError, REF, verified_head
+from dispatch_upstream_sync import DispatchError, REF, dispatch_command, verified_head
+from sync_upstream import SyncError, substitute_version
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -29,6 +30,26 @@ def api_fixture(*, parent=BASE, files=("manifest.json",), contents=CONTENTS,
 
 
 class DispatchGuardTest(unittest.TestCase):
+    def test_dispatch_carries_verified_revision(self):
+        command = dispatch_command("fixture/repo", HEAD)
+        self.assertEqual(command[-2:], ["--field", f"expected_sha={HEAD}"])
+        with self.assertRaises(DispatchError):
+            dispatch_command("fixture/repo", "chore/upstream-sync")
+
+    def test_version_replacement_is_exact_and_single_pass(self):
+        self.assertEqual(
+            substitute_version("https://github.com/example/project/releases/download/v1.6.2/project-1.6.2.zip", "v1.6.2", "v1.6.20"),
+            "https://github.com/example/project/releases/download/v1.6.20/project-1.6.20.zip",
+        )
+        self.assertEqual(
+            substitute_version("https://raw.githubusercontent.com/example/v1.2/v1.2/file.lua", "v1.2", "v1.20"),
+            "https://raw.githubusercontent.com/example/v1.2/v1.20/file.lua",
+        )
+        with self.assertRaises(SyncError):
+            substitute_version("https://github.com/example/project/releases/download/v1.6.20/file.zip", "v1.6.2", "v2")
+        with self.assertRaises(SyncError):
+            substitute_version("https://github.com/example/project/releases/download/v1/file.zip", "v1", "../bad")
+
     def test_verified_candidate(self):
         self.assertEqual(verified_head(api_fixture(), BASE, DIGEST), HEAD)
 

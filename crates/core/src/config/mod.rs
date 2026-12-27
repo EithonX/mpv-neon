@@ -241,7 +241,13 @@ impl NeonConfig {
             return Err(ConfigError::InvalidFont(self.subtitles.font.clone()));
         }
         for lang in self.audio.alang.iter().chain(self.subtitles.slang.iter()) {
-            if lang.contains(['\r', '\n', ',']) {
+            if lang.is_empty()
+                || lang.len() > 64
+                || !lang.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                || lang
+                    .split(['-', '_'])
+                    .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
                 return Err(ConfigError::InvalidLang(lang.clone()));
             }
         }
@@ -471,6 +477,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_calibration_is_independent_of_external_machine_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "neon-config-legacy-calibration-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("neon-calibration.json"), r#""high""#).unwrap();
+        let legacy_default = NeonConfig::from_install("schema_version = 1", &dir).unwrap();
+        assert_eq!(legacy_default.effective_tier(), HardwareTier::Balanced);
+        let legacy_explicit = NeonConfig::from_install(
+            "schema_version = 1\n[hardware]\ncalibrated_tier = 'lite'",
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(legacy_explicit.effective_tier(), HardwareTier::Lite);
+        let sparse = NeonConfig::from_install("schema_version = 2", &dir).unwrap();
+        assert_eq!(sparse.effective_tier(), HardwareTier::High);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn effective_tier_respects_override_and_auto() {
         let mut cfg = NeonConfig::default();
         cfg.hardware.calibrated_tier = HardwareTier::Lite;
@@ -509,6 +536,38 @@ mod tests {
             bad_slang.validate(),
             Err(ConfigError::InvalidLang(_))
         ));
+    }
+
+    #[test]
+    fn language_preferences_reject_empty_tokens_and_configuration_metacharacters() {
+        for value in [
+            "",
+            "en # comment",
+            " en",
+            "en ",
+            "en#foo",
+            "en--US",
+            "-ja",
+            "en,",
+            "en\tUS",
+            "日本語",
+        ] {
+            let mut cfg = NeonConfig::default();
+            cfg.audio.alang = vec![value.to_string()];
+            assert!(
+                matches!(cfg.validate(), Err(ConfigError::InvalidLang(_))),
+                "{value:?}"
+            );
+        }
+        let mut cfg = NeonConfig::default();
+        cfg.audio.alang = vec![
+            "ja".into(),
+            "zh-Hans".into(),
+            "pt_BR".into(),
+            "es-419".into(),
+        ];
+        cfg.subtitles.slang = vec![];
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

@@ -78,10 +78,11 @@ pub struct SkipState {
     undo: Option<(std::time::Instant, f64)>,
     last_key: Option<String>,
     auto_skipped_keys: HashSet<String>,
+    failed_auto_keys: HashSet<String>,
 }
 
 impl SkipState {
-    pub fn reset_for_file(&mut self) {
+    pub fn reset_for_file(&mut self, verified_reload: bool) {
         self.undo = None;
         self.segments.clear();
         self.scene = None;
@@ -89,7 +90,10 @@ impl SkipState {
         self.chapters = ChapterSource::Unavailable;
         self.remote_duration = None;
         self.last_key = None;
-        self.auto_skipped_keys.clear();
+        if !verified_reload {
+            self.auto_skipped_keys.clear();
+            self.failed_auto_keys.clear();
+        }
     }
 
     pub fn reset_after_file(&mut self) {
@@ -492,7 +496,10 @@ impl SkipState {
         if let Some(segment) = self.active_segment(pos).cloned() {
             let interval = segment.interval;
             let key = format!("{}:{:.1}", interval.label, interval.end_secs);
-            if auto_skip && segment.source == SegmentSource::Chapter {
+            if auto_skip
+                && segment.source == SegmentSource::Chapter
+                && !self.failed_auto_keys.contains(&key)
+            {
                 if self.auto_skipped_keys.insert(key) {
                     return SkipAction::Seek {
                         label: interval.label,
@@ -536,13 +543,29 @@ impl SkipState {
         else {
             return;
         };
-        let auto_skip = auto_skip && mpv.get_property_flag("seekable") == Some(true);
+        if mpv.get_property_flag("seeking") == Some(true) {
+            self.hide(mpv);
+            return;
+        }
+        let loop_active = mpv
+            .get_property_f64("ab-loop-a")
+            .zip(mpv.get_property_f64("ab-loop-b"))
+            .is_some_and(|(a, b)| a.is_finite() && b.is_finite() && a >= 0. && b > a)
+            && mpv.get_property_i64("remaining-ab-loops") != Some(0);
+        let auto_skip = auto_skip
+            && mpv.get_property_flag("seekable") == Some(true)
+            && mpv.get_property_flag("pause") == Some(false)
+            && mpv.get_property_flag("seeking") == Some(false)
+            && mpv.get_property_flag("paused-for-cache") == Some(false)
+            && !loop_active;
         match self.poll(pos, auto_skip) {
             SkipAction::Seek { label, end_secs } => {
                 if self.jump(mpv, pos, end_secs) {
                     self.hide(mpv);
                 } else {
-                    self.last_key = Some(format!("{label}:{end_secs:.1}"));
+                    let key = format!("{label}:{end_secs:.1}");
+                    self.failed_auto_keys.insert(key.clone());
+                    self.last_key = Some(key);
                     self.show(mpv, label, end_secs);
                     mpv.show_text("Automatic skip unavailable", 1500);
                 }
@@ -718,7 +741,7 @@ mod tests {
         };
         s.merge(vec![ending.clone()], 1320., &[]);
         assert!(matches!(s.poll(1210.,true),SkipAction::Show{label,..} if label=="Skip Ending"));
-        s.reset_for_file();
+        s.reset_for_file(false);
         s.set_intervals(vec![ending]);
         s.scene = Some(1290.);
         assert!(
@@ -741,7 +764,7 @@ mod tests {
         let mut s = state();
         assert!(matches!(s.poll(50.0, true), SkipAction::Seek { .. }));
         assert_eq!(s.poll(50.0, true), SkipAction::None);
-        s.reset_for_file();
+        s.reset_for_file(false);
         s.set_intervals(vec![SkipInterval {
             label: "Opening".to_string(),
             start_secs: 10.0,
@@ -751,11 +774,76 @@ mod tests {
     }
 
     #[test]
+    fn automatic_skip_waits_for_playback_and_yields_to_a_valid_ab_loop() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("time-pos", "50"),
+            ("seekable", "yes"),
+            ("pause", "yes"),
+            ("seeking", "no"),
+            ("paused-for-cache", "no"),
+        ]);
+        let mut s = state();
+        s.check(mock.handle(), true, true);
+        assert!(s.auto_skipped_keys.is_empty());
+        assert!(s.last_key.is_some());
+        mock.set_prop("pause", "no");
+        mock.set_prop("ab-loop-a", "40");
+        mock.set_prop("ab-loop-b", "60");
+        mock.set_prop("remaining-ab-loops", "-1");
+        s.check(mock.handle(), true, true);
+        assert!(s.auto_skipped_keys.is_empty());
+        mock.set_prop("remaining-ab-loops", "0");
+        s.check(mock.handle(), true, true);
+        assert_eq!(s.auto_skipped_keys.len(), 1);
+    }
+
+    #[test]
+    fn failed_automatic_seek_keeps_manual_skip_available_without_retry_storm() {
+        let mut mock = crate::mpv_abi::test_support::MockMpv::new(&[
+            ("time-pos", "50"),
+            ("seekable", "yes"),
+            ("pause", "no"),
+            ("seeking", "no"),
+            ("paused-for-cache", "no"),
+        ]);
+        mock.fail_property("seek", -1);
+        let mut s = state();
+        s.check(mock.handle(), true, true);
+        assert_eq!(s.failed_auto_keys.len(), 1);
+        assert!(s.last_key.is_some());
+        for _ in 0..3 {
+            s.check(mock.handle(), true, true);
+        }
+        assert!(s.last_key.is_some());
+        assert_eq!(s.failed_auto_keys.len(), 1);
+        let raw = mock.prop("user-data/neon/skip").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["active"],
+            true
+        );
+    }
+
+    #[test]
     fn manual_skip_click_marks_interval_so_seeking_back_never_auto_skips() {
         let mock = crate::mpv_abi::test_support::MockMpv::new(&[]);
         let mut s = state();
         s.accept_at(mock.handle(), 50.0);
         assert_eq!(s.poll(50.0, true), SkipAction::None);
+    }
+
+    #[test]
+    fn only_verified_reload_preserves_consumed_skip() {
+        let mut s = state();
+        assert!(matches!(s.poll(50., true), SkipAction::Seek { .. }));
+        let interval = s.segments[0].interval.clone();
+        s.reset_after_file();
+        s.reset_for_file(true);
+        s.set_intervals(vec![interval.clone()]);
+        assert_eq!(s.poll(50., true), SkipAction::None);
+        s.reset_after_file();
+        s.reset_for_file(false);
+        s.set_intervals(vec![interval]);
+        assert!(matches!(s.poll(50., true), SkipAction::Seek { .. }));
     }
 
     #[test]

@@ -1,4 +1,7 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 
 use neon_core::history::{
     HistoryEntry, append_capped_history, parse_watch_history, serialize_history_line,
@@ -56,6 +59,8 @@ pub struct HistoryState {
     pub save: bool,
     current: Option<TrackedMedia>,
     pending: Vec<TrackedMedia>,
+    last_checkpoint_attempt: Instant,
+    checkpointed: Option<String>,
 }
 
 impl HistoryState {
@@ -64,6 +69,8 @@ impl HistoryState {
             save,
             current: None,
             pending: Vec::new(),
+            last_checkpoint_attempt: Instant::now(),
+            checkpointed: None,
         }
     }
 
@@ -79,13 +86,16 @@ impl HistoryState {
     }
 
     pub fn finish(&mut self) {
-        if let Some(old) = self.current.take() {
+        if let Some(old) = self.current.take()
+            && self.checkpointed.as_ref() != Some(&history_line(&old))
+        {
             self.pending.retain(|entry| entry.path != old.path);
             if self.pending.len() >= 16 {
                 self.pending.remove(0);
             }
             self.pending.push(old);
         }
+        self.checkpointed = None;
     }
 
     pub fn has_pending(&self) -> bool {
@@ -116,34 +126,64 @@ impl HistoryState {
         }
     }
 
+    pub fn checkpoint(
+        &mut self,
+        config_dir: Option<&Path>,
+        now: Instant,
+    ) -> Result<Option<f64>, &'static str> {
+        if !self.save || now.duration_since(self.last_checkpoint_attempt) < CHECKPOINT_INTERVAL {
+            return Ok(None);
+        }
+        let Some(current) = self.current.as_ref().filter(|media| eligible(media)) else {
+            return Ok(None);
+        };
+        let line = history_line(current);
+        if self.checkpointed.as_ref() == Some(&line) {
+            return Ok(None);
+        }
+        let position = resume_pos(current.time_pos, current.duration);
+        self.last_checkpoint_attempt = now;
+        self.write_entries(config_dir, Some(&line), Duration::ZERO)?;
+        self.checkpointed = Some(line);
+        Ok(Some(position))
+    }
+
     pub fn persist(&mut self, config_dir: Option<&Path>) -> Result<bool, &'static str> {
         if !self.save {
             self.current = None;
             self.pending.clear();
+            self.checkpointed = None;
             return Ok(false);
         }
-        let eligible = |media: &TrackedMedia| {
-            local_path(&media.path).is_some()
-                && media.duration.is_finite()
-                && media.duration > 30.0
-                && media.time_pos.is_finite()
-                && media.time_pos > 5.0
-        };
-        if self.current.as_ref().is_some_and(|media| !eligible(media)) {
-            self.current = None;
-        }
+        let line = self
+            .current
+            .as_ref()
+            .filter(|media| eligible(media))
+            .map(history_line);
+        let line = line.filter(|line| self.checkpointed.as_ref() != Some(line));
+        let saved = self.write_entries(config_dir, line.as_deref(), Duration::from_secs(2))?;
+        self.current = None;
+        self.checkpointed = None;
+        Ok(saved)
+    }
+
+    fn write_entries(
+        &mut self,
+        config_dir: Option<&Path>,
+        current: Option<&str>,
+        lock_wait: Duration,
+    ) -> Result<bool, &'static str> {
         self.pending.retain(eligible);
-        if self.current.is_none() && self.pending.is_empty() {
+        if current.is_none() && self.pending.is_empty() {
             return Ok(false);
         }
         let dir = config_dir
             .filter(|dir| valid_state_dir(dir))
             .ok_or("History folder unavailable")?;
-        let _history_lock = HistoryLock::acquire(dir).ok_or("History busy or inaccessible")?;
+        let _history_lock =
+            HistoryLock::acquire_with(dir, lock_wait).ok_or("History busy or inaccessible")?;
         let history_path = dir.join("neon-history.jsonl");
         let existing = read_history(&history_path)?;
-        // Old or imported history can contain signed network URLs. Do not
-        // continue propagating them when saving a local playback position.
         let mut updated: String = existing
             .split_inclusive('\n')
             .filter(|line| {
@@ -152,15 +192,15 @@ impl HistoryState {
                     .is_some_and(|entry| local_path(&entry.path).is_some())
             })
             .collect();
-        for media in self.pending.iter().chain(self.current.iter()) {
-            let saved_pos = resume_pos(media.time_pos, media.duration);
-            let line = serialize_history_line(&media.path, &media.title, saved_pos, media.duration);
-            updated = append_capped_history(&updated, &line, 200);
+        for media in &self.pending {
+            updated = append_capped_history(&updated, &history_line(media), 200);
+        }
+        if let Some(line) = current {
+            updated = append_capped_history(&updated, line, 200);
         }
         if updated != existing && !Self::replace(dir, &updated) {
             return Err("Cannot save history");
         }
-        self.current = None;
         self.pending.clear();
         Ok(true)
     }
@@ -266,6 +306,23 @@ impl HistoryState {
     }
 }
 
+fn eligible(media: &TrackedMedia) -> bool {
+    local_path(&media.path).is_some()
+        && media.duration.is_finite()
+        && media.duration > 30.0
+        && media.time_pos.is_finite()
+        && media.time_pos > 5.0
+}
+
+fn history_line(media: &TrackedMedia) -> String {
+    serialize_history_line(
+        &media.path,
+        &media.title,
+        resume_pos(media.time_pos, media.duration),
+        media.duration,
+    )
+}
+
 pub(crate) fn valid_state_dir(dir: &Path) -> bool {
     // A fallback path that is just the working directory is not necessarily a
     // player configuration. A real portable config may legitimately be cwd.
@@ -312,6 +369,7 @@ struct HistoryLock {
 }
 
 impl HistoryLock {
+    #[cfg(test)]
     fn acquire(dir: &Path) -> Option<Self> {
         Self::acquire_with(dir, std::time::Duration::from_secs(2))
     }
@@ -332,6 +390,117 @@ impl Drop for HistoryLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_checkpoint_is_throttled_and_keeps_recording() {
+        let dir =
+            std::env::temp_dir().join(format!("neon-history-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let mut state = HistoryState::new(true);
+        let started = state.last_checkpoint_attempt;
+        let path = "/movies/movie.mkv";
+        state.track(TrackedMedia {
+            path: path.into(),
+            title: "Movie".into(),
+            time_pos: 25.,
+            duration: 100.,
+        });
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + Duration::from_secs(29)),
+            Ok(None)
+        );
+        assert!(!dir.join("neon-history.jsonl").exists());
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL),
+            Ok(Some(25.))
+        );
+        assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(Some(25.)));
+        // An unchanged checkpoint must not overwrite an edit by a different process.
+        let edited = serialize_history_line(path, "Movie", 40., 100.);
+        std::fs::write(dir.join("neon-history.jsonl"), &edited).unwrap();
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL * 2),
+            Ok(None)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap(),
+            edited
+        );
+        state.position(50.);
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL * 2),
+            Ok(Some(50.))
+        );
+        assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(Some(50.)));
+        state.position(70.);
+        assert_eq!(state.persist(Some(&dir)), Ok(true));
+        assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(Some(70.)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_respects_privacy_and_early_position_and_retries_failed_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "neon-history-checkpoint-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = "/movies/movie.mkv";
+        let saved = serialize_history_line(path, "Movie", 45., 100.);
+        std::fs::write(dir.join("neon-history.jsonl"), &saved).unwrap();
+        let mut state = HistoryState::new(true);
+        let started = state.last_checkpoint_attempt;
+        state.track(TrackedMedia {
+            path: path.into(),
+            title: "Movie".into(),
+            time_pos: 4.,
+            duration: 100.,
+        });
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL),
+            Ok(None)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("neon-history.jsonl")).unwrap(),
+            saved
+        );
+        state.position(20.);
+        let held = HistoryLock::acquire(&dir).unwrap();
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL),
+            Err("History busy or inaccessible")
+        );
+        drop(held);
+        assert_eq!(
+            state.checkpoint(
+                Some(&dir),
+                started + CHECKPOINT_INTERVAL + Duration::from_secs(1)
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL * 2),
+            Ok(Some(20.))
+        );
+        assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(Some(20.)));
+        state.position(99.);
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL * 3),
+            Ok(Some(0.))
+        );
+        assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(None));
+        state.save = false;
+        state.position(40.);
+        assert_eq!(
+            state.checkpoint(Some(&dir), started + CHECKPOINT_INTERVAL * 4),
+            Ok(None)
+        );
+        assert_eq!(state.persist(Some(&dir)), Ok(false));
+        assert_eq!(HistoryState::resume(&dir, path, 100.), Ok(None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn explicit_resume_requires_same_snapshot_and_duration() {

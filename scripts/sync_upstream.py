@@ -10,7 +10,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -162,13 +162,34 @@ def major_version(tag: str) -> int | None:
 
 
 def substitute_version(url: str, old_ver: str, new_ver: str) -> str:
-    updated = url.replace(old_ver, new_ver)
-    if old_ver.startswith("v"):
-        old_bare = old_ver.lstrip("v")
-        new_bare = new_ver.lstrip("v")
-        if old_bare and new_bare:
-            updated = updated.replace(old_bare, new_bare)
-    return updated
+    if not all(re.fullmatch(r"[A-Za-z0-9._-]+", tag) and tag not in (".", "..") for tag in (old_ver, new_ver)):
+        raise SyncError("Unsafe upstream release tag")
+    parsed = urlsplit(url)
+    parts = parsed.path.split("/")
+    if parsed.scheme != "https" or parsed.query or parsed.fragment:
+        raise SyncError(f"Unsupported upstream release URL: {url}")
+    if parsed.netloc == "github.com" and len(parts) == 7 and parts[3:5] == ["releases", "download"]:
+        version_index = 5
+    elif parsed.netloc == "raw.githubusercontent.com" and len(parts) >= 5:
+        version_index = 3
+    else:
+        raise SyncError(f"Unsupported upstream release URL: {url}")
+    if parts[version_index] != old_ver:
+        raise SyncError(f"Upstream release URL does not contain its exact old tag: {url}")
+    parts[version_index] = new_ver
+    if parsed.netloc == "github.com":
+        # Versioned release filenames use a separate, delimited token.
+        old_bare = old_ver.removeprefix("v")
+        new_bare = new_ver.removeprefix("v")
+        replacements = {old_ver: new_ver, old_bare: new_bare}
+        for old, new in replacements.items():
+            suffix = f"-{old}."
+            if suffix in parts[-1]:
+                stem, separator, extension = parts[-1].rpartition(suffix)
+                if separator and extension.isalpha():
+                    parts[-1] = f"{stem}-{new}.{extension}"
+                    break
+    return urlunsplit(parsed._replace(path="/".join(parts)))
 
 
 def sha256_url(url: str, cache: dict[str, str]) -> str:

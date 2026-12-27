@@ -457,6 +457,13 @@ fn probe_metadata(
     }
 }
 
+fn local_media_path(file: &Path) -> Result<std::path::PathBuf, String> {
+    if !file.is_file() {
+        return Err("Inspect requires a local media file, not a URL or directory.".into());
+    }
+    file.canonicalize().map_err(|error| error.to_string())
+}
+
 pub fn run(
     paths: &InstallPaths,
     file: &Path,
@@ -465,10 +472,7 @@ pub fn run(
     metadata_source: MetadataSource,
     json: bool,
 ) -> Result<(), String> {
-    if file.to_string_lossy().contains("://") || !file.is_file() {
-        return Err("Inspect requires a local media file, not a URL or directory.".into());
-    }
-    let file = file.canonicalize().map_err(|e| e.to_string())?;
+    let file = local_media_path(file)?;
     let cfg = crate::load_existing_config(paths)?;
     let probe = probe_metadata(paths, &file, metadata_source)?;
     let result = plan(paths, &cfg, &probe, &file, display, audio_stream)?;
@@ -541,6 +545,22 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn inspect_accepts_an_existing_local_path_with_url_like_punctuation() {
+        let root = std::env::temp_dir().join(format!("neon-inspect-colon-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("folder:")).unwrap();
+        let file = root.join("folder:").join("movie.mkv");
+        std::fs::write(&file, b"fixture").unwrap();
+        let unusual = std::path::PathBuf::from(format!("{}/folder://movie.mkv", root.display()));
+        assert_eq!(
+            local_media_path(&unusual).unwrap(),
+            file.canonicalize().unwrap()
+        );
+        assert!(local_media_path(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn invalid_metadata_and_display_are_bounded() {
         assert_eq!(

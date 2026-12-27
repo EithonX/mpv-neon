@@ -208,13 +208,13 @@ pub fn build_and_apply(
         .unwrap_or(0)
         .saturating_add(mpv.get_property_i64("video-rotate").unwrap_or(0));
     let still = mpv.get_property_flag("current-tracks/video/image") == Some(true);
-    let qualified = mpv.automatic_allowed("glsl-shaders")
-        && safe_shader_input(&gamma, &primaries, rotation, still)
+    let safe_input = safe_shader_input(&gamma, &primaries, rotation, still)
         && !metrics.pixel_format.is_empty()
         && metrics.video_w > 0
         && metrics.video_h > 0
         && metrics.display_w > 0
         && metrics.display_h > 0;
+    let qualified = safe_input && mpv.automatic_allowed("glsl-shaders");
     let mut plan = quality::build_quality_plan(
         tier,
         shader_mode,
@@ -226,7 +226,7 @@ pub fn build_and_apply(
             qualified && config_dir.is_some_and(|dir| resolve_shader_path(dir, shader).is_file())
         },
     );
-    if !qualified || shader_mode == ShaderMode::Purist {
+    if !safe_input {
         plan.scale = "spline36";
         plan.cscale = "spline36";
     }
@@ -243,29 +243,47 @@ pub fn apply_plan_to_mpv(mpv: &MpvHandle, plan: &QualityPlan) {
         ":"
     };
     let joined = plan.shaders.join(sep);
+    let manage_shader_chain = mpv.automatic_allowed("glsl-shaders");
     mpv.set_automatic("glsl-shaders", &joined);
     mpv.set_automatic("scale", plan.scale);
     mpv.set_automatic("cscale", plan.cscale);
     mpv.set_automatic("dscale", plan.dscale);
-    mpv.set_automatic(
-        "linear-downscaling",
-        if plan.linear_downscaling { "yes" } else { "no" },
-    );
+    if manage_shader_chain {
+        mpv.set_automatic(
+            "linear-downscaling",
+            if plan.linear_downscaling { "yes" } else { "no" },
+        );
+    }
     mpv.set_automatic("deband", if plan.deband { "yes" } else { "no" });
 }
 
+pub fn smooth_pans_configured(mpv: &MpvHandle) -> Option<bool> {
+    Some(
+        mpv.get_property_flag("interpolation")?
+            && mpv.get_property_string("video-sync")? == "display-resample"
+            && mpv.get_property_string("tscale")? == "oversample",
+    )
+}
+
 pub fn configure_smooth_pans(mpv: &MpvHandle, enabled: bool) -> Result<(), &'static str> {
-    let targets: &[(&str, &str)] = if enabled {
-        &[
-            ("video-sync", "display-resample"),
-            ("tscale", "oversample"),
-            ("interpolation", "yes"),
-        ]
-    } else {
-        &[("interpolation", "no"), ("video-sync", "audio")]
-    };
+    if !enabled {
+        if !mpv.restore_initial_properties_checked(&["interpolation", "tscale", "video-sync"], true)
+        {
+            return Err("Smooth pans restoration incomplete");
+        }
+        return match mpv.get_property_flag("interpolation") {
+            Some(false) => Ok(()),
+            Some(true) => Err("Smooth pans controlled by custom settings"),
+            None => Err("Smooth pans unavailable"),
+        };
+    }
+    let targets = [
+        ("video-sync", "display-resample"),
+        ("tscale", "oversample"),
+        ("interpolation", "yes"),
+    ];
     let mut previous = Vec::new();
-    for &(name, target) in targets {
+    for (name, target) in targets {
         let Some(value) = mpv.get_property_string(name) else {
             return Err("Smooth pans unavailable");
         };
@@ -282,14 +300,21 @@ pub fn configure_smooth_pans(mpv: &MpvHandle, enabled: bool) -> Result<(), &'sta
         let rc = mpv.set_property_string(name, target);
         let observed = mpv.get_property_string(name);
         if rc >= 0 && observed.as_deref() == Some(target) {
-            writes.push((name, target, old));
+            writes.push((name, target.to_owned(), old));
         } else {
-            let mut restored = true;
-            for (name, target, old) in writes.into_iter().rev() {
-                if mpv.get_property_string(name).as_deref() == Some(target)
-                    && mpv.automatic_allowed(name)
-                    && (mpv.set_property_string(name, &old) < 0
-                        || mpv.get_property_string(name).as_deref() != Some(old.as_str()))
+            let mut restored =
+                observed.is_some() && (rc >= 0 || observed.as_deref() == Some(old.as_str()));
+            if rc >= 0
+                && let Some(actual) = observed
+                && actual != old
+            {
+                writes.push((name, actual, old));
+            }
+            for (name, applied, old) in writes.into_iter().rev() {
+                if mpv.get_property_string(name).as_deref() != Some(applied.as_str())
+                    || !mpv.automatic_allowed(name)
+                    || mpv.set_property_string(name, &old) < 0
+                    || mpv.get_property_string(name).as_deref() != Some(old.as_str())
                 {
                     restored = false;
                 }
@@ -489,6 +514,48 @@ mod tests {
             "nv12"
         );
         assert_eq!(pick_pixel_format(None, None), "");
+    }
+
+    #[test]
+    fn custom_shader_chain_does_not_imply_unsafe_video_input() {
+        let mut mock = MockMpv::new(&[
+            ("glsl-shaders", "owner.glsl"),
+            ("video-params/gamma", "srgb"),
+            ("video-params/primaries", "bt.709"),
+            ("video-params/w", "640"),
+            ("video-params/h", "360"),
+            ("video-params/pixelformat", "yuv420p"),
+            (
+                "osd-dimensions",
+                r#"{"w":1280,"h":720,"ml":0,"mr":0,"mt":0,"mb":0}"#,
+            ),
+            ("scale", "bilinear"),
+            ("cscale", "bilinear"),
+            ("linear-downscaling", "no"),
+        ]);
+        let plan = |mock: &MockMpv| {
+            build_and_apply(
+                mock.handle(),
+                None,
+                HardwareTier::High,
+                ShaderMode::Auto,
+                DebandMode::Auto,
+                None,
+                false,
+            )
+        };
+        let result = plan(&mock);
+        assert!(result.shaders.is_empty());
+        assert_eq!(mock.prop("glsl-shaders").as_deref(), Some("owner.glsl"));
+        assert_eq!(mock.prop("scale").as_deref(), Some("ewa_lanczossharp"));
+        assert_eq!(mock.prop("cscale").as_deref(), Some("ewa_lanczossharp"));
+        assert_eq!(mock.prop("linear-downscaling").as_deref(), Some("no"));
+        mock.set_prop("scale", "bilinear");
+        mock.mark_local_option("scale");
+        mock.set_prop("video-params/gamma", "pq");
+        plan(&mock);
+        assert_eq!(mock.prop("scale").as_deref(), Some("bilinear"));
+        assert_eq!(mock.prop("cscale").as_deref(), Some("spline36"));
     }
 
     #[test]

@@ -12,18 +12,31 @@ fn read_bounded(mut pipe: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     loop {
         let len = pipe.read(&mut chunk)?;
         if len == 0 {
-            break;
+            return Ok(output);
         }
-        let remaining = limit.saturating_add(1).saturating_sub(output.len());
-        output.extend_from_slice(&chunk[..len.min(remaining)]);
+        if len > limit.saturating_sub(output.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Process output exceeds limit",
+            ));
+        }
+        output.extend_from_slice(&chunk[..len]);
     }
-    if output.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Process output exceeds limit",
-        ));
+}
+
+fn terminate(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 {
+            // SAFETY: a live child spawned below is the leader of its own process group.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
     }
-    Ok(output)
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn run_output_timeout_limited(
@@ -34,47 +47,121 @@ pub fn run_output_timeout_limited(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let stderr_pipe = child.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    let stdout_thread = std::thread::spawn(move || read_bounded(stdout_pipe, limit));
-    let stderr_thread = std::thread::spawn(move || read_bounded(stderr_pipe, limit));
+    let mut stdout_thread = Some(std::thread::spawn(move || read_bounded(stdout_pipe, limit)));
+    let mut stderr_thread = Some(std::thread::spawn(move || read_bounded(stderr_pipe, limit)));
     let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("timed out after {}s", timeout.as_secs()),
-                ));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(e);
+    let mut status = None;
+    let mut stdout = None;
+    let mut stderr = None;
+    loop {
+        for (slot, thread) in [
+            (&mut stdout, &mut stdout_thread),
+            (&mut stderr, &mut stderr_thread),
+        ] {
+            if thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                match thread
+                    .take()
+                    .expect("reader finished")
+                    .join()
+                    .map_err(|_| io::ErrorKind::Other.into())
+                    .and_then(|result| result)
+                {
+                    Ok(bytes) => *slot = Some(bytes),
+                    Err(error) => {
+                        if status.is_none() {
+                            terminate(&mut child);
+                        }
+                        return Err(error);
+                    }
+                }
             }
         }
-    };
-    Ok(Output {
-        status,
-        stdout: stdout_thread.join().map_err(|_| io::ErrorKind::Other)??,
-        stderr: stderr_thread.join().map_err(|_| io::ErrorKind::Other)??,
-    })
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(result) => status = result,
+                Err(error) => {
+                    terminate(&mut child);
+                    return Err(error);
+                }
+            }
+        }
+        if let (Some(status), Some(_), Some(_)) = (status, stdout.as_ref(), stderr.as_ref()) {
+            let stdout = stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            let stderr = stderr.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if started.elapsed() >= timeout {
+            if status.is_none() {
+                terminate(&mut child);
+            }
+            // A descendant can inherit the pipes even after the direct child exits.
+            // Never block the caller by joining a reader that has not finished.
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_out_process_cannot_hold_the_caller_with_inherited_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 3 & wait"]);
+        let started = Instant::now();
+        let error = run_output_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout was extended by a descendant holding a pipe"
+        );
+    }
+
+    #[test]
+    fn successful_parent_exit_with_open_descendant_pipe_is_still_bounded() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 2 & exit 0"]);
+        let started = Instant::now();
+        let error = run_output_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn output_limit_stops_a_runaway_producer_before_deadline() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "while :; do printf '012345678901234567890123456789'; done",
+        ]);
+        let started = Instant::now();
+        let error = run_output_timeout_limited(&mut cmd, Duration::from_secs(3), 128).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "output cap was not enforced promptly"
+        );
+    }
 
     #[test]
     fn run_output_timeout_kills_hung_processes() {

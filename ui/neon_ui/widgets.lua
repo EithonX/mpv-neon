@@ -11,72 +11,85 @@ local function resolve_accent(state)
     return R.TOKENS.accent
 end
 
+local function hud_filters(state)
+    local groups, compact = {}, {}
+    if type(state.picture)=="table" then
+        local names={observed={},configured={},unconfirmed={}}
+        for _,role in ipairs({"luma","chroma","downscale"}) do
+            local item=state.picture[role]
+            if type(item)=="table" and item.status~="inactive" then
+                local name=type(item.asset)=="string" and item.asset:match("^([%w_%-]+)%.glsl$")
+                local group=names[item.status] or names.unconfirmed
+                group[#group+1]=name and #name<=80 and name or T("Filters")
+            end
+        end
+        local labels={observed=T("Timed pass"),configured=T("Configured"),unconfirmed=T("Unconfirmed")}
+        for _,kind in ipairs({"observed","configured","unconfirmed"}) do
+            if #names[kind]>0 then
+                groups[#groups+1]=labels[kind].." "..table.concat(names[kind]," + ")
+                compact[#compact+1]=labels[kind].." "..#names[kind]
+            end
+        end
+    elseif type(state.shaders)=="table" then
+        local names={}
+        for _,name in ipairs(state.shaders) do
+            local asset=type(name)=="string" and name:match("^([%w_%-]+)%.glsl$")
+            if asset and #asset<=80 then names[#names+1]=asset end
+        end
+        if #names>0 then
+            groups[1]=T("Requested filters").." "..table.concat(names," + ")
+            compact[1]=T("Requested filters").." "..#names
+        elseif #state.shaders==0 then
+            groups[1]=T("Requested filters").." "..T("None")
+            compact[1]=groups[1]
+        end
+    end
+    local empty=type(state.picture)=="table" and T("No Neon filters") or T("Unconfirmed")
+    return #groups>0 and table.concat(groups," · ") or empty,
+        #compact>0 and table.concat(compact," · ") or empty
+end
+
 function M.render_hud(state, osd_w, osd_h)
-    local scale = R.scale_for(osd_h)
-    local font = R.scaled(13, scale)
-    if not state then
-        return ""
-    end
-    local lines = {}
-    local accent = resolve_accent(state)
+    if not state or not (state.ab_bypass or state.hud_visible) then return "" end
+    local scale=R.scale_for(osd_h)
+    local font=R.scaled(13,scale)
+    local x,y,pad=R.scaled(18,scale),R.scaled(18,scale),R.scaled(10,scale)
+    local h=R.scaled(28,scale)
+    local available=osd_w-2*x-2*pad
+    if available<font or y+h>osd_h then return "" end
+    local text
     if state.ab_bypass then
-        local badge = "Shaders bypassed"
-        local bw = R.estimate_width(badge, font) + R.scaled(22, scale)
-        lines[#lines + 1] = R.draw_round_rect(R.scaled(18, scale), R.scaled(18, scale), bw, R.scaled(30, scale), 4, R.TOKENS.panel, "22", accent, 1)
-        lines[#lines + 1] = R.draw_text(R.scaled(29, scale), R.scaled(25, scale), badge, {
-            font = R.FONT_MONO,
-            size = font,
-            color = accent,
-            bold = true,
-        })
-    elseif state.hud_visible then
-        local shader_txt = "–"
-        if type(state.shaders) == "table" and #state.shaders > 0 then
-            local names = {}
-            for _, name in ipairs(state.shaders) do
-                if type(name) == "string" or type(name) == "number" then
-                    names[#names + 1] = tostring(name)
-                end
-            end
-            if #names > 0 then shader_txt = table.concat(names, "+") end
-        end
-        if type(state.picture) == "table" then
-            local names = {}
-            for _, role in ipairs({"luma", "chroma"}) do
-                local item = state.picture[role]
-                if type(item) == "table" and item.status == "configured" and type(item.asset) == "string" then
-                    names[#names + 1] = item.asset:gsub("%.glsl$", "")
-                end
-            end
-            shader_txt = #names > 0 and ("Configured " .. table.concat(names, " + ")) or "No confirmed filters"
-        end
-        local bpp = type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp
-            and state.effective_bpp or nil
-        local bpp_txt = bpp and string.format("BPP %.2f", bpp) or "BPP n/a"
-        local drops = type(state.drops) == "number" and state.drops >= 0 and state.drops < math.huge
+        text=T("Shaders bypassed")
+    else
+        local filter_text,compact=hud_filters(state)
+        local bpp=type(state.effective_bpp)=="number" and state.effective_bpp>0
+            and state.effective_bpp<math.huge and string.format("BPP %.2f",state.effective_bpp) or nil
+        local drops=type(state.drops)=="number" and state.drops>=0 and state.drops<math.huge
             and tostring(math.floor(state.drops)) or "–"
-        local text = string.format(
-            "%s | %s | %s | %s | %s drops | %s",
-            tostring(state.hwdec or "–"),
-            tostring(state.resolution or "–"),
-            shader_txt,
-            bpp_txt,
-            drops,
-            tostring(state.power or "–")
-        )
-        local max_text_w = math.max(80, osd_w - 56)
-        while R.estimate_width(text, font) > max_text_w and #text > 8 do
-            text = R.utf8_truncate(text, #R.utf8_chars(text) - 8)
+        local power=state.power=="AC" and "AC" or state.power=="BAT" and T("Battery") or T("Power unknown")
+        local decoder=type(state.hwdec)=="string" and state.hwdec or "–"
+        local resolution=type(state.resolution)=="string" and state.resolution or "–"
+        local leading=decoder.." · "..resolution
+        local trailing=T("Output drops").." "..drops.." · "..power
+        local function compose(filters, include_bpp)
+            return leading.." · "..filters..(include_bpp and bpp and " · "..bpp or "").." · "..trailing
         end
-        local w = R.estimate_width(text, font) + R.scaled(20, scale)
-        lines[#lines + 1] = R.draw_round_rect(R.scaled(18, scale), R.scaled(18, scale), w, R.scaled(28, scale), 4, R.TOKENS.panel, "22", R.TOKENS.border, 1)
-        lines[#lines + 1] = R.draw_text(R.scaled(28, scale), R.scaled(25, scale), text, {
-            font = R.FONT_MONO,
-            size = font,
-            color = R.TOKENS.text,
-        })
+        text=compose(filter_text,true)
+        if R.estimate_width(text,font)>available then text=compose(filter_text,false) end
+        if R.estimate_width(text,font)>available then text=compose(compact,false) end
     end
-    return table.concat(lines, "\n")
+    text=R.fit_text(text,font,available)
+    if text=="" then return "" end
+    local accent=resolve_accent(state)
+    local w=R.estimate_width(text,font)+2*pad
+    return table.concat({
+        R.draw_round_rect(x,y,w,h,4,R.TOKENS.panel,"22",state.ab_bypass and accent or R.TOKENS.border,1),
+        R.draw_text(x+pad,y+R.scaled(7,scale),text,{
+            font=R.FONT_MONO,size=font,color=state.ab_bypass and accent or R.TOKENS.text,
+            bold=state.ab_bypass or false,
+            clip={x+pad,y,x+w-pad,y+h},
+        }),
+    },"\n")
 end
 
 function M.render_skip_pill(skip, osd_w, osd_h, telemetry)
@@ -394,6 +407,7 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
         if status == "No active subtitle track" then status = T("No active subtitle track") end
         if status == "Bitmap subtitles cannot be searched" then status = T("Bitmap subtitles cannot be searched") end
         if status == "Subtitle search timed out, try again" then status = T("Subtitle search timed out, try again") end
+        if status == "Subtitle file changed · Search again" then status = T("Subtitle file changed · Search again") end
         lines[#lines + 1] = R.draw_text(left, y + pad + body_y + R.scaled(8, scale),
             R.fit_text(status, R.scaled(15, scale), w - R.scaled(64, scale)), {
             font = R.FONT_UI,

@@ -419,6 +419,9 @@ do
         props["track-list"],props.aid=tracks,aid
         state.generation,state.track_continuity=nil,nil
     end
+    local old_audio_tracks,old_aid=props["track-list"],props.aid
+    props["track-list"]={{id=1,type="audio",codec="aac"},{id=2,type="audio",codec="aac"}}
+    props.aid=1
     props["audio-delay"],props["avsync"]=0,-0.043
     local actions=Pages.build_page("audio_sync",state).items
     actions[2].action()
@@ -427,6 +430,26 @@ do
     check("fine positive sync",math.abs(props["audio-delay"]-0.075)<1e-6)
     actions[4].action()
     check("fine reset",props["audio-delay"]==0)
+    props["audio-delay"]=.12
+    assert(Pages.adjust_audio_delay(.1,false))
+    props.aid=2
+    Pages.track_changed()
+    check("audio track change restores original delay",math.abs(props["audio-delay"]-.12)<.0001)
+    assert(Pages.adjust_audio_delay(.1,false))
+    props["audio-delay"]=.4
+    props.aid=1
+    Pages.track_changed()
+    check("audio track change respects external timing override",props["audio-delay"]==.4)
+    assert(Pages.adjust_audio_delay(.1,false))
+    Pages.release_owned_timing()
+    check("unload releases owned audio delay",math.abs(props["audio-delay"]-.4)<.0001)
+    assert(Pages.adjust_audio_delay(.1,false))
+    props["audio-delay"]=.8
+    Pages.release_owned_timing()
+    check("unload preserves explicit audio delay override",props["audio-delay"]==.8)
+    props["audio-delay"]=0
+    props["track-list"],props.aid=old_audio_tracks,old_aid
+    Pages.reset_timing()
     check("signed avsync",row("audio_signal","A/V sync").value=="-43 ms")
     props["audio-out-params/format"]="spdif-ac3"
     check("encoded format",row("audio_signal","Format").value=="Passthrough")
@@ -793,6 +816,14 @@ local hud_state={hud_visible=true,shaders={},hwdec="nvdec",resolution="3840x2160
 for i=1,30 do hud_state.shaders[i]="VeryLongShaderName_"..i..".glsl" end
 local hud=Widgets.render_hud(hud_state,640,360)
 check("hud long shaders bounded", #hud<4000 and hud:find("…",1,true)~=nil or #hud<2000, #hud)
+local evidence_hud=Widgets.render_hud({
+    hud_visible=true,hwdec="nvdec",resolution="1920x1080",drops=0,power="AC",
+    picture={luma={status="observed",asset="ArtCNN_C4F16.glsl"},
+        chroma={status="configured",asset="CfL_Prediction_Lite.glsl"},
+        downscale={status="observed",asset="SSimDownscaler.glsl"}}
+},1920,1080)
+check("HUD shows observed luma and downscale evidence",evidence_hud:find("ArtCNN",1,true) and evidence_hud:find("SSimDownscaler",1,true))
+check("HUD distinguishes configured from timed pass",evidence_hud:find("Configured",1,true) and evidence_hud:find("Timed pass",1,true))
 check("hud ab badge", Widgets.render_hud({ab_bypass=true},640,360)~="")
 
 set_tracks(2,2,false) props["chapter-list"]={{title="OP",time=0}} props.playlist={{filename="/tmp/a.mkv",current=true}}
@@ -869,7 +900,7 @@ local fixture_file=io.open("scripts/telemetry_fixture.json","r")
 check("telemetry fixture readable", fixture_file~=nil)
 local fixture_text=fixture_file and fixture_file:read("*a") or ""
 if fixture_file then fixture_file:close() end
-for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","smooth_pans","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","history_error","property_failures","last_property_failure","worker_drops","overridden_properties"}) do
+for _, k in ipairs({"tier","shader_mode","content_kind","shaders","deband","effective_bpp","drops","power","acoustics","smooth_pans","smooth_pans_configured","smooth_pans_error","smooth_pans_suspended","sub_mode","dual_available","idle_hub","hub_history","accent_color","hud_visible","ab_bypass","hwdec","resolution","cache","active","forward_mib","back_mib","cache_secs","bitrate_mbps","config_error","history_error","property_failures","last_property_failure","worker_drops","overridden_properties"}) do
     check("telemetry fixture has "..k, fixture_text:find('"'..k..'"%s*:')~=nil)
 end
 mock_json={tier="high",shader_mode="auto",content_kind="anime",shaders={"Anime4K_Upscale.glsl"},deband=true,effective_bpp=0.12,drops=3,power="AC",acoustics="reference",smooth_pans=false,sub_mode="dual",dual_available=true,idle_hub=true,hub_history=true,accent_color="#FF8232",hud_visible=true,ab_bypass=false,hwdec="nvdec",resolution="1920x1080",cache={active=true,forward_mib=320,back_mib=106,cache_secs=90,bitrate_mbps=25.5},property_failures=0,worker_drops=0,overridden_properties={}}
@@ -1380,6 +1411,16 @@ do
         if item.label=="Undo sync" then item.action() end
     end
     check("undo CC offset",props["secondary-sub-delay"]==0.5)
+    check("own delay before unload",Pages.adjust_delay("sid",1,.9))
+    check("own speed before unload",Pages.restore_sub_speed(1.025))
+    Pages.release_owned_timing()
+    check("unload restores original subtitle timing",props["sub-delay"]==.25 and props["sub-speed"]==1)
+    check("own delay before override",Pages.adjust_delay("sid",1,.9))
+    check("own speed before override",Pages.restore_sub_speed(1.025))
+    props["sub-delay"],props["sub-speed"]=.6,1.02
+    Pages.release_owned_timing()
+    check("unload preserves explicit subtitle timing",props["sub-delay"]==.6 and props["sub-speed"]==1.02)
+    props["sub-delay"],props["sub-speed"]=.25,1
     marks(1,1)
     Pages.reset_timing()
     picker.submit(2)

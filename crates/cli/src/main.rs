@@ -2185,25 +2185,68 @@ fn remove_prefixed_entries(dir: &Path, failures: &mut Vec<String>) {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_windows_self_cleanup(root_dir: &Path) -> Result<bool, String> {
+fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let Ok(exe) = std::env::current_exe() else {
-        return Ok(false);
+    let manager = root_dir.join("neon.exe");
+    let verified = match atomic::regular_file_metadata(&manager) {
+        Ok(None) => {
+            remove_dir_if_empty(root_dir);
+            return Ok(false);
+        }
+        Ok(Some(_)) => expected.is_some_and(|hash| {
+            provision::digest(&manager).is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+        }),
+        Err(_) => false,
     };
-    let exe_clean = platform::strip_unc_prefix(&exe);
-    let root_clean = platform::strip_unc_prefix(root_dir);
-    if !Path::new(&exe_clean).starts_with(Path::new(&root_clean)) {
-        let _ = std::fs::remove_dir(root_dir);
+    if !verified {
+        ui::phase_warn(
+            "Binary",
+            &format!(
+                "manager kept at {} (not verified by installation receipt; remove it manually)",
+                manager.display()
+            ),
+        );
         return Ok(false);
     }
-    let cmd_line =
-        format!(r#"/C ping 127.0.0.1 -n 3 >NUL & del /F /Q "{exe_clean}" & rmdir "{root_clean}""#);
-    Command::new("cmd.exe")
+
+    let root = root_dir.canonicalize().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|e| format!("locate running manager: {e}"))?;
+    let installed = manager.canonicalize().map_err(|e| e.to_string())?;
+    if exe != installed {
+        std::fs::remove_file(&manager).map_err(|e| format!("remove manager: {e}"))?;
+        remove_dir_if_empty(root_dir);
+        ui::phase_done("Binary", &format!("removed {}", manager.display()));
+        return Ok(false);
+    }
+
+    let root = root.to_str().ok_or("Install path is not valid Unicode")?;
+    let root = if let Some(unc) = root.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        root.strip_prefix(r"\\?\").unwrap_or(root).to_owned()
+    };
+    let powershell = platform::env_absolute_path("SystemRoot")
+        .ok_or("Cannot locate Windows PowerShell")?
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    Command::new(powershell)
         .current_dir(std::env::temp_dir())
-        .raw_arg(&cmd_line)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("windows_cleanup.ps1"),
+        ])
+        .env("NEON_CLEANUP_ROOT", root)
+        .env("NEON_CLEANUP_PID", std::process::id().to_string())
+        .env(
+            "NEON_CLEANUP_DIGEST",
+            expected.ok_or("Missing manager receipt")?,
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2716,6 +2759,14 @@ fn run_uninstall(
         &atomic::ownership_path(&paths.config_dir),
     )?;
     let receipt = atomic::load_ownership(&paths.config_dir)?;
+    #[cfg(target_os = "windows")]
+    let manager_digest = if touch_host_integration && receipt.is_some() {
+        provision::Versions::read_receipt(paths)?
+            .and_then(|versions| versions.recorded_digest("neon").map(str::to_owned))
+    } else {
+        None
+    };
+
     let _shared_lock = if touch_host_integration
         && atomic::path_manager_status(&paths.root_dir, receipt.is_some())
             .is_some_and(|status| status.owned)
@@ -3000,7 +3051,9 @@ fn run_uninstall(
             }
         }
         #[cfg(target_os = "windows")]
-        if failures.is_empty() && schedule_windows_self_cleanup(&paths.root_dir)? {
+        if failures.is_empty()
+            && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref())?
+        {
             ui::phase_done("Binary", "scheduled neon.exe and install directory cleanup");
         }
     }

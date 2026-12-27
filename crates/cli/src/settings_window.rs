@@ -482,7 +482,7 @@ impl App {
         self.refresh_local(ctx);
         self.result(
             Ok(()),
-            "Preferences saved. Reopen the player for startup-only changes.",
+            "Preferences saved. Reopen the player to apply them.",
         );
         Ok(())
     }
@@ -1227,6 +1227,7 @@ impl App {
                     let close = matches!(dialog, Dialog::Close);
                     ui.heading(if close { "Unsaved preferences" } else { "Discard your draft?" });
                     ui.label("Your saved settings have not changed.");
+                    if close { ui.label("Saved changes take effect when you reopen the player."); }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Keep editing").clicked() { keep = false; }
                         if ui.button(if close { "Discard and close" } else { "Discard" }).clicked() {
@@ -1640,7 +1641,7 @@ pub fn terminal(paths: &InstallPaths) -> Result<(), String> {
                 }
             }
             "apply" => match draft.apply() {
-                Ok(()) => println!("Preferences saved."),
+                Ok(()) => println!("Preferences saved. Reopen the player to apply them."),
                 Err(e) => eprintln!("{e}"),
             },
             "reload" => match draft.reload_preserving_changes() {

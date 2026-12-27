@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 from e2e_smoke import locate_binaries
 
@@ -20,10 +21,10 @@ mp.add_periodic_timer(0.05,function()
     if not data then return end
     local items=utils.parse_json(data)
     if not items then return end
-    if mode=="launch_resume" or mode=="normal_open" or mode=="private_launch" then
+    if mode=="launch_resume" or mode=="normal_open" or mode=="private_launch" or mode=="checkpoint_resume" then
         local pos=mp.get_property_number("time-pos")
         if not pos or mp.get_property_bool("seeking") or mp.get_time()-start<0.6 then return end
-        local target=mode=="launch_resume" and 18 or 0
+        local target=mode=="checkpoint_resume" and tonumber(os.getenv("HISTORY_CHECKPOINT")) or (mode=="launch_resume" and 18 or 0)
         if math.abs(pos-target)>0.2 then
             print("Wrong launch position",mode,pos,target)
             mp.commandv("quit","1")
@@ -177,3 +178,37 @@ with tempfile.TemporaryDirectory() as tmp:
         if result.returncode or "HISTORY_OK" not in result.stdout:
             raise SystemExit(mode+" failed\n"+result.stdout+result.stderr)
         print(mode,"passed")
+
+
+    # A player killed without end-file/shutdown must leave a usable checkpoint.
+    history.unlink()
+    env = dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="0")
+    env.pop("NEON_HISTORY_RESUME", None)
+    command = ["mpv", f"--config-dir={root}", f"--script={plugin}",
+               "--vo=null", "--ao=null", "--resume-playback=no", "--term-status-msg=",
+               str(changed)]
+    with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as player:
+        try:
+            deadline = time.monotonic() + 42
+            checkpoint = None
+            while time.monotonic() < deadline and player.poll() is None:
+                if history.exists():
+                    checkpoint = json.loads(history.read_text().splitlines()[-1])
+                    break
+                time.sleep(0.1)
+            assert player.poll() is None, "Player exited before checkpoint"
+            assert checkpoint and checkpoint["path"] == str(changed), "No active playback checkpoint"
+            assert 5 < checkpoint["time_pos"] < checkpoint["duration"] - 5
+        finally:
+            if player.poll() is None:
+                player.kill()
+            player.wait(timeout=10)
+    assert json.loads(history.read_text().splitlines()[-1]) == checkpoint
+    env.update(HISTORY_CASE="checkpoint_resume", HISTORY_CHECKPOINT=str(checkpoint["time_pos"]),
+               NEON_HISTORY_RESUME=json.dumps({key: checkpoint[key] for key in ("path", "time_pos", "duration")}))
+    result = subprocess.run([
+        *command[:-1], f"--script={driver}", "--pause", str(changed)
+    ], env=env, capture_output=True, text=True, timeout=12)
+    if result.returncode or "HISTORY_OK" not in result.stdout:
+        raise SystemExit("Crash checkpoint resume failed\n" + result.stdout + result.stderr)
+    print("Active checkpoint survived abrupt process termination and resumed")

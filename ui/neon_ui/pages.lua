@@ -640,6 +640,7 @@ local aniskip_labels = {
     ["Checking AniSkip"] = T("Checking AniSkip"),
     ["Skip times updated"] = T("Skip times updated"),
     ["No usable skip times"] = T("No usable skip times"),
+    ["SkipDB markers retained"] = T("SkipDB markers retained"),
     ["Media changed; AniSkip lookup discarded"] = T("Media changed; AniSkip lookup discarded"),
     ["AniSkip lookup busy"] = T("AniSkip lookup busy"),
     ["AniSkip lookup timed out"] = T("AniSkip lookup timed out"),
@@ -1059,17 +1060,59 @@ local function local_timing_value(key,value)
     return ok and type(actual)=="number" and math.abs(actual-value)<.001
 end
 
+local function timing_context()
+    local path=mp.get_property("path","")
+    local pos=mp.get_property_number("playlist-playing-pos",-1)
+    local id=pos>=0 and mp.get_property_native("playlist/"..pos.."/id") or nil
+    return tostring(id or "").."\0"..path.."\0"..tostring(mp.get_property_number("current-edition") or "")
+end
+
+local function timing_track(slot)
+    local id=mp.get_property_number(slot,0)
+    if type(id)~="number" or id<=0 then return end
+    for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+        if track.type==(slot=="aid" and "audio" or "sub") and track.id==id then
+            return table.concat({tostring(id),tostring(track["external-filename"] or ""),
+                tostring(track["ff-index"] or ""),tostring(track.codec or "")},"\0")
+        end
+    end
+end
+
+local audio_timing
+
+local function reconcile_audio_timing()
+    local change=audio_timing
+    if not change then return end
+    local context=timing_context()
+    if change.context~=context or timing_track("aid")~=change.track then
+        audio_timing=nil
+        if change.context==context and mp.get_property_number("audio-delay")==change.applied
+            and not local_timing_value("audio-delay",change.origin) then
+            R.notice(T("Timing not applied"),1.8)
+        end
+    end
+end
+
 function M.adjust_audio_delay(delta,absolute)
+    reconcile_audio_timing()
     local before=mp.get_property_number("audio-delay")
-    if type(before)~="number" then return false end
+    if type(before)~="number" or type(delta)~="number" then return false end
     local target=absolute and delta or before+delta
-    return local_timing_value("audio-delay",target)
+    local context,track=timing_context(),timing_track("aid")
+    if not track then return absolute and local_timing_value("audio-delay",target) or false end
+    if math.abs(target-before)<.0001 then return true end
+    if not local_timing_value("audio-delay",target) then return false end
+    local change=audio_timing
+    local origin=change and change.context==context and change.track==track
+        and change.applied==before and change.origin or before
+    audio_timing={context=context,track=track,origin=origin,applied=mp.get_property_number("audio-delay",before)}
+    return true
 end
 
 local function build_audio(state)
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
-    local aid = mp.get_property_number("aid", 0)
+    local aid = tonumber(mp.get_property_number("aid", 0)) or 0
     local function select_audio(id)
         if continuity_data(state) then
             mp.commandv("script-message","neon-select-audio",tostring(id),string.format("%.0f",state.generation))
@@ -1136,6 +1179,7 @@ local function build_audio(state)
     }
     items[#items + 1] = {
         label = T("Audio Delay +0.1s"),
+        disabled=aid<=0,
         value = string.format("%.1fs", mp.get_property_number("audio-delay", 0)),
         keep_open = true,
         action = function()
@@ -1144,12 +1188,13 @@ local function build_audio(state)
     }
     items[#items + 1] = {
         label = T("Audio Delay -0.1s"),
+        disabled=aid<=0,
         keep_open = true,
         action = function()
             if not M.adjust_audio_delay(-.1,false) then R.notice(T("Timing not applied"),1.8) end
         end,
     }
-    items[#items+1]={label=T("Fine sync"),submenu="audio_sync"}
+    items[#items+1]={label=T("Fine sync"),submenu="audio_sync",disabled=aid<=0}
     items[#items+1]={label=T("Signal"),submenu="audio_signal"}
     return { title = T("Audio"), width = 440, items = items }
 end
@@ -1158,24 +1203,6 @@ local timing = {}
 
 local anchors, correction, owned_speed = {}, nil, false
 local restored_speed
-
-local function timing_context()
-    local path=mp.get_property("path","")
-    local pos=mp.get_property_number("playlist-playing-pos",-1)
-    local id=pos>=0 and mp.get_property_native("playlist/"..pos.."/id") or nil
-    return tostring(id or "").."\0"..path.."\0"..tostring(mp.get_property_number("current-edition") or "")
-end
-
-local function timing_track(slot)
-    local id=mp.get_property_number(slot,0)
-    if type(id)~="number" or id<=0 then return end
-    for _,track in ipairs(mp.get_property_native("track-list") or {}) do
-        if track.type=="sub" and track.id==id then
-            return table.concat({tostring(id),tostring(track["external-filename"] or ""),
-                tostring(track["ff-index"] or ""),tostring(track.codec or "")},"\0")
-        end
-    end
-end
 
 local function delay_key(slot)
     return slot == "sid" and "sub-delay" or "secondary-sub-delay"
@@ -1201,6 +1228,7 @@ local function undo_correction(restore_origin)
 end
 
 function M.track_changed()
+    reconcile_audio_timing()
     local context=timing_context()
     if restored_speed and (restored_speed.context~=context
         or restored_speed.primary~=timing_track("sid") or restored_speed.secondary~=timing_track("secondary-sid")) then
@@ -1303,9 +1331,28 @@ function M.mark_line(slot,id,cue,pos,local_text)
     return true
 end
 
+function M.release_owned_timing()
+    local context=timing_context()
+    undo_correction(true)
+    for slot,change in pairs(timing) do
+        local key=delay_key(slot)
+        if change.context==context and timing_track(slot)==change.track
+            and mp.get_property_number(key)==change.applied
+            and not local_timing_value(key,change.origin) then R.notice(T("Timing not applied"),1.8) end
+    end
+    if restored_speed and restored_speed.context==context
+        and restored_speed.primary==timing_track("sid") and restored_speed.secondary==timing_track("secondary-sid")
+        and mp.get_property_number("sub-speed")==restored_speed.applied
+        and not local_timing_value("sub-speed",restored_speed.before) then R.notice(T("Timing not applied"),1.8) end
+    if audio_timing and audio_timing.context==context and audio_timing.track==timing_track("aid")
+        and mp.get_property_number("audio-delay")==audio_timing.applied
+        and not local_timing_value("audio-delay",audio_timing.origin) then R.notice(T("Timing not applied"),1.8) end
+    timing,restored_speed,audio_timing={},nil,nil
+end
+
 function M.reset_timing()
     anchors,correction,timing,owned_speed={},nil,{},false
-    restored_speed=nil
+    restored_speed,audio_timing=nil,nil
 end
 
 function M.restore_sub_speed(value)
@@ -1899,8 +1946,17 @@ local function build_video(state)
     local deband = mp.get_property_bool("deband", false)
     local bpp_str = (state and type(state.effective_bpp) == "number" and state.effective_bpp == state.effective_bpp) and string.format("BPP %.3f", state.effective_bpp) or ""
     local smooth = (state and state.smooth_pans) or false
-    local smooth_applied = mp.get_property_bool("interpolation") and
-        mp.get_property("video-sync")=="display-resample" and mp.get_property("tscale")=="oversample"
+    local smooth_applied = mp.get_property_bool("interpolation")==true
+        and mp.get_property("video-sync")=="display-resample" and mp.get_property("tscale")=="oversample"
+    local smooth_error = state and state.smooth_pans_error
+    local smooth_note
+    if smooth_error=="Smooth pans restoration incomplete" then smooth_note=T("Restore incomplete")
+    elseif smooth_error=="Smooth pans controlled by custom settings" then smooth_note=T("Custom settings")
+    elseif smooth_error then smooth_note=T("Not applied")
+    elseif smooth and smooth_applied~=true then
+        smooth_note=state.smooth_pans_suspended and T("Suspended") or T("Not applied")
+    elseif not smooth and smooth_applied==true then smooth_note=T("Custom settings")
+    end
     local page = {
         title = T("Video"),
         width = 370,
@@ -1922,8 +1978,7 @@ local function build_video(state)
             },
             {
                 label = T("Smooth Pans"), toggle = (smooth),
-                value = smooth and not smooth_applied and
-                    ((state.power=="BAT" or (state.picture and state.picture.pending_ac)) and T("Suspended") or T("Not applied")) or nil,
+                value = smooth_note,
                 disabled = not state,
                 pill = smooth and "ON" or nil,
                 pill_active = smooth,
@@ -2492,6 +2547,7 @@ local function audio_sync()
     for _,ms in ipairs({-100,-25,-10,0,10,25,100}) do
         local label=ms==0 and T("Reset delay") or string.format("%+d ms",ms)
         items[#items+1]={label=label,value=ms==0 and signed_ms("audio-delay") or nil,keep_open=true,
+            disabled=(tonumber(mp.get_property_number("aid",0)) or 0)<=0,
             action=function()
                 if not M.adjust_audio_delay(ms/1000,ms==0) then R.notice(T("Timing not applied"),1.8) end
             end}
@@ -2556,7 +2612,7 @@ local session_labels = {
     observed=T("Timed pass"), passes_observed=T("Timed pass"), configured=T("Configured"),
     inactive=T("Inactive"), missing=T("Unavailable"), bypassed=T("Base picture"),
     unverified=T("Unconfirmed"), bypass_unconfirmed=T("Unconfirmed"), unknown=T("Unavailable"),
-    AC="AC", BAT=T("Battery"), Waiting=T("Waiting"), Stable=T("Stable"), ["Buffer low"]=T("Buffer low"),
+    AC="AC", BAT=T("Battery"), UNK=T("Power unknown"), Waiting=T("Waiting"), Stable=T("Stable"), ["Buffer low"]=T("Buffer low"),
     Decoding=T("Decoding"), Rendering=T("Rendering"), Timing=T("Timing"), Settling=T("Settling"),
     high="High", balanced="Balanced", lite="Lite",
 }

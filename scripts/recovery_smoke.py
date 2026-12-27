@@ -16,6 +16,17 @@ local loaded, checkpoint, resumed = 0, 0, false
 local searched, finishing = false, false
 local queued = os.getenv("NEON_TEST_QUEUE") == "1"
 local stop_after = os.getenv("NEON_TEST_STOP_AFTER") == "1"
+local quick_switch = os.getenv("NEON_TEST_QUICK_SWITCH") == "1"
+local switched=false
+mp.observe_property("eof-reached","bool",function(_,eof)
+    if quick_switch and eof and loaded==1 and not switched then
+        if not mp.set_property_number("aid",1) or not mp.set_property_number("file-local-options/audio-delay",.05)
+            or mp.get_property_number("aid")~=1 then
+            print("Could not switch audio in held network file");mp.commandv("quit","10");return
+        end
+        switched=true
+    end
+end)
 local waiting_for_stop=false
 local entry
 local initial_selected = false
@@ -118,6 +129,15 @@ mp.add_periodic_timer(0.2,function()
         end
         resumed=true
     end
+    if quick_switch and loaded==2 and resumed and not mp.get_property_bool("seeking") then
+        if not switched then print("Quick switch not exercised");return mp.commandv("quit","10") end
+        if mp.get_property_number("aid")~=1 or math.abs(mp.get_property_number("audio-delay",0)-.05)>.001 then
+            print("Quick switch not restored",mp.get_property("aid"),mp.get_property("audio-delay"))
+            return mp.commandv("quit","10")
+        end
+        print("QUICK_SWITCH_RECOVERED")
+        return mp.commandv("quit")
+    end
     if loaded==2 and resumed and pos>5 and mp.get_property_number("sid")~=2 then
         print("Manual selection lost",mp.get_property_native("user-data/neon/state"))
         mp.commandv("quit","3")
@@ -127,7 +147,8 @@ mp.add_periodic_timer(0.2,function()
         mp.commandv("script-message","neon-sub-search","Satellite","sid")
     end
     if loaded==2 and resumed and pos>5 and searched then
-        if math.abs(mp.get_property_number("speed")-1.35)>0.001 or mp.get_property_number("aid")~=2 or math.abs(mp.get_property_number("audio-delay")+0.125)>0.001
+        if math.abs(mp.get_property_number("speed")-1.35)>0.001 or mp.get_property_number("aid")~=(quick_switch and 1 or 2)
+            or math.abs(mp.get_property_number("audio-delay")-(quick_switch and .05 or -.125))>0.001
             or math.abs(mp.get_property_number("sub-delay")-0.15)>0.001
             or math.abs(mp.get_property_number("secondary-sub-delay")+0.25)>0.001 then
             print("Stream sync or audio selection lost")
@@ -151,6 +172,7 @@ mp.add_periodic_timer(0.2,function()
                 print("Manual retry did not preempt automatic delay",manual_started)
                 return mp.commandv("quit","7")
             end
+            if quick_switch and not switched then print("Quick switch not exercised");return mp.commandv("quit","10") end
             print("MANUAL_RETRY_RECOVERED")
         else
             print("RECOVERED")
@@ -346,7 +368,8 @@ def main():
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}/stream.mkv?sig=fixture"
-                for queued, denied, stop_after in ((True,True,False),(True,False,False),(False,False,False),(True,False,True)):
+                for queued, denied, stop_after, quick_switch in ((True,True,False,False),(True,False,False,False),
+                    (False,False,False,False),(True,False,True,False),(False,False,False,True)):
                     starts.clear()
                     files = ["--playlist-start=1", clip, url, clip] if queued else [url]
                     run = subprocess.run([
@@ -356,12 +379,14 @@ def main():
                         *files,
                     ], env={**os.environ, "NEON_PRIVATE": "1", "NEON_TEST_QUEUE": str(int(queued)),
                             "NEON_TEST_DENIED": str(int(denied)),
-                            "NEON_TEST_MANUAL": str(int(not queued)), "NEON_TEST_STOP_AFTER":str(int(stop_after))},
+                            "NEON_TEST_MANUAL": str(int(not queued)), "NEON_TEST_STOP_AFTER":str(int(stop_after)), "NEON_TEST_QUICK_SWITCH":str(int(quick_switch))},
                         timeout=30, capture_output=True, text=True)
                     output = run.stdout + run.stderr
                     marker = "QUEUE_RECOVERED" if queued else "MANUAL_RETRY_RECOVERED"
                     if stop_after:
                         marker = "STOP_AFTER_RECOVERED"
+                    if quick_switch:
+                        marker = "QUICK_SWITCH_RECOVERED"
                     if denied:
                         marker = "DENIED_HELD"
                         if len(starts) != 2:

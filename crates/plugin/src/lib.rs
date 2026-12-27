@@ -73,6 +73,7 @@ struct SkipRequest {
 
 struct PluginRuntime {
     pending_ac: Option<neon_core::config::HardwareTier>,
+    observed_power: neon_core::governor::PowerSource,
     battery_workload: Option<neon_core::workload::Workload>,
     workload: Option<neon_core::workload::Workload>,
     workload_evidence: Option<WorkloadEvidence>,
@@ -110,6 +111,7 @@ struct PluginRuntime {
     state_publisher: RefCell<StatePublisher>,
     last_action_id: Option<String>,
     sub_write: Option<subs_ctrl::SubtitleWrite>,
+    sub_observed: [Option<Option<i64>>; 2],
     sub_audio: Option<i64>,
     sub_inventory: Vec<neon_core::subs::scorer::SubTrack>,
     search: SubSearchState,
@@ -118,9 +120,12 @@ struct PluginRuntime {
     shader_mode: ShaderMode,
     acoustics_mode: AcousticsMode,
     smooth_pans: bool,
+    smooth_pans_error: Option<&'static str>,
     sub_mode: SubtitleMode,
     sub_pins: [bool; 2],
     retry_selection: Option<subs_ctrl::RetrySelection>,
+    external_timing: subs_ctrl::ExternalTimingSnapshot,
+    verified_sub_timing: [Option<i64>; 2],
     continuity: Continuity,
     audio_inventory: Option<Vec<AudioCandidate>>,
     audio_observed: Option<Option<i64>>,
@@ -210,13 +215,16 @@ impl PluginRuntime {
             cfg.hardware.battery_guard,
         );
         let initial_power = power::probe_power_source();
-        if let GovernorAction::BatteryMode {
-            disable_interpolation: true,
-            ..
-        } = governor.on_power_update(initial_power, cfg.video.smooth_pans)
-            && cfg.video.smooth_pans
-        {
-            let _ = quality_ctrl::configure_smooth_pans(mpv, false);
+        let _ = governor.on_power_update(initial_power, cfg.video.smooth_pans);
+        let smooth_pans_error = if cfg.video.smooth_pans {
+            let enabled = !(cfg.hardware.battery_guard
+                && initial_power == neon_core::governor::PowerSource::Battery);
+            quality_ctrl::configure_smooth_pans(mpv, enabled).err()
+        } else {
+            None
+        };
+        if let Some(error) = smooth_pans_error {
+            mpv.show_text(error, 1800);
         }
         let system_ram_mib = power::probe_total_ram_mib();
         let constrained = (1..=8192).contains(&system_ram_mib)
@@ -256,6 +264,7 @@ impl PluginRuntime {
             workload,
             workload_evidence: None,
             pending_ac: None,
+            observed_power: initial_power,
             battery_workload: config_dir
                 .as_deref()
                 .and_then(neon_core::workload::Workload::load_battery),
@@ -269,9 +278,12 @@ impl PluginRuntime {
             shader_mode: cfg.video.shader_mode,
             acoustics_mode: cfg.audio.acoustics,
             smooth_pans: cfg.video.smooth_pans,
+            smooth_pans_error,
             sub_mode: cfg.subtitles.default_mode,
             sub_pins: [false; 2],
             retry_selection: None,
+            external_timing: Default::default(),
+            verified_sub_timing: [None; 2],
             continuity: Continuity::default(),
             audio_inventory: None,
             audio_observed: None,
@@ -309,6 +321,7 @@ impl PluginRuntime {
             state_publisher: RefCell::new(StatePublisher::default()),
             last_action_id: None,
             sub_write: None,
+            sub_observed: [None; 2],
             sub_audio: None,
             sub_inventory: Vec::new(),
             search: SubSearchState::default(),
@@ -340,6 +353,8 @@ impl PluginRuntime {
     fn on_file_loaded(&mut self, mpv: &MpvHandle) {
         self.subs_ready_for_file = false;
         let transition = self.continuity.begin(mpv);
+        let previous_external = std::mem::take(&mut self.external_timing);
+        self.verified_sub_timing = [None; 2];
         if !transition.reload {
             if self.epochs.load == 0 && self.commandline_audio.is_none() {
                 self.commandline_audio = Self::commandline_audio_option(mpv);
@@ -360,6 +375,7 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
+        self.sub_observed = [None; 2];
         self.sub_audio = None;
         self.sub_inventory.clear();
         self.sub_learner = SessionSubLearner::default();
@@ -380,7 +396,7 @@ impl PluginRuntime {
             mpv.get_property_i64("osd-width").unwrap_or(0),
             mpv.get_property_i64("osd-height").unwrap_or(0),
         );
-        self.skip.reset_for_file();
+        self.skip.reset_for_file(transition.reload);
 
         let drops = mpv.frame_drops();
         self.governor.on_file_loaded(self.elapsed_secs(), drops);
@@ -510,6 +526,10 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/reload-entry", "");
         self.reconcile_subtitle_choices(mpv);
         self.apply_smart_subtitles(mpv);
+        self.external_timing.observe(mpv, [false; 2]);
+        if transition.reload {
+            self.verified_sub_timing = previous_external.verified(&self.external_timing);
+        }
         self.subs_ready_for_file = true;
         self.finder.catalog(mpv, self.gen_id);
         self.refresh_skip_intervals(mpv);
@@ -533,43 +553,71 @@ impl PluginRuntime {
         if self.search.slot() == "sid" && !self.search.current(mpv.get_property_i64("sid")) {
             self.search.invalidate();
         }
-        self.on_sub_slot_change(mpv, 0);
+        self.on_sub_slot_change(mpv);
     }
 
-    fn on_sub_slot_change(&mut self, mpv: &MpvHandle, slot: usize) {
-        let keys = ["sid", "secondary-sid"];
-        let Some(id) = observed_slot(mpv, keys[slot]) else {
-            self.publish_telemetry(mpv);
-            return;
-        };
+    fn on_sub_slot_change(&mut self, mpv: &MpvHandle) {
+        let observed = SUB_SLOTS.map(|key| observed_slot(mpv, key));
         if self.subs_ready_for_file
-            && self.cfg.subtitles.smart_subs
             && self.file_loaded_at.is_some()
-            && self
-                .sub_write
-                .is_some_and(|w| !w.failed && w.ids[slot] != id)
+            && observed.iter().all(Option::is_some)
+            && observed != self.sub_observed
         {
             let (audio, inventory) = Self::subtitle_snapshot(mpv);
-            // mpv may change sid itself on an audio or inventory transition. It
-            // is not a manual selection and must not teach a new preference.
-            if audio == self.sub_audio && inventory == self.sub_inventory {
-                self.sub_pins[slot] = true;
-                self.continuity.record_sub(slot, id, &inventory);
-                if let Some(write) = &mut self.sub_write {
-                    write.ids[slot] = id;
-                    if let Some(saved) =
-                        subs_ctrl::RetrySelection::snapshot(mpv, *write, self.sub_pins)
-                    {
-                        self.retry_selection = Some(saved);
-                    } else if id
-                        .is_some_and(|id| inventory.iter().any(|t| t.id == id && t.external))
-                    {
-                        self.retry_selection = None;
+            if audio == self.sub_audio
+                && inventory == self.sub_inventory
+                && observed
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .all(|id| inventory.iter().any(|t| t.id == *id))
+            {
+                if self.sub_observed.contains(&None) {
+                    self.sub_observed = observed;
+                    self.publish_telemetry(mpv);
+                    return;
+                }
+                let ids = observed.map(Option::flatten);
+                for (slot, id) in ids.into_iter().enumerate() {
+                    if observed[slot] != self.sub_observed[slot] {
+                        self.sub_pins[slot] = true;
+                        self.continuity.record_sub(slot, id, &inventory);
                     }
                 }
+                if observed[0] != self.sub_observed[0] {
+                    self.learn_primary_subtitle(mpv, ids[0]);
+                }
+                let write = subs_ctrl::SubtitleWrite { ids, failed: false };
+                self.retry_selection =
+                    subs_ctrl::RetrySelection::snapshot(mpv, write, self.sub_pins);
+                self.sub_write = Some(write);
+                self.sub_observed = observed;
+                self.observe_external_timing(mpv, [false; 2]);
             }
         }
+        // Inventory transitions are reconciled by their own observer before
+        // updating the baseline; a native selection then sees stable metadata.
         self.publish_telemetry(mpv);
+    }
+
+    fn observe_external_timing(&mut self, mpv: &MpvHandle, force: [bool; 2]) {
+        self.external_timing.observe(mpv, force);
+        for (slot, key) in SUB_SLOTS.into_iter().enumerate() {
+            if force[slot] || mpv.get_property_i64(key) != self.verified_sub_timing[slot] {
+                self.verified_sub_timing[slot] = None;
+            }
+        }
+    }
+
+    fn learn_primary_subtitle(&mut self, mpv: &MpvHandle, id: Option<i64>) {
+        if !self.cfg.subtitles.smart_subs || self.cfg.subtitles.slang.is_empty() {
+            return;
+        }
+        let (audio, _, tracks) = subs_ctrl::parse_track_list(mpv);
+        if let Some(track) = tracks.iter().find(|t| Some(t.id) == id) {
+            self.sub_learner
+                .on_user_sid_change(classify_audio(audio.as_ref()), track);
+        }
     }
 
     fn on_aid_change(&mut self, mpv: &MpvHandle) {
@@ -577,11 +625,12 @@ impl PluginRuntime {
         self.observe_audio_selection(mpv);
         if self.subs_ready_for_file
             && self.file_loaded_at.is_some()
-            && self.cfg.subtitles.smart_subs
             && Self::subtitle_snapshot(mpv).0 != self.sub_audio
         {
             self.apply_smart_subtitles(mpv);
-            self.publish_telemetry(mpv);
+            if self.cfg.subtitles.smart_subs || previous != self.continuity.status {
+                self.publish_telemetry(mpv);
+            }
         } else if previous != self.continuity.status {
             self.publish_telemetry(mpv);
         }
@@ -595,11 +644,11 @@ impl PluginRuntime {
             && !self.search.matches_identity(
                 search_id,
                 search_id
-                    .and_then(|id| subs_ctrl::active_sub_extract_info(mpv, id))
+                    .and_then(|id| search_state::SourceIdentity::capture(mpv, id))
                     .as_ref(),
             )
         {
-            self.search.invalidate();
+            self.invalidate_changed_search(mpv);
         }
         let (audio, inventory) = Self::subtitle_snapshot(mpv);
         if audio == self.sub_audio && inventory == self.sub_inventory {
@@ -612,23 +661,21 @@ impl PluginRuntime {
         let old_dual = self.dual_available;
         // Removed tracks cannot remain pinned. Explicitly pinned Off is
         // represented by a missing id and stays pinned.
-        if let Some(write) = self.sub_write {
-            for (slot, pinned) in self.sub_pins.iter_mut().enumerate() {
-                if *pinned
-                    && write.ids[slot].is_some_and(|id| {
-                        inventory.iter().find(|t| t.id == id)
-                            != self.sub_inventory.iter().find(|t| t.id == id)
-                            || !inventory.iter().any(|t| t.id == id)
-                    })
-                {
-                    *pinned = false;
-                    if matches!(
-                        self.continuity.sub_status(slot),
-                        TrackStatus::Carried | TrackStatus::Manual
-                    ) {
-                        self.continuity
-                            .set_sub_status(slot, TrackStatus::Unavailable);
-                    }
+        for (slot, pinned) in self.sub_pins.iter_mut().enumerate() {
+            if *pinned
+                && self.sub_observed[slot].flatten().is_some_and(|id| {
+                    inventory.iter().find(|t| t.id == id)
+                        != self.sub_inventory.iter().find(|t| t.id == id)
+                        || !inventory.iter().any(|t| t.id == id)
+                })
+            {
+                *pinned = false;
+                if matches!(
+                    self.continuity.sub_status(slot),
+                    TrackStatus::Carried | TrackStatus::Manual
+                ) {
+                    self.continuity
+                        .set_sub_status(slot, TrackStatus::Unavailable);
                 }
             }
         }
@@ -662,6 +709,8 @@ impl PluginRuntime {
         } else {
             self.sub_audio = audio;
             self.sub_inventory = inventory;
+            self.sub_observed = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+            self.observe_external_timing(mpv, [false; 2]);
         }
         if old_dual != self.dual_available
             || continuity_changed
@@ -706,12 +755,14 @@ impl PluginRuntime {
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
         let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
+        self.sub_observed = [None; 2];
         self.sub_audio = None;
         self.sub_inventory.clear();
         self.sub_pins = [false; 2];
         self.audio_inventory = None;
         self.audio_observed = None;
         self.continuity.suspend();
+        self.verified_sub_timing = [None; 2];
         self.last_action_id = None;
         self.search.invalidate();
         self.comparison = None;
@@ -743,14 +794,16 @@ impl PluginRuntime {
 
     fn resume_ac(&mut self, mpv: &MpvHandle) -> bool {
         if self.governor.power_source() != neon_core::governor::PowerSource::Ac
+            || self.observed_power != neon_core::governor::PowerSource::Ac
             || self.pending_ac.take().is_none()
         {
             return false;
         }
-        if self.smooth_pans
-            && let Err(reason) = quality_ctrl::configure_smooth_pans(mpv, true)
-        {
-            mpv.show_text(reason, 1500);
+        if self.smooth_pans {
+            self.smooth_pans_error = quality_ctrl::configure_smooth_pans(mpv, true).err();
+            if let Some(reason) = self.smooth_pans_error {
+                mpv.show_text(reason, 1800);
+            }
         }
         true
     }
@@ -870,6 +923,8 @@ impl PluginRuntime {
             || (self.cfg.subtitles.slang.is_empty() && self.sub_mode != SubtitleMode::Off)
         {
             self.sub_write = None;
+            self.sub_observed = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+            self.observe_external_timing(mpv, [false; 2]);
             self.refresh_dual_available(mpv);
             return;
         }
@@ -884,6 +939,8 @@ impl PluginRuntime {
         );
         self.dual_available = dual;
         self.sub_write = Some(write);
+        self.sub_observed = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+        self.observe_external_timing(mpv, [false; 2]);
         // Automatic inventory changes may be demuxer teardown, including a
         // partial track list. Only verified user choices refresh the snapshot.
     }
@@ -1091,6 +1148,23 @@ impl PluginRuntime {
             }
             return;
         }
+        if !manual {
+            if self
+                .skip_request
+                .as_ref()
+                .is_some_and(|request| request.manual)
+            {
+                return;
+            }
+            if self
+                .skip
+                .community_summary()
+                .is_some_and(|(source, _)| source == SegmentSource::SkipDb)
+            {
+                self.set_aniskip_status(mpv, "SkipDB markers retained", false);
+                return;
+            }
+        }
         let gen_id = self.epochs.next_request();
         if self.worker.send(WorkerTask::LookupAniSkip {
             gen_id,
@@ -1258,6 +1332,16 @@ impl PluginRuntime {
                         neon_core::skip::valid_chapter_timeline(chapters, duration)
                     }) {
                         self.skip.refresh_chapters(Some(&chapters), duration);
+                        if !request.manual
+                            && self
+                                .skip
+                                .community_summary()
+                                .is_some_and(|(source, _)| source == SegmentSource::SkipDb)
+                        {
+                            self.skip.publish_catalog(mpv, self.gen_id);
+                            self.set_aniskip_status(mpv, "SkipDB markers retained", false);
+                            return;
+                        }
                         let updated = if request.manual {
                             self.skip.replace_remote(intervals, duration, &chapters)
                         } else {
@@ -1295,7 +1379,7 @@ impl PluginRuntime {
             let observed = SUB_SLOTS.map(|key| observed_slot(mpv, key));
             let verified = !write.failed && observed == write.ids.map(Some);
             if verified {
-                let (audio, _, tracks) = subs_ctrl::parse_track_list(mpv);
+                let (_, _, tracks) = subs_ctrl::parse_track_list(mpv);
                 for i in 0..2 {
                     if i == slot || (before[i] != observed[i] && self.sub_pins[i]) {
                         self.continuity.record_sub(i, write.ids[i], &tracks);
@@ -1307,13 +1391,9 @@ impl PluginRuntime {
                 // already includes the new track, before a delayed notification.
                 (self.sub_audio, self.sub_inventory) = Self::subtitle_snapshot(mpv);
                 self.refresh_dual_available(mpv);
-                if slot == 0
-                    && id > 0
-                    && self.cfg.subtitles.smart_subs
-                    && let Some(track) = tracks.iter().find(|t| t.id == id)
-                {
-                    self.sub_learner
-                        .on_user_sid_change(classify_audio(audio.as_ref()), track);
+                self.observe_external_timing(mpv, [slot == 0, slot == 1]);
+                if slot == 0 || before[0] != observed[0] {
+                    self.learn_primary_subtitle(mpv, write.ids[0]);
                 }
             } else {
                 self.sub_pins = old_pins;
@@ -1323,6 +1403,7 @@ impl PluginRuntime {
                 mpv.show_text("Subtitle selection not applied", 1500);
             }
             self.sub_write = Some(write);
+            self.sub_observed = observed;
             self.publish_telemetry(mpv);
         }
     }
@@ -2017,22 +2098,30 @@ impl PluginRuntime {
                 let suspended = requested
                     && self.cfg.hardware.battery_guard
                     && self.governor.power_source() == neon_core::governor::PowerSource::Battery;
-                match quality_ctrl::configure_smooth_pans(mpv, requested && !suspended) {
-                    Ok(()) => {
-                        self.smooth_pans = requested;
-                        mpv.show_text(
-                            if suspended {
-                                "Smooth pans · suspended on battery"
-                            } else if requested {
-                                "Smooth pans configured"
-                            } else {
-                                "Smooth pans: Off"
-                            },
-                            1500,
-                        );
-                    }
-                    Err(reason) => mpv.show_text(reason, 1500),
+                if !requested {
+                    self.smooth_pans = false;
                 }
+                self.smooth_pans_error =
+                    match quality_ctrl::configure_smooth_pans(mpv, requested && !suspended) {
+                        Ok(()) => {
+                            self.smooth_pans = requested;
+                            mpv.show_text(
+                                if suspended {
+                                    "Smooth pans · suspended on battery"
+                                } else if requested {
+                                    "Smooth pans configured"
+                                } else {
+                                    "Smooth pans: Off"
+                                },
+                                1500,
+                            );
+                            None
+                        }
+                        Err(reason) => {
+                            mpv.show_text(reason, 1800);
+                            Some(reason)
+                        }
+                    };
                 self.publish_telemetry(mpv);
             }
             "neon-lookup-episode" => {
@@ -2214,6 +2303,25 @@ impl PluginRuntime {
         }
     }
 
+    fn invalidate_changed_search(&mut self, mpv: &MpvHandle) {
+        if let Some((query, ticket)) = self.search.last_request() {
+            publish(
+                mpv,
+                "user-data/neon/search_results",
+                &SearchTelemetry {
+                    generation: self.gen_id,
+                    request: ticket,
+                    track_id: self.search.track_id(),
+                    slot: self.search.slot(),
+                    query: query.to_owned(),
+                    status: "Subtitle file changed · Search again".into(),
+                    results: Vec::new(),
+                },
+            );
+        }
+        self.search.invalidate();
+    }
+
     fn handle_sub_search(
         &mut self,
         mpv: &MpvHandle,
@@ -2222,8 +2330,9 @@ impl PluginRuntime {
         ticket: u64,
     ) {
         let sid = mpv.get_property_i64(slot).unwrap_or(-1);
-        let identity = subs_ctrl::active_sub_extract_info(mpv, sid);
+        let identity = search_state::SourceIdentity::capture(mpv, sid);
         self.search.select_source(slot, sid, identity.clone());
+        self.search.remember_request(&query, ticket);
         if let Some(cues) = self.search.cached_cues() {
             let results = search_cues(cues, &query, 12);
             publish(
@@ -2248,7 +2357,13 @@ impl PluginRuntime {
         {
             return;
         }
-        let Some((external_path, stream_index, is_bitmap)) = identity else {
+        let Some(search_state::SourceIdentity {
+            external_path,
+            stream_index,
+            is_bitmap,
+            digest,
+        }) = identity
+        else {
             self.search.take_pending_request();
             publish(
                 mpv,
@@ -2306,6 +2421,7 @@ impl PluginRuntime {
             gen_id: self.search.generation(),
             media_path,
             external_path,
+            external_digest: digest,
             stream_index,
             is_bitmap,
             mpv_dir: current_mpv_dir(),
@@ -2367,15 +2483,34 @@ impl PluginRuntime {
                     }
                 }
                 WorkerResult::SubtitlesReady { gen_id, cues }
-                    if gen_id == self.search.generation()
-                        && self.search.matches_identity(
-                            mpv.get_property_i64(self.search.slot()),
-                            mpv.get_property_i64(self.search.slot())
-                                .and_then(|id| subs_ctrl::active_sub_extract_info(mpv, id))
-                                .as_ref(),
-                        ) =>
+                    if gen_id == self.search.generation() =>
                 {
                     let (q, ticket) = self.search.take_pending_request();
+                    let track_id = self.search.track_id();
+                    let slot = self.search.slot();
+                    let current_id = mpv.get_property_i64(slot);
+                    if !self.search.matches_identity(
+                        current_id,
+                        current_id
+                            .and_then(|id| search_state::SourceIdentity::capture(mpv, id))
+                            .as_ref(),
+                    ) {
+                        self.search.invalidate();
+                        publish(
+                            mpv,
+                            "user-data/neon/search_results",
+                            &SearchTelemetry {
+                                generation: self.gen_id,
+                                request: ticket,
+                                track_id,
+                                slot,
+                                query: q,
+                                status: "Subtitle file changed · Search again".into(),
+                                results: Vec::new(),
+                            },
+                        );
+                        continue;
+                    }
                     match cues {
                         Ok(parsed) => {
                             let results = search_cues(&parsed, &q, 12);
@@ -2558,6 +2693,20 @@ impl PluginRuntime {
             if idle && self.history.has_pending() {
                 self.persist_current_history(mpv);
                 self.refresh_history(mpv);
+            } else if !idle && !paused {
+                match self
+                    .history
+                    .checkpoint(self.config_dir.as_deref(), Instant::now())
+                {
+                    Ok(Some(position)) => {
+                        self.set_history_error(mpv, None);
+                        let _ =
+                            mpv.set_property_string("user-data/neon/resume", &position.to_string());
+                        self.refresh_history(mpv);
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.set_history_error(mpv, Some(error)),
+                }
             }
             let resumed_ac = self.pending_ac.is_some()
                 && (idle || mpv.get_property_flag("pause") == Some(true))
@@ -2654,38 +2803,43 @@ impl PluginRuntime {
                     self.publish_telemetry(mpv);
                 }
             }
-            let src = power::probe_power_source();
-            let previous_power = self.governor.power_source();
-            let playing_tier = self.governor.current_tier();
-            match self.governor.on_power_update(src, self.smooth_pans) {
-                GovernorAction::BatteryMode {
-                    disable_interpolation,
-                    ..
-                } => {
-                    self.pending_ac = None;
-                    if disable_interpolation && self.smooth_pans {
-                        let _ = quality_ctrl::configure_smooth_pans(mpv, false);
-                    }
+            self.update_power_source(mpv, power::probe_power_source());
+        }
+    }
+
+    fn update_power_source(&mut self, mpv: &MpvHandle, src: neon_core::governor::PowerSource) {
+        let previous_observation = std::mem::replace(&mut self.observed_power, src);
+        let previous_power = self.governor.power_source();
+        let playing_tier = self.governor.current_tier();
+        match self.governor.on_power_update(src, self.smooth_pans) {
+            GovernorAction::BatteryMode {
+                disable_interpolation,
+                ..
+            } => {
+                self.pending_ac = None;
+                if disable_interpolation && (self.smooth_pans || self.smooth_pans_error.is_some()) {
+                    self.smooth_pans_error = quality_ctrl::configure_smooth_pans(mpv, false).err();
+                }
+                if self.file_loaded_at.is_some() {
+                    self.apply_quality_plan(mpv);
+                }
+                mpv.show_text(self.smooth_pans_error.unwrap_or("Battery power"), 1800);
+                self.publish_telemetry(mpv);
+            }
+            GovernorAction::AcRestored { .. } => {
+                self.pending_ac = Some(playing_tier);
+                if self.file_loaded_at.is_none() || mpv.get_property_flag("pause") == Some(true) {
+                    self.resume_ac(mpv);
                     if self.file_loaded_at.is_some() {
                         self.apply_quality_plan(mpv);
                     }
-                    mpv.show_text("Battery power", 1400);
-                    self.publish_telemetry(mpv);
                 }
-                GovernorAction::AcRestored { .. } => {
-                    self.pending_ac = Some(playing_tier);
-                    if self.file_loaded_at.is_none() || mpv.get_property_flag("pause") == Some(true)
-                    {
-                        self.resume_ac(mpv);
-                        if self.file_loaded_at.is_some() {
-                            self.apply_quality_plan(mpv);
-                        }
-                    }
-                    self.publish_telemetry(mpv);
-                }
-                _ if self.governor.power_source() != previous_power => self.publish_telemetry(mpv),
-                _ => {}
+                self.publish_telemetry(mpv);
             }
+            _ if self.governor.power_source() != previous_power || src != previous_observation => {
+                self.publish_telemetry(mpv)
+            }
+            _ => {}
         }
     }
 
@@ -2791,7 +2945,7 @@ impl PluginRuntime {
         let vh = mpv.get_property_i64("video-params/h").unwrap_or(0);
         let [dw, dh] = quality_ctrl::image_size(mpv).map(i64::from);
         let resolution = resolution_label(vw, vh, dw, dh);
-        let power_str = power_label(self.governor.power_source());
+        let power_str = power_label(self.observed_power);
         let (content_kind, shaders, planned_deband, effective_bpp) = match &self.active_plan {
             Some(p) => (
                 p.content_kind.as_str().to_string(),
@@ -2984,6 +3138,12 @@ impl PluginRuntime {
             acoustics_applied: applied_acoustics(mpv)
                 .map(|mode| format!("{mode:?}").to_ascii_lowercase()),
             smooth_pans: self.smooth_pans,
+            smooth_pans_configured: quality_ctrl::smooth_pans_configured(mpv),
+            smooth_pans_error: self.smooth_pans_error.map(str::to_owned),
+            smooth_pans_suspended: self.smooth_pans
+                && self.cfg.hardware.battery_guard
+                && (self.governor.power_source() == neon_core::governor::PowerSource::Battery
+                    || self.pending_ac.is_some()),
             sub_mode: requested_sub,
             dual_available: self.dual_available,
             idle_hub: self.cfg.ui.idle_hub,
@@ -2998,6 +3158,7 @@ impl PluginRuntime {
             config_error: None,
             history_error: self.history_error.map(str::to_owned),
             track_continuity: self.continuity.status,
+            verified_sub_timing: self.verified_sub_timing,
             preferences_error: self.prefs.error().map(str::to_owned),
             aniskip_status: self.aniskip_status.map(str::to_owned),
             skipdb_status: self.skipdb_status.map(str::to_owned),
@@ -3242,7 +3403,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     {
                         rt.search.invalidate();
                     }
-                    rt.on_sub_slot_change(&mpv, 1);
+                    rt.on_sub_slot_change(&mpv);
                 }
                 "sub-visibility" | "secondary-sub-visibility" if rt.subs_ready_for_file => {
                     let slot = usize::from(name == "secondary-sub-visibility");
@@ -3407,6 +3568,7 @@ mod tests {
         let mut rt = PluginRuntime::new(mock.handle());
         rt.cfg.hardware.battery_guard = true;
         rt.smooth_pans = false;
+        rt.observed_power = neon_core::governor::PowerSource::Battery;
         rt.governor
             .on_power_update(neon_core::governor::PowerSource::Battery, false);
         rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
@@ -3417,6 +3579,7 @@ mod tests {
         rt.pending_ac = Some(rt.governor.current_tier());
         assert!(!rt.resume_ac(mock.handle()));
         assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        rt.observed_power = neon_core::governor::PowerSource::Ac;
         rt.governor
             .on_power_update(neon_core::governor::PowerSource::Ac, true);
         assert!(rt.resume_ac(mock.handle()));
@@ -3424,6 +3587,97 @@ mod tests {
         assert_eq!(mock.prop("interpolation").as_deref(), Some("yes"));
         assert_eq!(mock.prop("video-sync").as_deref(), Some("display-resample"));
         assert_eq!(mock.prop("tscale").as_deref(), Some("oversample"));
+    }
+
+    #[test]
+    fn turning_smooth_pans_off_restores_previous_tscale_and_sync() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("interpolation", "no"),
+            ("video-sync", "audio"),
+            ("tscale", "linear"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.governor
+            .on_power_update(neon_core::governor::PowerSource::Ac, false);
+        rt.smooth_pans = false;
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert_eq!(mock.prop("tscale").as_deref(), Some("oversample"));
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert!(!rt.smooth_pans);
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+        assert_eq!(mock.prop("video-sync").as_deref(), Some("audio"));
+        assert_eq!(mock.prop("tscale").as_deref(), Some("linear"));
+    }
+
+    #[test]
+    fn battery_suspension_reports_failed_restoration_and_ac_reapplies_preference() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("interpolation", "no"),
+            ("video-sync", "audio"),
+            ("tscale", "linear"),
+        ]);
+        let mut config = NeonConfig::default();
+        config.hardware.battery_guard = true;
+        let mut rt = PluginRuntime::with_config(mock.handle(), None, config);
+        rt.update_power_source(mock.handle(), neon_core::governor::PowerSource::Ac);
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert!(rt.smooth_pans);
+        mock.fail_property("interpolation", -8);
+        rt.update_power_source(mock.handle(), neon_core::governor::PowerSource::Battery);
+        assert_eq!(
+            rt.smooth_pans_error,
+            Some("Smooth pans restoration incomplete")
+        );
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("yes"));
+        let telemetry: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
+        assert_eq!(
+            telemetry["smooth_pans_error"],
+            "Smooth pans restoration incomplete"
+        );
+        assert_eq!(telemetry["smooth_pans_suspended"], true);
+        assert_eq!(telemetry["smooth_pans_configured"], false);
+        rt.update_power_source(mock.handle(), neon_core::governor::PowerSource::Unknown);
+        let telemetry: serde_json::Value =
+            serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
+        assert_eq!(telemetry["power"], "UNK");
+        mock.fail_writes(0);
+        rt.update_power_source(mock.handle(), neon_core::governor::PowerSource::Ac);
+        assert_eq!(rt.smooth_pans_error, None);
+        assert_eq!(
+            quality_ctrl::smooth_pans_configured(mock.handle()),
+            Some(true)
+        );
+        rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
+        assert_eq!(mock.prop("tscale").as_deref(), Some("linear"));
+        assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn smooth_pans_preserves_manual_scaler_and_retains_failed_restore_for_retry() {
+        let mut mock = mpv_abi::test_support::MockMpv::new(&[
+            ("interpolation", "no"),
+            ("video-sync", "audio"),
+            ("tscale", "linear"),
+        ]);
+        assert!(quality_ctrl::configure_smooth_pans(mock.handle(), true).is_ok());
+        mock.ignore_property(Some("tscale"));
+        assert_eq!(
+            quality_ctrl::configure_smooth_pans(mock.handle(), false),
+            Err("Smooth pans restoration incomplete")
+        );
+        assert_eq!(mock.prop("tscale").as_deref(), Some("oversample"));
+        mock.ignore_property(None);
+        assert!(quality_ctrl::configure_smooth_pans(mock.handle(), false).is_ok());
+        assert_eq!(mock.prop("tscale").as_deref(), Some("linear"));
+        assert!(quality_ctrl::configure_smooth_pans(mock.handle(), true).is_ok());
+        mock.set_prop("tscale", "catmull_rom");
+        assert!(quality_ctrl::configure_smooth_pans(mock.handle(), false).is_ok());
+        assert_eq!(mock.prop("tscale").as_deref(), Some("catmull_rom"));
+        assert_eq!(
+            quality_ctrl::configure_smooth_pans(mock.handle(), true),
+            Err("Smooth pans controlled by custom settings")
+        );
     }
 
     #[test]
@@ -3670,6 +3924,50 @@ mod tests {
     }
 
     #[test]
+    fn native_sub_choices_track_even_when_automatic_scoring_is_delegated() {
+        for (smart, slang) in [
+            (false, vec!["en".into()]),
+            (true, vec![]),
+            (true, vec!["en".into()]),
+        ] {
+            let mut mock = mpv_abi::test_support::MockMpv::new(&[
+                ("sid", "1"),
+                ("secondary-sid", "no"),
+                ("sub-visibility", "yes"),
+                ("secondary-sub-visibility", "no"),
+            ]);
+            mock.set_track_list(&[
+                (1, "audio", "jpn", "", true, false, false),
+                (1, "sub", "eng", "Signs & Songs", true, false, false),
+                (2, "sub", "eng", "English CC", false, false, false),
+            ]);
+            let mut rt = PluginRuntime::new(mock.handle());
+            rt.cfg.subtitles.smart_subs = smart;
+            rt.cfg.subtitles.slang = slang;
+            rt.file_loaded_at = Some(Instant::now());
+            rt.subs_ready_for_file = true;
+            (rt.sub_audio, rt.sub_inventory) = PluginRuntime::subtitle_snapshot(mock.handle());
+            rt.sub_observed = [Some(Some(1)), Some(None)];
+            mock.set_prop("sid", "2");
+            rt.on_sid_change(mock.handle());
+            assert_eq!(rt.continuity.status.primary, TrackStatus::Manual);
+            assert!(rt.sub_pins[0]);
+            let learned = rt.sub_learner.prefs.len();
+            assert_eq!(
+                learned,
+                usize::from(smart && !rt.cfg.subtitles.slang.is_empty())
+            );
+            rt.on_sid_change(mock.handle());
+            assert_eq!(rt.sub_learner.prefs.len(), learned);
+            mock.set_prop("sid", "no");
+            rt.on_sid_change(mock.handle());
+            assert_eq!(rt.sub_observed[0], Some(None));
+            assert!(rt.sub_pins[0]);
+            assert_eq!(rt.continuity.status.primary, TrackStatus::Manual);
+        }
+    }
+
+    #[test]
     fn end_file_restores_user_cache_after_network_stall() {
         let mock = mpv_abi::test_support::MockMpv::new(&[
             ("cache-on-disk", "no"),
@@ -3752,6 +4050,59 @@ mod tests {
         let telemetry: serde_json::Value =
             serde_json::from_str(&mock.prop("user-data/neon/state").unwrap()).unwrap();
         assert_eq!(telemetry["history_error"], "History contains invalid data");
+    }
+
+    #[test]
+    fn background_aniskip_cannot_supersede_manual_skipdb_or_claim_its_markers_invalid() {
+        let mock =
+            mpv_abi::test_support::MockMpv::new(&[("duration", "1440"), ("chapter-list", "[]")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.skip.aniskip = true;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.skip.refresh_chapters(Some(&[]), 1440.);
+        rt.skip_request = Some(SkipRequest {
+            id: 42,
+            provider: SkipProvider::SkipDb,
+            manual: true,
+            duration: 1440.,
+            started: Instant::now(),
+        });
+        rt.lookup_themes(mock.handle(), Some(1), None, None, 1, false);
+        assert_eq!(rt.skip_request.as_ref().map(|r| r.id), Some(42));
+        let previous = neon_core::skip::SkipInterval {
+            label: "Skip Opening".into(),
+            start_secs: 10.,
+            end_secs: 90.,
+        };
+        assert_eq!(
+            rt.skip.replace_skipdb(
+                vec![neon_core::skip::skipdb::Marker {
+                    interval: previous.clone(),
+                    confidence: 1.
+                }],
+                1440.,
+                &[]
+            ),
+            1
+        );
+        rt.skip_request = None;
+        rt.finish_aniskip(
+            mock.handle(),
+            &SkipRequest {
+                id: 10,
+                provider: SkipProvider::AniSkip,
+                manual: false,
+                duration: 1440.,
+                started: Instant::now(),
+            },
+            Ok(vec![neon_core::skip::SkipInterval {
+                label: "Skip Opening".into(),
+                start_secs: 20.,
+                end_secs: 100.,
+            }]),
+        );
+        assert_eq!(rt.aniskip_status, Some("SkipDB markers retained"));
+        assert_eq!(rt.skip.active_at(15.), Some(previous));
     }
 
     #[test]

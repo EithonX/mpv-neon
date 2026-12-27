@@ -64,6 +64,33 @@ mp.add_timeout(5,function() mp.commandv("quit","1") end)
 """
 
 
+SMOOTH_HELPER = """
+local mp=require "mp"
+local utils=require "mp.utils"
+local step=0
+mp.add_periodic_timer(.05,function()
+    local state=utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
+    if not state or not state.generation or state.generation==0 then return end
+    if step==0 then
+        assert(state.smooth_pans and state.smooth_pans_configured==true and not state.smooth_pans_error)
+        assert(mp.get_property("tscale")=="oversample")
+        assert(mp.get_property("video-sync")=="display-resample")
+        assert(mp.get_property_bool("interpolation"))
+        step=1
+        mp.commandv("script-message","neon-toggle-smooth-pans")
+    elseif not state.smooth_pans then
+        assert(state.smooth_pans_configured==false and not state.smooth_pans_error)
+        assert(mp.get_property("tscale")=="linear")
+        assert(mp.get_property("video-sync")=="audio")
+        assert(not mp.get_property_bool("interpolation"))
+        print("SMOOTH_OK")
+        mp.commandv("quit")
+    end
+end)
+mp.add_timeout(5,function() mp.commandv("quit","1") end)
+"""
+
+
 def main():
     _, plugin = locate_binaries()
     with tempfile.TemporaryDirectory(prefix="neon-signal-") as td:
@@ -104,6 +131,23 @@ def main():
             if result.returncode or "SIGNAL_OK" not in out or any(m in out for m in BAD_OUTPUT_MARKERS):
                 raise RuntimeError(out[-4000:])
             print("Signal OK", rate, layout, expected)
+
+        (root / "neon.toml").write_text(
+            "schema_version=2\n[video]\nsmooth_pans=true\n[hardware]\nbattery_guard=false\n", encoding="utf8"
+        )
+        (root / "mpv.conf").write_text("tscale=linear\n", encoding="utf8")
+        smooth = root / "smooth.lua"
+        smooth.write_text(SMOOTH_HELPER, encoding="utf8")
+        result=subprocess.run([
+            "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={smooth}",
+            "--term-status-msg=", "--vo=null", "--ao=null", "--hwdec=no", "--pause",
+            str(root / "44100.mkv"),
+        ], env=dict(os.environ, NEON_PRIVATE="1", NEON_OFFLINE="1"),
+            text=True,capture_output=True,timeout=10)
+        out=result.stdout+result.stderr
+        if result.returncode or "SMOOTH_OK" not in out or any(m in out for m in BAD_OUTPUT_MARKERS):
+            raise RuntimeError(out[-4000:])
+        print("Smooth pans startup preference and exact restoration passed")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ end
 local restore_pending_sub_timing = function() end
 local cancel_pending_sub_timing = function() end
 local observe_stop_after = function() end
+local observe_playback_option = function() end
+local observe_track_timing = function() end
 local skip_state = nil
 local history_entries = {}
 local search_state = nil
@@ -1605,18 +1607,20 @@ end)
 for _, prop in ipairs({
     "volume", "volume-max", "mute", "speed", "aid", "sid", "secondary-sid",
     "pause", "secondary-sub-delay", "chapter", "playlist-pos", "loop-file", "loop-playlist",
-    "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay",
+    "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay", "sub-speed",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
     "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
-    "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "ab-loop-count", "remaining-ab-loops", "keep-open", "keep-open-pause", "media-title",
+    "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "ab-loop-count", "remaining-ab-loops", "remaining-file-loops", "keep-open", "keep-open-pause", "media-title",
     "af", "interpolation", "video-sync", "tscale",
     "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments", "user-data/neon/moments",
     "user-data/neon/lookup", "user-data/neon/skipdb-lookup",
 }) do
     mp.observe_property(prop, "native", function()
         observe_stop_after(prop)
-        if prop=="sid" or prop=="secondary-sid" or prop=="track-list" then Pages.track_changed() end
+        observe_playback_option(prop)
+        if prop=="aid" or prop=="sid" or prop=="secondary-sid" or prop=="track-list" then Pages.track_changed() end
+        observe_track_timing(prop)
         if search_open and ((prop == search_slot and mp.get_property_number(prop, 0) ~= search_id)
             or (prop=="track-list" and subtitle_identity(search_slot) ~= search_identity)) then
             search_state, search_hits, search_selected = nil, {}, 1
@@ -1901,7 +1905,13 @@ local function interrupted(s,manual)
             mp.enable_messages("warn")
         end
         mp.set_property_bool("user-data/neon/retrying", true)
-        mp.commandv("playlist-play-index", tostring(index))
+        mp.set_property_bool("pause",true)
+        if not mp.commandv("playlist-play-index", tostring(index)) then
+            s.loading=false
+            mp.set_property_bool("user-data/neon/retrying",false)
+            stop_status(s)
+            if entry()==s.id then interrupted(s) else clear_stream() end
+        end
     end
     s.timer = mp.add_timeout(delay, reconnect)
 end
@@ -1921,26 +1931,33 @@ local function track_signature(track)
 end
 
 local function capture_audio(s)
+    local tracks=mp.get_property_native("track-list")
+    if type(tracks)~="table" or #tracks==0 then return end
     local aid=mp.get_property("aid")
-    s.aid, s.audio = aid, nil
-    if tonumber(aid) then
-        for _,t in ipairs(mp.get_property_native("track-list") or {}) do
+    if aid=="no" then
+        s.aid,s.audio=aid,nil
+    elseif tonumber(aid) then
+        s.aid,s.audio=aid,nil
+        for _,t in ipairs(tracks) do
             if t.type=="audio" and t.id==tonumber(aid) and not t.external then
                 s.audio=track_signature(t)
                 break
             end
         end
+    else
+        s.aid,s.audio=nil,nil
     end
     s.audio_delay=mp.get_property_number("audio-delay")
     s.sub_timing={}
     s.sub_speed=mp.get_property_number("sub-speed")
     for _,slot in ipairs({"sid","secondary-sid"}) do
-        local sid=mp.get_property_number(slot)
+        local raw=mp.get_property(slot)
+        local sid=tonumber(raw)
         local prop=slot=="sid" and "sub-delay" or "secondary-sub-delay"
-        if not sid or sid<=0 then
+        if raw=="no" then
             s.sub_timing[slot]={off=true,prop=prop,delay=mp.get_property_number(prop)}
-        else
-            for _,track in ipairs(mp.get_property_native("track-list") or {}) do
+        elseif sid and sid>0 then
+            for _,track in ipairs(tracks) do
                 if track.type=="sub" and track.id==sid then
                     local key=track_signature(track)
                     if key then
@@ -1950,6 +1967,17 @@ local function capture_audio(s)
                 end
             end
         end
+    end
+end
+
+observe_track_timing=function(prop)
+    local s=stream
+    if not s or s.loading or s.ended or s.unloading or entry()~=s.id or mp.get_property("path")~=s.path
+        or not mp.get_property_number("time-pos") or mp.get_property_bool("idle-active") then return end
+    if prop=="aid" or prop=="sid" or prop=="secondary-sid" or prop=="track-list" or prop=="audio-delay"
+        or prop=="sub-delay" or prop=="secondary-sub-delay" or prop=="sub-speed" then
+        capture_audio(s)
+        s.generation=telemetry and telemetry.generation
     end
 end
 
@@ -2010,9 +2038,9 @@ restore_pending_sub_timing = function()
                     local key=track_signature(track)
                     if key and key.codec==item.key.codec then
                         if item.key.path then
-                            local continuity=telemetry and telemetry.track_continuity
-                            local field=slot=="sid" and "primary" or "secondary"
-                            matched=key.path==item.key.path and continuity and continuity[field]=="manual"
+                            local verified=telemetry and telemetry.verified_sub_timing
+                            local index=slot=="sid" and 1 or 2
+                            matched=key.path==item.key.path and type(verified)=="table" and verified[index]==id
                         else
                             matched=not key.path and key.id==item.key.id and key.lang==item.key.lang and key.title==item.key.title
                         end
@@ -2063,6 +2091,85 @@ local function queue_sub_timing(saved)
     restore_pending_sub_timing()
 end
 
+local playback_options={"ab-loop-a","ab-loop-b","ab-loop-count","loop-file","keep-open","keep-open-pause"}
+
+local function effective_repeat(key)
+    local configured=mp.get_property(key)
+    if configured=="inf" or configured=="no" or configured=="0" then return configured end
+    local count=tonumber(configured)
+    local remaining=mp.get_property_number(key=="ab-loop-count" and "remaining-ab-loops" or "remaining-file-loops")
+    if not count or count<1 or count%1~=0 or not remaining or remaining<0 or remaining>count or remaining%1~=0 then return end
+    return key=="loop-file" and remaining==0 and "no" or tostring(remaining)
+end
+
+local function capture_playback(s)
+    local request=Pages.stop_after
+    if request and request.id~=s.id then request=nil end
+    local stopped=request~=nil
+    local values={}
+    for _,key in ipairs(playback_options) do
+        local value=mp.get_property(key)
+        if request and request.applied[key] then
+            if value==request.applied[key] then value=request.original[key]
+            else stopped=false end
+        elseif key=="ab-loop-count" or key=="loop-file" then
+            value=effective_repeat(key)
+        elseif key=="keep-open" and stream==s and s.holding and value=="always" then
+            value="yes"
+        end
+        if not value or value=="" then
+            s.playback=nil
+            s.stop=stopped
+            return
+        end
+        values[key]=value
+    end
+    s.playback=values
+    s.stop=stopped
+end
+
+observe_playback_option=function(prop)
+    local s=stream
+    if not s or s.loading or s.ended or s.unloading or s.timer or entry()~=s.id then return end
+    if prop=="ab-loop-a" or prop=="ab-loop-b" or prop=="ab-loop-count" or prop=="remaining-ab-loops"
+        or prop=="loop-file" or prop=="remaining-file-loops" or prop=="keep-open" or prop=="keep-open-pause" then
+        capture_playback(s)
+    end
+end
+
+local function restore_playback(s)
+    local values=s.playback
+    if not values then
+        R.notice(T("Playback options not fully restored"),1.8)
+        return false
+    end
+    local current={}
+    for _,key in ipairs(playback_options) do
+        local value=mp.get_property(key)
+        if not value or value=="" then
+            R.notice(T("Playback options not fully restored"),1.8)
+            return false
+        end
+        current[key]=value
+    end
+    local changed={}
+    for _,key in ipairs(playback_options) do
+        if current[key]~=values[key] then
+            local written=mp.set_property("file-local-options/"..key,values[key])
+            if mp.get_property(key)==values[key] then changed[#changed+1]=key end
+            if not written or mp.get_property(key)~=values[key] then
+                for j=#changed,1,-1 do
+                    local k=changed[j]
+                    if mp.get_property(k)==values[k] then mp.set_property("file-local-options/"..k,current[k]) end
+                end
+                R.notice(T("Playback options not fully restored"),1.8)
+                return false
+            end
+        end
+    end
+    return true
+end
+
 local reload
 Pages.on_sleep_expire=function()
     if reload then reload.paused=true end
@@ -2090,14 +2197,19 @@ local function stop_after(enable)
         R.notice(T("Playback options not fully restored"),1.8)
         return false
     end
-    if not enable then return true end
+    if not enable then
+        if stream and stream.id==id and not stream.loading and not stream.ended then capture_playback(stream) end
+        return true
+    end
     if not id or mp.get_property_bool("eof-reached") then return false end
     if stream then hold_queue(stream, false) end
     local request = {id=id, original={}, applied={}, committing=true}
     local changes={{"keep-open","always"},{"keep-open-pause","yes"},{"loop-file","no"},{"ab-loop-count","0"}}
     for _, change in ipairs(changes) do
         local k=change[1]
-        local actual=mp.get_property(k)
+        local actual
+        if k=="ab-loop-count" or k=="loop-file" then actual=effective_repeat(k)
+        else actual=mp.get_property(k) end
         if actual==nil or actual=="" then
             R.notice(T("Stop after unavailable"),1.8)
             return false
@@ -2115,7 +2227,10 @@ local function stop_after(enable)
         end
     end
     request.committing=false
-    if stream and stream.id==id then stream.stop=true end
+    if stream and stream.id==id then
+        stream.stop=true
+        if not stream.loading and not stream.ended then capture_playback(stream) end
+    end
     return true
 end
 
@@ -2162,11 +2277,15 @@ mp.register_script_message("neon-reload-current", function()
     end
     s.generation=telemetry and telemetry.generation
     capture_audio(s)
+    capture_playback(s)
+    mp.set_property_bool("pause",true)
+    if not mp.get_property_bool("pause") then R.notice(T("Resume unavailable"),1.5);return end
     reload = s
     mp.set_property("user-data/neon/reload-entry",tostring(id))
     if not mp.commandv("playlist-play-index", tostring(index), "yes") then
         reload = nil
         mp.set_property("user-data/neon/reload-entry","")
+        mp.set_property_bool("pause",s.paused)
         R.notice(T("Resume unavailable"), 1.5)
     end
 end)
@@ -2185,6 +2304,7 @@ local function finish_reload(id, duration, size)
     restore_audio(s)
     queue_sub_timing(s)
     mp.set_property_number("speed", s.speed)
+    restore_playback(s)
     if s.stop then stop_after(true) end
     if mp.commandv("seek", tostring(s.pos), "absolute+exact") then
         mp.set_property_bool("pause", s.paused)
@@ -2195,7 +2315,7 @@ local function finish_reload(id, duration, size)
 end
 
 local function checkpoint(s)
-    if s.loading or s.timer or s.ended or mp.get_property_bool("seeking") then return end
+    if s.loading or s.timer or s.ended or s.unloading or mp.get_property_bool("seeking") then return end
     local pos = mp.get_property_number("time-pos")
     if not pos or pos~=pos or pos<0 or pos>s.duration then return end
     if s.resume and pos<s.resume-3 and not s.restarted then return end
@@ -2206,6 +2326,7 @@ local function checkpoint(s)
     s.speed=mp.get_property_number("speed",1)
     s.generation=telemetry and telemetry.generation
     capture_audio(s)
+    capture_playback(s)
 end
 
 local function protect_queue(s)
@@ -2302,6 +2423,10 @@ if mp.add_hook then
             mp.set_property_number("file-local-options/vd-lavc-threads",5)
         end
     end)
+    mp.add_hook("on_unload", 50, function()
+        if stream then stream.unloading=true end
+        Pages.release_owned_timing()
+    end)
     mp.add_hook("on_after_end_file", 50, function()
         local s = stream
         if not s or not s.ended or s.loading or mp.get_property_number("playlist-count", 0) < 2 then return end
@@ -2351,10 +2476,11 @@ mp.register_event("file-loaded", function()
         stop_status(s)
         s.failure = nil
         s.holding = false
-        s.loading, s.started, s.ended = false, false, false
+        s.loading, s.started, s.ended, s.unloading = false, false, false, false
         s.resume, s.restarted = s.pos, false
         restore_audio(s)
         queue_sub_timing(s)
+        restore_playback(s)
         if s.stop then stop_after(true) end
         mp.set_property_number("speed", s.speed)
         if mp.commandv("seek", tostring(s.pos), "absolute+exact") then

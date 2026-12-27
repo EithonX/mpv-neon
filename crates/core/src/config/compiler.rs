@@ -82,12 +82,6 @@ pub(crate) fn compile_mpv_conf(cfg: &NeonConfig, os: TargetOs) -> String {
     out.push_str("deband-range=16\n");
     out.push_str("deband-grain=16\n");
 
-    if cfg.video.smooth_pans {
-        out.push_str("video-sync=display-resample\n");
-        out.push_str("interpolation=yes\n");
-        out.push_str("tscale=oversample\n");
-    }
-
     out.push('\n');
     out.push_str("load-context-menu=no\n");
     out.push_str("autocreate-playlist=no\n");
@@ -282,6 +276,16 @@ mod tests {
             assert!(!conf.contains("target-colorspace-hint-mode=source"));
             assert!(!conf.contains("target-trc=scrgb"));
             assert!(!conf.contains("icc-profile-auto=yes"));
+        }
+    }
+
+    #[test]
+    fn smooth_pans_preference_does_not_preempt_runtime_ownership() {
+        let mut cfg = NeonConfig::default();
+        cfg.video.smooth_pans = true;
+        let conf = compile_mpv_conf(&cfg, TargetOs::Linux);
+        for key in ["video-sync=", "interpolation=", "tscale="] {
+            assert!(!conf.lines().any(|line| line.starts_with(key)), "{key}");
         }
     }
 

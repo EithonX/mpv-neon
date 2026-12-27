@@ -55,12 +55,12 @@ foreach ($Bad in @(
     if (-not $Rejected) { throw 'Invalid stable response accepted' }
 }
 
-$Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-installer-test-" + [Guid]::NewGuid())
-New-Item -ItemType Directory -Path $Temp | Out-Null
+$Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-installer-test-[literal]-" + [Guid]::NewGuid())
+[IO.Directory]::CreateDirectory($Temp) | Out-Null
 try {
     $InstallRoot = Join-Path $Temp 'install'
     $Config = Join-Path $InstallRoot 'portable_config'
-    New-Item -ItemType Directory -Path $Config -Force | Out-Null
+    [IO.Directory]::CreateDirectory($Config) | Out-Null
     $Manager = Join-Path $InstallRoot 'neon.exe'
     $Receipt = Join-Path $Config 'installed-versions.json'
     Set-Content -LiteralPath $Manager 'fixture manager'
@@ -96,6 +96,35 @@ try {
         $Rejected = $false
         try { Test-ReleaseArchive -Path $Archive } catch { $Rejected = $true }
         if ($Rejected -ne ($Case -ne 'valid')) { throw "Archive validation failed for $Case" }
+        if ($Case -eq 'valid') {
+            $BundleDir = Join-Path $Temp 'bundle'
+            Expand-Archive -LiteralPath $Archive -DestinationPath $BundleDir -Force
+            $StagedExe = Join-Path $Temp 'staged.exe'
+            Copy-Item -LiteralPath (Join-Path $BundleDir 'neon.exe') -Destination $StagedExe
+            if ((Get-Content -LiteralPath $StagedExe) -ne 'fixture') { throw 'Literal archive extraction failed' }
+        }
     }
-} finally { Remove-Item -LiteralPath $Temp -Force -Recurse }
+
+    $Cleanup = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../crates/cli/src/windows_cleanup.ps1') -Raw
+    $CleanupRoot = Join-Path $Temp "cleanup[%PATH%]&'literal"
+    [IO.Directory]::CreateDirectory($CleanupRoot) | Out-Null
+    $CleanupManager = Join-Path $CleanupRoot 'neon.exe'
+    $UserFile = Join-Path $CleanupRoot 'personal.txt'
+    Set-Content -LiteralPath $CleanupManager 'owned'
+    Set-Content -LiteralPath $UserFile 'personal'
+    $env:NEON_CLEANUP_ROOT = $CleanupRoot
+    $env:NEON_CLEANUP_DIGEST = (Get-FileHash -LiteralPath $CleanupManager).Hash
+    $PowerShell = (Get-Process -Id $PID).Path
+    $Finished = Start-Process -FilePath $PowerShell -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'exit' -PassThru -Wait
+    $env:NEON_CLEANUP_PID = [string]$Finished.Id
+    Set-Content -LiteralPath $CleanupManager 'replaced'
+    & $PowerShell -NoProfile -NonInteractive -Command $Cleanup
+    if ($LASTEXITCODE -eq 0 -or -not (Test-Path -LiteralPath $CleanupManager)) { throw 'Unverified manager removed' }
+    Set-Content -LiteralPath $CleanupManager 'owned'
+    & $PowerShell -NoProfile -NonInteractive -Command $Cleanup
+    if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $CleanupManager) -or -not (Test-Path -LiteralPath $UserFile)) { throw 'Literal manager cleanup failed' }
+} finally {
+    Remove-Item Env:NEON_CLEANUP_ROOT, Env:NEON_CLEANUP_PID, Env:NEON_CLEANUP_DIGEST -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $Temp -Force -Recurse
+}
 Write-Output "PowerShell installer checks passed"

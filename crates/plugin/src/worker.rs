@@ -42,6 +42,7 @@ pub enum WorkerTask {
         gen_id: u64,
         media_path: String,
         external_path: Option<String>,
+        external_digest: Option<[u8; 32]>,
         stream_index: usize,
         is_bitmap: bool,
         mpv_dir: Option<PathBuf>,
@@ -300,6 +301,7 @@ fn spawn_lane(
                     gen_id,
                     media_path,
                     external_path,
+                    external_digest,
                     stream_index,
                     is_bitmap,
                     mpv_dir,
@@ -307,7 +309,7 @@ fn spawn_lane(
                     let cues = if is_bitmap {
                         Err("Bitmap subtitles cannot be searched".to_string())
                     } else if let Some(ext) = external_path {
-                        read_external(&ext)
+                        read_external(&ext, external_digest)
                     } else {
                         extract_embedded_subs(&media_path, stream_index, mpv_dir.as_deref(), &stop)
                     };
@@ -538,8 +540,8 @@ fn read_skipdb_response(
 
 const MAX_SUBS: u64 = 8 * 1024 * 1024;
 
-fn read_external(path: &str) -> Result<Vec<SubtitleCue>, String> {
-    if path.starts_with("http://") || path.starts_with("https://") {
+fn read_external_bytes(path: &str) -> Result<Vec<u8>, String> {
+    if path.contains("://") {
         return Err("Remote subtitle tracks cannot be searched".into());
     }
     let local = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
@@ -547,10 +549,25 @@ fn read_external(path: &str) -> Result<Vec<SubtitleCue>, String> {
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_SUBS {
         return Err("Expected a subtitle file of at most 8 MiB".into());
     }
-    read_subs(file)
+    read_sub_bytes(file)
 }
 
-fn read_subs(reader: impl Read) -> Result<Vec<SubtitleCue>, String> {
+pub(crate) fn external_subtitle_digest(path: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Some(Sha256::digest(read_external_bytes(path).ok()?).into())
+}
+
+fn read_external(path: &str, expected: Option<[u8; 32]>) -> Result<Vec<SubtitleCue>, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_external_bytes(path)?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if expected != Some(digest) {
+        return Err("Subtitle file changed · Search again".into());
+    }
+    Ok(parse_subtitles(&String::from_utf8_lossy(&bytes)))
+}
+
+fn read_sub_bytes(reader: impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     reader
         .take(MAX_SUBS + 1)
@@ -559,7 +576,33 @@ fn read_subs(reader: impl Read) -> Result<Vec<SubtitleCue>, String> {
     if bytes.len() as u64 > MAX_SUBS {
         return Err("Subtitles exceed 8 MiB".into());
     }
-    Ok(parse_subtitles(&String::from_utf8_lossy(&bytes)))
+    Ok(bytes)
+}
+
+fn read_subs(reader: impl Read) -> Result<Vec<SubtitleCue>, String> {
+    Ok(parse_subtitles(&String::from_utf8_lossy(&read_sub_bytes(
+        reader,
+    )?)))
+}
+
+#[test]
+fn edited_external_subtitle_cannot_reuse_binary_identity_or_stale_cues() {
+    let dir = std::env::temp_dir().join(format!("neon-search-edited-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let subtitle = dir.join("same.srt");
+    let path = subtitle.to_str().unwrap();
+    let initial = "1\n00:00:01,000 --> 00:00:02,000\nAlpha\n";
+    let changed = "1\n00:00:01,000 --> 00:00:02,000\nBravo\n";
+    assert_eq!(initial.len(), changed.len());
+    std::fs::write(&subtitle, initial).unwrap();
+    let old = external_subtitle_digest(path);
+    assert_eq!(read_external(path, old).unwrap()[0].text, "Alpha");
+    std::fs::write(&subtitle, changed).unwrap();
+    let now = external_subtitle_digest(path);
+    assert_ne!(old, now);
+    assert!(read_external(path, old).is_err());
+    assert_eq!(read_external(path, now).unwrap()[0].text, "Bravo");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn run_ffmpeg(
@@ -603,25 +646,28 @@ fn extract_embedded_subs(
     mpv_dir: Option<&Path>,
     stop: &AtomicBool,
 ) -> Result<Vec<SubtitleCue>, String> {
-    if media_path.contains("://") || !Path::new(media_path).is_file() {
+    if media_path.contains("://") {
         return Err("Embedded subtitle search requires a local file".into());
     }
+    let media = Path::new(media_path)
+        .canonicalize()
+        .ok()
+        .filter(|path| path.is_file())
+        .ok_or("Embedded subtitle search requires a local file")?;
     let map_arg = format!("0:{stream_index}");
     let ffmpeg = resolve_ffmpeg(mpv_dir);
     run_ffmpeg(
-        Command::new(ffmpeg).args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-            media_path,
-            "-map",
-            &map_arg,
-            "-f",
-            "srt",
-            "pipe:1",
-        ]),
+        Command::new(ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+            ])
+            .arg(media)
+            .args(["-map", &map_arg, "-f", "srt", "pipe:1"]),
         stop,
         45,
     )

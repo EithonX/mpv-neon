@@ -52,33 +52,38 @@ impl Rebuffer {
         let speed = mpv.get_property_f64("speed").unwrap_or(1.);
         let wait = self.target(now, stall, speed, headroom);
         let previous = self.written.unwrap_or(1.);
-        if (wait - previous).abs() < 0.001 {
-            return;
-        }
-        if mpv
-            .get_property_f64("cache-pause-wait")
-            .is_none_or(|v| (v - previous).abs() > 0.001)
-        {
+        if !matches_wait(mpv, previous) {
             self.disabled = true;
             self.written = None;
             return;
         }
-        if mpv.set_property_string("cache-pause-wait", &format!("{wait:.4}")) == 0 {
+        if (wait - previous).abs() < 0.001 {
+            return;
+        }
+        if mpv.set_property_string("cache-pause-wait", &format!("{wait:.4}")) == 0
+            && matches_wait(mpv, wait)
+        {
             self.written = Some(wait);
         } else {
             self.disabled = true;
+            if !matches_wait(mpv, previous) {
+                self.written = None;
+            }
         }
     }
 
     pub fn finish(&mut self, mpv: &MpvHandle) {
         if let Some(wait) = self.written.take()
-            && mpv
-                .get_property_f64("cache-pause-wait")
-                .is_some_and(|v| (v - wait).abs() < 0.001)
+            && matches_wait(mpv, wait)
         {
             let _ = mpv.set_property_string("cache-pause-wait", "1");
         }
     }
+}
+
+fn matches_wait(mpv: &MpvHandle, wait: f64) -> bool {
+    mpv.get_property_f64("cache-pause-wait")
+        .is_some_and(|v| (v - wait).abs() < 0.001)
 }
 
 #[derive(Default)]
@@ -356,6 +361,52 @@ mod tests {
         ] {
             assert!((a.target(now, stall, speed, secs) - want).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn rebuffer_ignores_unconfirmed_write_and_disables_adjustment() {
+        let mut mock = MockMpv::new(&[("cache-pause-wait", "1")]);
+        let mut r = Rebuffer::default();
+        r.configure(mock.handle(), true);
+        mock.ignore_property(Some("cache-pause-wait"));
+        r.adjust(mock.handle(), 1., true, 60);
+        assert!(r.disabled);
+        assert_eq!(r.written, None);
+        assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("1"));
+        let writes = mock.write_count();
+        r.adjust(mock.handle(), 20., true, 60);
+        r.finish(mock.handle());
+        assert_eq!(mock.write_count(), writes);
+    }
+
+    #[test]
+    fn failed_adjustment_preserves_ownership_of_last_confirmed_wait() {
+        let mut mock = MockMpv::new(&[("cache-pause-wait", "1")]);
+        let mut r = Rebuffer::default();
+        r.configure(mock.handle(), true);
+        r.adjust(mock.handle(), 1., true, 60);
+        assert_eq!(r.written, Some(4.));
+        mock.ignore_property(Some("cache-pause-wait"));
+        r.adjust(mock.handle(), 20., true, 60);
+        assert!(r.disabled);
+        assert_eq!(r.written, Some(4.));
+        mock.ignore_property(None);
+        r.finish(mock.handle());
+        assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn manual_wait_change_revokes_ownership_even_if_target_is_unchanged() {
+        let mut mock = MockMpv::new(&[("cache-pause-wait", "1")]);
+        let mut r = Rebuffer::default();
+        r.configure(mock.handle(), true);
+        r.adjust(mock.handle(), 1., true, 60);
+        mock.set_prop("cache-pause-wait", "8");
+        r.adjust(mock.handle(), 2., false, 60);
+        assert!(r.disabled);
+        assert_eq!(r.written, None);
+        r.finish(mock.handle());
+        assert_eq!(mock.prop("cache-pause-wait").as_deref(), Some("8"));
     }
 
     #[test]

@@ -250,28 +250,28 @@ try {
 
     $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("neon-boot-" + [System.Guid]::NewGuid().ToString("N"))
     $BundleDir = Join-Path $Tmp "bundle"
-    New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
+    [System.IO.Directory]::CreateDirectory($BundleDir) | Out-Null
 
     $ArchivePath = Join-Path $Tmp $Archive
     $SumsPath = Join-Path $Tmp "SHA256SUMS.txt"
     if ($InteractiveTerminal) { Write-Host "Preparing Neon..." -NoNewline; $Downloading = $true }
     Get-ReleaseFile -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Get-ReleaseFile -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
-    $SizeMiB = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
+    $SizeMiB = [Math]::Round((Get-Item -LiteralPath $ArchivePath).Length / 1MB, 2)
 
     $Pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($Archive) + '$'
-    $Entries = @(Get-Content $SumsPath | Where-Object { $_ -cmatch $Pattern })
+    $Entries = @(Get-Content -LiteralPath $SumsPath | Where-Object { $_ -cmatch $Pattern })
     if ($Entries.Count -ne 1) { throw "Expected one checksum for $Archive." }
     $Expected = $Entries[0].Substring(0, 64)
 
-    $Actual = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
+    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected.ToLowerInvariant()) {
         throw "SHA-256 mismatch for $Archive (expected $Expected, got $Actual)."
     }
 
-    if ((Get-Item $ArchivePath).Length -eq 0) { throw "Downloaded $Archive is empty; refusing to install." }
+    if ((Get-Item -LiteralPath $ArchivePath).Length -eq 0) { throw "Downloaded $Archive is empty; refusing to install." }
     Test-ReleaseArchive -Path $ArchivePath
-    Expand-Archive -Path $ArchivePath -DestinationPath $BundleDir -Force
+    Expand-Archive -LiteralPath $ArchivePath -DestinationPath $BundleDir -Force
     foreach ($Required in @("neon.exe", "neon.dll", "manifest.json", "ui\neon_ui\main.lua", "ui\neon_ui\pages.lua", "ui\neon_ui\renderer.lua", "ui\neon_ui\widgets.lua", "ui\neon_ui\neon_i18n.lua")) {
         $RequiredPath = Join-Path $BundleDir $Required
         if (-not (Test-Path -LiteralPath $RequiredPath) -or (Get-Item -LiteralPath $RequiredPath).Length -eq 0) {
@@ -283,7 +283,7 @@ try {
         $Existing.Dispose()
     }
     $StagedExe = Join-Path $Tmp (".neon-install-" + [System.Guid]::NewGuid().ToString("N") + ".exe")
-    Copy-Item -Path (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
+    Copy-Item -LiteralPath (Join-Path $BundleDir "neon.exe") -Destination $StagedExe
     $PreviousSummary = $env:NEON_RELEASE_SUMMARY
     $env:NEON_RELEASE_SUMMARY = "$Archive ($SizeMiB MiB, sha256 $($Actual.Substring(0, 12)))"
     if ($InteractiveTerminal) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline; $Downloading = $false }

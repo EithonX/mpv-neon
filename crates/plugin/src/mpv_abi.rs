@@ -611,22 +611,45 @@ impl MpvHandle {
     }
 
     pub fn restore_initial_properties(&self, names: &[&str]) {
+        let _ = self.restore_initial_properties_checked(names, false);
+    }
+
+    pub fn restore_initial_properties_checked(
+        &self,
+        names: &[&str],
+        keep_external_override: bool,
+    ) -> bool {
+        let mut restored = true;
         for &name in names {
             let observed = self.get_property_string(name);
-            let value = self
-                .tracked
-                .borrow()
-                .restore_if_still_owned(name, observed.as_deref());
-            if let Some(value) = value
-                && observed.as_ref() != Some(&value)
-                && self.set_property_string_raw(name, &value) < 0
-            {
+            let (owned, value) = {
+                let tracked = self.tracked.borrow();
+                let current = tracked.current.get(name);
+                (
+                    current.is_some(),
+                    tracked.restore_if_still_owned(name, observed.as_deref()),
+                )
+            };
+            if owned && observed.is_none() {
+                restored = false;
+                continue;
+            }
+            if let Some(value) = value {
+                if observed.as_ref() != Some(&value)
+                    && (self.set_property_string_raw(name, &value) < 0
+                        || self.get_property_string(name).as_deref() != Some(value.as_str()))
+                {
+                    restored = false;
+                    continue;
+                }
+            } else if keep_external_override && owned {
                 continue;
             }
             let mut tracked = self.tracked.borrow_mut();
             tracked.initial.remove(name);
             tracked.current.remove(name);
         }
+        restored
     }
 
     fn record_property_failure(&self, name: &str, rc: c_int) {
@@ -1044,6 +1067,12 @@ pub(crate) mod test_support {
                         items.push(s);
                     }
                     i += 1;
+                }
+                if items.first() == Some(&"seek") {
+                    let host = &*(raw.cast::<MockHost>());
+                    if host.fail_key.as_deref() == Some("seek") && host.fail_rc != 0 {
+                        return host.fail_rc;
+                    }
                 }
                 if items.as_slice() == ["change-list", "glsl-shaders", "clr", ""] {
                     let host = &mut *(raw.cast::<MockHost>());

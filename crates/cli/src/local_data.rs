@@ -25,6 +25,70 @@ fn history_raw(paths: &InstallPaths) -> Result<Option<String>, String> {
     }
 }
 
+fn history_snapshot(paths: &InstallPaths) -> Result<Option<(u64, String)>, String> {
+    let path = paths.config_dir.join("neon-history.jsonl");
+    atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+    let Some(meta) = atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    Ok(Some((meta.len(), provision::digest(&path)?)))
+}
+
+fn clear_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
+    let Some(before) = history_snapshot(paths)? else {
+        println!("No Neon history to clear.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let summary = if before.0 > 4 * 1024 * 1024 {
+        format!(
+            "History exceeds the read limit ({}).",
+            provision::format_size(before.0)
+        )
+    } else {
+        match history_raw(paths) {
+            Ok(Some(raw)) => validate_neon_history(&raw).err().map_or_else(
+                || format!("{} local history entries", local_entries(&raw).len()),
+                |line| format!("History file contains invalid data at line {line}"),
+            ),
+            Ok(None) => return Err("History changed during review. Retry.".into()),
+            Err(_) => "History contains unreadable data.".into(),
+        }
+    };
+    if !approval::confirm(
+        "Clear Neon history?",
+        &[
+            format!(
+                "Target: {}",
+                paths.config_dir.join("neon-history.jsonl").display()
+            ),
+            summary,
+            "Media, preferences, and mpv's independent history are kept.".into(),
+            "Close playback first if you do not want it to add a new entry.".into(),
+        ],
+        "Clear history",
+        yes,
+        false,
+    )? {
+        ui::error_line("Cancelled. History was kept.");
+        return Ok(ExitCode::from(130));
+    }
+    let _manager = atomic::lock(&paths.root_dir)?;
+    if atomic::has_transaction_journal(&paths.root_dir) {
+        return Err("Recover the pending update before clearing history.".into());
+    }
+    let lock = paths.config_dir.join("neon-history.jsonl.lock");
+    atomic::validate_destination_ancestors(&paths.root_dir, &lock)?;
+    let _history_lock = atomic::lock_file(&lock)?;
+    if history_snapshot(paths)?.as_ref() != Some(&before) {
+        return Err("History changed during review. Retry to review the new entries.".into());
+    }
+    let path = paths.config_dir.join("neon-history.jsonl");
+    atomic::regular_file_metadata(&path).map_err(|e| e.to_string())?;
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    println!("Neon history cleared.");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn history_id(path: &str) -> String {
     settings::content_sha256(path)[..12].to_owned()
 }
@@ -53,12 +117,13 @@ pub fn history(
     {
         return Err("Saved history is unavailable during private playback.".into());
     }
+    if let Some(HistoryAction::Clear { yes }) = action {
+        return clear_history(paths, *yes);
+    }
     let before = history_raw(paths)?;
     let raw = before.as_deref().unwrap_or_default();
     let invalid = validate_neon_history(raw).err();
-    if let Some(line) = invalid
-        && !matches!(action, Some(HistoryAction::Clear { .. }))
-    {
+    if let Some(line) = invalid {
         return Err(format!(
             "History contains an invalid entry at line {line}. The file has not been changed."
         ));
@@ -98,49 +163,7 @@ pub fn history(
             )?;
             println!("Opening {}", ui::sanitize_text(&entry.title));
         }
-        Some(HistoryAction::Clear { yes }) => {
-            if before.is_none() {
-                println!("No Neon history to clear.");
-                return Ok(ExitCode::SUCCESS);
-            }
-            if !approval::confirm(
-                "Clear Neon history?",
-                &[
-                    format!(
-                        "Target: {}",
-                        paths.config_dir.join("neon-history.jsonl").display()
-                    ),
-                    invalid.map_or_else(
-                        || format!("{} local history entries", all.len()),
-                        |line| format!("History file contains invalid data at line {line}"),
-                    ),
-                    "Media, preferences, and mpv's independent history are kept.".into(),
-                    "Close playback first if you do not want it to add a new entry.".into(),
-                ],
-                "Clear history",
-                *yes,
-                false,
-            )? {
-                ui::error_line("Cancelled. History was kept.");
-                return Ok(ExitCode::from(130));
-            }
-            let _manager = atomic::lock(&paths.root_dir)?;
-            if atomic::has_transaction_journal(&paths.root_dir) {
-                return Err("Recover the pending update before clearing history.".into());
-            }
-            let lock = paths.config_dir.join("neon-history.jsonl.lock");
-            atomic::validate_destination_ancestors(&paths.root_dir, &lock)?;
-            let _history_lock = atomic::lock_file(&lock)?;
-            if history_raw(paths)? != before {
-                return Err(
-                    "History changed during review. Retry to review the new entries.".into(),
-                );
-            }
-            let path = paths.config_dir.join("neon-history.jsonl");
-            atomic::regular_file_metadata(&path).map_err(|e| e.to_string())?;
-            std::fs::remove_file(path).map_err(|e| e.to_string())?;
-            println!("Neon history cleared.");
-        }
+        Some(HistoryAction::Clear { .. }) => unreachable!("handled before listing history"),
         None => {
             let query = query.map(str::to_lowercase);
             let entries: Vec<_> = all
@@ -339,6 +362,30 @@ mod tests {
 {"path":"//server/share/movie.mkv"}
 "#;
         assert!(local_entries(raw).is_empty());
+    }
+
+    #[test]
+    fn clear_handles_oversized_and_non_utf8_history_without_reading_it_as_text() {
+        let root =
+            std::env::temp_dir().join(format!("neon-history-bad-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let history_file = paths.config_dir.join("neon-history.jsonl");
+        let personal = paths.config_dir.join("user.conf");
+        std::fs::write(&personal, "keep-open=yes").unwrap();
+        for data in [vec![b'x'; 4 * 1024 * 1024 + 1], vec![0xff, 0xfe]] {
+            std::fs::write(&history_file, &data).unwrap();
+            assert!(history_raw(&paths).is_err());
+            assert!(clear_history(&paths, true).is_ok());
+            assert!(!history_file.exists());
+            assert_eq!(std::fs::read_to_string(&personal).unwrap(), "keep-open=yes");
+        }
+        std::fs::write(&history_file, "before").unwrap();
+        let before = history_snapshot(&paths).unwrap();
+        std::fs::write(&history_file, "after!").unwrap();
+        assert_ne!(history_snapshot(&paths).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

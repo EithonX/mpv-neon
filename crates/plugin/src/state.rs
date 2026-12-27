@@ -148,6 +148,12 @@ pub struct LiveTelemetry {
     #[serde(default)]
     pub acoustics_applied: Option<String>,
     pub smooth_pans: bool,
+    #[serde(default)]
+    pub smooth_pans_configured: Option<bool>,
+    #[serde(default)]
+    pub smooth_pans_error: Option<String>,
+    #[serde(default)]
+    pub smooth_pans_suspended: bool,
     pub sub_mode: String,
     pub dual_available: bool,
     pub idle_hub: bool,
@@ -165,6 +171,8 @@ pub struct LiveTelemetry {
     pub history_error: Option<String>,
     #[serde(default)]
     pub track_continuity: crate::continuity::ContinuityStatus,
+    #[serde(default)]
+    pub verified_sub_timing: [Option<i64>; 2],
     #[serde(default)]
     pub preferences_error: Option<String>,
     #[serde(default)]
@@ -328,6 +336,9 @@ mod tests {
             acoustics: "reference".into(),
             acoustics_applied: Some("reference".into()),
             smooth_pans: false,
+            smooth_pans_configured: Some(false),
+            smooth_pans_error: None,
+            smooth_pans_suspended: false,
             sub_mode: "dual".into(),
             dual_available: true,
             idle_hub: true,
@@ -348,6 +359,7 @@ mod tests {
             config_error: None,
             history_error: None,
             track_continuity: Default::default(),
+            verified_sub_timing: [None; 2],
             preferences_error: None,
             aniskip_status: None,
             skipdb_status: None,

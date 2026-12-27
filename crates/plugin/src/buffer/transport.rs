@@ -17,6 +17,8 @@ impl Origin {
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(5)))
             .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_per_read(Some(Duration::from_secs(3)))
+            .timeout_per_write(Some(Duration::from_secs(3)))
             .build()
             .new_agent();
         Self {
@@ -54,7 +56,22 @@ impl Origin {
         if let Some(id) = &self.identity {
             request = request.header("If-Range", &id.tag);
         }
-        let mut response = request.call().map_err(|_| Failure::Transport)?;
+        let request = if self.identity.is_some() {
+            request
+                .config()
+                .timeout_global(Some(Duration::from_secs(5 + 6 * blocks.min(4) as u64)))
+                .build()
+        } else {
+            request
+        };
+        let interrupted = || {
+            if stop.load(Ordering::Acquire) {
+                Failure::Stopped
+            } else {
+                Failure::Transport
+            }
+        };
+        let mut response = request.call().map_err(|_| interrupted())?;
         if response.status().as_u16() != 206 {
             return Err(failure(
                 response.status().as_u16(),
@@ -69,11 +86,22 @@ impl Origin {
         )?;
         let mut body = response.body_mut().as_reader();
         let mut data = vec![0; len];
-        for part in data.chunks_mut(32768) {
+        let mut received = 0;
+        while received < len {
             if stop.load(Ordering::Acquire) {
                 return Err(Failure::Stopped);
             }
-            body.read_exact(part).map_err(|_| Failure::Transport)?;
+            let end = (received + 32768).min(len);
+            let n = body
+                .read(&mut data[received..end])
+                .map_err(|_| interrupted())?;
+            if n == 0 {
+                return Err(interrupted());
+            }
+            received += n;
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(Failure::Stopped);
         }
         self.identity = Some(id);
         Ok(data)
@@ -83,6 +111,97 @@ impl Origin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, mpsc};
+    use std::time::Instant;
+
+    fn range_response(server: &TcpListener, start: usize, blocks: usize) -> TcpStream {
+        let (mut stream, _) = server.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let end = start + blocks * BLOCK - 1;
+        let mut reader = BufReader::new(&mut stream);
+        let mut found = false;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            found |= line.eq_ignore_ascii_case(&format!("range: bytes={start}-{end}\r\n"));
+        }
+        assert!(found);
+        drop(reader);
+        write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"stable\"\r\nConnection: close\r\n\r\n", blocks * BLOCK, 8 * BLOCK).unwrap();
+        stream
+    }
+
+    #[test]
+    fn multi_block_prefetch_accepts_healthy_throttled_origin() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture.mkv", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            range_response(&server, 0, 1)
+                .write_all(&vec![7; BLOCK])
+                .unwrap();
+            let mut stream = range_response(&server, BLOCK, 4);
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(375));
+                if stream.write_all(&vec![9; BLOCK / 4]).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut origin = Origin::new(url);
+        let stop = AtomicBool::new(false);
+        assert_eq!(origin.read(0, 1, &stop).unwrap().len(), BLOCK);
+        let started = Instant::now();
+        let result = origin.read(1, 4, &stop);
+        worker.join().unwrap();
+        let bytes = result.expect("steady origin must not time out due to grouped range size");
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        assert_eq!(bytes.len(), 4 * BLOCK);
+        assert!(bytes.iter().all(|&b| b == 9));
+    }
+
+    #[test]
+    fn stalled_origin_respects_cancellation_without_waiting_for_full_budget() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture.mkv", server.local_addr().unwrap());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            range_response(&server, 0, 1)
+                .write_all(&vec![7; BLOCK])
+                .unwrap();
+            let mut stream = range_response(&server, BLOCK, 4);
+            stream.write_all(&[9]).unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let mut origin = Origin::new(url);
+        let stop = Arc::new(AtomicBool::new(false));
+        assert_eq!(origin.read(0, 1, &stop).unwrap().len(), BLOCK);
+        let signal = stop.clone();
+        let cancel = std::thread::spawn(move || {
+            ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            signal.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = origin.read(1, 4, &stop);
+        release_tx.send(()).unwrap();
+        cancel.join().unwrap();
+        worker.join().unwrap();
+        assert_eq!(result, Err(Failure::Stopped));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn busy_retry_is_bounded_and_access_errors_never_spin() {
         assert_eq!(failure(503, Some(&"3".parse().unwrap())), Failure::Busy(3));

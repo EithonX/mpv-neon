@@ -57,57 +57,119 @@ fn win_power_source() -> PowerSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PowerSupplyEntry {
     kind: String,
+    scope: Option<String>,
     online: Option<bool>,
     status: Option<String>,
+    present: Option<bool>,
+    readable: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_linux_power(entries: &[PowerSupplyEntry]) -> PowerSource {
-    let mut saw_mains = false;
-    let mut battery_status: Option<&str> = None;
+fn classify_linux_power(entries: &[PowerSupplyEntry], complete: bool) -> PowerSource {
+    let mut uncertain = !complete;
+    let mut system_supply = false;
+    let mut external = 0;
+    let mut offline = 0;
+    let mut charging = false;
+    let mut discharging = false;
     for entry in entries {
+        if entry.scope.as_deref().map(str::trim) == Some("Device") {
+            continue;
+        }
+        if !entry.readable {
+            uncertain = true;
+            continue;
+        }
         match entry.kind.trim() {
-            "Mains" => {
-                saw_mains = true;
-                if entry.online == Some(true) {
-                    return PowerSource::Ac;
+            "Mains" | "USB" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_C" | "USB_PD"
+            | "USB_PD_DRP" | "BrickID" | "Wireless" => {
+                system_supply = true;
+                external += 1;
+                match entry.online {
+                    Some(true) => return PowerSource::Ac,
+                    Some(false) => offline += 1,
+                    None => uncertain = true,
                 }
             }
-            "Battery" if battery_status.is_none() => {
-                battery_status = entry.status.as_deref().map(str::trim);
+            "Battery" | "UPS" => {
+                if entry.present == Some(false) {
+                    continue;
+                }
+                system_supply = true;
+                match entry.status.as_deref().map(str::trim) {
+                    Some("Discharging") => discharging = true,
+                    Some("Charging") => charging = true,
+                    _ => {}
+                }
             }
-            _ => {}
+            _ => uncertain = true,
         }
     }
-    if saw_mains {
-        return PowerSource::Battery;
-    }
-    match battery_status {
-        Some("Discharging") => PowerSource::Battery,
-        Some("Charging" | "Full" | "Not charging") | None => PowerSource::Ac,
-        Some(_) => PowerSource::Unknown,
+    if discharging || (external > 0 && external == offline && !uncertain) {
+        PowerSource::Battery
+    } else if charging || (!system_supply && !uncertain) {
+        PowerSource::Ac
+    } else {
+        PowerSource::Unknown
     }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_power_source() -> PowerSource {
-    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+fn linux_power_source_at(dir: &std::path::Path) -> PowerSource {
+    use std::io::ErrorKind;
+
+    fn read(path: &std::path::Path, field: &str) -> Result<Option<String>, ()> {
+        match std::fs::read_to_string(path.join(field)) {
+            Ok(value) => Ok(Some(value.trim().to_owned())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return PowerSource::Unknown;
     };
-    let supplies: Vec<PowerSupplyEntry> = entries
-        .flatten()
-        .map(|entry| {
-            let path = entry.path();
-            PowerSupplyEntry {
-                kind: std::fs::read_to_string(path.join("type")).unwrap_or_default(),
-                online: std::fs::read_to_string(path.join("online"))
-                    .ok()
-                    .map(|v| v.trim() == "1"),
-                status: std::fs::read_to_string(path.join("status")).ok(),
-            }
-        })
-        .collect();
-    classify_linux_power(&supplies)
+    let mut complete = true;
+    let mut supplies = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        let scope = read(&path, "scope");
+        let kind = read(&path, "type");
+        let readable = scope.as_ref().is_ok_and(|scope| {
+            scope
+                .as_deref()
+                .is_none_or(|scope| matches!(scope, "System" | "Device" | "Unknown"))
+        }) && kind.as_ref().is_ok_and(Option::is_some);
+        let present = match read(&path, "present") {
+            Ok(None) => Some(true),
+            Ok(Some(value)) if value == "0" => Some(false),
+            Ok(Some(value)) if value == "1" => Some(true),
+            _ => None,
+        };
+        let online = match read(&path, "online").ok().flatten().as_deref() {
+            Some("0") => Some(false),
+            Some("1" | "2") => Some(true),
+            _ => None,
+        };
+        supplies.push(PowerSupplyEntry {
+            kind: kind.ok().flatten().unwrap_or_default(),
+            scope: scope.ok().flatten(),
+            online,
+            status: read(&path, "status").ok().flatten(),
+            present,
+            readable,
+        });
+    }
+    classify_linux_power(&supplies, complete)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_power_source() -> PowerSource {
+    linux_power_source_at(std::path::Path::new("/sys/class/power_supply"))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -178,44 +240,132 @@ fn macos_power_source() -> PowerSource {
 mod tests {
     use super::*;
 
+    fn classify(entries: &[PowerSupplyEntry]) -> PowerSource {
+        classify_linux_power(entries, true)
+    }
+
     fn entry(kind: &str, online: Option<bool>, status: Option<&str>) -> PowerSupplyEntry {
         PowerSupplyEntry {
             kind: kind.to_string(),
+            scope: None,
             online,
             status: status.map(str::to_string),
+            present: Some(true),
+            readable: true,
         }
     }
 
     #[test]
     fn linux_power_without_mains_uses_battery_status() {
-        assert_eq!(classify_linux_power(&[]), PowerSource::Ac);
+        assert_eq!(classify(&[]), PowerSource::Ac);
         assert_eq!(
-            classify_linux_power(&[entry("Battery", None, Some("Discharging"))]),
+            classify(&[entry("Battery", None, Some("Discharging"))]),
             PowerSource::Battery
         );
         assert_eq!(
-            classify_linux_power(&[entry("Battery", None, Some("Charging"))]),
+            classify(&[entry("Battery", None, Some("Charging"))]),
             PowerSource::Ac
         );
         assert_eq!(
-            classify_linux_power(&[entry("Battery", None, Some("Unknown"))]),
+            classify(&[entry("Battery", None, Some("Unknown"))]),
             PowerSource::Unknown
         );
         assert_eq!(
-            classify_linux_power(&[
+            classify(&[
                 entry("Mains", Some(false), None),
                 entry("Battery", None, Some("Charging")),
             ]),
             PowerSource::Battery
         );
         assert_eq!(
-            classify_linux_power(&[entry("Mains", Some(true), None)]),
+            classify(&[entry("Mains", Some(true), None)]),
             PowerSource::Ac
+        );
+        assert_eq!(classify(&[entry("USB", Some(true), None)]), PowerSource::Ac);
+    }
+
+    #[test]
+    fn linux_power_does_not_infer_ac_from_unreadable_status_or_first_battery() {
+        assert_eq!(
+            classify(&[entry("Battery", None, None)]),
+            PowerSource::Unknown
         );
         assert_eq!(
-            classify_linux_power(&[entry("USB", Some(true), None)]),
+            classify(&[entry("Mains", None, None)]),
+            PowerSource::Unknown
+        );
+        assert_eq!(
+            classify(&[
+                entry("Mains", Some(false), None),
+                entry("Battery", None, None)
+            ]),
+            PowerSource::Battery
+        );
+        let full = entry("Battery", None, Some("Full"));
+        let draining = entry("Battery", None, Some("Discharging"));
+        assert_eq!(
+            classify(&[full.clone(), draining.clone()]),
+            PowerSource::Battery
+        );
+        assert_eq!(classify(&[draining, full]), PowerSource::Battery);
+        assert_eq!(
+            classify(&[
+                entry("Mains", Some(false), None),
+                entry("USB_PD", Some(true), None)
+            ]),
             PowerSource::Ac
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sysfs_scope_programmable_online_and_missing_reads_are_distinct() {
+        let dir = std::env::temp_dir().join(format!("neon-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Unknown);
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Ac);
+        let supply = |name: &str, fields: &[(&str, &str)]| {
+            let path = dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            for &(field, value) in fields {
+                std::fs::write(path.join(field), value).unwrap();
+            }
+            path
+        };
+        supply(
+            "peripheral",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Discharging"),
+            ],
+        );
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Ac);
+        let battery = supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+            ],
+        );
+        let usb = supply(
+            "ucsi",
+            &[("type", "USB_PD"), ("scope", "System"), ("online", "2")],
+        );
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Ac);
+        std::fs::write(usb.join("online"), "0").unwrap();
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Battery);
+        std::fs::remove_dir_all(&usb).unwrap();
+        std::fs::remove_file(battery.join("status")).unwrap();
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Unknown);
+        std::fs::write(battery.join("present"), "0").unwrap();
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Ac);
+        let broken = supply("broken", &[]);
+        std::fs::create_dir(broken.join("type")).unwrap();
+        assert_eq!(linux_power_source_at(&dir), PowerSource::Unknown);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

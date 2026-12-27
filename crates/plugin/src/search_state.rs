@@ -2,7 +2,31 @@ use std::time::{Duration, Instant};
 
 use neon_core::subs::search::SubtitleCue;
 
-pub type SourceIdentity = (Option<String>, usize, bool);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceIdentity {
+    pub external_path: Option<String>,
+    pub stream_index: usize,
+    pub is_bitmap: bool,
+    pub digest: Option<[u8; 32]>,
+}
+
+impl SourceIdentity {
+    pub fn capture(mpv: &crate::mpv_abi::MpvHandle, id: i64) -> Option<Self> {
+        let (external_path, stream_index, is_bitmap) =
+            crate::subs_ctrl::active_sub_extract_info(mpv, id)?;
+        let digest = external_path.as_deref().and_then(|path| {
+            (!path.contains("://") && !is_bitmap)
+                .then(|| crate::worker::external_subtitle_digest(path))
+                .flatten()
+        });
+        Some(Self {
+            external_path,
+            stream_index,
+            is_bitmap,
+            digest,
+        })
+    }
+}
 
 #[derive(Default)]
 pub struct SubSearchState {
@@ -10,6 +34,7 @@ pub struct SubSearchState {
     source: Option<(&'static str, i64)>,
     identity: Option<SourceIdentity>,
     cached_cues: Option<Vec<SubtitleCue>>,
+    last_request: Option<(String, u64)>,
     pending_query: Option<String>,
     pending_ticket: u64,
     pending_since: Option<Instant>,
@@ -50,9 +75,20 @@ impl SubSearchState {
         self.source = None;
         self.identity = None;
         self.cached_cues = None;
+        self.last_request = None;
         self.pending_query = None;
         self.pending_ticket = 0;
         self.pending_since = None;
+    }
+
+    pub fn remember_request(&mut self, query: &str, ticket: u64) {
+        self.last_request = Some((query.to_owned(), ticket));
+    }
+
+    pub fn last_request(&self) -> Option<(&str, u64)> {
+        self.last_request
+            .as_ref()
+            .map(|(query, ticket)| (query.as_str(), *ticket))
     }
 
     pub fn cached_cues(&self) -> Option<&[SubtitleCue]> {
@@ -131,12 +167,38 @@ mod tests {
     #[test]
     fn reused_track_id_with_different_source_invalidates_pending_cues() {
         let mut state = SubSearchState::default();
-        state.select_source("sid", 1, Some((Some("first.srt".into()), 0, false)));
+        state.select_source(
+            "sid",
+            1,
+            Some(SourceIdentity {
+                external_path: Some("first.srt".into()),
+                stream_index: 0,
+                is_bitmap: false,
+                digest: None,
+            }),
+        );
         let epoch = state.generation();
         assert!(state.begin_query("hello".into(), 4, Instant::now()));
-        state.select_source("sid", 1, Some((Some("second.srt".into()), 0, false)));
+        state.select_source(
+            "sid",
+            1,
+            Some(SourceIdentity {
+                external_path: Some("second.srt".into()),
+                stream_index: 0,
+                is_bitmap: false,
+                digest: None,
+            }),
+        );
         assert_ne!(state.generation(), epoch);
-        assert!(!state.matches_identity(Some(1), Some(&(Some("first.srt".into()), 0, false))));
+        assert!(!state.matches_identity(
+            Some(1),
+            Some(&SourceIdentity {
+                external_path: Some("first.srt".into()),
+                stream_index: 0,
+                is_bitmap: false,
+                digest: None
+            })
+        ));
         assert!(state.begin_query("hello".into(), 5, Instant::now()));
         assert!(!state.begin_query("hello again".into(), 6, Instant::now()));
         assert_eq!(state.take_pending_request(), ("hello again".into(), 6));
