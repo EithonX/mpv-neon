@@ -194,18 +194,10 @@ impl NeonConfig {
     pub fn from_install(src: &str, dir: &std::path::Path) -> Result<Self, ConfigError> {
         let sparse = sparse::SparseConfig::from_toml_str(src)?;
         let mut cfg = sparse::resolve_sparse(&sparse, &Self::default())?.effective;
-        if sparse.schema_version == sparse::SPARSE_SCHEMA_VERSION {
-            if let Some(profile) = crate::workload::Workload::load(dir) {
-                cfg.hardware.calibrated_tier = profile.cinema;
-                return Ok(cfg);
-            }
-            let path = dir.join("neon-calibration.json");
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() < 256)
-                && let Ok(data) = std::fs::read(path)
-                && let Ok(tier) = serde_json::from_slice(&data)
-            {
-                cfg.hardware.calibrated_tier = tier;
-            }
+        if sparse.schema_version == sparse::SPARSE_SCHEMA_VERSION
+            && let Some(tier) = crate::workload::Calibration::load(dir).tier
+        {
+            cfg.hardware.calibrated_tier = tier;
         }
         Ok(cfg)
     }

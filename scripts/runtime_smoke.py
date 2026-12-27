@@ -309,7 +309,76 @@ def workload_provenance_journey():
         print("Unmatched calibration reports Lite safety cap and clears on stop")
 
 
+ANISKIP_DRIVER = r"""
+local mp=require "mp"
+local utils=require "mp.utils"
+local blocked=os.getenv("NEON_OFFLINE")=="1" or os.getenv("NEON_PRIVATE")=="1"
+local step,start=1,mp.get_time()
+local function fail(reason,state)
+    print("ANISKIP_FAIL",reason,utils.format_json(state or {}))
+    mp.commandv("quit","1")
+end
+mp.add_periodic_timer(.025,function()
+    local state=utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
+    if mp.get_time()-start>5 then return fail("timeout",state) end
+    if not state or state.generation==0 or not mp.get_property_number("time-pos") then return end
+    if blocked then
+        if state.aniskip_status or mp.get_property_native("user-data/neon/lookup","")~="" then
+            return fail("private/offline request accepted",state)
+        end
+        if step==1 then
+            mp.commandv("script-message","neon-lookup-episode",tostring(state.generation),"12345","2")
+            step,start=2,mp.get_time()
+        elseif mp.get_time()-start>.5 then
+            print("ANISKIP_BLOCKED_OK")
+            mp.commandv("quit","0")
+        end
+    elseif step==1 and state.aniskip_status=="Title lookup retired · Enter MAL ID" then
+        if mp.get_property_native("user-data/neon/lookup","")~=tostring(state.generation) then
+            return fail("manual lookup capability missing",state)
+        end
+        if mp.get_property_native("user-data/neon/aniskip-episode-hint","")~=tostring(state.generation)..":3" then
+            return fail("local episode hint missing",state)
+        end
+        mp.commandv("script-message","neon-lookup-episode",tostring(state.generation),"12345","2")
+        step,start=2,mp.get_time()
+    elseif step==2 and state.aniskip_status=="Invalid metadata CA bundle" then
+        print("ANISKIP_DIRECT_OK")
+        mp.commandv("quit","0")
+    end
+end)
+"""
+
+
+def aniskip_identity_journey():
+    _, plugin = locate_binaries()
+    with tempfile.TemporaryDirectory(prefix="neon-aniskip-identity-") as tmp:
+        root = Path(tmp)
+        (root / "neon.toml").write_text(
+            'schema_version=2\n[skip]\nenabled=true\naniskip=true\n'
+            '[video]\nshader_mode="anime"\n')
+        driver = root / "aniskip.lua"
+        driver.write_text(ANISKIP_DRIVER)
+        clip = root / "Fixture.S02E03.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=size=160x90:duration=3", "-c:v", "mpeg4", str(clip)],
+                       check=True, timeout=20)
+        for private, offline in (("0", "0"), ("1", "0"), ("0", "1")):
+            result = subprocess.run([
+                "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
+                "--vo=null", "--ao=null", "--pause", "--term-status-msg=", str(clip)
+            ], env=dict(os.environ, HOME=str(root), USERPROFILE=str(root),
+                        NEON_PRIVATE=private, NEON_OFFLINE=offline,
+                        NEON_METADATA_CA_BUNDLE=str(root / "missing-ca.pem")),
+                text=True, capture_output=True, timeout=15)
+            marker = "ANISKIP_DIRECT_OK" if (private, offline) == ("0", "0") else "ANISKIP_BLOCKED_OK"
+            if result.returncode or marker not in result.stdout:
+                raise SystemExit(result.stdout + result.stderr)
+        print("Retired title lookup, manual MAL routing, and private/offline gates passed without HTTP")
+
+
 if __name__ == "__main__":
     main()
     picture_clip_journey()
     workload_provenance_journey()
+    aniskip_identity_journey()

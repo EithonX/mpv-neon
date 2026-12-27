@@ -366,11 +366,55 @@ pub struct Choice {
     action: Action,
     display: Option<ChoiceDisplay>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EpisodeEvidence {
+    MetadataMatch,
+    Unverified,
+}
+
+fn episode_metadata(
+    wanted: Option<(u32, u32)>,
+    season: &serde_json::Value,
+    episode: &serde_json::Value,
+) -> Option<Option<EpisodeEvidence>> {
+    let (s, e) = wanted.unwrap_or_default();
+    if [(season, s), (episode, e)]
+        .iter()
+        .any(|(value, number)| !value.is_null() && value.as_u64() != Some(u64::from(*number)))
+    {
+        return None;
+    }
+    Some(wanted.map(|_| {
+        if season.is_null() || episode.is_null() {
+            EpisodeEvidence::Unverified
+        } else {
+            EpisodeEvidence::MetadataMatch
+        }
+    }))
+}
+
+fn episode_hint_compatible(wanted: Option<(u32, u32)>, name: &str) -> bool {
+    if !has_episode_marker(name) {
+        return true;
+    }
+    let Some(parsed) = parse_anime_episode(name) else {
+        return wanted.is_none();
+    };
+    match wanted {
+        Some((season, episode)) => {
+            parsed.episode == episode && parsed.season.is_none_or(|value| value == season)
+        }
+        None => parsed.season.is_none(),
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 struct ChoiceDisplay {
     release: String,
     role: &'static str,
     fps: Option<f64>,
+    episode: Option<EpisodeEvidence>,
 }
 #[derive(Clone)]
 enum Action {

@@ -189,7 +189,8 @@ function M.finder_update(data)
             view.choices[i] = {label=label,download=data.commits[i],
                 release=type(info)=="table" and info.release or nil,
                 role=type(info)=="table" and info.role or nil,
-                fps=type(info)=="table" and info.fps or nil}
+                fps=type(info)=="table" and info.fps or nil,
+                episode=type(info)=="table" and info.episode or nil}
         end
     elseif view.outcome then
         pending_finder = nil
@@ -665,10 +666,7 @@ local aniskip_labels = {
     ["Media changed; AniSkip lookup discarded"] = T("Media changed; AniSkip lookup discarded"),
     ["AniSkip lookup busy"] = T("AniSkip lookup busy"),
     ["AniSkip lookup timed out"] = T("AniSkip lookup timed out"),
-    ["Anime title not verified"] = T("Anime title not verified"),
-    ["Anime index unavailable"] = T("Anime index unavailable"),
-    ["Anime index rate limited; try again"] = T("Anime index rate limited; try again"),
-    ["Anime index returned invalid data"] = T("Anime index returned invalid data"),
+    ["Title lookup retired · Enter MAL ID"] = T("Title lookup retired · Enter MAL ID"),
     ["AniSkip unavailable"] = T("AniSkip unavailable"),
     ["AniSkip rate limited; try again"] = T("AniSkip rate limited; try again"),
     ["AniSkip returned invalid data"] = T("AniSkip returned invalid data"),
@@ -752,10 +750,18 @@ local function add_segment_lookups(items,state)
     if has_input and type(ani)=="string" and ani:match("^%d+$") then
         items[#items+1] = {
             label=T("Find on AniSkip"),action=function()
+                local raw_hint=mp.get_property_native("user-data/neon/aniskip-episode-hint")
+                local generation, episode=tostring(raw_hint or ""):match("^(%d+):(%d+)$")
+                local hint=generation==ani and tonumber(episode) or nil
+                if hint and (hint<1 or hint>4999) then hint=nil end
                 M.open_input("get",{
-                    prompt=T("MyAnimeList ID and episode  (52991  3)"),
+                    prompt=hint and string.format(T("MAL ID [episode] · detected %d"),hint) or T("MyAnimeList ID and episode  (52991  3)"),
                     submit=function(line)
                         local id, ep=line:match("^%s*(%d+)%s+(%d+)%s*$")
+                        if not id and hint then
+                            id=line:match("^%s*(%d+)%s*$")
+                            if id then ep=tostring(hint) end
+                        end
                         if ani~=mp.get_property_native("user-data/neon/lookup") then
                             R.notice(T("Skip segments changed"),1.4)
                         elseif not id or #id>8 or tonumber(id)<1 or tonumber(ep)<1 or tonumber(ep)>4999 then
@@ -1498,6 +1504,11 @@ local function online_rows(items,state,prop)
             local rate=type(choice.fps)=="number" and choice.fps>=10 and choice.fps<=120
                 and string.format("%.3f fps",choice.fps) or nil
             local detail=role and T(role) or nil
+            if choice.episode=="unverified" then
+                detail=T("Episode unverified")..(detail and " · "..detail or "")
+            elseif choice.episode=="metadata_match" then
+                detail=T("Episode metadata match")..(detail and " · "..detail or "")
+            end
             if rate then detail=detail and detail.." · "..rate or rate end
             if label then
                 items[#items+1]={key="online:"..view.request..":"..i,label=label,

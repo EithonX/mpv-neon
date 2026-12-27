@@ -801,7 +801,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Quality tier strategy or fixed override",
         accepted_values: "auto | lite | balanced | high",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "hardware.calibrated_tier",
@@ -810,7 +810,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Legacy calibrated tier (moves to machine state in schema 2)",
         accepted_values: "purist | lite | balanced | high",
         scope: "device",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "hardware.battery_guard",
@@ -819,7 +819,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Strict saver: cap at Lite and suspend smoothing on battery",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "hardware.drop_governor",
@@ -828,7 +828,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Step down quality tier on sustained frame drops",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "video.shader_mode",
@@ -837,7 +837,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Upscaling and restoration shader selection policy",
         accepted_values: "auto | purist | anime | cinema",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "video.deband_mode",
@@ -846,7 +846,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Automatic or explicit debanding filter policy",
         accepted_values: "auto | on | off",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "video.smooth_pans",
@@ -873,7 +873,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Default audio processing profile",
         accepted_values: "reference | night | headphones",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "audio.alang",
@@ -909,7 +909,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Enable automatic role-aware subtitle selection",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "subtitles.always_dialogue",
@@ -954,7 +954,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Default subtitle presentation mode",
         accepted_values: "primary | dual | off",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "subtitles.secondary_position",
@@ -990,7 +990,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Enable adaptive network demuxer caching",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "cache.network_only",
@@ -999,7 +999,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Restrict adaptive cache sizing to network streams",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "cache.disk_buffer",
@@ -1017,7 +1017,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Explicit forward cache cap in MiB (0 = automatic)",
         accepted_values: "u64 MiB (0 = auto)",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "skip.enabled",
@@ -1026,7 +1026,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Enable chapter and segment skip detection",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "skip.aniskip",
@@ -1035,7 +1035,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Allow online AniSkip lookup when local chapters are absent",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "next_file_or_apply",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "skip.auto_skip",
@@ -1044,7 +1044,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Automatically skip detected opening/ending segments",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "ui.accent_color",
@@ -1062,7 +1062,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Show Neon idle hub when no media is loaded",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "ui.hub_history",
@@ -1071,7 +1071,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Remember local playback positions",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "ui.show_recent",
@@ -1080,7 +1080,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Display recent items inside the idle hub",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "ui.render_hud",
@@ -1089,7 +1089,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         summary: "Show picture and telemetry HUD on startup",
         accepted_values: "true | false",
         scope: "global",
-        restart_behavior: "live_on_reload",
+        restart_behavior: "restart_required",
     },
     SettingDescriptor {
         key: "input.preset",
@@ -1179,6 +1179,22 @@ mod tests {
         let rendered = render_settings_reference(&defaults);
         assert!(rendered.contains("# font_size = 40"));
         assert!(rendered.contains("# accent_color = \"#FF8232\""));
+    }
+
+    #[test]
+    fn persisted_player_settings_require_player_restart() {
+        for descriptor in SETTINGS_DESCRIPTORS {
+            assert_eq!(
+                descriptor.restart_behavior,
+                if descriptor.key == "updates.channel" {
+                    "next_update"
+                } else {
+                    "restart_required"
+                },
+                "incorrect effective restart behavior for {}",
+                descriptor.key
+            );
+        }
     }
 
     #[test]

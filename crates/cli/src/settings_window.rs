@@ -677,8 +677,7 @@ impl App {
                 "Configured limit: {}",
                 humanize(resolved.effective.effective_tier().as_str())
             ));
-            if let Some(record) = neon_core::workload::Workload::load(&self.draft.paths.config_dir)
-            {
+            if let Some(record) = self.draft.workload() {
                 ui.label(
                     RichText::new(format!(
                         "Stored calibration: {} / {} · {} × {} display",
@@ -1359,6 +1358,12 @@ impl App {
 
 impl App {
     fn render(&mut self, ctx: &egui::Context) {
+        if let Err(error) = self.draft.refresh_calibration(std::time::Instant::now()) {
+            self.result(Err(error), "");
+        }
+        if self.page == Page::Picture && self.search.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         if self.notice.as_ref().is_some_and(|(_, error)| !error) {
             let elapsed = self.notice_at.elapsed();
             if elapsed >= std::time::Duration::from_secs(5) {
@@ -1616,6 +1621,7 @@ pub fn terminal(paths: &InstallPaths) -> Result<(), String> {
             break;
         }
         let command = line.trim();
+        draft.refresh_calibration(std::time::Instant::now())?;
         match command {
             "list" => {
                 let resolved = draft.resolved()?;
@@ -1747,6 +1753,159 @@ mod tests {
                 ],
             );
         }
+    }
+
+    fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(expected),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains_text(s, expected)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn about_uses_running_manager_build_not_cached_release_information() {
+        let root =
+            std::env::temp_dir().join(format!("neon-settings-about-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        let _cleanup = crate::Cleanup(root);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.neon_toml_path(), "schema_version=2\n").unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::About, &ctx);
+        app.checking = None;
+        app.report = Some(check::Report {
+            status: check::State::LocalVerified,
+            manager_version: "stale-manager-version",
+            channel: "beta",
+            installed: Some("v0.0.1-beta.1".into()),
+            available: None,
+            installed_checksum: None,
+            available_checksum: None,
+            managed_files_verified: true,
+            configuration_matches: true,
+            quality_profile: "Balanced".into(),
+            quality_profile_source: "test",
+            remote_error: None,
+        });
+        click(&mut app, &ctx, "Build information", false);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, &format!("Manager {}", crate::BUILD_TAG)))
+        );
+        assert!(
+            !output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "stale-manager-version"))
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Release: v0.0.1-beta.1"))
+        );
+    }
+
+    #[test]
+    fn picture_frames_with_calibration_assets() {
+        use neon_core::{config::HardwareTier, workload::Workload};
+        let root = std::env::temp_dir().join(format!("neon-settings-perf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        let _cleanup = crate::Cleanup(root);
+        std::fs::create_dir_all(paths.config_dir.join("shaders")).unwrap();
+        std::fs::write(paths.neon_toml_path(), "schema_version=2\n").unwrap();
+        for (i, name) in [
+            "ArtCNN_C4F16.glsl",
+            "ArtCNN_C4F32.glsl",
+            "CfL_Prediction_Lite.glsl",
+            "CfL_Prediction.glsl",
+        ]
+        .iter()
+        .enumerate()
+        {
+            std::fs::write(
+                paths.config_dir.join("shaders").join(name),
+                vec![i as u8; 512 * 1024],
+            )
+            .unwrap();
+        }
+        let record = Workload {
+            source: [1280, 720],
+            cinema: HardwareTier::High,
+            fast: HardwareTier::Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: Workload::fingerprint(&paths.config_dir).unwrap(),
+            gpu: Some("Synthetic device".into()),
+            driver: Some("test".into()),
+        };
+        std::fs::write(
+            paths.config_dir.join("neon-calibration.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let started = std::time::Instant::now();
+        for _ in 0..12 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        println!(
+            "12 rendered Picture frames, 2 MiB shader inputs: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            app.draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::High
+        );
+
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Stored calibration: high / balanced"))
+        );
+        std::fs::write(
+            paths.config_dir.join("shaders").join("ArtCNN_C4F16.glsl"),
+            b"changed after measurement",
+        )
+        .unwrap();
+        app.draft
+            .refresh_calibration(std::time::Instant::now() + std::time::Duration::from_secs(1))
+            .unwrap();
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "No validated workload measurement"))
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Configured limit: Balanced"))
+        );
+        assert!(
+            !output
+                .shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Stored calibration: high"))
+        );
     }
 
     #[test]

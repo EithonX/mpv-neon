@@ -390,6 +390,7 @@ impl PluginRuntime {
         self.aniskip_status = None;
         self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
+        let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", "");
         let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
         self.sub_observed = [None; 2];
@@ -779,6 +780,7 @@ impl PluginRuntime {
         self.aniskip_status = None;
         self.skipdb_status = None;
         let _ = mpv.set_property_string("user-data/neon/lookup", "");
+        let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", "");
         let _ = mpv.set_property_string("user-data/neon/skipdb-lookup", "");
         self.sub_write = None;
         self.sub_observed = [None; 2];
@@ -1161,6 +1163,23 @@ impl PluginRuntime {
         {
             let _ = mpv.set_property_string("user-data/neon/lookup", &capability);
         }
+        let episode_hint = if available {
+            mpv.get_property_string("path")
+                .filter(|path| !cache_ctrl::is_network_path(path) && !path.contains("://"))
+                .and_then(|path| parse_anime_episode(&path))
+                .filter(|item| (1..=4999).contains(&item.episode))
+                .map(|item| format!("{}:{}", self.gen_id, item.episode))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if mpv
+            .get_property_string("user-data/neon/aniskip-episode-hint")
+            .as_deref()
+            != Some(&episode_hint)
+        {
+            let _ = mpv.set_property_string("user-data/neon/aniskip-episode-hint", &episode_hint);
+        }
         if !available || self.skip_lookup_started {
             return;
         }
@@ -1177,40 +1196,17 @@ impl PluginRuntime {
                 mpv.get_property_i64("user-data/neon/episode")
                     .and_then(|v| u32::try_from(v).ok()),
             ) {
-                self.lookup_themes(mpv, Some(mal_id), None, None, ep, false);
-            } else if let Some(path) = mpv.get_property_string("path") {
-                let name = if cache_ctrl::is_network_path(&path) {
-                    neon_core::title::title_from_url(path.trim_start_matches("ytdl://"))
-                } else if path.contains("://") {
-                    None
-                } else {
-                    clean_local_basename(&path)
-                };
-                if let Some(parsed) = name.as_deref().and_then(parse_anime_episode) {
-                    self.lookup_themes(
-                        mpv,
-                        None,
-                        Some(parsed.title),
-                        parsed.season,
-                        parsed.episode,
-                        false,
-                    );
-                }
+                self.lookup_themes(mpv, mal_id, ep, false);
+            } else {
+                self.set_aniskip_status(mpv, "Title lookup retired · Enter MAL ID", false);
             }
         }
     }
 
-    fn lookup_themes(
-        &mut self,
-        mpv: &MpvHandle,
-        mal_id: Option<u64>,
-        anime_title: Option<String>,
-        season: Option<u32>,
-        episode: u32,
-        manual: bool,
-    ) {
+    fn lookup_themes(&mut self, mpv: &MpvHandle, mal_id: u64, episode: u32, manual: bool) {
         let duration_secs = mpv.get_property_f64("duration").unwrap_or_default();
-        if !self.cfg.skip.enabled
+        if !self.allow_online_segments
+            || !self.cfg.skip.enabled
             || !self.cfg.skip.aniskip
             || !self.skip.chapters_available()
             || self.file_loaded_at.is_none()
@@ -1218,7 +1214,7 @@ impl PluginRuntime {
             || !duration_secs.is_finite()
             || duration_secs <= 0.
             || !(1..=4999).contains(&episode)
-            || mal_id == Some(0)
+            || !(1..=99_999_999).contains(&mal_id)
         {
             if manual {
                 mpv.show_text("AniSkip unavailable for this file", 1500);
@@ -1246,8 +1242,6 @@ impl PluginRuntime {
         if self.worker.send(WorkerTask::LookupAniSkip {
             gen_id,
             mal_id,
-            anime_title,
-            season,
             episode,
             duration_secs,
         }) {
@@ -2269,7 +2263,7 @@ impl PluginRuntime {
                     && let Ok(id @ 1..=99999999) = id.parse::<u64>()
                     && let Ok(episode @ 1..=4999) = episode.parse::<u32>()
                 {
-                    self.lookup_themes(mpv, Some(id), None, None, episode, true);
+                    self.lookup_themes(mpv, id, episode, true);
                 }
             }
             "neon-lookup-skipdb" => {
@@ -4454,7 +4448,7 @@ mod tests {
             duration: 1440.,
             started: Instant::now(),
         });
-        rt.lookup_themes(mock.handle(), Some(1), None, None, 1, false);
+        rt.lookup_themes(mock.handle(), 1, 1, false);
         assert_eq!(rt.skip_request.as_ref().map(|r| r.id), Some(42));
         let previous = neon_core::skip::SkipInterval {
             label: "Skip Opening".into(),
@@ -4519,6 +4513,62 @@ mod tests {
         assert_eq!(rt.skip.active_at(20.), Some(chapter));
         rt.on_end_file(mock.handle());
         assert!(rt.aniskip_status.is_none());
+    }
+
+    #[test]
+    fn retired_title_lookup_publishes_manual_guidance_without_requesting_network() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[
+            ("duration", "1440"),
+            ("chapter-list", "[]"),
+            ("path", "Example.S02E03.mkv"),
+        ]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.skip.aniskip = true;
+        rt.allow_online_segments = true;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.gen_id = 7;
+        rt.active_plan = Some(QualityPlan {
+            content_kind: ContentKind::Anime,
+            effective_bpp: None,
+            deband: false,
+            shaders: Vec::new(),
+            scale: "bilinear",
+            cscale: "bilinear",
+            dscale: "bilinear",
+            linear_downscaling: false,
+            upscaling: false,
+            downscaling: false,
+        });
+        rt.refresh_skip_intervals(mock.handle());
+        assert_eq!(
+            rt.aniskip_status,
+            Some("Title lookup retired · Enter MAL ID")
+        );
+        assert!(rt.skip_request.is_none());
+        assert_eq!(mock.prop("user-data/neon/lookup").as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn explicit_mal_lookup_cannot_bypass_private_or_offline_gate() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[("duration", "1440")]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.cfg.skip.enabled = true;
+        rt.cfg.skip.aniskip = true;
+        rt.allow_online_segments = false;
+        rt.file_loaded_at = Some(Instant::now());
+        rt.skip.refresh_chapters(Some(&[]), 1440.);
+        rt.gen_id = 3;
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-lookup-episode".into(),
+                "3".into(),
+                "52991".into(),
+                "2".into(),
+            ],
+        );
+        assert!(rt.skip_request.is_none());
+        assert_eq!(rt.epochs.request, 0);
     }
 
     #[test]

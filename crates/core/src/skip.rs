@@ -133,108 +133,6 @@ pub struct AnimeEpisode {
     pub episode: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MalCandidate {
-    pub mal_id: u64,
-    pub titles: Vec<String>,
-}
-
-pub fn parse_jikan_candidates(json_str: &str) -> Result<Vec<MalCandidate>, &'static str> {
-    const INVALID: &str = "Anime index returned invalid data";
-    let parsed = serde_json::from_str::<serde_json::Value>(json_str).map_err(|_| INVALID)?;
-    let data = parsed
-        .get("data")
-        .and_then(|d| d.as_array())
-        .ok_or(INVALID)?;
-    data.iter()
-        .map(|item| {
-            let mal_id = item
-                .get("mal_id")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|&id| id > 0)
-                .ok_or(INVALID)?;
-            let mut titles = Vec::new();
-            for key in ["title", "title_english", "title_japanese"] {
-                if let Some(t) = item.get(key).and_then(|v| v.as_str()) {
-                    titles.push(t.to_string());
-                }
-            }
-            if let Some(synonyms) = item.get("title_synonyms").and_then(|v| v.as_array()) {
-                titles.extend(
-                    synonyms
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string)),
-                );
-            }
-            if let Some(all) = item.get("titles").and_then(|v| v.as_array()) {
-                titles.extend(
-                    all.iter().filter_map(|v| {
-                        v.get("title").and_then(|t| t.as_str()).map(str::to_string)
-                    }),
-                );
-            }
-            titles.retain(|t| !t.trim().is_empty());
-            (!titles.is_empty())
-                .then_some(MalCandidate { mal_id, titles })
-                .ok_or(INVALID)
-        })
-        .collect()
-}
-
-pub fn select_mal_candidate(
-    query_title: &str,
-    season: Option<u32>,
-    candidates: &[MalCandidate],
-) -> Option<u64> {
-    let wanted = season.unwrap_or(1);
-    let query = title_tokens(query_title);
-    if query.is_empty() {
-        return None;
-    }
-    let mut best = None;
-    let mut tied = false;
-    for candidate in candidates {
-        let mut marker = None;
-        let mut score = 0;
-        let mut conflict = false;
-        for title in &candidate.titles {
-            let (base, found) = extract_season_marker(title);
-            if let Some(n) = found {
-                conflict |= n != wanted;
-                marker = Some(n);
-            }
-            if title_tokens(&base) == query {
-                score = 2;
-            } else if let Some((main, _)) = base.split_once(':')
-                && title_tokens(main) == query
-            {
-                score = score.max(1);
-            }
-        }
-        if candidate.mal_id == 0 || conflict || (wanted > 1 && marker.is_none()) || score == 0 {
-            continue;
-        }
-        match best {
-            Some((rank, id)) if rank == score => tied |= id != candidate.mal_id,
-            Some((rank, _)) if rank > score => (),
-            _ => {
-                best = Some((score, candidate.mal_id));
-                tied = false;
-            }
-        }
-    }
-    best.filter(|_| !tied).map(|(_, id)| id)
-}
-
-fn title_tokens(title: &str) -> Vec<String> {
-    title
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 fn ordinal_number(token: &str) -> Option<u32> {
     let digits: String = token.chars().take_while(char::is_ascii_digit).collect();
     let suffix = &token[digits.len()..];
@@ -584,10 +482,6 @@ mod tests {
 
     #[test]
     fn broken_lookup_payloads_are_not_legitimate_empty_results() {
-        assert!(parse_jikan_candidates("not JSON").is_err());
-        assert!(parse_jikan_candidates(r#"{"status":429,"message":"Rate limited"}"#).is_err());
-        assert!(parse_jikan_candidates(r#"{"data":[{"title":"missing identifier"}]}"#).is_err());
-        assert!(parse_jikan_candidates(r#"{"data":[]}"#).unwrap().is_empty());
         assert!(parse_aniskip_response("not JSON").is_err());
         assert!(parse_aniskip_response(r#"{"found":true,"results":[]}"#).is_err());
         let missing = r#"{"found":false,"results":[]}"#;
@@ -792,58 +686,6 @@ mod tests {
                 Some(("Show".into(), expected))
             );
         }
-        let mut rows = vec![MalCandidate {
-            mal_id: 1,
-            titles: vec!["青い春".into(), "Blue Spring".into()],
-        }];
-        assert_eq!(select_mal_candidate("Blue", None, &rows), None);
-        assert_eq!(select_mal_candidate("青い春", None, &rows), Some(1));
-        rows.push(MalCandidate {
-            mal_id: 2,
-            titles: vec!["Blue Spring".into()],
-        });
-        assert_eq!(select_mal_candidate("Blue Spring", None, &rows), None);
-    }
-
-    #[test]
-    fn jikan_selection_requires_title_match_and_season_entry() {
-        let candidates = parse_jikan_candidates(
-            r#"{"data":[
-                {"mal_id":1,"title":"Totally Different Show","title_english":"Totally Different"},
-                {"mal_id":2,"title":"Show Name","title_english":"Show Name"},
-                {"mal_id":3,"title":"Show Name 2nd Season","title_english":"Show Name Season 2"}
-            ]}"#,
-        )
-        .unwrap();
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(
-            select_mal_candidate("Show Name", None, &candidates),
-            Some(2)
-        );
-        assert_eq!(
-            select_mal_candidate("Show Name", Some(1), &candidates),
-            Some(2)
-        );
-        assert_eq!(
-            select_mal_candidate("Show Name", Some(2), &candidates),
-            Some(3)
-        );
-        assert_eq!(
-            select_mal_candidate("Show Name", Some(3), &candidates),
-            None
-        );
-        assert_eq!(
-            select_mal_candidate("Unrelated Title", None, &candidates),
-            None
-        );
-        let frieren = vec![MalCandidate {
-            mal_id: 52991,
-            titles: vec![
-                "Sousou no Frieren".to_string(),
-                "Frieren: Beyond Journey's End".to_string(),
-            ],
-        }];
-        assert_eq!(select_mal_candidate("Frieren", None, &frieren), Some(52991));
     }
 
     #[test]

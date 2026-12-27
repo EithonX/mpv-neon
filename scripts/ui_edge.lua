@@ -367,6 +367,19 @@ do
     rows[#rows].action()
     picker.submit("52991 3")
     check("episode override",commands[#commands][2]=="neon-lookup-episode" and commands[#commands][3]=="88" and commands[#commands][5]=="3")
+    props["user-data/neon/aniskip-episode-hint"]="88:5"
+    rows[#rows].action()
+    check("detected episode disclosed",picker.prompt=="MAL ID [episode] · detected 5")
+    picker.submit("52991")
+    check("explicit MAL ID accepts disclosed episode",commands[#commands][2]=="neon-lookup-episode" and commands[#commands][5]=="5")
+    rows[#rows].action()
+    picker.submit("52991 7")
+    check("episode override beats detected hint",commands[#commands][5]=="7")
+    props["user-data/neon/aniskip-episode-hint"]="87:5"
+    rows[#rows].action()
+    picker.submit("52991")
+    check("stale episode hint cannot select",commands[#commands][1]=="osd")
+    props["user-data/neon/aniskip-episode-hint"]=nil
     rows[#rows].action()
     picker.submit("52991 0")
     check("invalid episode",commands[#commands][1]=="osd")
@@ -1673,10 +1686,10 @@ do
         local new_ticket=c[7]
         mock_json={generation=gen,request=23,ui_ticket=new_ticket,slot="secondary-sid",
             items={"FR · SDH · Series.S02E03.1080p.WEB-DL-GRP"},commits={true},
-            display={{release="Series.S02E03.1080p.WEB-DL-GRP",role="SDH",fps=23.976}}}
+            display={{release="Series.S02E03.1080p.WEB-DL-GRP",role="SDH",fps=23.976,episode="unverified"}}}
         observers["user-data/neon/finder"]("x","{}")
         local release=row("1080p.WEB-DL-GRP")
-        check("release rows show distinguishing suffix, role and rate",release and release.value=="SDH · 23.976 fps")
+        check("release rows show distinguishing suffix, role and rate",release and release.value=="Episode unverified · SDH · 23.976 fps")
         if release then release.action() end
         mock_json={generation=gen,request=24,ui_ticket=new_ticket,slot="secondary-sid",outcome={status="track_ready",track=7}}
         observers["user-data/neon/finder"]("x","{}")

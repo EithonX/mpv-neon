@@ -91,6 +91,10 @@ jobs:
       - name: Localized menus
         run: |
           for lang in es bn-BD hi_IN; do NEON_LANGUAGE="$lang" lua5.2 scripts/locale_smoke.lua; done
+          env -u NEON_LANGUAGE LC_ALL= LC_MESSAGES=hi_IN.UTF-8 LANG=es_ES.UTF-8 NEON_EXPECT_LANGUAGE=hi lua5.2 scripts/locale_smoke.lua
+          env -u NEON_LANGUAGE LC_ALL=es.UTF-8 LC_MESSAGES=hi_IN.UTF-8 LANG=bn_BD.UTF-8 NEON_EXPECT_LANGUAGE=es lua5.2 scripts/locale_smoke.lua
+          NEON_LANGUAGE=en LC_ALL=es_ES.UTF-8 NEON_EXPECT_LANGUAGE=en lua5.2 scripts/locale_smoke.lua
+          env -u NEON_LANGUAGE LC_ALL=C LC_MESSAGES=es_ES.UTF-8 LANG=bn_BD.UTF-8 NEON_EXPECT_LANGUAGE=en lua5.2 scripts/locale_smoke.lua
       - name: Preview isolation
         run: lua5.2 scripts/preview_smoke.lua
       - name: Rust fmt and clippy

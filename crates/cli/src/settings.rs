@@ -1,9 +1,11 @@
 use super::*;
 use neon_core::config::sparse::{
-    BaselineSnapshot, MigrationClassification, MigrationPreview, SparseConfig, preview_v1_to_v2,
-    render_settings_reference, reset_toml_leaf, resolve_sparse, set_toml_leaf,
+    BaselineSnapshot, MigrationClassification, MigrationPreview, ResolvedConfig, SparseConfig,
+    preview_v1_to_v2, render_settings_reference, reset_toml_leaf, resolve_sparse, set_toml_leaf,
 };
+use neon_core::workload::{Calibration, SHADER_FINGERPRINT_FILES, Workload};
 use std::fs;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Subcommand)]
 pub enum Action {
@@ -689,7 +691,121 @@ impl Revision {
                 .transpose()?;
             related.push(hash);
         }
+        let shader_probe = paths
+            .config_dir
+            .join("shaders")
+            .join(SHADER_FINGERPRINT_FILES[0]);
+        related.push(
+            if atomic::validate_destination_ancestors(&paths.root_dir, &shader_probe).is_ok() {
+                Workload::fingerprint(&paths.config_dir)
+            } else {
+                None
+            },
+        );
         Ok(Self { raw, related })
+    }
+}
+
+const CALIBRATION_POLL: Duration = Duration::from_secs(1);
+const CALIBRATION_VERIFY: Duration = Duration::from_secs(30);
+
+#[derive(PartialEq, Eq)]
+enum CalibrationInput {
+    Missing,
+    Invalid,
+    File {
+        bytes: u64,
+        modified: Option<SystemTime>,
+        created: Option<SystemTime>,
+        #[cfg(unix)]
+        identity: (u64, u64, i64, i64),
+    },
+}
+
+impl CalibrationInput {
+    fn capture(paths: &InstallPaths, file: &Path) -> Self {
+        if atomic::validate_destination_ancestors(&paths.root_dir, file).is_err() {
+            return Self::Invalid;
+        }
+        match atomic::regular_file_metadata(file) {
+            Ok(Some(meta)) => Self::File {
+                bytes: meta.len(),
+                modified: meta.modified().ok(),
+                created: meta.created().ok(),
+                #[cfg(unix)]
+                identity: {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+                },
+            },
+            Ok(None) => Self::Missing,
+            Err(_) => Self::Invalid,
+        }
+    }
+}
+
+struct CalibrationCache {
+    value: Calibration,
+    inputs: Vec<CalibrationInput>,
+    dir: PathBuf,
+    checked_at: Instant,
+    verified_at: Instant,
+}
+
+impl CalibrationCache {
+    fn inputs(paths: &InstallPaths) -> Vec<CalibrationInput> {
+        std::iter::once(paths.config_dir.join("neon-calibration.json"))
+            .chain(
+                SHADER_FINGERPRINT_FILES
+                    .iter()
+                    .map(|name| paths.config_dir.join("shaders").join(name)),
+            )
+            .map(|file| CalibrationInput::capture(paths, &file))
+            .collect()
+    }
+
+    fn new(paths: &InstallPaths, now: Instant) -> Self {
+        let inputs = Self::inputs(paths);
+        let value = if matches!(inputs.first(), Some(CalibrationInput::Invalid)) {
+            Calibration::default()
+        } else if inputs
+            .iter()
+            .skip(1)
+            .any(|input| matches!(input, CalibrationInput::Invalid))
+        {
+            Calibration::legacy(&paths.config_dir)
+        } else {
+            Calibration::load(&paths.config_dir)
+        };
+        let value = if Self::inputs(paths) == inputs {
+            value
+        } else {
+            Calibration::default()
+        };
+        Self {
+            value,
+            inputs,
+            dir: paths.config_dir.clone(),
+            checked_at: now,
+            verified_at: now,
+        }
+    }
+
+    fn refresh(&mut self, paths: &InstallPaths, now: Instant) -> bool {
+        let same_dir = self.dir == paths.config_dir;
+        if same_dir && now.duration_since(self.checked_at) < CALIBRATION_POLL {
+            return false;
+        }
+        self.checked_at = now;
+        if same_dir
+            && Self::inputs(paths) == self.inputs
+            && now.duration_since(self.verified_at) < CALIBRATION_VERIFY
+        {
+            return false;
+        }
+        let previous_tier = self.value.tier;
+        *self = Self::new(paths, now);
+        previous_tier != self.value.tier
     }
 }
 
@@ -698,6 +814,9 @@ impl Revision {
 pub struct Draft {
     baseline: Revision,
     raw: String,
+    baseline_resolved: ResolvedConfig,
+    current_resolved: ResolvedConfig,
+    calibration: CalibrationCache,
     pub paths: InstallPaths,
 }
 
@@ -706,25 +825,43 @@ impl Draft {
         paths.validate_target_dir()?;
         check_missing_config(paths)?;
         let baseline = Revision::capture(paths)?;
-        NeonConfig::from_install(&baseline.raw, &paths.config_dir).map_err(|e| e.to_string())?;
+        let calibration = CalibrationCache::new(paths, Instant::now());
+        let resolved = Self::resolve(&baseline.raw, &calibration.value)?;
         Ok(Self {
             raw: baseline.raw.clone(),
+            baseline_resolved: resolved.clone(),
+            current_resolved: resolved,
             baseline,
+            calibration,
             paths: paths.clone(),
         })
     }
 
-    pub fn resolved(&self) -> Result<neon_core::config::sparse::ResolvedConfig, String> {
-        self.resolve(&self.raw)
+    pub fn resolved(&self) -> Result<ResolvedConfig, String> {
+        Ok(self.current_resolved.clone())
     }
 
-    fn resolve(&self, raw: &str) -> Result<neon_core::config::sparse::ResolvedConfig, String> {
+    pub fn workload(&self) -> Option<&Workload> {
+        self.calibration.value.workload.as_ref()
+    }
+
+    pub fn refresh_calibration(&mut self, now: Instant) -> Result<(), String> {
+        if self.calibration.refresh(&self.paths, now) {
+            let before = Self::resolve(&self.baseline.raw, &self.calibration.value)?;
+            let after = Self::resolve(&self.raw, &self.calibration.value)?;
+            self.baseline_resolved = before;
+            self.current_resolved = after;
+        }
+        Ok(())
+    }
+
+    fn resolve(raw: &str, calibration: &Calibration) -> Result<ResolvedConfig, String> {
         let sparse = SparseConfig::from_toml_str(raw).map_err(|e| e.to_string())?;
-        let cfg =
-            NeonConfig::from_install(raw, &self.paths.config_dir).map_err(|e| e.to_string())?;
         let mut defaults = NeonConfig::default();
-        if sparse.schema_version == 2 {
-            defaults.hardware.calibrated_tier = cfg.hardware.calibrated_tier;
+        if sparse.schema_version == 2
+            && let Some(tier) = calibration.tier
+        {
+            defaults.hardware.calibrated_tier = tier;
         }
         resolve_sparse(&sparse, &defaults).map_err(|e| e.to_string())
     }
@@ -739,7 +876,7 @@ impl Draft {
             None => reset_toml_leaf(&self.raw, section, field),
         }
         .map_err(|e| e.to_string())?;
-        self.resolve(&candidate)?;
+        self.current_resolved = Self::resolve(&candidate, &self.calibration.value)?;
         self.raw = candidate;
         Ok(())
     }
@@ -750,18 +887,18 @@ impl Draft {
 
     pub fn discard(&mut self) {
         self.raw.clone_from(&self.baseline.raw);
+        self.current_resolved.clone_from(&self.baseline_resolved);
     }
 
     pub fn changes(&self) -> Result<Vec<Change>, String> {
-        let before = self.resolve(&self.baseline.raw)?;
-        let after = self.resolved()?;
-        Ok(before
+        Ok(self
+            .baseline_resolved
             .traces
-            .into_iter()
+            .iter()
             .filter_map(|(key, from)| {
-                let to = after.traces.get(&key)?;
-                (from != *to).then(|| Change {
-                    from,
+                let to = self.current_resolved.traces.get(key)?;
+                (from != to).then(|| Change {
+                    from: from.clone(),
                     to: to.clone(),
                 })
             })
@@ -832,7 +969,7 @@ impl Draft {
             return Err("Installation changed. Reload before undoing.".into());
         }
         let previous = read(&self.paths.config_dir.join("neon.previous.toml"))?;
-        self.resolve(&previous)?;
+        self.current_resolved = Self::resolve(&previous, &self.calibration.value)?;
         self.raw = previous;
         Ok(())
     }
@@ -840,7 +977,7 @@ impl Draft {
     /// Load portable preferences into the draft, never directly into the installation.
     pub fn import(&mut self, file: &Path) -> Result<(), String> {
         let candidate = transfer_preferences(&read(file)?, false, false, false, false)?;
-        self.resolve(&candidate)?;
+        self.current_resolved = Self::resolve(&candidate, &self.calibration.value)?;
         self.raw = candidate;
         Ok(())
     }
@@ -878,6 +1015,141 @@ mod draft_tests {
         )
         .unwrap();
         (paths, Cleanup(root))
+    }
+
+    #[test]
+    fn calibration_cache_invalidates_assets_records_and_preserves_draft_edits() {
+        let (paths, _cleanup) = fixture("calibration-cache");
+        let shaders = paths.config_dir.join("shaders");
+        fs::create_dir_all(&shaders).unwrap();
+        let shader = shaders.join(SHADER_FINGERPRINT_FILES[0]);
+        fs::write(&shader, b"measured shader").unwrap();
+        let record_path = paths.config_dir.join("neon-calibration.json");
+        let mut record = Workload {
+            source: [1280, 720],
+            cinema: HardwareTier::High,
+            fast: HardwareTier::Balanced,
+            cinema_tight: false,
+            fast_qualified: Some(true),
+            width: 1920,
+            height: 1080,
+            api: "vulkan".into(),
+            shaders: Workload::fingerprint(&paths.config_dir).unwrap(),
+            gpu: Some("device-a".into()),
+            driver: Some("driver-a".into()),
+        };
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let mut draft = Draft::open(&paths).unwrap();
+        let now = draft.calibration.checked_at;
+        assert_eq!(draft.workload().unwrap().gpu.as_deref(), Some("device-a"));
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::High
+        );
+        let verified = draft.calibration.verified_at;
+        for _ in 0..20 {
+            draft
+                .refresh_calibration(now + Duration::from_millis(100))
+                .unwrap();
+            assert_eq!(
+                draft.resolved().unwrap().effective.effective_tier(),
+                HardwareTier::High
+            );
+        }
+        assert_eq!(draft.calibration.verified_at, verified);
+        fs::write(&shader, b"replacement shader bytes").unwrap();
+        draft.refresh_calibration(now + CALIBRATION_POLL).unwrap();
+        assert!(draft.workload().is_none());
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::Balanced
+        );
+        assert!(!draft.dirty());
+        draft.edit("hardware.tier", Some("\"high\"")).unwrap();
+        assert!(draft.apply().unwrap_err().contains("changed"));
+        draft.discard();
+
+        record.shaders = Workload::fingerprint(&paths.config_dir).unwrap();
+        record.cinema = HardwareTier::Lite;
+        record.fast = HardwareTier::Lite;
+        record.gpu = Some("device-b".into());
+        record.driver = Some("driver-b".into());
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        draft
+            .refresh_calibration(now + CALIBRATION_POLL * 2)
+            .unwrap();
+        assert_eq!(draft.workload().unwrap().gpu.as_deref(), Some("device-b"));
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::Lite
+        );
+        record.gpu = Some("device-c".into());
+        record.driver = Some("driver-c-replacement".into());
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        draft
+            .refresh_calibration(now + CALIBRATION_POLL * 3)
+            .unwrap();
+        assert_eq!(draft.workload().unwrap().gpu.as_deref(), Some("device-c"));
+        assert_eq!(
+            draft.workload().unwrap().driver.as_deref(),
+            Some("driver-c-replacement")
+        );
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::Lite
+        );
+        draft.edit("hardware.tier", Some("\"high\"")).unwrap();
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::High
+        );
+        let changes = draft.changes().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].to.key, "hardware.tier");
+        assert!(draft.apply().unwrap_err().contains("changed"));
+        draft.reload_preserving_changes().unwrap();
+        assert!(draft.dirty());
+        assert_eq!(draft.workload().unwrap().gpu.as_deref(), Some("device-c"));
+        draft.discard();
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::Lite
+        );
+
+        let refreshed = draft.calibration.verified_at;
+        fs::write(&shader, b"unobserved replacement").unwrap();
+        draft.calibration.inputs = CalibrationCache::inputs(&paths);
+        draft
+            .refresh_calibration(refreshed + CALIBRATION_POLL)
+            .unwrap();
+        assert!(draft.workload().is_some());
+        draft
+            .refresh_calibration(refreshed + CALIBRATION_VERIFY)
+            .unwrap();
+        assert!(draft.workload().is_none());
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::Balanced
+        );
+    }
+
+    #[test]
+    fn legacy_machine_tier_remains_independent_of_invalid_shader_asset() {
+        let (paths, _cleanup) = fixture("legacy-calibration-assets");
+        fs::create_dir_all(
+            paths
+                .config_dir
+                .join("shaders")
+                .join(SHADER_FINGERPRINT_FILES[0]),
+        )
+        .unwrap();
+        fs::write(paths.config_dir.join("neon-calibration.json"), r#""lite""#).unwrap();
+        let draft = Draft::open(&paths).unwrap();
+        assert!(draft.workload().is_none());
+        assert_eq!(
+            draft.resolved().unwrap().effective.effective_tier(),
+            HardwareTier::Lite
+        );
     }
 
     #[test]

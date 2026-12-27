@@ -333,10 +333,7 @@ fn probe_ram_mib() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        probe_output("sysctl", &["-n", "hw.memsize"], Duration::from_secs(3))
-            .and_then(|text| text.trim().parse::<u64>().ok())
-            .filter(|bytes| *bytes > 0)
-            .map(|bytes| (bytes / (1024 * 1024)).max(1024))
+        crate::power_source::macos_total_ram_mib()
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {

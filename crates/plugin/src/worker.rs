@@ -1,6 +1,6 @@
 mod process;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,9 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use neon_core::skip::{
-    SkipInterval, aniskip_for_duration, parse_jikan_candidates, select_mal_candidate,
-};
+use neon_core::skip::{SkipInterval, aniskip_for_duration};
 use neon_core::subs::search::{SubtitleCue, parse_subtitles};
 use neon_core::title::title_from_url;
 
@@ -29,9 +27,7 @@ pub enum WorkerTask {
     },
     LookupAniSkip {
         gen_id: u64,
-        mal_id: Option<u64>,
-        anime_title: Option<String>,
-        season: Option<u32>,
+        mal_id: u64,
         episode: u32,
         duration_secs: f64,
     },
@@ -425,7 +421,6 @@ fn spawn_lane(
     dropped: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut mal_id_cache = MalCache::default();
         while let Some(Queued { task, stamp }) = lane.take(&gate) {
             let cancelled = || !gate.live(stamp);
             if cancelled() {
@@ -441,16 +436,13 @@ fn spawn_lane(
             };
             let failure = task.failure();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_task(task, &mut mal_id_cache, &cancelled, &|agent| {
-                    gate.register_http(stamp, agent)
-                })
+                execute_task(task, &cancelled, &|agent| gate.register_http(stamp, agent))
             }));
             gate.clear_http(stamp);
             let result = match result {
                 Ok(value) => value,
                 Err(_) => {
                     eprintln!("neon: background task failed unexpectedly");
-                    mal_id_cache = MalCache::default();
                     failure
                 }
             };
@@ -472,7 +464,6 @@ fn spawn_lane(
 
 fn execute_task(
     task: WorkerTask,
-    mal_id_cache: &mut MalCache,
     cancelled: &dyn Fn() -> bool,
     register: &dyn Fn(ureq::Agent) -> Result<ureq::Agent, &'static str>,
 ) -> Option<WorkerResult> {
@@ -488,34 +479,15 @@ fn execute_task(
         WorkerTask::LookupAniSkip {
             gen_id,
             mal_id,
-            anime_title,
-            season,
             episode,
             duration_secs,
         } => {
             let result = (|| {
                 let agent = register(metadata_agent()?)?;
-                let id = match mal_id {
-                    Some(id) => id,
-                    None => resolve_mal_id_cached(
-                        anime_title.as_deref().unwrap_or_default(),
-                        season,
-                        mal_id_cache,
-                        |title, season| {
-                            let result = fetch_jikan_mal_id(&agent, title, season);
-                            if cancelled() {
-                                Err("Lookup cancelled")
-                            } else {
-                                result
-                            }
-                        },
-                    )?
-                    .ok_or("Anime title not verified")?,
-                };
                 if cancelled() {
                     return Err("Lookup cancelled");
                 }
-                fetch_aniskip(&agent, id, episode, duration_secs)
+                fetch_aniskip(&agent, mal_id, episode, duration_secs)
             })();
             WorkerResult::AniSkip { gen_id, result }
         }
@@ -582,86 +554,6 @@ pub(crate) fn percent_encode_query(input: &str) -> String {
         }
     }
     out
-}
-
-const MAL_CACHE_CAP: usize = 128;
-const MAL_NEGATIVE_TTL: Duration = Duration::from_secs(600);
-
-#[derive(Default)]
-struct MalCache {
-    entries: HashMap<String, (Option<u64>, Instant)>,
-    order: VecDeque<String>,
-}
-
-impl MalCache {
-    fn get(&mut self, key: &str, now: Instant) -> Option<Option<u64>> {
-        let (value, inserted) = *self.entries.get(key)?;
-        if value.is_none() && now.duration_since(inserted) >= MAL_NEGATIVE_TTL {
-            self.entries.remove(key);
-            self.order.retain(|k| k != key);
-            return None;
-        }
-        Some(value)
-    }
-
-    fn insert(&mut self, key: String, value: Option<u64>, now: Instant) {
-        if self.entries.insert(key.clone(), (value, now)).is_none() {
-            self.order.push_back(key);
-        }
-        while self.entries.len() > MAL_CACHE_CAP {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-    }
-}
-
-fn resolve_mal_id_cached(
-    title: &str,
-    season: Option<u32>,
-    cache: &mut MalCache,
-    lookup: impl FnOnce(&str, Option<u32>) -> Result<Option<u64>, &'static str>,
-) -> Result<Option<u64>, &'static str> {
-    let normalized = title.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Ok(None);
-    }
-    let key = format!("{}:{normalized}", season.unwrap_or(1));
-    if let Some(cached) = cache.get(&key, Instant::now()) {
-        return Ok(cached);
-    }
-    let resolved = lookup(title, season)?;
-    cache.insert(key, resolved, Instant::now());
-    Ok(resolved)
-}
-
-fn fetch_jikan_mal_id(
-    agent: &ureq::Agent,
-    title: &str,
-    season: Option<u32>,
-) -> Result<Option<u64>, &'static str> {
-    let encoded = percent_encode_query(title.trim());
-    let url = format!("https://api.jikan.moe/v4/anime?q={encoded}&limit=10");
-
-    let mut resp = agent
-        .get(&url)
-        .header("User-Agent", "neon-plugin/0.1")
-        .call()
-        .map_err(|_| "Anime index unavailable")?;
-    if resp.status() == 429 {
-        return Err("Anime index rate limited; try again");
-    }
-    if !resp.status().is_success() {
-        return Err("Anime index unavailable");
-    }
-    let body = read_bounded_body(resp.body_mut().as_reader(), MAX_API_BODY)
-        .ok_or("Anime index returned invalid data")?;
-    Ok(select_mal_candidate(
-        title,
-        season,
-        &parse_jikan_candidates(&body)?,
-    ))
 }
 
 fn read_bounded_body(reader: impl Read, max_bytes: u64) -> Option<String> {
@@ -1328,59 +1220,6 @@ mod tests {
                 .live(worker.lanes[0].take(&worker.gate).unwrap().stamp)
         );
         assert_eq!(worker.dropped(), 0);
-    }
-
-    #[test]
-    fn mal_cache_is_bounded_and_negative_entries_expire() {
-        let mut cache = MalCache::default();
-        let t0 = Instant::now();
-        cache.insert("1:missing".to_string(), None, t0);
-        assert_eq!(
-            cache.get("1:missing", t0 + Duration::from_secs(599)),
-            Some(None)
-        );
-        assert_eq!(cache.get("1:missing", t0 + MAL_NEGATIVE_TTL), None);
-        cache.insert("1:found".to_string(), Some(42), t0);
-        assert_eq!(
-            cache.get("1:found", t0 + Duration::from_secs(86_400)),
-            Some(Some(42))
-        );
-        for i in 0..(MAL_CACHE_CAP + 10) {
-            cache.insert(format!("1:show {i}"), Some(i as u64), t0);
-        }
-        assert!(cache.entries.len() <= MAL_CACHE_CAP);
-    }
-
-    #[test]
-    fn transient_lookup_errors_are_not_cached_as_missing_titles() {
-        let mut cache = MalCache::default();
-        assert_eq!(
-            resolve_mal_id_cached("Show", None, &mut cache, |_, _| Err(
-                "Anime index unavailable"
-            )),
-            Err("Anime index unavailable")
-        );
-        assert!(cache.entries.is_empty());
-        assert_eq!(
-            resolve_mal_id_cached("Show", None, &mut cache, |_, _| Ok(Some(123))),
-            Ok(Some(123))
-        );
-        assert_eq!(
-            resolve_mal_id_cached("Show", None, &mut cache, |_, _| panic!(
-                "known title was not cached"
-            )),
-            Ok(Some(123))
-        );
-        assert_eq!(
-            resolve_mal_id_cached("Not found", None, &mut cache, |_, _| Ok(None)),
-            Ok(None)
-        );
-        assert_eq!(
-            resolve_mal_id_cached("Not found", None, &mut cache, |_, _| panic!(
-                "confirmed absence was not cached"
-            )),
-            Ok(None)
-        );
     }
 
     #[test]

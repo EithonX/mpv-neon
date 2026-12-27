@@ -1,6 +1,4 @@
 pub use crate::power_source::probe_power_source;
-#[cfg(target_os = "macos")]
-use crate::power_source::run_command_timeout;
 
 pub fn probe_total_ram_mib() -> u64 {
     #[cfg(target_os = "windows")]
@@ -13,7 +11,7 @@ pub fn probe_total_ram_mib() -> u64 {
     }
     #[cfg(target_os = "macos")]
     {
-        macos_total_ram_mib()
+        crate::power_source::macos_total_ram_mib().unwrap_or(8192)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
@@ -98,20 +96,6 @@ fn linux_total_ram_mib() -> u64 {
         }
     }
     8192
-}
-
-#[cfg(target_os = "macos")]
-fn macos_total_ram_mib() -> u64 {
-    let Some(text) = run_command_timeout(
-        "sysctl",
-        &["-n", "hw.memsize"],
-        std::time::Duration::from_secs(2),
-    ) else {
-        return 8192;
-    };
-    text.trim()
-        .parse::<u64>()
-        .map_or(8192, |b| (b / (1024 * 1024)).max(1024))
 }
 
 #[cfg(test)]

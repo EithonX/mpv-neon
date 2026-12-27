@@ -12,8 +12,9 @@ package.loaded.mp = {
     end,
 }
 local T = require "neon_i18n"
-local locale = os.getenv("NEON_LANGUAGE"):sub(1,2)
+local locale = (os.getenv("NEON_EXPECT_LANGUAGE") or os.getenv("NEON_LANGUAGE")):sub(1,2)
 local expected = ({
+    en={"Playlist","SECONDARY SUBTITLE","Delay -25 ms"},
     es={"Lista de reproducción","SUBTÍTULO SECUNDARIO","Desfase -25 ms"},
     bn={"প্লেলিস্ট","দ্বিতীয় সাবটাইটেল","বিলম্ব -25 ms"},
     hi={"प्लेलिस्ट","दूसरा सबटाइटल","विलंब -25 ms"},

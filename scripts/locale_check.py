@@ -41,8 +41,13 @@ def build():
                 raise ValueError(f"{path.name}: invalid translation of {key}")
             lines.append(f'        [{json.dumps(key, ensure_ascii=False)}] = {json.dumps(value, ensure_ascii=False)},')
         lines.append("    },")
-    lines += ['}', 'local locale = os.getenv("NEON_LANGUAGE") or "en"',
-              'local active = catalogs[(locale:lower():gsub("[-_].*$",""))] or {}',
+    lines += ['}', 'local locale',
+              'for _, key in ipairs({"NEON_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"}) do',
+              '    local value = os.getenv(key)',
+              '    if value and value ~= "" then locale = value; break end',
+              'end',
+              'local code = (locale or "en"):lower():gsub("[._@%-].*$", "")',
+              'local active = catalogs[code] or {}',
               'return function(key) return active[key] or key end', '']
     return "\n".join(lines)
 

@@ -2,6 +2,45 @@ use crate::config::HardwareTier;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const SHADER_FINGERPRINT_FILES: &[&str] = &[
+    "ArtCNN_C4F16.glsl",
+    "ArtCNN_C4F32.glsl",
+    "CfL_Prediction_Lite.glsl",
+    "CfL_Prediction.glsl",
+];
+
+#[derive(Default)]
+pub struct Calibration {
+    pub workload: Option<Workload>,
+    pub tier: Option<HardwareTier>,
+}
+
+impl Calibration {
+    pub fn load(dir: &Path) -> Self {
+        if let Some(workload) = Workload::load(dir) {
+            let tier = Some(workload.cinema);
+            Self {
+                workload: Some(workload),
+                tier,
+            }
+        } else {
+            Self::legacy(dir)
+        }
+    }
+
+    pub fn legacy(dir: &Path) -> Self {
+        let path = dir.join("neon-calibration.json");
+        let tier = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() < 256)
+            .and_then(|_| serde_json::from_slice(&std::fs::read(path).ok()?).ok());
+        Self {
+            workload: None,
+            tier,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
@@ -31,12 +70,7 @@ impl Workload {
     pub fn fingerprint(dir: &Path) -> Option<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for name in [
-            "ArtCNN_C4F16.glsl",
-            "ArtCNN_C4F32.glsl",
-            "CfL_Prediction_Lite.glsl",
-            "CfL_Prediction.glsl",
-        ] {
+        for name in SHADER_FINGERPRINT_FILES {
             let path = dir.join("shaders").join(name);
             hash.update(name.as_bytes());
             match std::fs::symlink_metadata(&path) {

@@ -276,9 +276,6 @@ impl Search {
                 }
                 let id = file["file_n_id"].as_str().ok_or(BAD)?;
                 let url = direct_url(parent, id, file["url"].as_str().ok_or(BAD)?)?;
-                if !seen.insert(url.clone()) {
-                    continue;
-                }
                 let filename = clean(file["name"].as_str().ok_or(BAD)?);
                 if filename.is_empty() || filename.contains("://") {
                     return Err(BAD);
@@ -289,6 +286,12 @@ impl Search {
                 } else {
                     &release
                 };
+                if !super::episode_hint_compatible(self.episode, &filename)
+                    || !super::episode_hint_compatible(self.episode, release)
+                    || !seen.insert(url.clone())
+                {
+                    continue;
+                }
                 let hearing = file["hi"].as_bool().ok_or(BAD)?;
                 let track = SubTrack {
                     title: super::public::role_hint(&filename, ""),
@@ -303,6 +306,7 @@ impl Search {
                         release: release.clone(),
                         role: kind,
                         fps: None,
+                        episode: self.episode.map(|_| super::EpisodeEvidence::MetadataMatch),
                     }),
                     action: Action::Subdl(Box::new(Task::Fetch {
                         url,
@@ -603,6 +607,27 @@ mod tests {
         assert_eq!(
             q.titles(&json!({"error":{"code":"quota_exceeded"}})).err(),
             Some("SubDL limit reached")
+        );
+    }
+
+    #[test]
+    fn replay_individual_pack_file_episode_contract() {
+        let data = serde_json::from_str(include_str!("../../tests/fixtures/providers/subdl.json"))
+            .unwrap();
+        let q = search("Example Series S02E03 | en");
+        let Answer::Choices(rows) = q.tracks(&title(), &data).unwrap() else {
+            panic!("subtitle list")
+        };
+        assert_eq!(rows.len(), 1);
+        let Action::Subdl(task) = &rows[0].action else {
+            panic!("fetch")
+        };
+        assert!(
+            matches!(task.as_ref(), Task::Fetch {url,..} if url=="https://dl.subdl.com/subtitle/pack_demo/correct")
+        );
+        assert_eq!(
+            rows[0].display.as_ref().unwrap().episode,
+            Some(super::super::EpisodeEvidence::MetadataMatch)
         );
     }
 

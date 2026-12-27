@@ -173,67 +173,220 @@ fn linux_power_source() -> PowerSource {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_pmset_batt(text: &str) -> PowerSource {
-    if text.contains("Battery Power") {
-        PowerSource::Battery
-    } else if text.contains("AC Power") {
-        PowerSource::Ac
-    } else {
-        PowerSource::Unknown
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacPowerEvidence {
+    Ac,
+    Battery,
+    Offline,
+    Unknown,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_power_evidence(present: Option<bool>, state: Option<&str>) -> MacPowerEvidence {
+    match (present, state) {
+        (Some(false), _) | (Some(true), Some("Off Line")) => MacPowerEvidence::Offline,
+        (Some(true), Some("AC Power")) => MacPowerEvidence::Ac,
+        (Some(true), Some("Battery Power")) => MacPowerEvidence::Battery,
+        _ => MacPowerEvidence::Unknown,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_power(provider: Option<&str>, states: &[MacPowerEvidence]) -> PowerSource {
+    match provider {
+        Some("Battery Power" | "UPS Power") => PowerSource::Battery,
+        Some("AC Power")
+            if states.contains(&MacPowerEvidence::Ac)
+                && states.iter().all(|state| {
+                    matches!(state, MacPowerEvidence::Ac | MacPowerEvidence::Offline)
+                }) =>
+        {
+            PowerSource::Ac
+        }
+        _ => PowerSource::Unknown,
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn run_command_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: std::time::Duration,
-) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+mod macos {
+    use super::{MacPowerEvidence, PowerSource, classify_macos_power, macos_power_evidence};
+    use std::ffi::{CStr, c_char, c_void};
 
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(_) => break None,
+    type CfRef = *const c_void;
+    const UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> CfRef;
+        fn IOPSCopyPowerSourcesList(snapshot: CfRef) -> CfRef;
+        fn IOPSGetPowerSourceDescription(snapshot: CfRef, source: CfRef) -> CfRef;
+        fn IOPSGetProvidingPowerSourceType(snapshot: CfRef) -> CfRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: CfRef);
+        fn CFGetTypeID(value: CfRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringCreateWithCString(
+            allocator: CfRef,
+            string: *const c_char,
+            encoding: u32,
+        ) -> CfRef;
+        fn CFStringGetCString(value: CfRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFBooleanGetValue(value: CfRef) -> u8;
+        fn CFArrayGetCount(array: CfRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+        fn CFDictionaryGetValue(dictionary: CfRef, key: CfRef) -> CfRef;
+    }
+
+    struct OwnedCf(CfRef);
+
+    impl OwnedCf {
+        fn from_copy(value: CfRef) -> Option<Self> {
+            (!value.is_null()).then(|| Self(value))
         }
-    };
-    let bytes = reader.join().ok()?;
-    if status.is_some_and(|s| s.success()) {
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        None
+
+        fn key(name: &CStr) -> Option<Self> {
+            // SAFETY: name is NUL terminated and lives until the copying call returns.
+            Self::from_copy(unsafe {
+                CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8)
+            })
+        }
+    }
+
+    impl Drop for OwnedCf {
+        fn drop(&mut self) {
+            // SAFETY: only non-null Copy/Create results are owned.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    fn string_value(value: CfRef) -> Option<String> {
+        if value.is_null() {
+            return None;
+        }
+        let mut buffer = [0_u8; 64];
+        // SAFETY: value belongs to a live snapshot or dictionary. Type and buffer
+        // bounds are checked before interpreting the NUL-terminated result.
+        let ok = unsafe {
+            CFGetTypeID(value) == CFStringGetTypeID()
+                && CFStringGetCString(
+                    value,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as isize,
+                    UTF8,
+                ) != 0
+        };
+        if !ok {
+            return None;
+        }
+        let end = buffer.iter().position(|byte| *byte == 0)?;
+        std::str::from_utf8(&buffer[..end]).ok().map(str::to_owned)
+    }
+
+    fn boolean_value(value: CfRef) -> Option<bool> {
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: value is borrowed from the live dictionary.
+        unsafe {
+            (CFGetTypeID(value) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(value) != 0)
+        }
+    }
+
+    fn source_evidence(
+        snapshot: CfRef,
+        source: CfRef,
+        present_key: CfRef,
+        state_key: CfRef,
+    ) -> MacPowerEvidence {
+        if source.is_null() {
+            return MacPowerEvidence::Unknown;
+        }
+        // SAFETY: snapshot and source are live, source was returned by its list.
+        // The dictionary and its Get results are borrowed and must not be released.
+        unsafe {
+            let dictionary = IOPSGetPowerSourceDescription(snapshot, source);
+            if dictionary.is_null() || CFGetTypeID(dictionary) != CFDictionaryGetTypeID() {
+                return MacPowerEvidence::Unknown;
+            }
+            let present = boolean_value(CFDictionaryGetValue(dictionary, present_key));
+            let state = string_value(CFDictionaryGetValue(dictionary, state_key));
+            macos_power_evidence(present, state.as_deref())
+        }
+    }
+
+    pub(super) fn power_source() -> PowerSource {
+        // SAFETY: Copy APIs return owned references or null; Get APIs borrow.
+        let Some(snapshot) = OwnedCf::from_copy(unsafe { IOPSCopyPowerSourcesInfo() }) else {
+            return PowerSource::Unknown;
+        };
+        let provider = string_value(unsafe { IOPSGetProvidingPowerSourceType(snapshot.0) });
+        if provider.as_deref() != Some("AC Power") {
+            return classify_macos_power(provider.as_deref(), &[]);
+        }
+        // Apple's implementation can return AC after a notification error and
+        // an empty snapshot after an IPC failure. Require independent AC evidence.
+        let Some(list) = OwnedCf::from_copy(unsafe { IOPSCopyPowerSourcesList(snapshot.0) }) else {
+            return PowerSource::Unknown;
+        };
+        let (Some(present_key), Some(state_key)) = (
+            OwnedCf::key(c"Is Present"),
+            OwnedCf::key(c"Power Source State"),
+        ) else {
+            return PowerSource::Unknown;
+        };
+        let count = unsafe {
+            if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+                return PowerSource::Unknown;
+            }
+            CFArrayGetCount(list.0)
+        };
+        if !(1..=128).contains(&count) {
+            return PowerSource::Unknown;
+        }
+        let states: Vec<_> = (0..count)
+            .map(|index| {
+                // SAFETY: index is within the live immutable array's count.
+                let source = unsafe { CFArrayGetValueAtIndex(list.0, index) };
+                source_evidence(snapshot.0, source, present_key.0, state_key.0)
+            })
+            .collect();
+        classify_macos_power(provider.as_deref(), &states)
     }
 }
 
 #[cfg(target_os = "macos")]
 fn macos_power_source() -> PowerSource {
-    match run_command_timeout("pmset", &["-g", "batt"], std::time::Duration::from_secs(2)) {
-        Some(text) => parse_pmset_batt(&text),
-        None => PowerSource::Unknown,
-    }
+    macos::power_source()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ram_mib_from_sysctl(status: i32, size: usize, bytes: u64) -> Option<u64> {
+    (status == 0 && size == std::mem::size_of::<u64>() && bytes > 0)
+        .then(|| (bytes >> 20).max(1024))
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_total_ram_mib() -> Option<u64> {
+    let mut bytes = 0_u64;
+    let mut size = std::mem::size_of_val(&bytes);
+    // SAFETY: hw.memsize is a read-only uint64_t sysctl. The buffer and its size
+    // are initialized, valid and exclusively borrowed until the syscall returns.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    ram_mib_from_sysctl(status, size, bytes)
 }
 
 #[cfg(test)]
@@ -369,15 +522,60 @@ mod tests {
     }
 
     #[test]
-    fn pmset_output_parses_battery_and_ac() {
+    fn macos_power_requires_corroborated_ac_and_treats_ups_as_limited() {
+        use MacPowerEvidence::*;
         assert_eq!(
-            parse_pmset_batt("Now drawing from 'Battery Power'"),
+            classify_macos_power(Some("Battery Power"), &[]),
             PowerSource::Battery
         );
         assert_eq!(
-            parse_pmset_batt("Now drawing from 'AC Power'"),
+            classify_macos_power(Some("UPS Power"), &[Ac]),
+            PowerSource::Battery
+        );
+        assert_eq!(
+            classify_macos_power(Some("AC Power"), &[Ac]),
             PowerSource::Ac
         );
-        assert_eq!(parse_pmset_batt(""), PowerSource::Unknown);
+        assert_eq!(
+            classify_macos_power(Some("AC Power"), &[Ac, Offline]),
+            PowerSource::Ac
+        );
+        for states in [
+            vec![],
+            vec![Offline],
+            vec![Unknown],
+            vec![Ac, Unknown],
+            vec![Ac, Battery],
+        ] {
+            assert_eq!(
+                classify_macos_power(Some("AC Power"), &states),
+                PowerSource::Unknown
+            );
+        }
+        assert_eq!(classify_macos_power(None, &[Ac]), PowerSource::Unknown);
+        assert_eq!(
+            classify_macos_power(Some("unknown"), &[Ac]),
+            PowerSource::Unknown
+        );
+        assert_eq!(
+            macos_power_evidence(Some(true), Some("Battery Power")),
+            Battery
+        );
+        assert_eq!(macos_power_evidence(Some(true), Some("AC Power")), Ac);
+        assert_eq!(macos_power_evidence(Some(false), Some("AC Power")), Offline);
+        assert_eq!(macos_power_evidence(Some(true), Some("Off Line")), Offline);
+        assert_eq!(macos_power_evidence(None, Some("AC Power")), Unknown);
+        assert_eq!(macos_power_evidence(Some(true), None), Unknown);
+    }
+
+    #[test]
+    fn macos_ram_requires_success_exact_size_and_positive_value() {
+        assert_eq!(
+            ram_mib_from_sysctl(0, 8, 16 * 1024 * 1024 * 1024),
+            Some(16384)
+        );
+        assert_eq!(ram_mib_from_sysctl(-1, 8, 16 * 1024 * 1024 * 1024), None);
+        assert_eq!(ram_mib_from_sysctl(0, 4, 16 * 1024 * 1024 * 1024), None);
+        assert_eq!(ram_mib_from_sysctl(0, 8, 0), None);
     }
 }

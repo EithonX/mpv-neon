@@ -116,22 +116,28 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
         {
             continue;
         }
-        if [(q.season, "season_number"), (q.episode, "episode_number")]
-            .iter()
-            .any(|(expected, k)| {
-                expected.is_some_and(|n| f[k].as_u64().is_some_and(|v| v != u64::from(n)))
-            })
+        if q.episode.is_some() && q.season.is_none() {
+            return Err("Specify the season · Title S01E03 | en");
+        }
+        let wanted = q.season.zip(q.episode);
+        let expected_type = if wanted.is_some() { "Episode" } else { "Movie" };
+        if !f["feature_type"].is_null()
+            && !f["feature_type"]
+                .as_str()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(expected_type))
         {
             continue;
         }
+        let Some(evidence) =
+            super::episode_metadata(wanted, &f["season_number"], &f["episode_number"])
+        else {
+            continue;
+        };
         let Some(files) = a["files"].as_array() else {
             continue;
         };
         for file in files.iter().take(8) {
-            let Some(id) = file["file_id"]
-                .as_u64()
-                .filter(|n| *n > 0 && seen.insert(*n))
-            else {
+            let Some(id) = file["file_id"].as_u64().filter(|n| *n > 0) else {
                 continue;
             };
             let filename = clean(file["file_name"].as_str().unwrap_or_default());
@@ -141,6 +147,12 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or(&filename),
             );
+            if !super::episode_hint_compatible(wanted, &filename)
+                || !super::episode_hint_compatible(wanted, &name)
+                || !seen.insert(id)
+            {
+                continue;
+            }
             let title = super::public::role_hint(&filename, "");
             let track = SubTrack {
                 title,
@@ -162,9 +174,17 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
             let year = f["year"]
                 .as_u64()
                 .map_or(String::new(), |y| format!(" ({y})"));
-            let label = format!("{} · {kind} · {detail}{year}", q.lang.to_uppercase());
+            let warning = if evidence == Some(super::EpisodeEvidence::Unverified) {
+                " · Episode unverified"
+            } else {
+                ""
+            };
+            let label = format!(
+                "{} · {kind} · {detail}{year}{warning}",
+                q.lang.to_uppercase()
+            );
             let rank = (
-                q.episode.is_some() && f["episode_number"].is_number(),
+                evidence != Some(super::EpisodeEvidence::Unverified),
                 context.rank(&q.lang, kind, &name, a["fps"].as_f64()),
             );
             rows.push((
@@ -175,10 +195,11 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
                         release: format!("{detail}{year}"),
                         role: kind,
                         fps: a["fps"].as_f64().filter(|v| (10.0..=120.0).contains(v)),
+                        episode: evidence,
                     }),
                     action: Action::Download(
                         id,
-                        format!("OpenSubtitles · {kind} · {detail}"),
+                        format!("OpenSubtitles · {kind} · {detail}{warning}"),
                         q.lang.clone(),
                     ),
                 },
@@ -199,6 +220,9 @@ pub(super) fn search(
     let q = query(text)?;
     if q.episode.is_none() && super::has_episode_marker(&q.title) {
         return Err("Ambiguous episode · Enter one title and episode");
+    }
+    if q.episode.is_some() && q.season.is_none() {
+        return Err("Specify the season · Title S01E03 | en");
     }
     let response = agent
         .get(&q.url)
@@ -398,6 +422,33 @@ mod tests {
         assert!(rows[0].label.contains("Dub captions"));
         assert!(rows[1].label.contains("SDH"));
         assert!(rows[2].label.contains("Type unknown"));
+    }
+
+    #[test]
+    fn replay_keyed_provider_episode_contract() {
+        let data = serde_json::from_str(include_str!(
+            "../../tests/fixtures/providers/opensubtitles.json"
+        ))
+        .unwrap();
+        let q = query("Example Series S02E03 | en").unwrap();
+        let found = choices(&q, &Default::default(), &data).unwrap();
+        let ids: Vec<_> = found
+            .iter()
+            .map(|row| match &row.action {
+                Action::Download(id, _, _) => *id,
+                _ => panic!("download action"),
+            })
+            .collect();
+        assert_eq!(ids, [301, 302]);
+        assert_eq!(
+            found[0].display.as_ref().unwrap().episode,
+            Some(super::super::EpisodeEvidence::MetadataMatch)
+        );
+        assert_eq!(
+            found[1].display.as_ref().unwrap().episode,
+            Some(super::super::EpisodeEvidence::Unverified)
+        );
+        assert!(found[1].label.contains("Episode unverified"));
     }
 
     #[test]

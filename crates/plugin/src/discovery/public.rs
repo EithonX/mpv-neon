@@ -72,7 +72,7 @@ fn imdb(id: &str) -> bool {
         .is_some_and(|s| (7..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
 }
 fn gest_id(id: &str) -> bool {
-    (12..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 impl Search {
     fn kind(&self) -> &'static str {
@@ -159,6 +159,16 @@ impl Search {
     }
     fn tracks(&self, data: &Value) -> Result<Answer> {
         let gest = self.source == Source::Gest;
+        if gest {
+            let Some((season, episode)) = self.episode else {
+                return Err(BAD);
+            };
+            if data["episode"]["season"].as_u64() != Some(u64::from(season))
+                || data["episode"]["number"].as_u64() != Some(u64::from(episode))
+            {
+                return Err("Source returned missing or different episode metadata");
+            }
+        }
         let rows = data[if gest {
             "matchingSubtitles"
         } else {
@@ -171,7 +181,7 @@ impl Search {
 
         for r in rows.iter().take(1500) {
             let field = |k: &str| r[k].as_str().unwrap_or_default();
-            let (url, desc, filename, hearing) = if gest {
+            let (url, desc, filename, hearing, evidence) = if gest {
                 let id = field("subtitleId");
                 if !gest_id(id)
                     || r["completed"] != true
@@ -184,10 +194,16 @@ impl Search {
                     field("version"),
                     "",
                     r["hearingImpaired"] == true,
+                    Some(super::EpisodeEvidence::MetadataMatch),
                 )
             } else {
                 let lang = LangTag::parse(field("lang"));
-                if lang.is_none_or(|l| l.base != self.lang) || !self.matches_episode(r) {
+                let Some(evidence) =
+                    super::episode_metadata(self.episode, &r["season"], &r["episode"])
+                else {
+                    continue;
+                };
+                if lang.is_none_or(|l| l.base != self.lang) {
                     continue;
                 }
                 let url = field("url");
@@ -201,8 +217,14 @@ impl Search {
                     if name.is_empty() { filename } else { name },
                     filename,
                     r["hearingImpaired"] == true,
+                    evidence,
                 )
             };
+            if !super::episode_hint_compatible(self.episode, desc)
+                || !super::episode_hint_compatible(self.episode, filename)
+            {
+                continue;
+            }
             if !seen.insert(url.clone()) {
                 continue;
             }
@@ -231,8 +253,16 @@ impl Search {
             let fps = rate.map_or_else(String::new, |v| {
                 format!(" · {}.{:03} fps", v / 1000, v % 1000)
             });
-            let label = format!("{} · {kind} · {name}{fps}", self.lang.to_uppercase());
-            let title = format!("{} · {kind} · {name}", self.source.name());
+            let warning = if evidence == Some(super::EpisodeEvidence::Unverified) {
+                " · Episode unverified"
+            } else {
+                ""
+            };
+            let label = format!(
+                "{} · {kind} · {name}{fps}{warning}",
+                self.lang.to_uppercase()
+            );
+            let title = format!("{} · {kind} · {name}{warning}", self.source.name());
             let task = Task::Fetch {
                 source: self.source,
                 url,
@@ -240,8 +270,11 @@ impl Search {
                 lang: self.lang.clone(),
             };
             choices.push((
-                self.context
-                    .rank(&self.lang, kind, name, rate.map(|v| f64::from(v) / 1000.)),
+                (
+                    evidence != Some(super::EpisodeEvidence::Unverified),
+                    self.context
+                        .rank(&self.lang, kind, name, rate.map(|v| f64::from(v) / 1000.)),
+                ),
                 Choice {
                     label,
                     action: Action::Public(Box::new(task)),
@@ -249,6 +282,7 @@ impl Search {
                         release: name.to_owned(),
                         role: kind,
                         fps: rate.map(|v| f64::from(v) / 1000.),
+                        episode: evidence,
                     }),
                 },
             ));
@@ -260,12 +294,6 @@ impl Search {
         Ok(Answer::Choices(
             choices.into_iter().take(40).map(|(_, c)| c).collect(),
         ))
-    }
-    fn matches_episode(&self, row: &Value) -> bool {
-        let (s, e) = self.episode.unwrap_or_default();
-        [("season", s), ("episode", e)]
-            .iter()
-            .all(|(key, n)| row[key].is_null() || row[key] == *n)
     }
 }
 pub(super) fn role_hint(file: &str, version: &str) -> String {
@@ -507,7 +535,7 @@ mod tests {
         );
         assert!(q.tracks_url("../other").is_err());
         assert!(start(Source::Gest, "Film | en", Default::default()).is_err());
-        let results=q.tracks(&json!({"matchingSubtitles":[
+        let results=q.tracks(&json!({"episode":{"season":1,"number":1,"title":"Pilot","show":"Breaking Bad"},"matchingSubtitles":[
             {"subtitleId":"3Df15bUM1njyzL2GHv0PaX","completed":true,"language":"English","version":"WEB","downloadUri":"https://untrusted.invalid/"},
             {"subtitleId":"5pkWMgtuHKfnWq8LTFbTpI","completed":true,"language":"English","version":"DVDRip ORPHEUS","hearingImpaired":true},
             {"subtitleId":"aaaaaaaaaaaaaaaaaaaaaa","completed":false,"language":"English"},
@@ -551,53 +579,100 @@ mod tests {
         assert!(q.tracks(&json!({"subtitles":[item]})).is_err());
     }
     #[test]
-    fn replay_captured_providers() {
-        let Some(dir) = std::env::var_os("NEON_PROVIDER_FIXTURES") else {
-            return;
-        };
-        let raw =
-            |name: &str| std::fs::read_to_string(std::path::Path::new(&dir).join(name)).unwrap();
-        let data = |name: &str| serde_json::from_str::<Value>(&raw(name)).unwrap();
-        for (source, term, titles, tracks, download) in [
+    fn replay_bundled_provider_contracts() {
+        let data: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/providers/public.json"))
+                .unwrap();
+        for (source, term, titles, tracks, expected_id, expected_urls) in [
             (
                 Source::Gest,
-                "Breaking Bad S01E01 | en",
-                "gestShow",
-                "episodes",
-                "gestfile",
+                "Example Series S02E03 | en",
+                "gest_titles",
+                "gest_tracks",
+                "0000000000000000000001",
+                vec!["https://api.gestdown.info/subtitles/download/0000000000000000000002"],
             ),
             (
                 Source::Stremio,
-                "Breaking Bad S01E01 | en",
-                "cineShow",
-                "sub",
-                "stremfile",
+                "Example Series S02E03 | en",
+                "cine_series",
+                "stremio_series",
+                "tt0000001",
+                vec![
+                    "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/101",
+                    "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/102",
+                ],
             ),
             (
                 Source::Stremio,
-                "Frieren S01E01 | en",
-                "anime",
-                "frieren",
-                "animefile",
-            ),
-            (
-                Source::Stremio,
-                "Interstellar | en",
-                "intertitles",
-                "inter",
-                "interfile",
+                "Example Movie | en",
+                "cine_movie",
+                "stremio_movie",
+                "tt0000003",
+                vec![
+                    "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/201",
+                ],
             ),
         ] {
             let q = query(source, term);
-            let found = rows(q.titles(&data(titles)).unwrap());
-            let matches = rows(q.tracks(&data(tracks)).unwrap());
-            let file = provider::store(&raw(download), "Test".into(), q.lang).unwrap();
-            assert!(file.path.is_file());
-            println!(
-                "{titles}: {} identities, {} tracks, SRT loaded",
-                found.len(),
-                matches.len()
+            let titles = rows(q.titles(&data[titles]).unwrap());
+            assert_eq!(titles.len(), 1);
+            let Action::Public(task) = &titles[0].action else {
+                panic!("title action")
+            };
+            let Task::Tracks(selected, id) = task.as_ref() else {
+                panic!("selected title")
+            };
+            assert_eq!(id, expected_id);
+            assert!(selected.tracks_url(id).unwrap().contains(expected_id));
+            let matches = rows(selected.tracks(&data[tracks]).unwrap());
+            let urls: Vec<_> = matches
+                .iter()
+                .map(|choice| {
+                    let Action::Public(task) = &choice.action else {
+                        panic!("download action")
+                    };
+                    let Task::Fetch { url, .. } = task.as_ref() else {
+                        panic!("fetch action")
+                    };
+                    url.as_str()
+                })
+                .collect();
+            assert_eq!(urls, expected_urls);
+            if source == Source::Gest {
+                let mut invalid = data[tracks].clone();
+                invalid["episode"]["number"] = json!(4);
+                assert!(selected.tracks(&invalid).is_err());
+                invalid.as_object_mut().unwrap().remove("episode");
+                assert!(selected.tracks(&invalid).is_err());
+            } else if selected.episode.is_some() {
+                assert_eq!(
+                    matches[0].display.as_ref().unwrap().episode,
+                    Some(super::super::EpisodeEvidence::MetadataMatch)
+                );
+                assert_eq!(
+                    matches[1].display.as_ref().unwrap().episode,
+                    Some(super::super::EpisodeEvidence::Unverified)
+                );
+                assert!(matches[1].label.contains("Episode unverified"));
+            } else {
+                assert_eq!(matches[0].display.as_ref().unwrap().episode, None);
+            }
+            let file = provider::store(
+                include_str!("../../tests/fixtures/providers/sample.srt"),
+                "Fixture".into(),
+                q.lang,
             )
+            .unwrap();
+            let path = file.path.clone();
+            assert!(path.is_file());
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("Synthetic caption.")
+            );
+            drop(file);
+            assert!(!path.exists());
         }
     }
 }

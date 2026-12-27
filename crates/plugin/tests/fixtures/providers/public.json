@@ -1,0 +1,158 @@
+{
+  "gest_titles": {
+    "shows": [
+      {
+        "id": "0000000000000000000001",
+        "name": "Example Series",
+        "nbSeasons": 2,
+        "seasons": [
+          1,
+          2
+        ],
+        "tvDbId": 123
+      },
+      {
+        "id": "0000000000000000000003",
+        "name": "Wrong Season",
+        "seasons": [
+          1
+        ]
+      },
+      {
+        "id": "../unsafe",
+        "name": "Unsafe"
+      }
+    ]
+  },
+  "gest_tracks": {
+    "episode": {
+      "season": 2,
+      "number": 3,
+      "title": "Synthetic Episode",
+      "show": "Example Series"
+    },
+    "matchingSubtitles": [
+      {
+        "subtitleId": "0000000000000000000002",
+        "version": "WEB SDH",
+        "completed": true,
+        "hearingImpaired": true,
+        "language": "English",
+        "downloadUri": "/subtitles/download/0000000000000000000002"
+      },
+      {
+        "subtitleId": "0000000000000000000004",
+        "version": "French",
+        "completed": true,
+        "language": "French"
+      },
+      {
+        "subtitleId": "0000000000000000000005",
+        "version": "Incomplete",
+        "completed": false,
+        "language": "English"
+      },
+      {
+        "subtitleId": "sp_0000000000000000000006",
+        "version": "ZIP pack",
+        "completed": true,
+        "language": "English"
+      }
+    ]
+  },
+  "cine_series": {
+    "metas": [
+      {
+        "id": "tt0000001",
+        "type": "series",
+        "name": "Example Series",
+        "releaseInfo": "2024\u20132025"
+      },
+      {
+        "id": "tt0000002",
+        "type": "movie",
+        "name": "Wrong Kind"
+      }
+    ]
+  },
+  "stremio_series": {
+    "subtitles": [
+      {
+        "id": "101",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/101",
+        "season": 2,
+        "episode": 3,
+        "subtitleFileName": "Example.Series.S02E03.en.SDH.srt",
+        "movieReleaseName": "Example.Series.S02E03.WEB",
+        "fpsMilli": 23976
+      },
+      {
+        "id": "102",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/102",
+        "label": "English"
+      },
+      {
+        "id": "103",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/103",
+        "season": 2,
+        "episode": 4
+      },
+      {
+        "id": "104",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/104",
+        "season": "2",
+        "episode": 3
+      },
+      {
+        "id": "105",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/105",
+        "subtitleFileName": "Example.Series.S02E04.en.srt"
+      },
+      {
+        "id": "106",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/106",
+        "season": 2,
+        "episode": 3,
+        "subtitleFileName": "Example.Series.S02E03E04.en.srt"
+      },
+      {
+        "id": "107",
+        "lang": "eng",
+        "url": "https://subs5.strem.io.evil/en/download/subencoding-stremio-utf8/src-api/file/107"
+      }
+    ]
+  },
+  "cine_movie": {
+    "metas": [
+      {
+        "id": "tt0000003",
+        "type": "movie",
+        "name": "Example Movie",
+        "releaseInfo": "2024"
+      }
+    ]
+  },
+  "stremio_movie": {
+    "subtitles": [
+      {
+        "id": "201",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/201",
+        "subtitleFileName": "Example.Movie.2024.en.srt"
+      },
+      {
+        "id": "202",
+        "lang": "eng",
+        "url": "https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/202",
+        "season": 1,
+        "episode": 1
+      }
+    ]
+  }
+}
