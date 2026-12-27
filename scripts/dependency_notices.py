@@ -21,6 +21,7 @@ TARGETS = (
     "aarch64-apple-darwin", "x86_64-apple-darwin",
 )
 ROOTS = {"neon-cli", "neon-plugin"}
+BACKPORT_NOTICE = "  Locally backported RUSTSEC-2026-0724; see SECURITY.md."
 LICENSE_NAME = re.compile(r"^(license|licence|copying|copyright|notice|ofl|ufl)([._-]|$)", re.I)
 
 
@@ -50,6 +51,12 @@ def packages():
             seen.add(key)
             crate = crates[key]
             if crate["source"]:
+                found[key] = crate
+            elif crate["name"] not in {"neon-core", *ROOTS}:
+                if (crate["name"] != "zbus" or crate["version"] != "5.19.0"
+                        or Path(crate["manifest_path"]).resolve()
+                        != ROOT / "vendor/zbus-5.19.0/Cargo.toml"):
+                    raise ValueError(f"Unexpected local dependency: {crate['name']}")
                 found[key] = crate
             todo.extend(d["pkg"] for d in nodes[key]["deps"] if any(k["kind"] is None for k in d["dep_kinds"]))
     return sorted(found.values(), key=lambda crate: (crate["name"], crate["version"]))
@@ -150,6 +157,8 @@ def collect():
         lines.append(f"{crate['name']} {crate['version']} : {crate.get('license') or 'see source license'}")
         if crate.get("repository"):
             lines.append(f"  {crate['repository']}")
+        if crate["source"] is None:
+            lines.append(BACKPORT_NOTICE)
         for source, text in sorted(local[crate["id"]].items()):
             if not text:
                 continue
@@ -182,9 +191,17 @@ def verify(text, crates, lock_digest):
                 for crate in crates]
     actual = []
     referenced = set()
-    for component in components.strip().split("\n\n"):
+    for component, crate in zip(components.strip().split("\n\n"), crates, strict=True):
         lines = component.splitlines()
         actual.append(lines[0])
+        local_backport = crate.get("source", "registry") is None
+        if (BACKPORT_NOTICE in lines) != local_backport:
+            raise ValueError(f"Missing or unexpected backport attribution for {lines[0]}")
+        if local_backport:
+            license_path = Path(crate["manifest_path"]).parent / "LICENSE"
+            text = "\n".join(line.rstrip() for line in normalize(license_path.read_bytes()).splitlines()).strip()
+            if f"  [{digest(text.encode())[:16]}] LICENSE" not in lines:
+                raise ValueError("Vendored zbus MIT notice does not match the supplied license")
         refs = re.findall(r"(?m)^  \[([0-9a-f]{16})\] .+$", component)
         if not refs or any(ref not in hashes for ref in refs):
             raise ValueError(f"Missing license text for {lines[0]}")

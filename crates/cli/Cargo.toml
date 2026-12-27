@@ -39,3 +39,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Wi
 
 [target.'cfg(not(windows))'.dev-dependencies]
 sevenz-rust2 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+async-io = "2"
+zbus = { version = "=5.19.0", features = ["p2p"] }

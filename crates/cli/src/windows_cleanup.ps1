@@ -26,7 +26,18 @@ try {
     $managerPath = Join-Path $root.FullName 'neon.exe'
     $manager = Get-Item -LiteralPath $managerPath -Force
     if ($manager.PSIsContainer -or ($manager.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
-    if ((Get-FileHash -LiteralPath $managerPath -Algorithm SHA256).Hash -ine $env:NEON_CLEANUP_DIGEST) { exit 1 }
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $managerStream = [IO.File]::OpenRead($managerPath)
+        try {
+            $digest = [BitConverter]::ToString($sha256.ComputeHash($managerStream)).Replace('-', '')
+        } finally {
+            $managerStream.Dispose()
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+    if ($digest -ine $env:NEON_CLEANUP_DIGEST) { exit 1 }
     $lock.SetLength(0)
     $lock.Flush($true)
     Remove-Item -LiteralPath $managerPath -Force

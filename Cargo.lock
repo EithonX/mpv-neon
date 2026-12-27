@@ -2107,6 +2107,7 @@ dependencies = [
 name = "neon-cli"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "clap",
  "crossterm",
  "eframe",
@@ -2123,6 +2124,7 @@ dependencies = [
  "unicode-width",
  "ureq",
  "windows-sys 0.101.0",
+ "zbus",
  "zip",
 ]
 
@@ -3581,6 +3583,7 @@ version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -4356,8 +4359,6 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
 dependencies = [
  "async-broadcast",
  "async-executor",

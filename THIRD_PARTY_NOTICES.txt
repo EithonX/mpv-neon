@@ -2,7 +2,7 @@ NEON · RUST DEPENDENCY NOTICES
 Generated from the normal dependency graphs for all supported release targets.
 This inventory includes platform-specific crates; a particular binary may use a subset.
 Upstream media binaries and downloaded assets retain their own upstream licenses.
-Cargo.lock SHA-256: 58716fdf4deb407b34a472e9f7425522e49b72f693a3d36ca5ee4ced9739ba70
+Cargo.lock SHA-256: e28abd8bf984a7e059902e5daa23a4104006ffb18fcc79dc35c04ccc9aff7541
 
 COMPONENTS
 
@@ -1710,6 +1710,7 @@ yoke-derive 0.8.4 : Unicode-3.0
 
 zbus 5.19.0 : MIT
   https://github.com/z-galaxy/zbus/
+  Locally backported RUSTSEC-2026-0724; see SECURITY.md.
   [a0e7d0739e030804] LICENSE
 
 zbus-lockstep 0.5.2 : MIT

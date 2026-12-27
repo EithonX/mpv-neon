@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import datetime
+import errno
 import hashlib
 import http.client
-import datetime
+from email.utils import parsedate_to_datetime
 import json
 import os
 import re
+import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit, urlunsplit
@@ -21,10 +25,42 @@ USER_AGENT = "neon-upstream-sync/1.0"
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 MAX_RUNTIME_BYTES = 512 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
+VISUAL_FIXTURE_BYTES = 2 * 1024 * 1024
+FIXTURE_ATTEMPTS = 4
+MAX_RETRY_DELAY = 30
+TRANSIENT_HTTP = {429, 500, 502, 503, 504}
 
 
 class SyncError(Exception):
     pass
+
+
+class RetryableFetch(SyncError):
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(value):
+    if not value:
+        return 0
+    try:
+        if value.isdecimal():
+            return int(value)
+        date = parsedate_to_datetime(value)
+        if date is not None and date.tzinfo is not None:
+            return max(0, (date - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except (ValueError, OverflowError, TypeError):
+        pass
+    return 0
+
+
+def transient_transport(error):
+    return (
+        isinstance(error, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+        or isinstance(error, socket.gaierror) and error.errno == socket.EAI_AGAIN
+        or isinstance(error, OSError) and error.errno in {errno.ENETUNREACH, errno.EHOSTUNREACH}
+    )
 
 
 DOWNLOAD_HOSTS = {
@@ -42,8 +78,10 @@ class GitHubRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def http_open(url: str):
+def http_open(url: str, *, revalidate: bool = False):
     headers = {"User-Agent": USER_AGENT}
+    if revalidate:
+        headers["Cache-Control"] = "no-cache"
     token = os.environ.get("GITHUB_TOKEN")
     if urlsplit(url).scheme != "https" or urlsplit(url).netloc not in DOWNLOAD_HOSTS:
         raise SyncError(f"GitHub HTTPS required: {url}")
@@ -52,12 +90,20 @@ def http_open(url: str):
         req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         return urllib.request.build_opener(GitHubRedirect()).open(req, timeout=30)
-    except urllib.error.URLError as exc:
-        raise SyncError(f"failed to fetch {url}: {exc}") from exc
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if exc.code in TRANSIENT_HTTP:
+                raise RetryableFetch(f"failed to fetch {url}: {exc}",
+                                     retry_after_seconds(exc.headers.get("Retry-After"))) from exc
+            raise SyncError(f"failed to fetch {url}: {exc}") from exc
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        error = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        failure = RetryableFetch if transient_transport(error) else SyncError
+        raise failure(f"failed to fetch {url}: {exc}") from exc
 
 
-def bounded_chunks(url: str, limit: int):
-    with http_open(url) as resp:
+def bounded_chunks(url: str, limit: int, *, revalidate: bool = False):
+    with http_open(url, revalidate=revalidate) as resp:
         declared = resp.headers.get("Content-Length")
         if declared is not None and (not declared.isdecimal() or int(declared) > limit):
             raise SyncError(f"invalid or oversized response from {url} ({limit // (1024 * 1024)} MiB cap)")
@@ -66,21 +112,44 @@ def bounded_chunks(url: str, limit: int):
             try:
                 chunk = resp.read(min(HASH_CHUNK_BYTES, limit - total + 1))
             except (OSError, http.client.HTTPException) as exc:
-                raise SyncError(f"failed to read {url}: {exc}") from exc
+                failure = RetryableFetch if transient_transport(exc) else SyncError
+                raise failure(f"failed to read {url}: {exc}") from exc
             if not chunk:
                 break
             total += len(chunk)
             if total > limit:
                 raise SyncError(f"response from {url} exceeds the {limit // (1024 * 1024)} MiB size cap")
             yield chunk
+        if declared is not None and int(declared) != total:
+            raise RetryableFetch(f"incomplete response from {url}")
         if not total:
             raise SyncError(f"empty response from {url}")
-        if declared is not None and int(declared) != total:
-            raise SyncError(f"incomplete response from {url}")
 
 
 def http_get(url: str) -> bytes:
     return b"".join(bounded_chunks(url, MAX_PAYLOAD_BYTES))
+
+
+def fetch_pinned(asset: dict, limit: int = MAX_PAYLOAD_BYTES) -> bytes:
+    name, url, expected = asset["id"], asset["url"], asset["sha256"]
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise SyncError(f"{name} has an invalid checksum")
+    for attempt in range(FIXTURE_ATTEMPTS):
+        try:
+            data = b"".join(bounded_chunks(url, limit, revalidate=True))
+            break
+        except RetryableFetch as exc:
+            if attempt + 1 == FIXTURE_ATTEMPTS:
+                raise
+            delay = max(2**attempt, exc.retry_after)
+            if delay > MAX_RETRY_DELAY:
+                raise SyncError(f"{name}: server retry delay exceeds fixture download budget") from exc
+            print(f"{name}: {exc}; retrying in {delay:g}s ({attempt + 2}/{FIXTURE_ATTEMPTS})",
+                  file=sys.stderr, flush=True)
+            time.sleep(delay)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise SyncError(f"{name} checksum mismatch")
+    return data
 
 
 def latest_release(repo: str) -> dict | None:

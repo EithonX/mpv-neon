@@ -6,10 +6,12 @@ Contributions are welcome. Keep changes focused, verifiable, and aligned with Ne
 
 - Rust (version pinned in `rust-toolchain.toml`)
 - Lua 5.2 (`luac5.2` for syntax verification)
-- Python 3.11+
+- Python 3.11+ and Git
 - mpv 0.42+, FFmpeg and OpenSSL (for actual playback and local HTTPS provider journeys)
 
 ## Local checks
+
+Run `python scripts/prepare_dependencies.py` (or `python3` on Linux/macOS) once after a fresh checkout, before running Cargo. It verifies and applies the temporary [zbus security backport](SECURITY.md#temporary-zbus-security-backport). Subsequent runs verify the existing files without network access. If the prepared tree differs, remove only `vendor/zbus-5.19.0` and rerun the preparation.
 
 Run the relevant checks locally before submitting a change.
 

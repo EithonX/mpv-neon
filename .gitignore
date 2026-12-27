@@ -33,3 +33,7 @@ neon-battery.json
 installed-versions.json
 .neon-ownership.json
 .neon-release
+
+# Reproducibly prepared dependency backport
+/vendor/zbus-5.19.0/
+/vendor/.zbus-*/

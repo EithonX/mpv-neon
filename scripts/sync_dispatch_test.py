@@ -1,12 +1,26 @@
 """Test the sync branch dispatch safety gates without GitHub credentials."""
 import base64
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import ssl
+import tempfile
+from threading import Thread
 import unittest
-from unittest.mock import patch
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+import zipfile
+from unittest.mock import call, patch
 
 from dispatch_upstream_sync import DispatchError, REF, dispatch_command, verified_head
+from settings_smoke import settings_fonts
 from sync_upstream import (
     GitHubRedirect, HASH_CHUNK_BYTES, MAX_PAYLOAD_BYTES, MAX_RUNTIME_BYTES,
+    FIXTURE_ATTEMPTS, fetch_pinned, http_get,
     SyncError, asset_url_matches, bounded_chunks, pin_is_valid, sha256_url,
     substitute_version, transition_requires_review, verified_release_asset_digest,
 )
@@ -187,6 +201,156 @@ class UpstreamHashTest(unittest.TestCase):
                 with self.assertRaisesRegex(SyncError, error):
                     sha256_url(self.url, cache)
                 self.assertFalse(cache)
+
+
+class FixtureResponseHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        responses = self.server.responses[self.path]
+        index = self.server.requests.count(self.path)
+        self.server.requests.append(self.path)
+        self.server.cache_controls.append(self.headers.get("Cache-Control"))
+        if self.path in self.server.require_revalidation and self.headers.get("Cache-Control") != "no-cache":
+            status, headers, data = 503, {}, b"Cached transient failure"
+        else:
+            status, headers, data = responses[min(index, len(responses) - 1)]
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, str(value))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+class PinnedFixtureTest(unittest.TestCase):
+    def setUp(self):
+        self.server = HTTPServer(("127.0.0.1", 0), FixtureResponseHandler)
+        self.server.responses = {}
+        self.server.requests = []
+        self.server.cache_controls = []
+        self.server.require_revalidation = set()
+        thread = Thread(target=self.server.serve_forever, args=(.01,), daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.shutdown)
+
+        # Route the real HTTP request through loopback without relaxing the
+        # production GitHub HTTPS/redirect policy.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        server = self.server
+
+        class FixtureOpener:
+            def open(self, request, timeout):
+                local = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}{urlsplit(request.full_url).path}",
+                    headers=dict(request.header_items()))
+                return opener.open(local, timeout=timeout)
+
+        self.enterContext(patch("sync_upstream.urllib.request.build_opener", return_value=FixtureOpener()))
+        self.sleep = self.enterContext(patch("sync_upstream.time.sleep"))
+
+    def asset(self, path, data=CONTENTS):
+        return {"id": path.lstrip("/"), "url": "https://raw.githubusercontent.com" + path,
+                "sha256": hashlib.sha256(data).hexdigest()}
+
+    def test_transient_status_then_verified_bytes(self):
+        self.server.responses["/fixture"] = [
+            (503, {}, b"Unavailable"),
+            (429, {"Retry-After": "3"}, b"Rate limited"),
+            (200, {"Content-Length": len(CONTENTS)}, CONTENTS),
+        ]
+        self.assertEqual(fetch_pinned(self.asset("/fixture")), CONTENTS)
+        self.assertEqual(self.server.requests, ["/fixture"] * 3)
+        self.assertEqual(self.server.cache_controls, ["no-cache"] * 3)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(3)])
+
+    def test_fixture_revalidation_avoids_cached_transient_failure(self):
+        self.server.responses["/cached"] = [(200, {}, CONTENTS)]
+        self.server.require_revalidation.add("/cached")
+        with self.assertRaisesRegex(SyncError, "503"):
+            http_get(self.asset("/cached")["url"])
+        self.assertEqual(fetch_pinned(self.asset("/cached")), CONTENTS)
+        self.assertEqual(self.server.requests, ["/cached", "/cached"])
+        self.assertEqual(self.server.cache_controls, [None, "no-cache"])
+        self.sleep.assert_not_called()
+
+    def test_exhausted_status_and_long_retry_after_fail_closed(self):
+        self.server.responses["/fixture"] = [(503, {}, b"Unavailable")]
+        with self.assertRaisesRegex(SyncError, "503"):
+            fetch_pinned(self.asset("/fixture"))
+        self.assertEqual(self.server.requests, ["/fixture"] * FIXTURE_ATTEMPTS)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2), call(4)])
+        self.sleep.reset_mock()
+        self.server.responses["/slow"] = [(429, {"Retry-After": "31"}, b"Rate limited")]
+        with self.assertRaisesRegex(SyncError, "retry delay"):
+            fetch_pinned(self.asset("/slow"))
+        self.assertEqual(self.server.requests.count("/slow"), 1)
+        self.sleep.assert_not_called()
+
+    def test_integrity_and_permanent_errors_are_not_retried(self):
+        for path, response, error, limit in (
+            ("/wrong", (200, {}, b"wrong"), "checksum mismatch", 1024),
+            ("/missing", (404, {}, b"missing"), "404", 1024),
+            ("/denied", (403, {}, b"denied"), "403", 1024),
+            ("/unsupported", (501, {}, b"unsupported"), "501", 1024),
+            ("/declared", (200, {"Content-Length": "invalid"}, b"x"), "invalid", 5),
+            ("/oversized", (200, {"Content-Length": 6}, b"abcdef"), "oversized", 5),
+            ("/unannounced", (200, {}, b"abcdef"), "size cap", 5),
+            ("/empty", (200, {"Content-Length": 0}, b""), "empty", 1024),
+        ):
+            with self.subTest(path=path):
+                self.server.responses[path] = [response, (200, {}, CONTENTS)]
+                with self.assertRaisesRegex(SyncError, error):
+                    fetch_pinned(self.asset(path), limit)
+                self.assertEqual(self.server.requests.count(path), 1)
+        self.sleep.assert_not_called()
+
+    def test_short_transport_body_retries_whole_fixture(self):
+        self.server.responses["/fixture"] = [
+            (200, {"Content-Length": len(CONTENTS)}, CONTENTS[:-1]),
+            (200, {"Content-Length": len(CONTENTS)}, CONTENTS),
+        ]
+        self.assertEqual(fetch_pinned(self.asset("/fixture")), CONTENTS)
+        self.assertEqual(self.server.requests, ["/fixture"] * 2)
+        self.sleep.assert_called_once_with(1)
+
+    def test_tls_verification_failure_is_not_retried(self):
+        with patch("sync_upstream.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = urllib.error.URLError(
+                ssl.SSLCertVerificationError(1, "certificate rejected"))
+            with self.assertRaisesRegex(SyncError, "certificate rejected"):
+                fetch_pinned(self.asset("/fixture"))
+            opener.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_settings_font_entrypoint_reuses_verified_archives(self):
+        names = ("inter_regular", "inter_medium", "inter_semibold",
+                 "jetbrains_mono_regular", "jetbrains_mono_medium")
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as fonts:
+            for name in names:
+                fonts.writestr(name + ".ttf", name.encode())
+        data = archive.getvalue()
+        self.server.responses["/fonts.zip"] = [(503, {}, b"Unavailable"), (200, {}, data)]
+        assets = [dict(self.asset("/fonts.zip", data), id=name,
+                       archive_member=name + ".ttf", dest="fonts/" + name + ".ttf")
+                  for name in names]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "manifest.json").write_text(json.dumps({"assets": assets}), encoding="utf-8")
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                font_paths = settings_fonts(root / "fixtures", include_icons=False)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(len(font_paths), len(names))
+            for name in names:
+                self.assertEqual((root / "fixtures" / "fonts" / (name + ".ttf")).read_bytes(),
+                                 name.encode())
+        self.assertEqual(self.server.requests, ["/fonts.zip"] * 2)
 
 
 if __name__ == "__main__":

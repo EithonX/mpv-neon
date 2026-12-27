@@ -4931,14 +4931,16 @@ echo neon-compiled-v1
             "parent fixture did not list expected test: {listed}"
         );
         let powershell = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let script = concat!(
+            "Import-Module Microsoft.PowerShell.Management -ErrorAction Stop\n",
+            "$PSModuleAutoLoadingPreference = 'None'\n",
+            "if (Get-Module -Name Microsoft.PowerShell.Utility) { Remove-Module Microsoft.PowerShell.Utility -ErrorAction Stop }\n",
+            "if (Get-Command -Name Get-FileHash -ErrorAction SilentlyContinue) { throw 'Get-FileHash should be unavailable in this test' }\n",
+            include_str!("windows_cleanup.ps1"),
+        );
         let run = |token: &str| {
             std::process::Command::new(&powershell)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    include_str!("windows_cleanup.ps1"),
-                ])
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .env("NEON_CLEANUP_ROOT", &base)
                 .env("NEON_CLEANUP_PID", &parent_id)
                 .env("NEON_CLEANUP_TOKEN", token)
@@ -4970,6 +4972,17 @@ echo neon-compiled-v1
         let guard = atomic::lock(&base).unwrap();
         let fresh = guard.prepare_cleanup_token().unwrap();
         drop(guard);
+        std::fs::write(&manager, "changed").unwrap();
+        assert!(
+            !run(&fresh).status.success(),
+            "helper removed manager with mismatched digest"
+        );
+        assert_eq!(std::fs::read_to_string(&manager).unwrap(), "changed");
+        assert_eq!(
+            std::fs::read_to_string(base.join(atomic::ROOT_MANAGER_LOCK)).unwrap(),
+            fresh
+        );
+        std::fs::write(&manager, "manager").unwrap();
         let result = run(&fresh);
         assert!(
             result.status.success(),

@@ -10,10 +10,10 @@ import tempfile
 import time
 import zipfile
 
-from sync_upstream import http_get
+from sync_upstream import MAX_PAYLOAD_BYTES, VISUAL_FIXTURE_BYTES, fetch_pinned
 
 
-def settings_fonts(root, fetch=http_get, include_icons=True):
+def settings_fonts(root, include_icons=True):
     manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
     archives = {}
     fonts = {}
@@ -23,12 +23,11 @@ def settings_fonts(root, fetch=http_get, include_icons=True):
         asset_ids.append("modernz_icons")
     for asset_id in asset_ids:
         asset = next(a for a in manifest["assets"] if a["id"] == asset_id)
-        url = asset["url"]
-        if url not in archives:
-            archives[url] = fetch(url)
-        archive = archives[url]
-        if hashlib.sha256(archive).hexdigest() != asset["sha256"]:
-            raise RuntimeError(f"{asset_id} checksum mismatch")
+        limit = MAX_PAYLOAD_BYTES if "archive_member" in asset else VISUAL_FIXTURE_BYTES
+        key = (asset["url"], asset["sha256"], limit)
+        if key not in archives:
+            archives[key] = fetch_pinned(asset, limit)
+        archive = archives[key]
         if "archive_member" in asset:
             with zipfile.ZipFile(io.BytesIO(archive)) as source:
                 member = source.getinfo(asset["archive_member"])

@@ -1,6 +1,7 @@
 [workspace]
 members = ["crates/core", "crates/plugin", "crates/cli"]
 resolver = "3"
+exclude = ["vendor/zbus-5.19.0"]
 
 [workspace.package]
 version = "0.1.0"
@@ -37,3 +38,6 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = "s"
+
+[patch.crates-io]
+zbus = { path = "vendor/zbus-5.19.0" }
