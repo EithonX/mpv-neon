@@ -170,7 +170,7 @@ enum Commands {
         channel: Option<CliChannel>,
         #[arg(long, conflicts_with = "offline")]
         force: bool,
-        /// Confirm a deliberate channel change or downgrade.
+        /// Confirm a channel change, downgrade, or unknown installed release.
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -1415,6 +1415,8 @@ fn cmd_install_with_manifest(
         .map_err(|e| format!("Cannot create configuration directory: {e}"))?;
     let player_guard = atomic::lock_closed_player(&paths.config_dir, "installing")?;
     atomic::require_install_ownership(&paths.config_dir)?;
+    let mut versions = provision::Versions::load(paths, false)?;
+    let install_identity = versions.install_identity()?;
     let path = paths.neon_toml_path();
     let initial = match atomic::regular_file_metadata(&path).map_err(|e| e.to_string())? {
         Some(_) => Some(settings::read(&path)?),
@@ -1445,7 +1447,6 @@ fn cmd_install_with_manifest(
     ui::bootstrap_summaries();
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
-    let mut versions = provision::Versions::load(paths, false)?;
     let current_manager = std::env::current_exe().map_err(|e| format!("locate installer: {e}"))?;
     if let Some(bundle) = &opts.bundle_dir {
         let bundled_manager = bundle.join(atomic::manager_filename());
@@ -1574,7 +1575,7 @@ fn cmd_install_with_manifest(
         )?;
         ui::phase_done("Assets", &format_assets_summary(provision_tier, &assets));
     }
-    versions.record_install(&staging.join("manager"))?;
+    versions.record_install(&staging.join("manager"), install_identity)?;
     versions.record_bundle(&staging, paths.plugin_filename)?;
     versions.save(&staging)?;
 
@@ -1792,7 +1793,7 @@ fn cmd_update_reviewed(
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let mut cfg =
         NeonConfig::from_install(&original, &paths.config_dir).map_err(|e| e.to_string())?;
-    provision::Versions::load(paths, false)?;
+    let previous = provision::Versions::load(paths, false)?;
     if offline && !install_files_complete(paths) {
         return Err(
             "Offline update needs a complete Neon installation; run neon install or neon update online first"
@@ -1830,40 +1831,54 @@ fn cmd_update_reviewed(
     } else {
         let release = provision::resolve_release(cfg.updates.channel)?;
         ui::clear_live();
-        let previous = provision::Versions::load(paths, false)?;
-        if update_requires_consent(
-            &previous,
-            &release,
-            channel,
-            load_existing_config(paths)?.updates.channel,
-        ) && !yes
+        Some(release)
+    };
+    let validate = || -> Result<(), String> {
+        if settings::read(&paths.neon_toml_path())? != original
+            || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
+            || provision::Versions::load(paths, false)? != previous
+        {
+            return Err("Settings or release receipt changed during update. Retry.".into());
+        }
+        Ok(())
+    };
+    validate()?;
+    if let Some(release) = &resolved {
+        previous.require_release_checksum(&release.tag, &release.expected_hash)?;
+        if mutation.is_none()
+            && update_requires_consent(
+                &previous,
+                release,
+                channel,
+                load_existing_config(paths)?.updates.channel,
+            )
+            && !yes
         {
             return Err("This release change requires confirmation. Run neon update again to review the exact target.".into());
         }
-        Some(release)
-    };
+    }
     if let Some(release) = &resolved
         && !force
         && !repair
         && channel.is_none()
+        && previous.release_tag() == Some(release.tag.as_str())
+        && previous
+            .source("neon")
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.expected_hash))
+        && install_files_complete(paths)
+        && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
+            .is_ok_and(|manifest| previous.intact(paths, &manifest, cfg.effective_tier()))
+        && launch::script_opts_intact(&paths.config_dir)
+        && launch::script_opts_match(&paths.config_dir, &cfg)
+        && !launch::drifted(&paths.config_dir.join("mpv.conf"))
+        && !launch::drifted(&paths.config_dir.join("input.conf"))
     {
-        let versions = provision::Versions::load(paths, false)?;
-        if versions.source("neon") == Some(release.expected_hash.as_str())
-            && install_files_complete(paths)
-            && Manifest::from_json_str(provision::EMBEDDED_MANIFEST)
-                .is_ok_and(|manifest| versions.intact(paths, &manifest, cfg.effective_tier()))
-            && launch::script_opts_intact(&paths.config_dir)
-            && launch::script_opts_match(&paths.config_dir, &cfg)
-            && !launch::drifted(&paths.config_dir.join("mpv.conf"))
-            && !launch::drifted(&paths.config_dir.join("input.conf"))
-        {
-            ui::phase_done("Release", &format!("{ch_label} (up to date)"));
-            if launch::sync_locked(paths)? {
-                ui::phase_done("Config", "applied local edits");
-            }
-            ui::outro("Already up to date.");
-            return Ok(());
+        ui::phase_done("Release", &format!("{ch_label} (up to date)"));
+        if launch::sync_locked(paths)? {
+            ui::phase_done("Config", "applied local edits");
         }
+        ui::outro("Already up to date.");
+        return Ok(());
     }
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
@@ -1922,20 +1937,13 @@ fn cmd_update_reviewed(
     if offline {
         compile_stage(&cfg, paths, &staging)?;
     } else {
+        validate()?;
         target_compile(paths, &staging)?;
         if let Some(mut versions) = pending_receipt {
             versions.record_bundle(&staging, paths.plugin_filename)?;
             versions.save(&staging)?;
         }
     }
-    let validate = || -> Result<(), String> {
-        if settings::read(&paths.neon_toml_path())? != original
-            || launch::UpdateInputs::capture(&paths.config_dir)? != inputs
-        {
-            return Err("Settings changed during update. Retry.".into());
-        }
-        Ok(())
-    };
     validate()?;
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     validate()?;
@@ -2537,17 +2545,18 @@ fn remove_prefixed_entries(dir: &Path, failures: &mut Vec<String>) {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Result<bool, String> {
+fn schedule_windows_self_cleanup(
+    root_dir: &Path,
+    expected: Option<&str>,
+    guard: &atomic::ManagerLock,
+) -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let manager = root_dir.join("neon.exe");
     let verified = match atomic::regular_file_metadata(&manager) {
-        Ok(None) => {
-            remove_dir_if_empty(root_dir);
-            return Ok(false);
-        }
+        Ok(None) => return Ok(false),
         Ok(Some(_)) => expected.is_some_and(|hash| {
             provision::digest(&manager).is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
         }),
@@ -2571,7 +2580,6 @@ fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Res
     let installed = manager.canonicalize().map_err(|e| e.to_string())?;
     if exe != installed {
         std::fs::remove_file(&manager).map_err(|e| format!("remove manager: {e}"))?;
-        remove_dir_if_empty(root_dir);
         ui::phase_done("Binary", &format!("removed {}", manager.display()));
         return Ok(false);
     }
@@ -2585,7 +2593,17 @@ fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Res
     let powershell = platform::env_absolute_path("SystemRoot")
         .ok_or("Cannot locate Windows PowerShell")?
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    neon_core::child_env::command(powershell)
+    let token = match guard.prepare_cleanup_token() {
+        Ok(token) => token,
+        Err(error) => {
+            ui::phase_warn(
+                "Binary",
+                &format!("{error}; remove neon.exe manually after closing Neon"),
+            );
+            return Ok(false);
+        }
+    };
+    let scheduled = neon_core::child_env::command(powershell)
         .current_dir(std::env::temp_dir())
         .args([
             "-NoProfile",
@@ -2595,6 +2613,7 @@ fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Res
         ])
         .env("NEON_CLEANUP_ROOT", root)
         .env("NEON_CLEANUP_PID", std::process::id().to_string())
+        .env("NEON_CLEANUP_TOKEN", token)
         .env(
             "NEON_CLEANUP_DIGEST",
             expected.ok_or("Missing manager receipt")?,
@@ -2603,8 +2622,16 @@ fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Res
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("schedule self-cleanup: {e}"))?;
+        .spawn();
+    if let Err(error) = scheduled {
+        ui::phase_warn(
+            "Binary",
+            &format!(
+                "could not schedule removal ({error}); remove neon.exe manually after closing Neon"
+            ),
+        );
+        return Ok(false);
+    }
     Ok(true)
 }
 
@@ -2617,19 +2644,27 @@ fn remove_dir_if_empty(dir: &Path) {
 }
 
 fn uninstall_outro(purge_user: bool, root_dir: &Path, config_dir: &Path) -> String {
-    if purge_user && !root_dir.exists() {
-        format!("Neon uninstalled from {}.", root_dir.display())
-    } else if purge_user {
-        format!(
-            "Neon uninstalled from {}; unverified or unrelated files were kept.",
-            root_dir.display()
-        )
-    } else {
-        format!(
+    if !purge_user {
+        return format!(
             "Neon managed files removed from {}; user files kept in {}.",
             root_dir.display(),
             config_dir.display()
+        );
+    }
+    let additional = match std::fs::read_dir(root_dir) {
+        Ok(entries) => entries.into_iter().any(|entry| {
+            entry.is_err()
+                || entry.is_ok_and(|entry| entry.file_name() != atomic::ROOT_MANAGER_LOCK)
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if additional {
+        format!(
+            "Neon uninstalled from {}; additional or unverified files remain.",
+            root_dir.display()
         )
+    } else {
+        format!("Neon uninstalled from {}.", root_dir.display())
     }
 }
 
@@ -2860,10 +2895,12 @@ fn update_requires_consent(
     current: UpdateChannel,
 ) -> bool {
     selected_channel(channel, current) != current
-        || versions
-            .release_tag()
-            .and_then(|tag| provision::compare_release_tags(tag, &release.tag))
-            == Some(std::cmp::Ordering::Greater)
+        || !matches!(
+            versions
+                .release_tag()
+                .and_then(|tag| provision::compare_release_tags(tag, &release.tag)),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        )
 }
 
 fn repair_identity(versions: &provision::Versions) -> Result<(&str, &str), String> {
@@ -3019,6 +3056,7 @@ fn mutation_review(
             let release = provision::resolve_release(target_channel);
             ui::clear_live();
             let release = release?;
+            versions.require_release_checksum(&release.tag, &release.expected_hash)?;
             if update_requires_consent(&versions, &release, *channel, cfg.updates.channel) {
                 let lines = vec![
                     format!("Target: {}", paths.root_dir.display()),
@@ -3308,6 +3346,10 @@ fn run_uninstall(
             paths.root_dir.display()
         ));
     }
+    let _root_guard = match guard {
+        Some(guard) => guard,
+        None => atomic::lock(&paths.root_dir)?,
+    };
     atomic::validate_destination_ancestors(
         &paths.root_dir,
         &atomic::ownership_path(&paths.config_dir),
@@ -3568,8 +3610,6 @@ fn run_uninstall(
         }
     }
 
-    drop(guard);
-    remove_path(&paths.root_dir.join(".neon-manager"), &mut failures);
     #[cfg(unix)]
     {
         let manager = paths.root_dir.join("neon");
@@ -3636,9 +3676,12 @@ fn run_uninstall(
     }
     #[cfg(target_os = "windows")]
     if failures.is_empty()
-        && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref())?
+        && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref(), &_root_guard)?
     {
-        ui::phase_done("Binary", "scheduled neon.exe and install directory cleanup");
+        ui::phase_info(
+            "Binary",
+            "removal scheduled after exit; if neon.exe remains, remove it manually after closing Neon",
+        );
     }
 
     if !failures.is_empty() {
@@ -3647,9 +3690,10 @@ fn run_uninstall(
             failures.join("\n  ")
         ));
     }
-    if purge_user && paths.config_dir == paths.root_dir {
-        remove_dir_if_empty(&paths.root_dir);
-    }
+    ui::phase_info(
+        "Install directory",
+        "coordination lock kept for safe reinstall",
+    );
 
     if ["cache/neon_cache", "cache/shaders", "watch_later"]
         .iter()
@@ -3963,11 +4007,11 @@ echo neon-compiled-v1
             paths.config_dir.join("installed-versions.json"),
             paths.root_dir.join("install.log"),
             paths.root_dir.join(".neon-swap-456"),
-            paths.root_dir.join(".neon-manager"),
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
         }
         for kept in [
+            paths.root_dir.join(atomic::ROOT_MANAGER_LOCK),
             paths.config_dir.join("cache/neon_cache/holiday.jpg"),
             paths.root_dir.join("snapshots/snap-1/notes.txt"),
             paths.root_dir.join(".neon-stage-123/user.txt"),
@@ -4065,7 +4109,6 @@ echo neon-compiled-v1
             paths.config_dir.join("mpv.conf"),
             paths.config_dir.join("scripts/neon_ui"),
             paths.config_dir.join("cache"),
-            paths.root_dir.join(".neon-manager"),
             paths.config_dir.join("neon.toml"),
             paths.config_dir.join("neon.previous.toml"),
             paths.config_dir.join("neon.pre-migration.toml"),
@@ -4090,6 +4133,7 @@ echo neon-compiled-v1
         ] {
             assert!(!removed.exists(), "expected removed: {}", removed.display());
         }
+        assert!(paths.root_dir.join(atomic::ROOT_MANAGER_LOCK).is_file());
         assert!(
             paths
                 .config_dir
@@ -4247,7 +4291,7 @@ echo neon-compiled-v1
     }
 
     #[test]
-    fn apply_is_transactional_and_removes_stale_script_opts() {
+    fn apply_is_transactional_and_preserves_unrelated_script_opts() {
         let base = std::env::temp_dir().join(format!("neon-apply-tx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let paths = InstallPaths::resolve(Some(&base));
@@ -4266,7 +4310,10 @@ echo neon-compiled-v1
         )
         .unwrap();
         cmd_apply(&paths).unwrap();
-        assert!(!paths.config_dir.join("script-opts/stale.conf").exists());
+        assert_eq!(
+            std::fs::read_to_string(paths.config_dir.join("script-opts/stale.conf")).unwrap(),
+            "stale"
+        );
         assert!(paths.config_dir.join("script-opts/custom.conf").is_file());
         assert!(paths.config_dir.join("script-opts/modernz.conf").is_file());
         assert_ne!(
@@ -4275,14 +4322,27 @@ echo neon-compiled-v1
         );
         let receipt = atomic::load_ownership(&paths.config_dir).unwrap().unwrap();
         assert!(
-            !receipt
+            receipt
                 .config_files
                 .contains(&"script-opts/stale.conf".to_string())
+        );
+        assert!(
+            !receipt
+                .config_files
+                .contains(&"script-opts/custom.conf".to_string())
         );
         cmd_preset(&paths, CliPreset::Potplayer).unwrap();
         let toml = std::fs::read_to_string(paths.neon_toml_path()).unwrap();
         assert!(toml.contains("potplayer"), "{toml}");
         assert!(paths.config_dir.join("input.conf").is_file());
+        assert_eq!(
+            std::fs::read_to_string(paths.config_dir.join("script-opts/stale.conf")).unwrap(),
+            "stale"
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.config_dir.join("script-opts/custom.conf")).unwrap(),
+            "keep"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4582,6 +4642,98 @@ echo neon-compiled-v1
     }
 
     #[test]
+    fn uninstall_preserves_same_root_lock_for_waiting_managers() {
+        let base = atomic::staging(&std::env::temp_dir()).unwrap();
+        let paths = InstallPaths::resolve(Some(&base));
+        seed_install(&paths.root_dir, &paths.config_dir);
+        let guard = atomic::lock(&paths.root_dir).unwrap();
+        let waiting = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(paths.root_dir.join(atomic::ROOT_MANAGER_LOCK))
+            .unwrap();
+        assert!(waiting.try_lock().is_err());
+        run_uninstall(&paths, true, Some(guard), false).unwrap();
+        waiting.try_lock().unwrap();
+        assert!(
+            atomic::lock(&paths.root_dir).is_err(),
+            "a waiting manager and a new manager must contend on the same lock after uninstall"
+        );
+        waiting.unlock().unwrap();
+        drop(waiting);
+        drop(atomic::lock(&paths.root_dir).unwrap());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deferred_windows_cleanup_obeys_same_lock_and_generation() {
+        let base = atomic::staging(&std::env::temp_dir()).unwrap();
+        let paths = InstallPaths::resolve(Some(&base));
+        let manager = paths.root_dir.join("neon.exe");
+        std::fs::write(&manager, "manager").unwrap();
+        let digest = provision::digest(&manager).unwrap();
+        let system = platform::env_absolute_path("SystemRoot").unwrap();
+        let mut parent = std::process::Command::new(system.join("System32/cmd.exe"))
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let parent_id = parent.id().to_string();
+        assert!(parent.wait().unwrap().success());
+        let powershell = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let run = |token: &str| {
+            std::process::Command::new(&powershell)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    include_str!("windows_cleanup.ps1"),
+                ])
+                .env("NEON_CLEANUP_ROOT", &base)
+                .env("NEON_CLEANUP_PID", &parent_id)
+                .env("NEON_CLEANUP_TOKEN", token)
+                .env("NEON_CLEANUP_DIGEST", &digest)
+                .output()
+                .unwrap()
+        };
+        let guard = atomic::lock(&base).unwrap();
+        let old = guard.prepare_cleanup_token().unwrap();
+        assert!(!run(&old).status.success(), "helper entered held lock");
+        assert!(manager.is_file());
+        drop(guard);
+        drop(atomic::lock(&base).unwrap());
+        assert!(!run(&old).status.success(), "stale helper deleted manager");
+        assert!(manager.is_file());
+
+        let guard = atomic::lock(&base).unwrap();
+        let fresh = guard.prepare_cleanup_token().unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let receipt = paths.config_dir.join("installed-versions.json");
+        std::fs::write(&receipt, "{}").unwrap();
+        drop(guard);
+        assert!(
+            !run(&fresh).status.success(),
+            "helper ignored reinstall receipt"
+        );
+        assert!(manager.is_file());
+        std::fs::remove_file(receipt).unwrap();
+        let guard = atomic::lock(&base).unwrap();
+        let fresh = guard.prepare_cleanup_token().unwrap();
+        drop(guard);
+        let result = run(&fresh);
+        assert!(
+            result.status.success(),
+            "cleanup failed: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!manager.exists());
+        assert!(base.join(atomic::ROOT_MANAGER_LOCK).is_file());
+        drop(atomic::lock(&base).unwrap());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn u20_missing_config_on_existing_install_offers_recovery() {
         let base = std::env::temp_dir().join(format!("neon-u20-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4701,6 +4853,73 @@ echo neon-compiled-v1
         std::fs::copy(std::env::current_exe().unwrap(), &manager).unwrap();
         assert!(!foreign_mpv_install(&paths, &opts));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_requires_review_for_unknown_or_newer_installed_release() {
+        let release = provision::release_fixture("v0.1.0-beta.10", &"a".repeat(64));
+        for (tag, expected) in [
+            (None, true),
+            (Some("unrecognized"), true),
+            (Some("v0.1.0-beta.11"), true),
+            (Some("v0.1.0-beta.10"), false),
+            (Some("v0.1.0-beta.9"), false),
+        ] {
+            let versions: provision::Versions =
+                serde_json::from_value(serde_json::json!({"release_tag": tag, "files": {}}))
+                    .unwrap();
+            assert_eq!(
+                update_requires_consent(&versions, &release, None, UpdateChannel::Beta),
+                expected,
+                "{tag:?}"
+            );
+            assert!(update_requires_consent(
+                &versions,
+                &release,
+                Some(CliChannel::Beta),
+                UpdateChannel::Stable
+            ));
+        }
+    }
+
+    #[test]
+    fn approved_update_cannot_replace_known_tag_checksum_with_force_or_yes() {
+        let base =
+            std::env::temp_dir().join(format!("neon-immutable-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = InstallPaths::resolve(Some(&base));
+        seed_install(&paths.root_dir, &paths.config_dir);
+        let tag = "v0.1.0-beta.10";
+        let receipt = paths.config_dir.join("installed-versions.json");
+        let known = serde_json::json!({
+            "release_tag": tag,
+            "files": {"neon": ["a".repeat(64), "c".repeat(64)]}
+        })
+        .to_string();
+        std::fs::write(&receipt, &known).unwrap();
+        let settings = settings::read(&paths.neon_toml_path()).unwrap();
+        let cache = paths.root_dir.join(".neon-release");
+        std::fs::write(&cache, b"original cache").unwrap();
+        for force in [false, true] {
+            for yes in [false, true] {
+                let plan = MutationPlan::Update {
+                    release: provision::release_fixture(tag, &"b".repeat(64)),
+                    settings: settings.clone(),
+                    inputs: launch::UpdateInputs::capture(&paths.config_dir).unwrap(),
+                    versions: provision::Versions::load(&paths, false).unwrap(),
+                    repair: false,
+                };
+                let error =
+                    cmd_update_reviewed(&paths, true, None, false, force, true, yes, Some(&plan))
+                        .unwrap_err();
+                assert!(error.contains("Published checksum"), "{error}");
+                assert_eq!(std::fs::read_to_string(&receipt).unwrap(), known);
+                assert_eq!(std::fs::read(&cache).unwrap(), b"original cache");
+                assert_eq!(settings::read(&paths.neon_toml_path()).unwrap(), settings);
+                assert!(!atomic::has_transaction_journal(&paths.root_dir));
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -259,7 +259,26 @@ fn uninstall_from_root_manager_removes_path_manager_and_shell_entries() {
         "set -gx EDITOR vim\nfish_add_path \"$HOME/.local/bin\"\n",
     )
     .unwrap();
+    let waiting = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".neon-manager"))
+        .unwrap();
     run(&root.join("neon"), &["uninstall", "--yes"]);
+    assert!(root.join(".neon-manager").is_file());
+    waiting.try_lock().unwrap();
+    let contender = run_neon(
+        std::path::Path::new(env!("CARGO_BIN_EXE_neon")),
+        &home,
+        &["--dir", root.to_str().unwrap(), "apply"],
+    );
+    assert!(!contender.status.success());
+    assert!(
+        String::from_utf8_lossy(&contender.stderr).contains("Another Neon command"),
+        "{contender:?}"
+    );
+    waiting.unlock().unwrap();
+    drop(waiting);
     assert!(!bin.exists(), "PATH manager was left behind");
     assert_eq!(
         fs::read_to_string(home.join(".bash_profile")).unwrap(),
@@ -419,11 +438,13 @@ fn uninstall_preserves_path_manager_recorded_to_another_installation() {
     );
     let bin_removed = !bin.exists();
     let marker_removed = !bin.parent().unwrap().join(".neon-manager-owner").exists();
+    let desktop_kept = desktop.is_file();
     let profile_after = fs::read_to_string(home.join(".bashrc")).unwrap();
     fs::remove_dir_all(base).unwrap();
     assert!(output.status.success());
     assert!(bin_removed, "recorded owner's PATH manager was left behind");
     assert!(marker_removed, "ownership marker was left behind");
+    assert!(desktop_kept, "unverified legacy desktop entry was removed");
     assert_eq!(profile_after, "");
 }
 

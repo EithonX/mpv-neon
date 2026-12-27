@@ -2624,6 +2624,48 @@ do
     check("explicit typed UNC is a single literal load argument",commands[#commands][1]=="loadfile"
         and commands[#commands][2]==[[\\remote.example\share\a.mkv]])
     package.config=old_platform
+    local rejected={
+        "-", "edl://%23%23%23", "lavf://https://example.invalid/film",
+        "av://dshow:video=Camera", "fd://0", "memory://abc", "ytdl://example.invalid",
+        "smb://remote.example/share/a.mkv", "HTTPS://user:secret@example.invalid/a",
+        "https://user@example.invalid", "https://user%40example.invalid/a",
+        "https://example.invalid\\@other.invalid/a", "https:///a", "https://",
+        "http:example.invalid", "http://host bad/a", "https://example.invalid:bad/a",
+        "http://[::1]80/a", "https://example.invalid:65536/a", "https://example.invalid:/a",
+        "123://example.invalid/a", "_unknown://example.invalid/a",
+    }
+    for _,value in ipairs(rejected) do
+        props["clipboard/text"]=value
+        local before=#commands
+        Pages.open_clipboard()
+        check("unsafe clipboard refuses before loadfile: "..value,#commands==before+1
+            and commands[#commands][1]=="osd"
+            and (commands[#commands][2]=="Enter the path or URL explicitly"
+                 or commands[#commands][2]=="Enter a network path explicitly"))
+        Pages.open_file()
+        picker.submit(value)
+        check("explicit input retains exact load argument: "..value,commands[#commands][1]=="loadfile"
+            and commands[#commands][2]==value)
+    end
+    for value,expected in pairs({
+        ["https://example.invalid/a b.mkv"]="https://example.invalid/a b.mkv",
+        ["https://example.invalid:8443?token=a@b"]="https://example.invalid:8443?token=a@b",
+        ["http://[::1]:8080/a"]="http://[::1]:8080/a",
+        ["file:///tmp/a%20b.mkv"]="/tmp/a b.mkv",
+        ["/tmp/title:part.mkv"]="/tmp/title:part.mkv",
+        ["./title:part.mkv"]="./title:part.mkv",
+    }) do
+        props["clipboard/text"]=value
+        Pages.open_clipboard()
+        check("ordinary clipboard retains exact load argument: "..value,commands[#commands][1]=="loadfile"
+            and commands[#commands][2]==expected)
+    end
+    package.config="\\"
+    props["clipboard/text"]=[[C:\Movies\a.mkv]]
+    Pages.open_clipboard()
+    check("Windows drive path remains available",commands[#commands][1]=="loadfile"
+        and commands[#commands][2]==[[C:\Movies\a.mkv]])
+    package.config=old_platform
     props["clipboard/text"]="/tmp/film.mkv"
     package.loaded.mp.set_property=function(key,value)
         if key=="clipboard/text" or key=="loop-playlist" then return false end

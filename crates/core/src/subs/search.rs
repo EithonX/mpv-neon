@@ -88,10 +88,149 @@ pub fn parse_subtitles(content: &str) -> Vec<SubtitleCue> {
     }
 }
 
+const DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+const DOWNLOAD_CUE_BYTES: usize = 16 * 1024;
+const DOWNLOAD_CUES: usize = 20_000;
+const DOWNLOAD_ACTIVE_CUES: usize = 32;
+const DOWNLOAD_ACTIVE_BYTES: usize = 64 * 1024;
+const INVALID_SRT: &str = "Invalid SRT download";
+const SRT_LIMIT: &str = "SRT download exceeds caption limits";
+
+fn download_timestamp(value: &str) -> Option<u64> {
+    let (hours, rest) = value.split_once(':')?;
+    let (minutes, rest) = rest.split_once(':')?;
+    let (seconds, millis) = rest.split_once([',', '.'])?;
+    if !(1..=3).contains(&hours.len())
+        || minutes.len() != 2
+        || seconds.len() != 2
+        || millis.len() != 3
+        || ![hours, minutes, seconds, millis]
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hours: u64 = hours.parse().ok()?;
+    let minutes: u64 = minutes.parse().ok()?;
+    let seconds: u64 = seconds.parse().ok()?;
+    let millis: u64 = millis.parse().ok()?;
+    (minutes < 60 && seconds < 60)
+        .then_some(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+}
+
+fn download_timing(line: &str) -> Option<(u64, u64)> {
+    let (start, rest) = line.split_once("-->")?;
+    let start = download_timestamp(start.trim())?;
+    let mut rest = rest.split_whitespace();
+    let end = download_timestamp(rest.next()?)?;
+    for position in rest {
+        let (key, value) = position.split_once(':')?;
+        if !matches!(key, "X1" | "X2" | "Y1" | "Y2") || value.parse::<i32>().is_err() {
+            return None;
+        }
+    }
+    (end > start).then_some((start, end))
+}
+
+fn hidden_download_timing(line: &str) -> bool {
+    // FFmpeg's SRT reader splits lines beyond its 4095-byte payload buffer.
+    // Preserve the conservative guard for those lines, including later arrows.
+    if line.len() > 4095 {
+        return line
+            .rsplit_once("-->")
+            .is_some_and(|(prefix, _)| prefix.contains(':'));
+    }
+    let Some((prefix, _)) = line.trim_start().split_once("-->") else {
+        return false;
+    };
+    let prefix = prefix.strip_prefix(['+', '-']).unwrap_or(prefix);
+    let digits = prefix.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && prefix.as_bytes().get(digits) == Some(&b':')
+}
+
+/// Validates complete online SRT payloads before handing them to the renderer.
+/// These limits do not restrict user-provided local subtitles or dialogue search.
+pub fn validate_downloaded_srt(data: &str) -> Result<(), &'static str> {
+    let data = data.trim_start_matches('\u{feff}').trim();
+    if data.len() > DOWNLOAD_BYTES || data.lines().any(|line| line.len() > DOWNLOAD_CUE_BYTES) {
+        return Err(SRT_LIMIT);
+    }
+    if data
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || data
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .any(|(idx, b)| *b == b'\r' && data.as_bytes().get(idx + 1) != Some(&b'\n'))
+    {
+        return Err(INVALID_SRT);
+    }
+    let mut lines = data.lines().peekable();
+    let mut events = Vec::new();
+    let mut visible = false;
+    while let Some(line) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if events.len() / 2 == DOWNLOAD_CUES {
+            return Err(SRT_LIMIT);
+        }
+        if line.trim().parse::<u32>().is_err() {
+            return Err(INVALID_SRT);
+        }
+        let (start, end) = lines.next().and_then(download_timing).ok_or(INVALID_SRT)?;
+        let mut caption_bytes = 0;
+        while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
+            let line = lines.next().ok_or(INVALID_SRT)?;
+            let text = line.trim();
+            if text.eq_ignore_ascii_case("[events]")
+                || text.eq_ignore_ascii_case("[script info]")
+                || hidden_download_timing(line)
+            {
+                return Err(INVALID_SRT);
+            }
+            visible = visible || !strip_ass_and_html_tags(text).is_empty();
+            caption_bytes += line.len() + 1;
+            if caption_bytes > DOWNLOAD_CUE_BYTES {
+                return Err(SRT_LIMIT);
+            }
+        }
+        if caption_bytes == 0 {
+            return Err(INVALID_SRT);
+        }
+        events.push((start, true, caption_bytes));
+        events.push((end, false, caption_bytes));
+    }
+    if events.is_empty() || !visible {
+        return Err(INVALID_SRT);
+    }
+    // Ends sort before starts at the same timestamp, so adjacent cues do not overlap.
+    events.sort_unstable();
+    let (mut active, mut bytes) = (0usize, 0usize);
+    for (_, starts, caption_bytes) in events {
+        if starts {
+            active += 1;
+            bytes += caption_bytes;
+            if active > DOWNLOAD_ACTIVE_CUES || bytes > DOWNLOAD_ACTIVE_BYTES {
+                return Err(SRT_LIMIT);
+            }
+        } else {
+            active -= 1;
+            bytes -= caption_bytes;
+        }
+    }
+    Ok(())
+}
+
 fn strip_prefix_ignore_ascii_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     let head = line.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &line[prefix.len()..])
+}
+
+fn ass_format_columns(rest: &str) -> Vec<&str> {
+    rest.split(',').take(65).map(str::trim).collect()
 }
 
 pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
@@ -112,14 +251,17 @@ pub(crate) fn parse_ass(content: &str) -> Vec<SubtitleCue> {
             continue;
         }
         if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Format:") {
-            let cols: Vec<String> = rest
-                .split(',')
-                .map(|c| c.trim().to_ascii_lowercase())
-                .collect();
+            let cols = ass_format_columns(rest);
             total_cols = cols.len();
-            start_idx = cols.iter().position(|c| c == "start");
-            end_idx = cols.iter().position(|c| c == "end");
-            text_idx = cols.iter().position(|c| c == "text");
+            if total_cols > 64 {
+                start_idx = None;
+                end_idx = None;
+                text_idx = None;
+                continue;
+            }
+            start_idx = cols.iter().position(|c| c.eq_ignore_ascii_case("start"));
+            end_idx = cols.iter().position(|c| c.eq_ignore_ascii_case("end"));
+            text_idx = cols.iter().position(|c| c.eq_ignore_ascii_case("text"));
             continue;
         }
         if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Dialogue:") {
@@ -222,7 +364,7 @@ fn checked_timestamp(h: f64, m: f64, sec: f64) -> Option<f64> {
 
 fn parse_srt_vtt_time(s: &str) -> Option<f64> {
     let clean = s.replace(',', ".");
-    let parts: Vec<&str> = clean.split(':').collect();
+    let parts: Vec<&str> = clean.splitn(4, ':').collect();
     match parts.len() {
         3 => {
             let h: f64 = parts[0].parse().ok()?;
@@ -278,6 +420,116 @@ pub fn search_cues(cues: &[SubtitleCue], query: &str, limit: usize) -> Vec<Searc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_srt_counts_concurrent_events_and_raw_text_without_restricting_adjacent_cues() {
+        let cue = |n, start, end, text: &str| format!("{n}\n{start} --> {end}\n{text}\n\n");
+        let valid = "\u{feff}1\r\n00:00:00,000 --> 00:00:02,000\r\n<i>Été</i>\r\n世界\r\n\r\n2\r\n00:00:01.000 --> 00:00:03.000 X1:10 X2:120 Y1:10 Y2:40\r\nA --> B";
+        assert_eq!(validate_downloaded_srt(valid), Ok(()));
+        let mut exact = String::new();
+        for n in 1..=DOWNLOAD_ACTIVE_CUES {
+            exact.push_str(&cue(n, "00:00:02,000", "00:00:03,000", "second"));
+            exact.push_str(&cue(
+                n + DOWNLOAD_ACTIVE_CUES,
+                "00:00:01,000",
+                "00:00:02,000",
+                "first",
+            ));
+        }
+        assert_eq!(validate_downloaded_srt(&exact), Ok(()));
+        exact.push_str(&cue(99, "00:00:01,500", "00:00:02,500", "overlap"));
+        assert_eq!(validate_downloaded_srt(&exact), Err(SRT_LIMIT));
+        let raw = format!("{{{}}}x", "a".repeat(14_000));
+        let layers: String = (1..=5)
+            .map(|n| cue(n, "00:00:01,000", "00:00:02,000", &raw))
+            .collect();
+        assert_eq!(validate_downloaded_srt(&layers), Err(SRT_LIMIT));
+        let layers: String = (1..=4)
+            .map(|n| cue(n, "00:00:01,000", "00:00:02,000", &raw))
+            .collect();
+        assert_eq!(validate_downloaded_srt(&layers), Ok(()));
+    }
+
+    #[test]
+    fn online_srt_distinguishes_dialogue_arrows_from_hidden_timing() {
+        let caption = |line: &str| format!("1\n00:00:00,000 --> 00:00:02,000\nFirst\n{line}\nLast");
+        for line in [
+            "Time: A --> B",
+            "- Time: A --> B",
+            "2026 note: A --> B",
+            "Time: 00:00:00,500 --> 00:00:01,500",
+        ] {
+            assert_eq!(validate_downloaded_srt(&caption(line)), Ok(()), "{line}");
+        }
+        for line in [
+            "+0:00:00,500 --> 0:00:01,500",
+            "-0:00:00,500 --> 0:00:01,500",
+            " 0:00:00,500 --> 0:00:01,500",
+            "00:00:00,000 --> nonsense",
+        ] {
+            assert_eq!(
+                validate_downloaded_srt(&caption(line)),
+                Err(INVALID_SRT),
+                "{line}"
+            );
+        }
+        let padding = format!("A --> B{}", "x".repeat(4095 - "A --> B".len()));
+        let long_line = format!("{padding}00:00:00,500 --> 00:00:01,500");
+        assert_eq!(
+            validate_downloaded_srt(&caption(&long_line)),
+            Err(INVALID_SRT)
+        );
+    }
+
+    #[test]
+    fn online_srt_rejects_unbounded_total_cues_and_hidden_timing() {
+        let timestamp = |secs: usize| {
+            format!(
+                "{:02}:{:02}:{:02},000",
+                secs / 3600,
+                (secs / 60) % 60,
+                secs % 60
+            )
+        };
+        let many: String = (0..DOWNLOAD_CUES)
+            .map(|n| {
+                format!(
+                    "{}\n{} --> {}\nx\n\n",
+                    n + 1,
+                    timestamp(n),
+                    timestamp(n + 1)
+                )
+            })
+            .collect();
+        assert!(many.len() < DOWNLOAD_BYTES);
+        assert_eq!(validate_downloaded_srt(&many), Ok(()));
+        let too_many = format!(
+            "{many}99999\n{} --> {}\nx\n",
+            timestamp(DOWNLOAD_CUES),
+            timestamp(DOWNLOAD_CUES + 1)
+        );
+        assert_eq!(validate_downloaded_srt(&too_many), Err(SRT_LIMIT));
+        for bad in [
+            "1\n00:00:00,000 --> 00:00:01,000\nGood\n2\n00:00:00,000 --> 00:00:01,000\nHidden",
+            "1\n00:00:00,000 --> 00:00:01,000\nGood\n\n2\n00:00:02,000 --> nonsense\nBad",
+            "1\n00:00:00,000 --> 00:00:01,000\n<i></i>",
+        ] {
+            assert_eq!(validate_downloaded_srt(bad), Err(INVALID_SRT), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ass_format_column_scan_is_bounded_before_allocation_and_recovers_after_invalid_format() {
+        let commas = ",".repeat(4_000_000);
+        assert_eq!(ass_format_columns(&commas).len(), 65);
+        let ass = format!(
+            "[Events]\nFormat: Start,End,Text\nDialogue: 0:00:01,0:00:02,Before\nFormat: Start,End,Text{commas}\nDialogue: 0:00:01,0:00:02,Rejected\nFormat: Start,Text,End\nDialogue: 0:00:01,After, with comma,0:00:02"
+        );
+        let cues = parse_ass(&ass);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Before");
+        assert_eq!(cues[1].text, "After, with comma");
+    }
 
     #[test]
     fn ass_text_between_timestamps_preserves_commas() {

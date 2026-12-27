@@ -239,6 +239,8 @@ function M.open_clipboard()
     local path,reason=R.clean_clipboard_path(mp.get_property("clipboard/text"))
     if reason=="remote" then
         R.notice(T("Enter a network path explicitly"),1.8)
+    elseif reason=="explicit" then
+        R.notice(T("Enter the path or URL explicitly"),1.8)
     elseif path=="" then
         R.notice(T("Clipboard is empty"),1.5)
     elseif not mp.commandv("loadfile",path,"replace") then

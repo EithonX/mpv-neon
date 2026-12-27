@@ -335,8 +335,34 @@ const MEDIA_EXTS: &str =
     ".mkv .mp4 .webm .avi .mov .m4v .ts .m2ts .flv .wmv .mp3 .flac .opus .m4a .wav";
 
 #[cfg(target_os = "windows")]
+fn system_command(program: &str) -> Result<std::process::Command, String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: buffer is writable for the supplied number of UTF-16 units.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err("Cannot locate Windows system directory".into());
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])).join(program);
+    if crate::atomic::regular_file_metadata(&path)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Err(format!(
+            "Windows system executable unavailable: {}",
+            path.display()
+        ));
+    }
+    Ok(neon_core::child_env::command(path))
+}
+
+#[cfg(target_os = "windows")]
 fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
-    let out = neon_core::child_env::command("reg.exe")
+    let out = system_command("reg.exe")?
         .args(["add", key])
         .args(value_args)
         .arg("/f")
@@ -353,9 +379,9 @@ fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn reg_delete(args: &[&str]) -> Result<(), String> {
-    let out = neon_core::child_env::command("reg.exe")
+    let out = system_command("reg.exe")?
         .args(["delete"])
         .args(args)
         .output()
@@ -375,34 +401,42 @@ fn reg_delete(args: &[&str]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_shortcut_target() -> Result<Option<String>, String> {
-    let Some(lnk) = windows_shortcut_path() else {
-        return Ok(None);
-    };
-    if !lnk.is_file() {
+fn windows_shortcut_matches(paths: &InstallPaths, lnk: &Path) -> Result<Option<bool>, String> {
+    validate_host_ancestors(lnk)?;
+    if crate::atomic::regular_file_metadata(lnk)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
         return Ok(None);
     }
-    let ps = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NEON_LNK);[Console]::Out.Write($s.TargetPath)";
-    let out = neon_core::child_env::command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps,
-        ])
-        .env("NEON_LNK", &lnk)
+    let ps = concat!(
+        "$ErrorActionPreference='Stop';",
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);",
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NEON_LNK);",
+        "[Console]::Out.Write((@{target=$s.TargetPath;arguments=$s.Arguments;workdir=$s.WorkingDirectory;",
+        "description=$s.Description}|ConvertTo-Json -Compress))"
+    );
+    let out = system_command("WindowsPowerShell/v1.0/powershell.exe")?
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("NEON_LNK", lnk)
         .output()
         .map_err(|e| format!("Read Start Menu shortcut: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "Read Start Menu shortcut failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err("Could not inspect existing Start Menu shortcut; kept unchanged.".into());
     }
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Read Start Menu shortcut: {e}"))?;
+    let args = format!("--dir \"{}\" open", strip_unc_prefix(&paths.root_dir));
     Ok(Some(
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        value["target"].as_str().is_some_and(|target| {
+            normalize_win_path(Path::new(target))
+                == normalize_win_path(&paths.root_dir.join("neon.exe"))
+        }) && value["workdir"].as_str().is_some_and(|dir| {
+            normalize_win_path(Path::new(dir)) == normalize_win_path(&paths.root_dir)
+        }) && value["arguments"]
+            .as_str()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(&args))
+            && value["description"].as_str() == Some("Neon Media Player"),
     ))
 }
 
@@ -419,10 +453,19 @@ fn windows_shortcut_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn create_windows_shortcut(mpv_path: &str, root_path: &str, manager: &str) -> Result<(), String> {
+fn create_windows_shortcut(
+    paths: &InstallPaths,
+    mpv_path: &str,
+    root_path: &str,
+    manager: &str,
+) -> Result<(), String> {
     let Some(lnk) = windows_shortcut_path() else {
         return Err("APPDATA is not set or not absolute; Start Menu shortcut not created".into());
     };
+    if windows_shortcut_matches(paths, &lnk)? == Some(false) {
+        return Err("Unverified Start Menu shortcut left unchanged.".into());
+    }
+    validate_host_ancestors(&lnk)?;
     if let Some(parent) = lnk.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -436,7 +479,7 @@ fn create_windows_shortcut(mpv_path: &str, root_path: &str, manager: &str) -> Re
         "$s.Description='Neon Media Player';",
         "$s.Save()"
     );
-    let out = neon_core::child_env::command("powershell.exe")
+    let out = system_command("WindowsPowerShell/v1.0/powershell.exe")?
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -581,12 +624,24 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                 paths.mpv_bin.display()
             )
         })?;
+        windows_registry_owned(paths)?;
+        let shortcut = windows_shortcut_path()
+            .ok_or("APPDATA is not set or not absolute; registration not changed")?;
+        if windows_shortcut_matches(paths, &shortcut)? == Some(false) {
+            return Err("Unverified Start Menu shortcut left unchanged.".into());
+        }
+        validate_windows_shims(&paths.root_dir)?;
         let mut failures: Vec<String> = Vec::new();
         let raw = exe.to_string_lossy();
         let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
         let root_str = strip_unc_prefix(&paths.root_dir);
         let neon_exe = strip_unc_prefix(&paths.root_dir.join("neon.exe"));
-        record_registration(&mut failures, write_windows_shims(&paths.root_dir));
+        write_windows_shims(&paths.root_dir)?;
+        let uninstall_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon";
+        reg_add(
+            uninstall_key,
+            &["/v", "InstallLocation", "/t", "REG_SZ", "/d", &root_str],
+        )?;
 
         let command = format!(r#""{neon_exe}" --dir "{root_str}" open -- "%1""#);
         let icon = format!("{path},0");
@@ -667,7 +722,6 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
             ),
         );
 
-        let uninstall_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon";
         let uninstall_cmd = format!(r#""{neon_exe}" --dir "{root_str}" uninstall"#);
         record_registration(
             &mut failures,
@@ -695,13 +749,6 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
             reg_add(
                 uninstall_key,
                 &["/v", "Publisher", "/t", "REG_SZ", "/d", "Neon"],
-            ),
-        );
-        record_registration(
-            &mut failures,
-            reg_add(
-                uninstall_key,
-                &["/v", "InstallLocation", "/t", "REG_SZ", "/d", &root_str],
             ),
         );
         record_registration(
@@ -742,7 +789,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 
         record_registration(
             &mut failures,
-            create_windows_shortcut(&path, &root_str, &neon_exe),
+            create_windows_shortcut(paths, &path, &root_str, &neon_exe),
         );
         registration_result(&failures)
     }
@@ -754,51 +801,15 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                     .into(),
             );
         };
-        let body = format_linux_desktop_entry(paths)?;
-        if let Some(parent) = desktop_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "desktop entry not created at {}: {e}",
-                    desktop_path.display()
-                )
-            })?;
-        }
-        crate::atomic::write_atomic(&desktop_path, body.as_bytes()).map_err(|e| {
-            format!(
-                "desktop entry not created at {}: {e}",
-                desktop_path.display()
-            )
-        })?;
-        Ok(())
+        register_linux_desktop(paths, &desktop_path)
     }
     #[cfg(target_os = "macos")]
     {
         let Some(app_dir) = macos_app_bundle_path() else {
             return Err("HOME is not set or not absolute; app bundle not created".into());
         };
-        let contents = app_dir.join("Contents");
-        let macos_dir = contents.join("MacOS");
-        std::fs::create_dir_all(&macos_dir)
-            .map_err(|e| format!("app bundle not created at {}: {e}", app_dir.display()))?;
-        let mut failures: Vec<String> = Vec::new();
-        let plist = format_macos_plist(env!("CARGO_PKG_VERSION"));
-        record_registration(
-            &mut failures,
-            std::fs::write(contents.join("Info.plist"), plist)
-                .map_err(|e| format!("Info.plist not written: {e}")),
-        );
-        let launcher = macos_dir.join("Neon");
-        record_registration(
-            &mut failures,
-            std::fs::write(&launcher, format_macos_launcher(paths))
-                .map_err(|e| format!("launcher not written: {e}")),
-        );
-        use std::os::unix::fs::PermissionsExt;
-        record_registration(
-            &mut failures,
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("launcher not made executable: {e}")),
-        );
+        register_macos_bundle(paths, &app_dir)?;
+        let mut failures = Vec::new();
         let mut lsregister = neon_core::child_env::command(
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
         );
@@ -822,32 +833,37 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 pub fn unregister_file_associations(paths: &InstallPaths) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
-        if let Some(loc) = registered_install_location()
-            && normalize_win_path(&loc) != normalize_win_path(&paths.root_dir)
-        {
-            return Ok(false);
+        match windows_registry_operation(paths, "", "owner") {
+            Ok(RegistryState::Owned) => {}
+            Ok(RegistryState::Absent) => return Ok(false),
+            _ => {
+                crate::ui::phase_warn("Desktop", "unverified Windows registration was kept");
+                return Ok(false);
+            }
         }
-        if let Some(target) = windows_shortcut_target()?
-            && [paths.mpv_bin.clone(), paths.root_dir.join("neon.exe")]
-                .iter()
-                .any(|exe| normalize_win_path(Path::new(&target)) == normalize_win_path(exe))
-            && let Some(lnk) = windows_shortcut_path()
-        {
-            std::fs::remove_file(&lnk).map_err(|e| format!("remove {}: {e}", lnk.display()))?;
+        let state = match windows_registry_operation(paths, "", "remove") {
+            Ok(state @ (RegistryState::Removed | RegistryState::RemovedWithForeign)) => state,
+            _ => {
+                crate::ui::phase_warn(
+                    "Desktop",
+                    "Windows registry cleanup incomplete; unverified data kept",
+                );
+                return Ok(false);
+            }
+        };
+        if state == RegistryState::RemovedWithForeign {
+            crate::ui::phase_warn("Desktop", "unverified registry values were kept");
         }
-        for key in [
-            r"HKCU\Software\Neon",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\neon.exe",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon",
-            r"HKCU\Software\Classes\Neon.Media",
-            r"HKCU\Software\Classes\Applications\neon-mpv.exe",
-        ] {
-            reg_delete(&[key, "/f"])?;
-        }
-        reg_delete(&[r"HKCU\Software\RegisteredApplications", "/v", "Neon", "/f"])?;
-        for ext in MEDIA_EXTS.split_whitespace() {
-            let key = format!(r"HKCU\Software\Classes\{ext}\OpenWithProgids");
-            reg_delete(&[&key, "/v", "Neon.Media", "/f"])?;
+        if let Some(lnk) = windows_shortcut_path() {
+            match windows_shortcut_matches(paths, &lnk) {
+                Ok(Some(true)) => {
+                    if let Err(error) = std::fs::remove_file(&lnk) {
+                        crate::ui::phase_warn("Desktop", &format!("shortcut kept: {error}"));
+                    }
+                }
+                Ok(None) => {}
+                _ => crate::ui::phase_warn("Desktop", "unverified Start Menu shortcut was kept"),
+            }
         }
         Ok(true)
     }
@@ -859,59 +875,138 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<bool, String
                     .into(),
             );
         };
-        let content = match std::fs::read_to_string(&desktop_path) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("read {}: {e}", desktop_path.display())),
-        };
-        if desktop_entry_belongs(&content, paths) {
-            std::fs::remove_file(&desktop_path)
-                .map_err(|e| format!("remove {}: {e}", desktop_path.display()))?;
-            return Ok(true);
-        }
-        Ok(false)
+        unregister_linux_desktop(paths, &desktop_path)
     }
     #[cfg(target_os = "macos")]
     {
         let Some(app) = macos_app_bundle_path() else {
             return Err("HOME is not set or not absolute; app bundle not removed".into());
         };
-        let launcher = app.join("Contents").join("MacOS").join("Neon");
-        let content = match std::fs::read_to_string(&launcher) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("read {}: {e}", launcher.display())),
-        };
-        if macos_launcher_belongs(&content, paths) {
-            std::fs::remove_dir_all(&app).map_err(|e| format!("remove {}: {e}", app.display()))?;
-            return Ok(true);
-        }
-        Ok(false)
+        unregister_macos_bundle(paths, &app)
     }
+}
+
+fn validate_host_ancestors(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(format!(
+            "Invalid desktop integration path: {}",
+            path.display()
+        ));
+    }
+    for ancestor in path.ancestors().skip(1) {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let redirected = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let redirected = meta.is_symlink();
+                if redirected || !meta.is_dir() {
+                    return Err(format!(
+                        "Refusing redirected desktop integration directory: {}",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Inspect {}: {error}", ancestor.display())),
+        }
+    }
+    Ok(())
+}
+
+fn host_file(path: &Path) -> Result<Option<String>, String> {
+    validate_host_ancestors(path)?;
+    match crate::atomic::read_regular_text(path, 128 * 1024) {
+        Ok(body) => Ok(Some(body)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Read {}: {error}", path.display())),
+    }
+}
+
+fn create_host_file(path: &Path, body: &str) -> Result<(), String> {
+    use std::io::Write;
+    validate_host_ancestors(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("Create {}: {error}", path.display()))?;
+    file.write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("Write {}: {error}", path.display()))
+}
+
+#[cfg(unix)]
+fn refresh_host_file(path: &Path, previous: &str, body: &str) -> Result<(), String> {
+    if host_file(path)?.as_deref() != Some(previous) {
+        return Err(format!("Desktop integration changed: {}", path.display()));
+    }
+    if previous != body {
+        crate::atomic::write_atomic(path, body.as_bytes())?;
+    }
+    Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn desktop_entry_belongs(content: &str, paths: &InstallPaths) -> bool {
     let legacy_manager = env_absolute_path("HOME")
         .map_or_else(|| PathBuf::from("neon"), |h| h.join(".local/bin/neon"));
-    if format_linux_desktop_entry_for(paths, &paths.root_dir.join("neon"))
+    format_linux_desktop_entry_for(paths, &paths.root_dir.join("neon"))
         .is_ok_and(|expected| content == expected)
         || format_linux_desktop_entry_for(paths, &legacy_manager)
             .is_ok_and(|expected| content == expected)
-    {
-        return true;
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn register_linux_desktop(paths: &InstallPaths, desktop: &Path) -> Result<(), String> {
+    let body = format_linux_desktop_entry(paths)?;
+    match host_file(desktop)? {
+        Some(previous) => {
+            if !desktop_entry_belongs(&previous, paths) {
+                return Err(format!(
+                    "Unverified desktop entry left unchanged: {}",
+                    desktop.display()
+                ));
+            }
+            refresh_host_file(desktop, &previous, &body)
+        }
+        None => {
+            let parent = desktop
+                .parent()
+                .ok_or("Missing desktop integration directory")?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
+            create_host_file(desktop, &body)
+        }
     }
-    let Some(config) = paths.config_dir.to_str() else {
-        return false;
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn unregister_linux_desktop(paths: &InstallPaths, desktop: &Path) -> Result<bool, String> {
+    let body = match host_file(desktop) {
+        Ok(Some(body)) if desktop_entry_belongs(&body, paths) => body,
+        Ok(None) => return Ok(false),
+        _ => {
+            crate::ui::phase_warn("Desktop", "unverified desktop entry was kept");
+            return Ok(false);
+        }
     };
-    let Ok(old_flag) = escape_desktop_exec_arg(&format!("--config-dir={config}")) else {
-        return false;
-    };
-    if content.lines().any(|line|line==format!("Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes {old_flag} -- %U")) && content.lines().any(|line|line=="Name=Neon"){return true}
-    is_default_root(&paths.config_dir)
-        && content.contains("Name=Neon")
-        && content.contains("--player-operation-mode=pseudo-gui")
-        && !content.contains("--config-dir=")
+    if !matches!(host_file(desktop), Ok(Some(ref current)) if *current == body) {
+        crate::ui::phase_warn("Desktop", "desktop entry changed; kept unchanged");
+        return Ok(false);
+    }
+    std::fs::remove_file(desktop).map_err(|e| format!("Remove {}: {e}", desktop.display()))?;
+    Ok(true)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -921,20 +1016,157 @@ fn macos_launcher_belongs(content: &str, paths: &InstallPaths) -> bool {
         .join("neon")
         .to_string_lossy()
         .replace('\'', "'\\''");
-    if content == format_macos_launcher_for(paths, &format!("'{manager}'"))
+    content == format_macos_launcher_for(paths, &format!("'{manager}'"))
         || content == format_macos_launcher_for(paths, "\"$HOME/.local/bin/neon\"")
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn bundle_directory(path: &Path, expected: &[&str]) -> Result<bool, String> {
+    validate_host_ancestors(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "Unverified app bundle directory: {}",
+                path.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Inspect {}: {error}", path.display())),
+    }
+    let mut seen = 0;
+    for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !expected.iter().any(|name| entry.file_name() == *name) {
+            return Err(format!(
+                "Unverified app bundle content: {}",
+                entry.path().display()
+            ));
+        }
+        seen += 1;
+    }
+    if seen != expected.len() {
+        return Err(format!(
+            "Incomplete app bundle left unchanged: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn macos_bundle_content(
+    paths: &InstallPaths,
+    app: &Path,
+) -> Result<Option<(String, String)>, String> {
+    if !bundle_directory(app, &["Contents"])? {
+        return Ok(None);
+    }
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    bundle_directory(&contents, &["Info.plist", "MacOS"])?;
+    bundle_directory(&macos, &["Neon"])?;
+    let plist = host_file(&contents.join("Info.plist"))?.ok_or("Missing app bundle metadata")?;
+    let launcher = host_file(&macos.join("Neon"))?.ok_or("Missing app bundle launcher")?;
+    let version = plist.lines().find_map(|line| {
+        line.strip_prefix("  <key>CFBundleVersion</key><string>")?
+            .strip_suffix("</string>")
+    });
+    if !version.is_some_and(|v| {
+        !v.is_empty()
+            && v.len() <= 64
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            && plist == format_macos_plist(v)
+    }) || !macos_launcher_belongs(&launcher, paths)
     {
-        return true;
+        return Err(format!(
+            "Unverified app bundle left unchanged: {}",
+            app.display()
+        ));
     }
-    if !content.contains("--player-operation-mode=pseudo-gui") {
-        return false;
+    Ok(Some((plist, launcher)))
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn register_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let plist = contents.join("Info.plist");
+    let launcher = macos.join("Neon");
+    let desired_plist = format_macos_plist(env!("CARGO_PKG_VERSION"));
+    let desired_launcher = format_macos_launcher(paths);
+    match macos_bundle_content(paths, app)? {
+        Some((old_plist, old_launcher)) => {
+            refresh_host_file(&plist, &old_plist, &desired_plist)?;
+            refresh_host_file(&launcher, &old_launcher, &desired_launcher)?;
+        }
+        None => {
+            let parent = app.parent().ok_or("Missing Applications directory")?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
+            for directory in [app, contents.as_path(), macos.as_path()] {
+                validate_host_ancestors(directory)?;
+                std::fs::create_dir(directory)
+                    .map_err(|e| format!("Create {}: {e}", directory.display()))?;
+            }
+            create_host_file(&plist, &desired_plist)?;
+            create_host_file(&launcher, &desired_launcher)?;
+        }
     }
-    if is_default_root(&paths.config_dir) {
-        !content.contains("--config-dir=")
-    } else {
-        let escaped = paths.config_dir.to_string_lossy().replace('\'', "'\\''");
-        content.contains(&format!("--config-dir={escaped}"))
+    validate_host_ancestors(&launcher)?;
+    let mut file = crate::atomic::open_regular_read(&launcher).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    let mut actual = String::new();
+    (&mut file)
+        .take(128 * 1024 + 1)
+        .read_to_string(&mut actual)
+        .map_err(|e| e.to_string())?;
+    if actual != desired_launcher {
+        return Err("App bundle launcher changed; permissions left unchanged.".into());
     }
+    file.set_permissions(std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn unregister_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<bool, String> {
+    let (plist, launcher) = match macos_bundle_content(paths, app) {
+        Ok(Some(content)) => content,
+        Ok(None) => return Ok(false),
+        Err(_) => {
+            crate::ui::phase_warn("Desktop", "unverified app bundle was kept");
+            return Ok(false);
+        }
+    };
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let mut removed = false;
+    for (path, expected) in [
+        (contents.join("Info.plist"), plist),
+        (macos.join("Neon"), launcher),
+    ] {
+        if !matches!(host_file(&path), Ok(Some(ref actual)) if *actual == expected) {
+            crate::ui::phase_warn("Desktop", "app bundle changed; unverified content kept");
+            return Ok(removed);
+        }
+        if let Err(error) = std::fs::remove_file(&path) {
+            crate::ui::phase_warn(
+                "Desktop",
+                &format!("app bundle cleanup incomplete: {error}"),
+            );
+            return Ok(removed);
+        }
+        removed = true;
+    }
+    for directory in [macos.as_path(), contents.as_path(), app] {
+        if validate_host_ancestors(directory).is_err() || std::fs::remove_dir(directory).is_err() {
+            crate::ui::phase_warn("Desktop", "app bundle directory kept; cleanup incomplete");
+            break;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn remove_from_user_path(
@@ -965,7 +1197,7 @@ pub fn remove_from_user_path(
             "  } catch {}",
             "}"
         );
-        let out = neon_core::child_env::command("powershell.exe")
+        let out = system_command("WindowsPowerShell/v1.0/powershell.exe")?
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1195,13 +1427,42 @@ fn macos_app_bundle_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn write_windows_shims(root_dir: &Path) -> Result<(), String> {
-    let update_bat = "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" update\r\npause\r\n";
-    let uninstall_bat = "@echo off\r\ncd /d \"%TEMP%\"\r\n(\"%~dp0neon.exe\" --dir \"%~dp0.\" uninstall & exit /b)\r\n";
-    std::fs::write(root_dir.join("neon-update.bat"), update_bat)
-        .map_err(|e| format!("Failed to write update shim: {e}"))?;
-    std::fs::write(root_dir.join("neon-uninstall.bat"), uninstall_bat)
-        .map_err(|e| format!("Failed to write uninstall shim: {e}"))?;
+const WINDOWS_SHIMS: &[(&str, &str)] = &[
+    (
+        "neon-update.bat",
+        "@echo off\r\n\"%~dp0neon.exe\" --dir \"%~dp0.\" update\r\npause\r\n",
+    ),
+    (
+        "neon-uninstall.bat",
+        "@echo off\r\ncd /d \"%TEMP%\"\r\n(\"%~dp0neon.exe\" --dir \"%~dp0.\" uninstall & exit /b)\r\n",
+    ),
+];
+
+#[cfg(target_os = "windows")]
+fn validate_windows_shims(root: &Path) -> Result<(), String> {
+    for (name, expected) in WINDOWS_SHIMS {
+        let path = root.join(name);
+        if host_file(&path)?.is_some_and(|actual| actual != *expected) {
+            return Err(format!(
+                "Unverified launcher shim left unchanged: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_shims(root: &Path) -> Result<(), String> {
+    validate_windows_shims(root)?;
+    for (name, body) in WINDOWS_SHIMS {
+        let path = root.join(name);
+        match host_file(&path)? {
+            Some(previous) if previous == *body => {}
+            Some(_) => return Err(format!("Launcher shim changed: {}", path.display())),
+            None => create_host_file(&path, body)?,
+        }
+    }
     Ok(())
 }
 
@@ -1213,54 +1474,195 @@ fn normalize_win_path(p: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn registered_install_location() -> Option<PathBuf> {
-    let out = neon_core::child_env::command("reg.exe")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon",
-            "/v",
-            "InstallLocation",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum RegistryState {
+    Absent,
+    Unverified,
+    Owned,
+    Removed,
+    RemovedWithForeign,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registry_owned(paths: &InstallPaths) -> Result<bool, String> {
+    Ok(windows_registry_operation(paths, "", "register")? == RegistryState::Owned)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registry_operation(
+    paths: &InstallPaths,
+    prefix: &str,
+    mode: &str,
+) -> Result<RegistryState, String> {
+    const SCRIPT: &str = r#"
+$ErrorActionPreference='Stop'
+$root=[Microsoft.Win32.Registry]::CurrentUser
+$remove=$env:NEON_REG_MODE -eq 'remove'
+if ($env:NEON_REG_PREFIX) {
+    $root=$root.OpenSubKey($env:NEON_REG_PREFIX,$remove)
+    if ($null -eq $root) { throw 'Registry fixture unavailable' }
+}
+$found=$false
+$owned=$false
+$foreign=$false
+$conflict=$false
+$verified=@()
+$dedicated=@()
+$manager=$env:NEON_REG_EXE
+$install=$env:NEON_REG_ROOT
+$icon=$env:NEON_REG_ICON
+$open='"'+$manager+'" --dir "'+$install+'" open -- "%1"'
+$uninstall='"'+$manager+'" --dir "'+$install+'" uninstall'
+function Matches($key,$name,$expected) {
+    if ($key.GetValueNames() -notcontains $name) { return $false }
+    $kind=$key.GetValueKind($name).ToString()
+    $actual=$key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -eq $expected) {
+        return (($kind -eq 'None' -or $kind -eq 'Unknown') -and ($null -eq $actual -or ($actual -is [byte[]] -and $actual.Length -eq 0)))
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some((_, rest)) = line.split_once("REG_SZ") {
-            let val = rest.trim();
-            if !val.is_empty() {
-                return Some(PathBuf::from(val));
+    if ($expected -is [int]) { return ($kind -eq 'DWord' -and $actual -eq $expected) }
+    if ($name -eq 'DisplayVersion') {
+        return ($kind -eq 'String' -and $actual -match '^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$')
+    }
+    return ($kind -eq 'String' -and [string]::Equals([string]$actual,[string]$expected,[StringComparison]::OrdinalIgnoreCase))
+}
+function Inspect($path,$values,$children,$shared=$false) {
+    $key=$root.OpenSubKey($path,$false)
+    if ($null -eq $key) { return }
+    try {
+        $names=$key.GetValueNames()
+        if (!$shared) {
+            $script:dedicated+=@($path)
+            foreach ($name in $names) {
+                if (!$values.ContainsKey($name)) { $script:foreign=$true }
+            }
+            foreach ($name in $key.GetSubKeyNames()) {
+                if ($children -notcontains $name) { $script:foreign=$true }
             }
         }
+        foreach ($name in $values.Keys) {
+            if ($names -notcontains $name) { continue }
+            $script:found=$true
+            if (!(Matches $key $name $values[$name])) {
+                $script:conflict=$true
+                continue
+            }
+            $owner=$path -eq 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon' -and $name -eq 'InstallLocation'
+            if ($owner) { $script:owned=$true }
+            $script:verified+=@(@{path=$path;name=$name;expected=$values[$name];owner=$owner})
+        }
+    } finally { $key.Dispose() }
+}
+Inspect 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon' @{
+    InstallLocation=$install;DisplayName='Neon';DisplayVersion='version';Publisher='Neon';
+    DisplayIcon=$icon;UninstallString=$uninstall;NoModify=1;NoRepair=1
+} @()
+Inspect 'Software\Microsoft\Windows\CurrentVersion\App Paths\neon.exe' @{''=$manager} @()
+Inspect 'Software\Classes\Neon.Media' @{''='Neon Media File'} @('Application','DefaultIcon','shell')
+Inspect 'Software\Classes\Neon.Media\Application' @{ApplicationName='Neon'} @()
+Inspect 'Software\Classes\Neon.Media\DefaultIcon' @{''=$icon} @()
+Inspect 'Software\Classes\Neon.Media\shell' @{} @('open')
+Inspect 'Software\Classes\Neon.Media\shell\open' @{} @('command')
+Inspect 'Software\Classes\Neon.Media\shell\open\command' @{''=$open} @()
+Inspect 'Software\Neon' @{} @('Capabilities')
+Inspect 'Software\Neon\Capabilities' @{ApplicationName='Neon';ApplicationDescription='Neon self-tuning mpv media player'} @('FileAssociations')
+$extensions=@{}
+foreach ($ext in $env:NEON_REG_EXTENSIONS.Split(' ')) {
+    $extensions[$ext]='Neon.Media'
+    Inspect ('Software\Classes\'+$ext+'\OpenWithProgids') @{'Neon.Media'=$null} @() $true
+}
+Inspect 'Software\Neon\Capabilities\FileAssociations' $extensions @()
+Inspect 'Software\RegisteredApplications' @{Neon='Software\Neon\Capabilities'} @() $true
+if (!$owned) {
+    if ($found -or $foreign) {
+        if ($env:NEON_REG_MODE -eq 'owner') { [Console]::Out.Write('unverified'); return }
+        throw 'Neon registration has no verified installation location'
     }
-    None
+    [Console]::Out.Write('absent')
+    return
+}
+if (!$remove) {
+    if ($env:NEON_REG_MODE -eq 'register' -and $conflict) { throw 'Existing Neon registration has modified values' }
+    [Console]::Out.Write('owned')
+    return
+}
+$ownerRecord=$verified | Where-Object { $_.owner }
+$ownerKey=$root.OpenSubKey($ownerRecord.path,$false)
+if ($null -eq $ownerKey) { throw 'Installation location changed' }
+try {
+    if (!(Matches $ownerKey $ownerRecord.name $ownerRecord.expected)) { throw 'Installation location changed' }
+} finally { $ownerKey.Dispose() }
+foreach ($entry in ($verified | Sort-Object { [int]$_.owner })) {
+    $key=$root.OpenSubKey($entry.path,$true)
+    if ($null -eq $key) { $foreign=$true; continue }
+    try {
+        if (Matches $key $entry.name $entry.expected) { $key.DeleteValue($entry.name,$false) }
+        else { $foreign=$true }
+    } finally { $key.Dispose() }
+}
+foreach ($path in ($dedicated | Sort-Object { $_.Length } -Descending)) {
+    $key=$root.OpenSubKey($path,$false)
+    if ($null -eq $key) { continue }
+    try { $empty=$key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0 }
+    finally { $key.Dispose() }
+    if ($empty) { $root.DeleteSubKey($path,$false) }
+}
+if ($foreign -or $conflict) { [Console]::Out.Write('removed-kept') }
+else { [Console]::Out.Write('removed') }
+"#;
+    let out = system_command("WindowsPowerShell/v1.0/powershell.exe")?
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("NEON_REG_PREFIX", prefix)
+        .env("NEON_REG_MODE", mode)
+        .env(
+            "NEON_REG_EXE",
+            strip_unc_prefix(&paths.root_dir.join("neon.exe")),
+        )
+        .env("NEON_REG_ROOT", strip_unc_prefix(&paths.root_dir))
+        .env(
+            "NEON_REG_ICON",
+            format!("{},0", strip_unc_prefix(&paths.mpv_bin)),
+        )
+        .env("NEON_REG_EXTENSIONS", MEDIA_EXTS)
+        .output()
+        .map_err(|e| format!("Inspect Windows registration: {e}"))?;
+    if !out.status.success() {
+        return Err("Existing Windows registration could not be verified for this installation; kept unchanged.".into());
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "owned" => Ok(RegistryState::Owned),
+        "absent" => Ok(RegistryState::Absent),
+        "unverified" => Ok(RegistryState::Unverified),
+        "removed" => Ok(RegistryState::Removed),
+        "removed-kept" => Ok(RegistryState::RemovedWithForeign),
+        _ => Err("Could not verify Windows registration; kept unchanged.".into()),
+    }
 }
 
 pub fn is_registered_install(root_dir: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let target = normalize_win_path(root_dir);
         if is_default_root(root_dir) {
             return true;
         }
-        registered_install_location().is_some_and(|loc| normalize_win_path(&loc) == target)
+        windows_registry_operation(&InstallPaths::resolve(Some(root_dir)), "", "owner")
+            .is_ok_and(|state| state == RegistryState::Owned)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if is_default_root(root_dir) {
+        if is_default_root(root_dir)
+            || crate::atomic::path_manager_status(root_dir, false)
+                .is_some_and(|status| status.owned && status.marker.is_file())
+        {
             return true;
         }
         let paths = InstallPaths::resolve(Some(root_dir));
         #[cfg(target_os = "macos")]
         return macos_app_bundle_path()
-            .map(|app| app.join("Contents").join("MacOS").join("Neon"))
-            .and_then(|launcher| std::fs::read_to_string(launcher).ok())
-            .is_some_and(|content| macos_launcher_belongs(&content, &paths));
+            .is_some_and(|app| matches!(macos_bundle_content(&paths, &app), Ok(Some(_))));
         #[cfg(not(target_os = "macos"))]
         linux_desktop_path()
-            .and_then(|desktop| std::fs::read_to_string(desktop).ok())
+            .and_then(|desktop| host_file(&desktop).ok().flatten())
             .is_some_and(|content| desktop_entry_belongs(&content, &paths))
     }
 }
@@ -1400,6 +1802,227 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    struct HostFixture(PathBuf);
+
+    #[cfg(unix)]
+    impl HostFixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "neon-host-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&base).unwrap();
+            Self(base)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HostFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn desktop_registration_never_adopts_foreign_or_redirected_files() {
+        use std::os::unix::fs::symlink;
+        let fixture = HostFixture::new();
+        let paths = InstallPaths::resolve(Some(&fixture.0.join("install")));
+        let desktop = fixture.0.join("applications/neon.desktop");
+        std::fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let foreign = format!(
+            "{}Actions=UserAction;\n",
+            format_linux_desktop_entry(&paths).unwrap()
+        );
+        std::fs::write(&desktop, &foreign).unwrap();
+        assert!(register_linux_desktop(&paths, &desktop).is_err());
+        assert!(!unregister_linux_desktop(&paths, &desktop).unwrap());
+        assert_eq!(std::fs::read_to_string(&desktop).unwrap(), foreign);
+        std::fs::remove_file(&desktop).unwrap();
+        let sentinel = fixture.0.join("sentinel");
+        std::fs::write(&sentinel, "keep").unwrap();
+        symlink(&sentinel, &desktop).unwrap();
+        assert!(register_linux_desktop(&paths, &desktop).is_err());
+        assert!(!unregister_linux_desktop(&paths, &desktop).unwrap());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
+        assert!(desktop.is_symlink());
+        std::fs::remove_file(&desktop).unwrap();
+        register_linux_desktop(&paths, &desktop).unwrap();
+        std::fs::create_dir_all(&paths.root_dir).unwrap();
+        std::fs::write(paths.root_dir.join("neon"), "fixture").unwrap();
+        register_linux_desktop(&paths, &desktop).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&desktop).unwrap(),
+            format_linux_desktop_entry(&paths).unwrap()
+        );
+        assert!(unregister_linux_desktop(&paths, &desktop).unwrap());
+        assert!(!desktop.exists());
+        let redirected = fixture.0.join("redirected");
+        symlink(desktop.parent().unwrap(), &redirected).unwrap();
+        assert!(register_linux_desktop(&paths, &redirected.join("neon.desktop")).is_err());
+        assert!(!desktop.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_bundle_registration_and_removal_preserve_foreign_content() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let fixture = HostFixture::new();
+        let paths = InstallPaths::resolve(Some(&fixture.0.join("install")));
+        let app = fixture.0.join("Applications/Neon.app");
+        register_macos_bundle(&paths, &app).unwrap();
+        let plist = app.join("Contents/Info.plist");
+        let launcher = app.join("Contents/MacOS/Neon");
+        let old_launcher = std::fs::read_to_string(&launcher).unwrap();
+        std::fs::write(&plist, format_macos_plist("0.0.1")).unwrap();
+        let foreign = app.join("Contents/foreign.txt");
+        std::fs::write(&foreign, "keep").unwrap();
+        assert!(register_macos_bundle(&paths, &app).is_err());
+        assert!(!unregister_macos_bundle(&paths, &app).unwrap());
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), old_launcher);
+        std::fs::remove_file(&foreign).unwrap();
+        let sentinel = fixture.0.join("sentinel");
+        std::fs::write(&sentinel, "keep").unwrap();
+        std::fs::remove_file(&launcher).unwrap();
+        symlink(&sentinel, &launcher).unwrap();
+        assert!(register_macos_bundle(&paths, &app).is_err());
+        assert!(!unregister_macos_bundle(&paths, &app).unwrap());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
+        assert!(launcher.is_symlink());
+        std::fs::remove_file(&launcher).unwrap();
+        std::fs::write(&launcher, &old_launcher).unwrap();
+        std::fs::create_dir_all(&paths.root_dir).unwrap();
+        std::fs::write(paths.root_dir.join("neon"), "fixture").unwrap();
+        register_macos_bundle(&paths, &app).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&plist).unwrap(),
+            format_macos_plist(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&launcher).unwrap(),
+            format_macos_launcher(&paths)
+        );
+        assert_ne!(
+            std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        assert!(unregister_macos_bundle(&paths, &app).unwrap());
+        assert!(!app.exists());
+        let redirected = fixture.0.join("redirected");
+        symlink(app.parent().unwrap(), &redirected).unwrap();
+        assert!(register_macos_bundle(&paths, &redirected.join("Neon.app")).is_err());
+        assert!(!app.exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn registry_ownership_requires_positive_location_and_no_foreign_values() {
+        let prefix = format!(
+            r"Software\NeonRegistrationTest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let fixture = format!(r"HKCU\{prefix}");
+        reg_add(&fixture, &[]).unwrap();
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = reg_delete(&[&self.0, "/f"]);
+            }
+        }
+        let _cleanup = Cleanup(fixture.clone());
+        let paths = InstallPaths::resolve(Some(
+            &std::env::temp_dir().join("neon-registry-owner-fixture"),
+        ));
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "register").unwrap(),
+            RegistryState::Absent
+        );
+        let shared = format!(r"{fixture}\Software\RegisteredApplications");
+        reg_add(
+            &shared,
+            &[
+                "/v",
+                "Neon",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"Software\Neon\Capabilities",
+            ],
+        )
+        .unwrap();
+        assert!(windows_registry_operation(&paths, &prefix, "register").is_err());
+        let uninstall =
+            format!(r"{fixture}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon");
+        reg_add(
+            &uninstall,
+            &[
+                "/v",
+                "InstallLocation",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &strip_unc_prefix(&paths.root_dir),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "register").unwrap(),
+            RegistryState::Owned
+        );
+        let open_with = format!(r"{fixture}\Software\Classes\.mkv\OpenWithProgids");
+        reg_add(&open_with, &["/v", "Neon.Media", "/t", "REG_NONE"]).unwrap();
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "register").unwrap(),
+            RegistryState::Owned
+        );
+        reg_add(&uninstall, &["/v", "Foreign", "/t", "REG_SZ", "/d", "keep"]).unwrap();
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "register").unwrap(),
+            RegistryState::Owned
+        );
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "remove").unwrap(),
+            RegistryState::RemovedWithForeign
+        );
+        assert!(windows_registry_operation(&paths, &prefix, "register").is_err());
+        let query = system_command("reg.exe")
+            .unwrap()
+            .args(["query", &uninstall, "/v", "Foreign"])
+            .output()
+            .unwrap();
+        assert!(query.status.success());
+        let missing = system_command("reg.exe")
+            .unwrap()
+            .args(["query", &uninstall, "/v", "InstallLocation"])
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+        reg_delete(&[&uninstall, "/v", "Foreign", "/f"]).unwrap();
+        reg_add(
+            &uninstall,
+            &[
+                "/v",
+                "InstallLocation",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"C:\other\Neon",
+            ],
+        )
+        .unwrap();
+        assert!(windows_registry_operation(&paths, &prefix, "register").is_err());
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn path_cleanup_keeps_non_utf8_profile_bytes() {
@@ -1482,7 +2105,11 @@ mod tests {
             "exec mpv --player-operation-mode=pseudo-gui '--config-dir={}'",
             paths.config_dir.display()
         );
-        assert!(macos_launcher_belongs(&own, &paths));
+        assert!(!macos_launcher_belongs(&own, &paths));
+        assert!(macos_launcher_belongs(
+            &format_macos_launcher(&paths),
+            &paths
+        ));
         assert!(!macos_launcher_belongs(
             "exec mpv --player-operation-mode=pseudo-gui '--config-dir=/elsewhere'",
             &paths

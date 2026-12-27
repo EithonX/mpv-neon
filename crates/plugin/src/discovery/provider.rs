@@ -303,28 +303,16 @@ fn allowed(link: &str) -> bool {
 }
 pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
     let data = data.trim_start_matches('\u{feff}').trim();
-    let mut lines = data.lines();
-    if data.len() > 2 * 1024 * 1024
-        || data
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        || data.lines().any(|line| {
-            line.len() > 16384
-                || line.trim().eq_ignore_ascii_case("[events]")
-                || line.trim().eq_ignore_ascii_case("[script info]")
-        })
-        || lines
-            .next()
-            .is_none_or(|s| s.trim().parse::<u32>().is_err())
-        || !lines.next().is_some_and(|s| s.contains("-->"))
-        || neon_core::subs::search::parse_subtitles(data).is_empty()
-    {
-        return Err("Invalid SRT download");
-    }
+    neon_core::subs::search::validate_downloaded_srt(data)?;
     let mut digest = Sha256::new();
+    let mut rendered = String::with_capacity(data.len() + 1);
     for line in data.lines() {
         digest.update(line.trim_end().as_bytes());
         digest.update(b"\n");
+        if !line.trim().is_empty() {
+            rendered.push_str(line);
+        }
+        rendered.push('\n');
     }
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -343,7 +331,7 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
         .write(true)
         .open(&path)
         .map_err(|_| err)?;
-    let result = output.write_all(data.as_bytes());
+    let result = output.write_all(rendered.as_bytes());
     drop(output);
     if result.is_err() {
         let _ = std::fs::remove_file(&path);
@@ -353,7 +341,7 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
         path,
         online: true,
         content_id: Some(digest.finalize().into()),
-        owned_digest: Some(Sha256::digest(data.as_bytes()).into()),
+        owned_digest: Some(Sha256::digest(rendered.as_bytes()).into()),
         source: "OpenSubtitles",
         title,
         lang,
@@ -567,6 +555,42 @@ mod tests {
         assert!(path.is_file());
         drop(f);
         assert!(!path.exists())
+    }
+
+    #[test]
+    fn online_srt_rejects_render_resource_amplification_and_malformed_tail() {
+        let overlapping: String = (1..=40_000)
+            .map(|n| format!("{n}\n00:00:00,000 --> 00:00:01,000\n{n:x}\n\n"))
+            .collect();
+        assert!(overlapping.len() < 2 * 1024 * 1024);
+        assert!(store(&overlapping, "Dense".into(), "en".into()).is_err());
+        let malformed =
+            "1\n00:00:00,000 --> 00:00:01,000\nGood\n\n2\n00:00:00,000 --> nonsense\nBad";
+        assert!(store(malformed, "Malformed".into(), "en".into()).is_err());
+        let giant = format!(
+            "1\n00:00:00,000 --> 00:00:01,000\n{}\n",
+            "aaaaaaaa\n".repeat(3000)
+        );
+        assert!(giant.len() < 2 * 1024 * 1024);
+        assert!(store(&giant, "Large single caption".into(), "en".into()).is_err());
+    }
+
+    #[test]
+    fn online_srt_store_preserves_multiline_text_and_normalizes_validated_boundaries() {
+        let raw = "\u{feff}1\r\n00:00:00,000 --> 00:00:02,000\r\n<i>Été</i>\r\n世界\r\n    \r\n2\r\n00:00:01.000 --> 00:00:03.000 X1:10 X2:120 Y1:10 Y2:40\r\nTime: A --> B\r\n";
+        let file = store(raw, "Valid".into(), "en".into()).unwrap();
+        let data = std::fs::read_to_string(&file.path).unwrap();
+        assert_eq!(
+            data,
+            "1\n00:00:00,000 --> 00:00:02,000\n<i>Été</i>\n世界\n\n2\n00:00:01.000 --> 00:00:03.000 X1:10 X2:120 Y1:10 Y2:40\nTime: A --> B\n"
+        );
+        assert_eq!(
+            file.owned_digest,
+            Some(Sha256::digest(data.as_bytes()).into())
+        );
+        let path = file.path.clone();
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]

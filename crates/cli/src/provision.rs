@@ -697,7 +697,31 @@ impl Versions {
         Ok(state)
     }
 
-    pub fn record_install(&mut self, exe: &Path) -> Result<(), String> {
+    pub fn require_release_checksum(&self, tag: &str, checksum: &str) -> Result<(), String> {
+        if self.release_tag() != Some(tag) {
+            return Ok(());
+        }
+        let recorded = self.source("neon")
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or("Installed release checksum is missing or invalid. Run neon doctor before replacing this release.")?;
+        if !recorded.eq_ignore_ascii_case(checksum) {
+            return Err(format!(
+                "Published checksum for {tag} differs from the installed release receipt. Refusing replacement of the same release; verify the release with its maintainer."
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_install_identity(&self, identity: &(String, Option<String>)) -> Result<(), String> {
+        match &identity.1 {
+            Some(tag) => self.require_release_checksum(tag, &identity.0),
+            None if self.release_tag().is_some() =>
+                Err("Refusing to overwrite an existing release receipt with an unverified installer. Run neon update or neon repair.".into()),
+            None => Ok(()),
+        }
+    }
+
+    pub fn install_identity(&self) -> Result<(String, Option<String>), String> {
         let receipt_value = |name| match std::env::var(name) {
             Ok(value) => Ok(Some(value)),
             Err(std::env::VarError::NotPresent) => Ok(None),
@@ -707,10 +731,21 @@ impl Versions {
         };
         let digest = receipt_value("NEON_BUNDLE_SHA256")?;
         let tag = receipt_value("NEON_BUNDLE_TAG")?;
-        let (source, release_tag) =
-            installation_identity(crate::BUILD_TAG, digest.as_deref(), tag.as_deref())?;
+        let identity = installation_identity(crate::BUILD_TAG, digest.as_deref(), tag.as_deref())?;
+        self.validate_install_identity(&identity)?;
+        Ok(identity)
+    }
+
+    pub fn record_install(
+        &mut self,
+        exe: &Path,
+        identity: (String, Option<String>),
+    ) -> Result<(), String> {
+        self.validate_install_identity(&identity)?;
+        let (source, release_tag) = identity;
+        self.record("neon", source, exe)?;
         self.release_tag = release_tag;
-        self.record("neon", source, exe)
+        Ok(())
     }
 
     pub fn save(&self, stage: &Path) -> Result<(), String> {
@@ -1351,6 +1386,17 @@ pub struct ReleaseRef {
     pub expected_hash: String,
 }
 
+#[cfg(test)]
+pub(crate) fn release_fixture(tag: &str, checksum: &str) -> ReleaseRef {
+    let (target, ext) = current_release_target();
+    ReleaseRef {
+        tag: tag.into(),
+        base_url: "https://example.invalid/never-download".into(),
+        archive_name: format!("neon-{target}.{ext}"),
+        expected_hash: checksum.into(),
+    }
+}
+
 pub fn resolve_release(channel: UpdateChannel) -> Result<ReleaseRef, String> {
     let tag = match channel {
         UpdateChannel::Stable => {
@@ -1392,6 +1438,7 @@ pub fn fetch_and_stage_neon_release(
     root: &Path,
     versions: &mut Versions,
 ) -> Result<ProvisionSummary, String> {
+    versions.require_release_checksum(&release.tag, &release.expected_hash)?;
     let started = Instant::now();
     let archive_name = &release.archive_name;
     let base_url = &release.base_url;
@@ -1663,6 +1710,119 @@ mod tests {
             "user file"
         );
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn same_release_checksum_is_immutable_even_with_force_or_reinstall() {
+        let tag = "v0.1.0-beta.10";
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let mut versions = Versions {
+            release_tag: Some(tag.into()),
+            force: true,
+            files: BTreeMap::from([("neon".into(), (hash.clone(), "c".repeat(64)))]),
+        };
+        assert!(
+            versions
+                .require_release_checksum(tag, &hash.to_ascii_uppercase())
+                .is_ok()
+        );
+        assert!(
+            versions
+                .require_release_checksum("v0.1.0-beta.11", &other)
+                .is_ok()
+        );
+        assert!(
+            versions
+                .require_release_checksum(tag, &other)
+                .unwrap_err()
+                .contains("differs")
+        );
+        assert!(
+            versions
+                .validate_install_identity(&(hash.clone(), Some(tag.into())))
+                .is_ok()
+        );
+        assert!(
+            versions
+                .validate_install_identity(&(other.clone(), Some(tag.into())))
+                .is_err()
+        );
+        assert!(
+            versions
+                .validate_install_identity(&(tag.into(), None))
+                .is_err()
+        );
+        let root = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let cache = root.join(".neon-release");
+        std::fs::write(&cache, b"prior cached archive").unwrap();
+        let dest = root.join("release");
+        let error = fetch_and_stage_neon_release(
+            &release_fixture(tag, &other),
+            &dest,
+            &root,
+            &mut versions,
+        )
+        .unwrap_err();
+        assert!(error.contains("differs"), "{error}");
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(&cache).unwrap(), b"prior cached archive");
+        assert_eq!(versions.source("neon"), Some(hash.as_str()));
+        versions.files.remove("neon");
+        assert!(
+            versions
+                .require_release_checksum(tag, &hash)
+                .unwrap_err()
+                .contains("missing or invalid")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identical_same_tag_release_can_still_be_staged_from_verified_cache() {
+        let root = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let cache = root.join(".neon-release");
+        let binary = crate::tests::native_plugin_bytes();
+        let bin = if cfg!(windows) { "neon.exe" } else { "neon" };
+        if cfg!(windows) {
+            let mut archive = zip::ZipWriter::new(File::create(&cache).unwrap());
+            archive
+                .start_file(bin, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(&binary).unwrap();
+            archive.finish().unwrap();
+        } else {
+            use flate2::{Compression, write::GzEncoder};
+            let mut header = [0u8; 512];
+            header[..bin.len()].copy_from_slice(bin.as_bytes());
+            header[124..136].copy_from_slice(format!("{:011o}\0", binary.len()).as_bytes());
+            header[156] = b'0';
+            let checksum = format!("{:06o}\0 ", tar_header_checksum(&header));
+            header[148..156].copy_from_slice(checksum.as_bytes());
+            let mut archive = GzEncoder::new(File::create(&cache).unwrap(), Compression::fast());
+            archive.write_all(&header).unwrap();
+            archive.write_all(&binary).unwrap();
+            archive
+                .write_all(&vec![0u8; (512 - binary.len() % 512) % 512 + 1024])
+                .unwrap();
+            archive.finish().unwrap();
+        }
+        let hash = digest(&cache).unwrap();
+        let tag = "v0.1.0-beta.10";
+        let mut versions = Versions {
+            release_tag: Some(tag.into()),
+            files: BTreeMap::from([("neon".into(), (hash.clone(), "c".repeat(64)))]),
+            ..Default::default()
+        };
+        let dest = root.join("bundle");
+        let summary =
+            fetch_and_stage_neon_release(&release_fixture(tag, &hash), &dest, &root, &mut versions)
+                .unwrap();
+        assert_eq!(summary.downloaded_count, 0);
+        assert_eq!(std::fs::read(dest.join(bin)).unwrap(), binary);
+        assert_eq!(versions.source("neon"), Some(hash.as_str()));
+        assert_eq!(versions.release_tag(), Some(tag));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

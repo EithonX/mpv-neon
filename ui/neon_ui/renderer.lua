@@ -46,7 +46,23 @@ local width_cache = {}
 local width_cache_count = 0
 local WIDTH_CACHE_LIMIT = 4096
 
-function M.clean_clipboard_path(text, windows, allow_network_path)
+local function plain_http_url(url)
+    local authority=url:match("^[%a]+://([^/?#]+)")
+    if not authority or authority:find("[%s%%@\\]") then return false end
+    local host,suffix
+    if authority:sub(1,1)=="[" then
+        host,suffix=authority:match("^%[([%x:.]+)%](.*)$")
+        if not host or not host:find(":",1,true) then return false end
+    else
+        host,suffix=authority:match("^([%w%.%-%_\128-\255]+)(.*)$")
+        if not host then return false end
+    end
+    if suffix=="" then return true end
+    local port=suffix:match("^:(%d+)$")
+    return port~=nil and (tonumber(port) or math.huge)<=65535
+end
+
+function M.clean_clipboard_path(text, windows, explicit_entry)
     if type(text) ~= "string" then return "" end
     if windows == nil then windows = package.config:sub(1,1) == "\\" end
     local trimmed = text:match("^%s*(.-)%s*$") or ""
@@ -65,8 +81,16 @@ function M.clean_clipboard_path(text, windows, allow_network_path)
         if windows and path:match("^/[a-zA-Z]:/") then path=path:sub(2) end
         return path:find("%c") and "" or path
     end
-    if windows and not allow_network_path
-        and (unc(trimmed) or trimmed:sub(1,6):lower()=="smb://") then return "", "remote" end
+    if explicit_entry then return trimmed end
+    if (windows and unc(trimmed)) or trimmed:sub(1,6):lower()=="smb://" then return "", "remote" end
+    if trimmed=="-" then return "", "explicit" end
+    local scheme=trimmed:match("^([%w+%.%-%_]+)://") or trimmed:match("^([%a][%w+%.%-]*):")
+    if scheme and not (windows and #scheme==1 and trimmed:sub(2,4)~="://") then
+        scheme=scheme:lower()
+        if (scheme~="http" and scheme~="https") or not plain_http_url(trimmed) then
+            return "", "explicit"
+        end
+    end
     return trimmed
 end
 

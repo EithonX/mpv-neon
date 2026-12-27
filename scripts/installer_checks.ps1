@@ -109,11 +109,14 @@ try {
     $CleanupRoot = Join-Path $Temp "cleanup[%PATH%]&'literal"
     [IO.Directory]::CreateDirectory($CleanupRoot) | Out-Null
     $CleanupManager = Join-Path $CleanupRoot 'neon.exe'
+    $CleanupLock = Join-Path $CleanupRoot '.neon-manager'
     $UserFile = Join-Path $CleanupRoot 'personal.txt'
     Set-Content -LiteralPath $CleanupManager 'owned'
     Set-Content -LiteralPath $UserFile 'personal'
     $env:NEON_CLEANUP_ROOT = $CleanupRoot
     $env:NEON_CLEANUP_DIGEST = (Get-FileHash -LiteralPath $CleanupManager).Hash
+    $env:NEON_CLEANUP_TOKEN = 'cleanup:123-456'
+    [IO.File]::WriteAllText($CleanupLock, $env:NEON_CLEANUP_TOKEN, [Text.UTF8Encoding]::new($false))
     $PowerShell = (Get-Process -Id $PID).Path
     $Finished = Start-Process -FilePath $PowerShell -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'exit' -PassThru -Wait
     $env:NEON_CLEANUP_PID = [string]$Finished.Id
@@ -121,10 +124,15 @@ try {
     & $PowerShell -NoProfile -NonInteractive -Command $Cleanup
     if ($LASTEXITCODE -eq 0 -or -not (Test-Path -LiteralPath $CleanupManager)) { throw 'Unverified manager removed' }
     Set-Content -LiteralPath $CleanupManager 'owned'
+    [IO.File]::WriteAllText($CleanupLock, 'cleanup:124-456', [Text.UTF8Encoding]::new($false))
+    & $PowerShell -NoProfile -NonInteractive -Command $Cleanup
+    if ($LASTEXITCODE -eq 0 -or -not (Test-Path -LiteralPath $CleanupManager)) { throw 'Stale cleanup generation removed manager' }
+    [IO.File]::WriteAllText($CleanupLock, $env:NEON_CLEANUP_TOKEN, [Text.UTF8Encoding]::new($false))
     & $PowerShell -NoProfile -NonInteractive -Command $Cleanup
     if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $CleanupManager) -or -not (Test-Path -LiteralPath $UserFile)) { throw 'Literal manager cleanup failed' }
+    if (-not (Test-Path -LiteralPath $CleanupLock) -or (Get-Item -LiteralPath $CleanupLock -Force).Length -ne 0) { throw 'Cleanup must retain the same coordination file and consume its token' }
 } finally {
-    Remove-Item Env:NEON_CLEANUP_ROOT, Env:NEON_CLEANUP_PID, Env:NEON_CLEANUP_DIGEST -ErrorAction SilentlyContinue
+    Remove-Item Env:NEON_CLEANUP_ROOT, Env:NEON_CLEANUP_PID, Env:NEON_CLEANUP_DIGEST, Env:NEON_CLEANUP_TOKEN -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Temp -Force -Recurse
 }
 Write-Output "PowerShell installer checks passed"

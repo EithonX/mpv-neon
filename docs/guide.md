@@ -19,7 +19,7 @@ If an interrupted update cannot be recovered normally, `neon recover journal` re
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown\|--share]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
 | `neon register` | Register Neon as a desktop app (Start Menu shortcut and file associations on Windows, `.desktop` on Linux, `~/Applications/Neon.app` on macOS) |
-| `neon uninstall [--purge-user] [--yes]` | Remove verified Neon-managed files, snapshots, owned Windows runtime binaries and desktop integration. Preferences, calibration, overrides, history and saved moments are kept unless `--purge-user` is passed. Unverified files and cache contents are left intact. |
+| `neon uninstall [--purge-user] [--yes]` | Remove verified Neon-managed files, snapshots, owned Windows runtime binaries and desktop integration. Preferences, calibration, overrides, history and saved moments are kept unless `--purge-user` is passed. Unverified files and cache contents are left intact. The install directory retains its coordination lock even after a purge; it contains no viewing data. |
 
 ## Keybindings
 

@@ -29,6 +29,7 @@ const OWNERSHIP_FILE: &str = ".neon-ownership.json";
 const JOURNAL_FILE: &str = ".neon-tx.json";
 pub(crate) const PATH_MANAGER_MARKER: &str = ".neon-manager-owner";
 pub(crate) const PATH_MANAGER_LOCK: &str = ".neon-path-manager.lock";
+pub(crate) const ROOT_MANAGER_LOCK: &str = ".neon-manager";
 const MAX_SNAPSHOTS: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,9 +670,56 @@ impl Drop for ManagerLock {
     }
 }
 
+#[cfg(windows)]
+impl ManagerLock {
+    fn clear_cleanup_token(&self) -> Result<(), String> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut file = &self.0;
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(129)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Read manager lock: {e}"))?;
+        if bytes.len() > 128
+            || !std::str::from_utf8(&bytes).ok().is_some_and(|text| {
+                text.strip_prefix("cleanup:").is_some_and(|token| {
+                    token.split_once('-').is_some_and(|(stamp, pid)| {
+                        stamp.parse::<u128>().is_ok() && pid.parse::<u32>().is_ok()
+                    })
+                })
+            })
+        {
+            return Ok(());
+        }
+        self.0
+            .set_len(0)
+            .and_then(|()| self.0.sync_all())
+            .map_err(|e| format!("Clear pending manager cleanup: {e}"))
+    }
+
+    pub(crate) fn prepare_cleanup_token(&self) -> Result<String, String> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let token = format!("cleanup:{}-{}", stamp(), std::process::id());
+        let mut file = &self.0;
+        if file.metadata().map_err(|e| e.to_string())?.len() != 0 {
+            return Err("Unexpected manager lock contents; self-cleanup was not scheduled".into());
+        }
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(token.as_bytes()))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("Prepare pending manager cleanup: {e}"))?;
+        Ok(token)
+    }
+}
+
 pub fn lock(root: &Path) -> Result<ManagerLock, String> {
     fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
-    lock_file(&root.join(".neon-manager"))
+    let guard = lock_file(&root.join(ROOT_MANAGER_LOCK))?;
+    #[cfg(windows)]
+    guard.clear_cleanup_token()?;
+    Ok(guard)
 }
 
 pub(crate) fn lock_file(path: &Path) -> Result<ManagerLock, String> {
@@ -689,6 +737,12 @@ pub(crate) fn lock_file(path: &Path) -> Result<ManagerLock, String> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000);
+        if path
+            .file_name()
+            .is_some_and(|name| name == ROOT_MANAGER_LOCK)
+        {
+            options.share_mode(0x1 | 0x2);
+        }
     }
     let file = options
         .open(path)
@@ -1914,14 +1968,21 @@ fn commit(
         }
     }
 
+    let config_only = !restore && !stage.join("installed-versions.json").is_file();
     if let Some(prev) = &prev_receipt {
         for old_rel in &prev.config_files {
             if !is_safe_relative_path(old_rel) || new_config_files.contains(old_rel) {
                 continue;
             }
             let top = old_rel.split('/').next().unwrap_or("");
-            let is_staged_group =
-                SHARED_SUBDIRS.contains(&top) && (restore || stage.join(top).exists());
+            let unrelated_script_opt = config_only
+                && top == "script-opts"
+                && !old_rel
+                    .strip_prefix("script-opts/")
+                    .is_some_and(|name| KNOWN_SCRIPT_OPTS.contains(&name));
+            let is_staged_group = SHARED_SUBDIRS.contains(&top)
+                && (restore || stage.join(top).exists())
+                && !unrelated_script_opt;
             let is_top_managed = TOP_LEVEL_FILES.contains(&old_rel.as_str()) && restore;
             if is_staged_group || is_top_managed {
                 plan.push((None, config.join(old_rel)));
@@ -2963,6 +3024,65 @@ mod tests {
             "my-custom-override"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_only_preserves_unrelated_receipt_options_until_release_cleanup() {
+        let base = std::env::temp_dir().join(format!("neon-option-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("config");
+        let stage = base.join("staging");
+        fs::create_dir_all(cfg.join("script-opts")).unwrap();
+        fs::create_dir_all(stage.join("script-opts")).unwrap();
+        let unrelated = "script-opts/other.conf";
+        let generated = "script-opts/thumbfast.conf";
+        let unowned = "script-opts/my.conf";
+        fs::write(cfg.join(unrelated), "keep existing owned bytes").unwrap();
+        fs::write(cfg.join(generated), "obsolete generated settings").unwrap();
+        fs::write(cfg.join(unowned), "personal settings").unwrap();
+        fs::write(stage.join("script-opts/modernz.conf"), "generated").unwrap();
+        fs::write(
+            ownership_path(&cfg),
+            serde_json::to_vec_pretty(&OwnershipReceipt {
+                schema_version: 1,
+                config_files: vec![unrelated.into(), generated.into()],
+                runtime_files: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(cfg.join(unrelated)).unwrap(),
+            "keep existing owned bytes"
+        );
+        assert!(!cfg.join(generated).exists());
+        assert_eq!(
+            fs::read_to_string(cfg.join(unowned)).unwrap(),
+            "personal settings"
+        );
+        let receipt = load_ownership(&cfg).unwrap().unwrap();
+        assert!(receipt.config_files.contains(&unrelated.into()));
+        assert!(!receipt.config_files.contains(&generated.into()));
+        assert!(!receipt.config_files.contains(&unowned.into()));
+
+        let snapshot = create_snapshot(&base, &cfg).unwrap();
+        fs::write(stage.join("installed-versions.json"), r#"{"files":{}}"#).unwrap();
+        apply_staged_config(&stage, &base, &cfg).unwrap();
+        assert!(!cfg.join(unrelated).exists());
+        assert_eq!(
+            fs::read_to_string(snapshot.join(unrelated)).unwrap(),
+            "keep existing owned bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(cfg.join(unowned)).unwrap(),
+            "personal settings"
+        );
+        let receipt = load_ownership(&cfg).unwrap().unwrap();
+        assert!(!receipt.config_files.contains(&unrelated.into()));
+        assert!(!receipt.config_files.contains(&unowned.into()));
         let _ = fs::remove_dir_all(&base);
     }
 

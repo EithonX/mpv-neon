@@ -15,7 +15,7 @@ pub enum State {
     RepairNeeded,
     ConfigDrift,
     NewRelease,
-    DifferentBuild,
+    ReleaseChecksumMismatch,
     OlderRelease,
     UnverifiedBuild,
     RemoteUnavailable,
@@ -55,8 +55,10 @@ fn classify(
     let Some(tag) = installed else {
         return State::UnverifiedBuild;
     };
-    if hash.eq_ignore_ascii_case(available_hash) && tag == available_tag {
-        return if !files {
+    if tag == available_tag {
+        return if !hash.eq_ignore_ascii_case(available_hash) {
+            State::ReleaseChecksumMismatch
+        } else if !files {
             State::RepairNeeded
         } else if !config {
             State::ConfigDrift
@@ -67,7 +69,7 @@ fn classify(
     match provision::compare_release_tags(tag, available_tag) {
         Some(std::cmp::Ordering::Less) => State::NewRelease,
         Some(std::cmp::Ordering::Greater) => State::OlderRelease,
-        _ => State::DifferentBuild,
+        _ => State::UnverifiedBuild,
     }
 }
 
@@ -80,7 +82,7 @@ impl Report {
             State::RepairNeeded => "You're on the latest release, but files need repair.",
             State::ConfigDrift => "You're on the latest release, but configuration is out of sync.",
             State::NewRelease => "Update available.",
-            State::DifferentBuild => "A different release build is available.",
+            State::ReleaseChecksumMismatch => "Release checksum differs from your receipt.",
             State::OlderRelease => "The selected channel offers an older release.",
             State::UnverifiedBuild => "Installed release identity could not be verified.",
             State::RemoteUnavailable => "Couldn't check for updates.",
@@ -89,10 +91,7 @@ impl Report {
     fn text(&self, verbose: bool) -> String {
         let mut out = format!("{}\n", self.title());
         let installed = self.installed.as_deref().unwrap_or("unknown release");
-        if matches!(
-            self.status,
-            State::NewRelease | State::OlderRelease | State::DifferentBuild
-        ) {
+        if matches!(self.status, State::NewRelease | State::OlderRelease) {
             out.push_str(&format!(
                 "Neon {installed} {} {} · {}\n",
                 ui::glyph("→", "->"),
@@ -103,7 +102,11 @@ impl Report {
             out.push_str(&format!("Neon {installed} · {}\n", self.channel));
         }
         if self.managed_files_verified && self.configuration_matches {
-            out.push_str("Installation verified.\n");
+            if self.status == State::ReleaseChecksumMismatch {
+                out.push_str("Installed files match the local receipt.\n");
+            } else {
+                out.push_str("Installation verified.\n");
+            }
         } else {
             if !self.managed_files_verified {
                 out.push_str("Managed files are missing, modified or unverified.\n");
@@ -114,10 +117,11 @@ impl Report {
         }
         match self.status {
             State::Current | State::LocalVerified => {}
-            State::NewRelease | State::DifferentBuild => {
+            State::NewRelease => {
                 out.push_str("\nRun neon update to install the available build.\n")
             }
             State::OlderRelease => out.push_str("\nRun neon update to review the downgrade.\n"),
+            State::ReleaseChecksumMismatch => out.push_str("\nUpdate and repair of this release are blocked. Verify the release with its maintainer.\n"),
             State::RemoteUnavailable => {
                 out.push_str("\nRemote release unknown. ");
                 if let Some(error) = &self.remote_error {
@@ -239,18 +243,23 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
     Ok(report)
 }
 
-pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, String> {
-    let report = report(paths, remote)?;
-    let code = if report.managed_files_verified
+fn exit_code(report: &Report) -> ExitCode {
+    if report.managed_files_verified
         && report.configuration_matches
         && !matches!(
             report.status,
-            State::RemoteUnavailable | State::UnverifiedBuild
-        ) {
+            State::RemoteUnavailable | State::UnverifiedBuild | State::ReleaseChecksumMismatch
+        )
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    };
+    }
+}
+
+pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, String> {
+    let report = report(paths, remote)?;
+    let code = exit_code(&report);
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         ui::print_text(&format!("{text}\n"));
@@ -324,7 +333,7 @@ mod tests {
                 true,
                 true
             ),
-            State::DifferentBuild
+            State::ReleaseChecksumMismatch
         );
         assert_eq!(
             test(
@@ -367,6 +376,30 @@ mod tests {
             ),
             State::NewRelease
         );
+    }
+
+    #[test]
+    fn same_tag_checksum_mismatch_is_a_warning_and_nonzero_exit_even_when_local_files_match() {
+        let report = Report {
+            status: State::ReleaseChecksumMismatch,
+            manager_version: "test",
+            channel: "beta",
+            installed: Some("v0.1.0-beta.10".into()),
+            available: Some("v0.1.0-beta.10".into()),
+            installed_checksum: Some("a".repeat(64)),
+            available_checksum: Some("b".repeat(64)),
+            managed_files_verified: true,
+            configuration_matches: true,
+            quality_profile: "lite".into(),
+            quality_profile_source: "manual",
+            remote_error: None,
+        };
+        assert_eq!(exit_code(&report), ExitCode::FAILURE);
+        let text = report.text(false);
+        assert!(text.contains("Release checksum differs from your receipt"));
+        assert!(text.contains("Update and repair of this release are blocked"));
+        assert!(!text.contains("Run neon update"));
+        assert!(!text.contains("Installation verified"));
     }
 
     #[test]
