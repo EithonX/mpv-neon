@@ -13,10 +13,11 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,10 +79,12 @@ class GitHubRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def http_open(url: str, *, revalidate: bool = False):
+def http_open(url: str, *, revalidate: bool = False, accept: str | None = None):
     headers = {"User-Agent": USER_AGENT}
     if revalidate:
         headers["Cache-Control"] = "no-cache"
+    if accept is not None:
+        headers["Accept"] = accept
     token = os.environ.get("GITHUB_TOKEN")
     if urlsplit(url).scheme != "https" or urlsplit(url).netloc not in DOWNLOAD_HOSTS:
         raise SyncError(f"GitHub HTTPS required: {url}")
@@ -102,8 +105,8 @@ def http_open(url: str, *, revalidate: bool = False):
         raise failure(f"failed to fetch {url}: {exc}") from exc
 
 
-def bounded_chunks(url: str, limit: int, *, revalidate: bool = False):
-    with http_open(url, revalidate=revalidate) as resp:
+def bounded_chunks(url: str, limit: int, *, revalidate: bool = False, accept: str | None = None):
+    with http_open(url, revalidate=revalidate, accept=accept) as resp:
         declared = resp.headers.get("Content-Length")
         if declared is not None and (not declared.isdecimal() or int(declared) > limit):
             raise SyncError(f"invalid or oversized response from {url} ({limit // (1024 * 1024)} MiB cap)")
@@ -130,14 +133,10 @@ def http_get(url: str) -> bytes:
     return b"".join(bounded_chunks(url, MAX_PAYLOAD_BYTES))
 
 
-def fetch_pinned(asset: dict, limit: int = MAX_PAYLOAD_BYTES) -> bytes:
-    name, url, expected = asset["id"], asset["url"], asset["sha256"]
-    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
-        raise SyncError(f"{name} has an invalid checksum")
+def fixture_bytes(name, url, limit, *, accept=None):
     for attempt in range(FIXTURE_ATTEMPTS):
         try:
-            data = b"".join(bounded_chunks(url, limit, revalidate=True))
-            break
+            return b"".join(bounded_chunks(url, limit, revalidate=True, accept=accept))
         except RetryableFetch as exc:
             if attempt + 1 == FIXTURE_ATTEMPTS:
                 raise
@@ -147,8 +146,59 @@ def fetch_pinned(asset: dict, limit: int = MAX_PAYLOAD_BYTES) -> bytes:
             print(f"{name}: {exc}; retrying in {delay:g}s ({attempt + 2}/{FIXTURE_ATTEMPTS})",
                   file=sys.stderr, flush=True)
             time.sleep(delay)
+
+
+def raw_contents_api(asset):
+    parsed = pinned_url_parts(asset.get("url"))
+    if not parsed or parsed[0] != "raw.githubusercontent.com" or not asset_url_matches(asset):
+        return None
+    _, parts = parsed
+    owner, repo, ref, *path = parts
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in (owner, repo)):
+        return None
+    file_path = "/".join(quote(part, safe="") for part in path)
+    return f"https://api.github.com/repos/{owner}/{repo}/contents/{file_path}?ref={quote(ref, safe='')}"
+
+
+def fetch_pinned(asset: dict, limit: int = MAX_PAYLOAD_BYTES, *, cache_dir: Path | None = None) -> bytes:
+    name, url, expected = asset["id"], asset["url"], asset["sha256"]
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise SyncError(f"{name} has an invalid checksum")
+    cache_path = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = cache_dir / expected
+        if cache_dir.is_symlink() or cache_path.is_symlink():
+            raise SyncError(f"{name}: linked fixture cache path")
+        if cache_path.exists():
+            if not cache_path.is_file():
+                raise SyncError(f"{name}: non-regular fixture cache entry")
+            with cache_path.open("rb") as source:
+                data = source.read(limit + 1)
+            if 0 < len(data) <= limit and hashlib.sha256(data).hexdigest() == expected:
+                return data
+            print(f"{name}: invalid cached fixture; downloading verified bytes", file=sys.stderr, flush=True)
+    try:
+        data = fixture_bytes(name, url, limit)
+    except RetryableFetch:
+        fallback = raw_contents_api(asset)
+        if fallback is None:
+            raise
+        print(f"{name}: raw CDN unavailable; fetching the same pinned file via GitHub Contents API",
+              file=sys.stderr, flush=True)
+        data = fixture_bytes(name, fallback, limit, accept="application/vnd.github.raw+json")
     if hashlib.sha256(data).hexdigest() != expected:
         raise SyncError(f"{name} checksum mismatch")
+    if cache_path is not None:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as output:
+                temporary = Path(output.name)
+                output.write(data)
+            temporary.replace(cache_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     return data
 
 

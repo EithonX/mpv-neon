@@ -106,6 +106,13 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Restore pinned fixture cache
+        id: settings_fixture_cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .neon-fixture-cache
+          key: neon-settings-fixtures-v1-${{ hashFiles('manifest.json') }}
       - name: Prepare pinned Settings fonts
         run: |
           python3 - <<'PY'
@@ -113,10 +120,17 @@ jobs:
           sys.path.insert(0, "scripts")
           from settings_smoke import settings_fonts
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "neon-settings-fonts"
-          settings_fonts(root)
+          settings_fonts(root, cache_dir=pathlib.Path(".neon-fixture-cache"))
           with open(os.environ["GITHUB_ENV"], "a") as out:
               out.write(f"NEON_PINNED_FONTS={root / 'fonts'}\n")
           PY
+      - name: Save verified fixture cache
+        if: github.ref == 'refs/heads/main' && steps.settings_fixture_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .neon-fixture-cache
+          key: neon-settings-fixtures-v1-${{ hashFiles('manifest.json') }}
       - name: Rust tests
         run: cargo test --locked --workspace
       - name: Rust docs

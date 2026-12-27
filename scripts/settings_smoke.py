@@ -13,7 +13,7 @@ import zipfile
 from sync_upstream import MAX_PAYLOAD_BYTES, VISUAL_FIXTURE_BYTES, fetch_pinned
 
 
-def settings_fonts(root, include_icons=True):
+def settings_fonts(root, include_icons=True, *, cache_dir=None):
     manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
     archives = {}
     fonts = {}
@@ -26,7 +26,7 @@ def settings_fonts(root, include_icons=True):
         limit = MAX_PAYLOAD_BYTES if "archive_member" in asset else VISUAL_FIXTURE_BYTES
         key = (asset["url"], asset["sha256"], limit)
         if key not in archives:
-            archives[key] = fetch_pinned(asset, limit)
+            archives[key] = fetch_pinned(asset, limit, cache_dir=cache_dir)
         archive = archives[key]
         if "archive_member" in asset:
             with zipfile.ZipFile(io.BytesIO(archive)) as source:

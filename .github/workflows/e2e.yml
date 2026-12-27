@@ -31,6 +31,13 @@ jobs:
         run: cargo build --locked --workspace
       - name: E2e smoke
         run: python3 scripts/e2e_smoke.py
+      - name: Restore pinned fixture cache
+        id: e2e_fixture_cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .neon-fixture-cache
+          key: neon-e2e-fixtures-v1-${{ hashFiles('manifest.json') }}
       - name: Fetch checksum-pinned visual fixtures
         run: |
           python3 - <<'PY'
@@ -39,19 +46,27 @@ jobs:
           from settings_smoke import settings_fonts
           from sync_upstream import VISUAL_FIXTURE_BYTES, fetch_pinned
           manifest = json.load(open("manifest.json"))
+          cache_dir = pathlib.Path(".neon-fixture-cache")
           for asset_id, env_name in (("modernz_lua", "NEON_MODERNZ_LUA"), ("modernz_icons", "NEON_MODERNZ_ICONS"),
                                      ("pause_indicator_lite", "NEON_PAUSE_INDICATOR_LUA")):
               asset = next(a for a in manifest["assets"] if a["id"] == asset_id)
               target = pathlib.Path(os.environ["RUNNER_TEMP"]) / pathlib.Path(asset["dest"]).name
-              data = fetch_pinned(asset, VISUAL_FIXTURE_BYTES)
+              data = fetch_pinned(asset, VISUAL_FIXTURE_BYTES, cache_dir=cache_dir)
               target.write_bytes(data)
               with open(os.environ["GITHUB_ENV"], "a") as out:
                   out.write(f"{env_name}={target}\n")
           fonts_root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "neon-visual-fonts"
-          settings_fonts(fonts_root, include_icons=False)
+          settings_fonts(fonts_root, include_icons=False, cache_dir=cache_dir)
           with open(os.environ["GITHUB_ENV"], "a") as out:
               out.write(f"NEON_TEXT_FONT_DIR={fonts_root / 'fonts'}\n")
           PY
+      - name: Save verified fixture cache
+        if: github.ref == 'refs/heads/main' && steps.e2e_fixture_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .neon-fixture-cache
+          key: neon-e2e-fixtures-v1-${{ hashFiles('manifest.json') }}
       - name: Generated configuration playback journeys
         run: python3 scripts/playback_journeys.py
       - name: Rendered status and overlay expiry

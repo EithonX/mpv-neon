@@ -20,7 +20,7 @@ from dispatch_upstream_sync import DispatchError, REF, dispatch_command, verifie
 from settings_smoke import settings_fonts
 from sync_upstream import (
     GitHubRedirect, HASH_CHUNK_BYTES, MAX_PAYLOAD_BYTES, MAX_RUNTIME_BYTES,
-    FIXTURE_ATTEMPTS, fetch_pinned, http_get,
+    FIXTURE_ATTEMPTS, fetch_pinned, http_get, raw_contents_api,
     SyncError, asset_url_matches, bounded_chunks, pin_is_valid, sha256_url,
     substitute_version, transition_requires_review, verified_release_asset_digest,
 )
@@ -209,6 +209,7 @@ class FixtureResponseHandler(BaseHTTPRequestHandler):
         index = self.server.requests.count(self.path)
         self.server.requests.append(self.path)
         self.server.cache_controls.append(self.headers.get("Cache-Control"))
+        self.server.accepts.append(self.headers.get("Accept"))
         if self.path in self.server.require_revalidation and self.headers.get("Cache-Control") != "no-cache":
             status, headers, data = 503, {}, b"Cached transient failure"
         else:
@@ -229,6 +230,8 @@ class PinnedFixtureTest(unittest.TestCase):
         self.server.responses = {}
         self.server.requests = []
         self.server.cache_controls = []
+        self.server.accepts = []
+        self.server.urls = []
         self.server.require_revalidation = set()
         thread = Thread(target=self.server.serve_forever, args=(.01,), daemon=True)
         thread.start()
@@ -243,6 +246,7 @@ class PinnedFixtureTest(unittest.TestCase):
 
         class FixtureOpener:
             def open(self, request, timeout):
+                server.urls.append(request.full_url)
                 local = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}{urlsplit(request.full_url).path}",
                     headers=dict(request.header_items()))
@@ -324,6 +328,60 @@ class PinnedFixtureTest(unittest.TestCase):
                 fetch_pinned(self.asset("/fixture"))
             opener.assert_called_once()
         self.sleep.assert_not_called()
+
+    def test_raw_cdn_exhaustion_uses_same_pinned_contents_api(self):
+        path = "/owner/project/v1/sub/fixture.lua"
+        api_path = "/repos/owner/project/contents/sub/fixture.lua"
+        asset = dict(self.asset(path), repo="owner/project", version="v1")
+        self.server.responses[path] = [(503, {}, b"Backend.max_conn reached")]
+        self.server.responses[api_path] = [(200, {}, CONTENTS)]
+        self.assertEqual(fetch_pinned(asset), CONTENTS)
+        self.assertEqual(self.server.requests, [path] * FIXTURE_ATTEMPTS + [api_path])
+        self.assertEqual(self.server.urls[-1], "https://api.github.com" + api_path + "?ref=v1")
+        self.assertEqual(self.server.accepts[-1], "application/vnd.github.raw+json")
+
+    def test_contents_api_is_not_a_checksum_or_permanent_error_fallback(self):
+        path = "/owner/project/v1/fixture.lua"
+        api_path = "/repos/owner/project/contents/fixture.lua"
+        asset = dict(self.asset(path), repo="owner/project", version="v1")
+        for status, data, error in ((200, b"wrong", "checksum mismatch"), (404, b"missing", "404")):
+            with self.subTest(status=status):
+                self.server.requests.clear()
+                self.server.responses[path] = [(status, {}, data)]
+                with self.assertRaisesRegex(SyncError, error):
+                    fetch_pinned(asset)
+                self.assertEqual(self.server.requests, [path])
+        self.server.responses[path] = [(503, {}, b"unavailable")]
+        self.server.responses[api_path] = [(200, {}, b"not the pinned file")]
+        self.server.requests.clear()
+        with self.assertRaisesRegex(SyncError, "checksum mismatch"):
+            fetch_pinned(asset)
+        self.assertEqual(self.server.requests, [path] * FIXTURE_ATTEMPTS + [api_path])
+        self.assertIsNone(raw_contents_api(dict(asset, repo="other/project")))
+        self.assertIsNone(raw_contents_api(dict(asset, version="other")))
+        self.assertIsNone(raw_contents_api(dict(asset, url=asset["url"] + "?foo=bar")))
+
+    def test_verified_fixture_cache_survives_outage_and_revalidates_bytes(self):
+        path = "/fixture"
+        asset = self.asset(path)
+        self.server.responses[path] = [(200, {}, CONTENTS)]
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary) / "fixture-cache"
+            cached = cache / asset["sha256"]
+            self.assertEqual(fetch_pinned(asset, 1024, cache_dir=cache), CONTENTS)
+            self.assertEqual(cached.read_bytes(), CONTENTS)
+            self.server.responses[path] = [(503, {}, b"outage")]
+            self.assertEqual(fetch_pinned(asset, 1024, cache_dir=cache), CONTENTS)
+            self.assertEqual(self.server.requests, [path])
+            cached.write_bytes(b"tampered")
+            self.server.responses[path] = [(200, {}, CONTENTS)]
+            self.assertEqual(fetch_pinned(asset, 1024, cache_dir=cache), CONTENTS)
+            self.assertEqual(cached.read_bytes(), CONTENTS)
+            self.assertEqual(self.server.requests, [path, path])
+            with self.assertRaisesRegex(SyncError, "size cap"):
+                fetch_pinned(asset, len(CONTENTS) - 1, cache_dir=cache)
+            self.assertEqual(cached.read_bytes(), CONTENTS)
+            self.assertEqual(list(cache.iterdir()), [cached])
 
     def test_settings_font_entrypoint_reuses_verified_archives(self):
         names = ("inter_regular", "inter_medium", "inter_semibold",
