@@ -171,13 +171,17 @@ impl Socket {
         }
     }
 
-    fn wait_ready(&self, budget: &Budget, write: bool) -> Result<(), Error> {
+    fn wait_ready(
+        &self,
+        budget: &Budget,
+        mut poll: impl FnMut(i32) -> io::Result<bool>,
+    ) -> Result<(), Error> {
         loop {
             let slice = self
                 .check(budget)?
                 .map_or(POLL_INTERVAL, |left| left.min(POLL_INTERVAL));
             let millis = slice.as_millis().max(1) as i32;
-            match poll_socket(&self.stream, write, millis) {
+            match poll(millis) {
                 Ok(true) => {
                     self.check(budget)?;
                     return Ok(());
@@ -200,23 +204,38 @@ impl Socket {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_ready(&budget, false)?
+                    self.wait_ready(&budget, |millis| poll_socket(&self.stream, false, millis))?
                 }
                 Err(error) => return Err(error.into()),
             }
         }
     }
 
-    fn write_all(&self, mut buffer: &[u8], timeout: NextTimeout) -> Result<(), Error> {
+    fn write_all(&self, buffer: &[u8], timeout: NextTimeout) -> Result<(), Error> {
+        self.write_all_with(
+            buffer,
+            timeout,
+            |bytes| (&self.stream).write(bytes),
+            |millis| poll_socket(&self.stream, true, millis),
+        )
+    }
+
+    fn write_all_with(
+        &self,
+        mut buffer: &[u8],
+        timeout: NextTimeout,
+        mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut poll: impl FnMut(i32) -> io::Result<bool>,
+    ) -> Result<(), Error> {
         let budget = Budget::new(Instant::now(), timeout.for_write());
         while !buffer.is_empty() {
             self.check(&budget)?;
-            match (&self.stream).write(buffer) {
+            match write(buffer) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                 Ok(count) => buffer = &buffer[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait_ready(&budget, true)?
+                    self.wait_ready(&budget, &mut poll)?
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -312,67 +331,10 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    #[cfg(unix)]
-    fn limit_buffer(socket: &impl std::os::fd::AsRawFd, receive: bool) {
-        let bytes = 4096_i32;
-        let option = if receive {
-            libc::SO_RCVBUF
-        } else {
-            libc::SO_SNDBUF
-        };
-        // SAFETY: socket is live and bytes is a valid integer option value.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                option,
-                (&raw const bytes).cast(),
-                std::mem::size_of_val(&bytes) as libc::socklen_t,
-            )
-        };
-        assert_eq!(result, 0, "setsockopt: {}", io::Error::last_os_error());
-    }
-
-    #[cfg(windows)]
-    fn limit_buffer(socket: &impl std::os::windows::io::AsRawSocket, receive: bool) {
-        use windows_sys::Win32::Networking::WinSock::{
-            SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, WSAGetLastError, setsockopt,
-        };
-        let bytes = 4096_i32;
-        let option = if receive { SO_RCVBUF } else { SO_SNDBUF };
-        // SAFETY: socket is live and bytes is a valid integer option value.
-        let result = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as usize,
-                SOL_SOCKET,
-                option,
-                (&raw const bytes).cast(),
-                std::mem::size_of_val(&bytes) as i32,
-            )
-        };
-        assert_eq!(
-            result,
-            0,
-            "setsockopt: {}",
-            io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
-        );
-    }
-
     fn connected() -> (Arc<Socket>, TcpStream) {
-        connected_with_limits(false)
-    }
-
-    fn connected_with_limits(limited: bool) -> (Arc<Socket>, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        if limited {
-            limit_buffer(&listener, true);
-        }
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
-        if limited {
-            limit_buffer(&stream, false);
-            limit_buffer(&peer, true);
-        }
         stream.set_nonblocking(true).unwrap();
         (
             Arc::new(Socket {
@@ -413,74 +375,170 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    fn wait_for_backpressure<T>(socket: &Socket, worker: &thread::JoinHandle<T>) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while poll_socket(&socket.stream, true, 50).unwrap() {
-            assert!(!worker.is_finished(), "write finished before backpressure");
-            assert!(
-                Instant::now() < deadline,
-                "socket never became non-writable"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+    #[test]
+    fn blocked_write_is_cancelled_without_replaying_partial_bytes() {
+        let (socket, _peer) = connected();
+        let payload = b"0123456789";
+        let mut delivered = Vec::new();
+        let mut writes = 0;
+        let mut polls = 0;
+        let result = socket.write_all_with(
+            payload,
+            timeout(Duration::from_secs(5), Timeout::Global),
+            |bytes| {
+                writes += 1;
+                match writes {
+                    1 => {
+                        assert_eq!(bytes, payload);
+                        delivered.extend_from_slice(&bytes[..3]);
+                        Ok(3)
+                    }
+                    2 => {
+                        assert_eq!(bytes, &payload[3..]);
+                        Err(io::ErrorKind::Interrupted.into())
+                    }
+                    3 => {
+                        assert_eq!(bytes, &payload[3..]);
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    4 => {
+                        assert_eq!(bytes, &payload[3..]);
+                        delivered.extend_from_slice(&bytes[..2]);
+                        Ok(2)
+                    }
+                    5 => {
+                        assert_eq!(bytes, &payload[5..]);
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    _ => panic!("write attempted after cancellation"),
+                }
+            },
+            |millis| {
+                assert!((1..=50).contains(&millis));
+                polls += 1;
+                match polls {
+                    1 => Ok(true),
+                    2 => {
+                        socket.shutdown();
+                        Ok(false)
+                    }
+                    _ => panic!("poll attempted after cancellation"),
+                }
+            },
+        );
         assert!(
-            !worker.is_finished(),
-            "write was not pending at backpressure"
+            matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionAborted)
+        );
+        assert_eq!((writes, polls), (5, 2));
+        assert_eq!(delivered, &payload[..5]);
+    }
+
+    #[test]
+    fn partial_writes_deliver_all_bytes_in_order() {
+        let (socket, _peer) = connected();
+        let payload = b"abcdefghijk";
+        let mut delivered = Vec::new();
+        let mut writes = 0;
+        let mut polls = 0;
+        socket
+            .write_all_with(
+                payload,
+                timeout(Duration::from_secs(5), Timeout::Global),
+                |bytes| {
+                    writes += 1;
+                    assert_eq!(bytes, &payload[delivered.len()..]);
+                    if writes == 2 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    let count = bytes.len().min(3);
+                    delivered.extend_from_slice(&bytes[..count]);
+                    Ok(count)
+                },
+                |_| {
+                    polls += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!((writes, polls), (5, 1));
+        assert_eq!(delivered, payload);
+    }
+
+    #[test]
+    fn zero_byte_write_is_an_error() {
+        let (socket, _peer) = connected();
+        let result = socket.write_all_with(
+            b"data",
+            timeout(Duration::from_secs(5), Timeout::Global),
+            |_| Ok(0),
+            |_| panic!("poll after zero byte write"),
+        );
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::WriteZero)
         );
     }
 
     #[test]
-    fn blocked_write_is_cancelled_without_replaying_partial_bytes() {
-        let (socket, mut peer) = connected_with_limits(true);
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        // A nonperiodic payload detects replay even at common buffer boundaries.
-        let payload = Arc::new(
-            (0..16 * 1024 * 1024)
-                .scan(0x7f4a7c15_u32, |state, _| {
-                    *state ^= *state << 13;
-                    *state ^= *state >> 17;
-                    *state ^= *state << 5;
-                    Some(state.to_le_bytes()[0])
-                })
-                .collect::<Vec<_>>(),
+    fn readiness_does_not_override_cancellation() {
+        let (socket, _peer) = connected();
+        let mut writes = 0;
+        let result = socket.write_all_with(
+            b"data",
+            timeout(Duration::from_secs(5), Timeout::Global),
+            |_| {
+                writes += 1;
+                assert_eq!(writes, 1, "write attempted after cancellation");
+                Err(io::ErrorKind::WouldBlock.into())
+            },
+            |_| {
+                socket.shutdown();
+                Ok(true)
+            },
         );
-        let current = socket.clone();
-        let data = payload.clone();
-        let (result_tx, result_rx) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || {
-            let _ = result_tx
-                .send(current.write_all(&data, timeout(Duration::from_secs(5), Timeout::Global)));
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionAborted)
+        );
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn expired_write_budget_prevents_io() {
+        let (socket, _peer) = connected();
+        let mut per_write = timeout(Duration::from_secs(5), Timeout::Global);
+        per_write.per_write = Some(Duration::ZERO.into());
+        assert!(matches!(
+            socket.write_all_with(
+                b"data",
+                per_write,
+                |_| panic!("write after deadline"),
+                |_| panic!("poll after deadline"),
+            ),
+            Err(Error::Timeout(Timeout::PerWrite))
+        ));
+    }
+
+    #[test]
+    fn healthy_socket_write_delivers_all_bytes_in_order() {
+        let (socket, mut peer) = connected();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let payload: Vec<u8> = (0..128 * 1024)
+            .scan(0x7f4a7c15_u32, |state, _| {
+                *state ^= *state << 13;
+                *state ^= *state >> 17;
+                *state ^= *state << 5;
+                Some(state.to_le_bytes()[0])
+            })
+            .collect();
+        let receiver = thread::spawn(move || {
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            received
         });
-        wait_for_backpressure(&socket, &worker);
-        // Drain enough data for multiple small-buffer writes, then stop the peer
-        // and observe backpressure again before cancelling.
-        let mut received = vec![0; 64 * 1024];
-        peer.read_exact(&mut received).unwrap();
-        assert!(
-            received.as_slice() == &payload[..received.len()],
-            "partial write prefix mismatch"
-        );
-        wait_for_backpressure(&socket, &worker);
-        let started = Instant::now();
-        socket.stopped.store(true, Ordering::Release);
-        let result = result_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("blocked write did not cancel");
-        assert!(
-            matches!(result, Err(Error::Io(error)) if error.kind()==io::ErrorKind::ConnectionAborted)
-        );
-        worker.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        socket
+            .write_all(&payload, timeout(Duration::from_secs(5), Timeout::Global))
+            .unwrap();
         drop(socket);
-        peer.read_to_end(&mut received).unwrap();
-        assert!(
-            received.len() < payload.len(),
-            "cancelled write delivered entire payload"
-        );
-        assert!(
-            received.as_slice() == &payload[..received.len()],
-            "partial bytes were replayed or corrupted"
-        );
+        assert!(receiver.join().unwrap() == payload, "payload mismatch");
     }
 
     #[test]
