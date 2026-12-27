@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +31,14 @@ local frames, requests = 0, 0
 mp.command_native_async = function(job,cb)
     requests = requests+1
     assert(not table.concat(job.args," "):find(path,1,true))
+    local keys={}
+    for _,entry in ipairs(assert(job.env)) do
+        local key=entry:match("^([^=]+)=")
+        if key then keys[key:upper()]=true end
+    end
+    for _,key in ipairs({"GITHUB_TOKEN","GH_TOKEN","NEON_HISTORY_RESUME","NEON_OPENSUBTITLES_KEY",
+        "NEON_OPENSUBTITLES_TOKEN","NEON_SUBDL_KEY"}) do assert(not keys[key],"Preview inherited credentials") end
+    assert(keys.PATH and keys.NEON_TEST_ENV_CANARY,"Preview lost unrelated environment")
     return run(job,function(ok,result,err)
         if result and result.status~=0 then print(result.stderr) end
         cb(ok,result,err)
@@ -54,7 +63,8 @@ mp.commandv = function(name,...)
     end
     return true
 end
-dofile(os.getenv("TEST_ADAPTER"))
+local loaded,reason=pcall(dofile,os.getenv("TEST_ADAPTER"))
+if not loaded then print("PREVIEW_ADAPTER_FAIL",reason);send("quit","1");return end
 mp.register_event("file-loaded",function()
     mp.add_timeout(0.2,function() send("script-message","thumb","4","80","20") end)
 end)
@@ -67,7 +77,15 @@ def main():
         root = Path(tmp)
         (root / "neon.toml").write_text("schema_version=2\n")
         (root / "scripts").mkdir()
+        env_check = (
+            "import os; "
+            "assert not any(k in os.environ for k in ('GITHUB_TOKEN','GH_TOKEN','NEON_HISTORY_RESUME',"
+            "'NEON_OPENSUBTITLES_KEY','NEON_OPENSUBTITLES_TOKEN','NEON_SUBDL_KEY')); "
+            "assert os.environ.get('NEON_TEST_ENV_CANARY') == 'keep-fixture' and os.environ.get('PATH')"
+        )
         (root / "scripts/.thumbfast-upstream.inc").write_text(
+            'local probe=mp.command_native({name="subprocess",playback_only=false,args={os.getenv("TEST_ENV_PYTHON"),"-c",os.getenv("TEST_ENV_CHECK")}})\n'
+            'assert(probe.status==0,"Upstream helper received credentials or lost its environment")\n'
             'mp.register_script_message("thumb", function() error("unexpected local request") end)\n'
             'mp.register_script_message("clear", function() end)\n'
         )
@@ -100,6 +118,11 @@ def main():
             try:
                 env = dict(os.environ, NEON_ONLINE_PREVIEWS="1", NEON_PRIVATE="0", NEON_OFFLINE="0",
                            NEON_METERED="0", TEST_ADAPTER=str(ROOT / "crates/cli/src/thumbfast.lua"),
+                           TEST_ENV_PYTHON=sys.executable, TEST_ENV_CHECK=env_check,
+                           GITHUB_TOKEN="github-fixture", GH_TOKEN="gh-fixture",
+                           NEON_HISTORY_RESUME="resume-fixture", NEON_OPENSUBTITLES_KEY="opensubs-key-fixture",
+                           NEON_OPENSUBTITLES_TOKEN="opensubs-token-fixture", NEON_SUBDL_KEY="subdl-fixture",
+                           NEON_TEST_ENV_CANARY="keep-fixture",
                            TEST_PREVIEW_URL=f"http://127.0.0.1:{server.server_port}/test.mkv")
                 result = subprocess.run([
                     "mpv", f"--config-dir={root}", f"--script={driver}", "--pause", "--vo=null",
@@ -109,7 +132,7 @@ def main():
                 server.shutdown()
         if result.returncode or "PREVIEW_CAPTURE_OK" not in result.stdout:
             raise SystemExit(result.stdout + result.stderr)
-        print("Remote frame and same-bucket reuse passed")
+        print("Remote frame, same-bucket reuse and helper environment passed")
 
 
 if __name__ == "__main__":

@@ -97,6 +97,25 @@ mp.add_periodic_timer(.05,function()
         and mp.get_property_bool("sub-visibility") then ok() end
 end)
 """
+NATIVE_DELEGATE_RELOAD = r"""
+local generation
+mp.add_periodic_timer(.05,function()
+    if mp.get_time()-start>6 then fail("native subtitle choice after delegated reload"); return end
+    local s=state()
+    if not s or s.generation==0 then return end
+    if step==1 and mp.get_property_number("sid")==2 then
+        generation=s.generation
+        next_step(); mp.commandv("keypress","j")
+    elseif step==2 and mp.get_property_number("sid")==3 and s.track_continuity.primary=="manual" then
+        assert(mp.set_property_number("file-local-options/sub-delay",.35))
+        next_step(); mp.commandv("seek","18","absolute+exact")
+    elseif step==3 and math.abs(mp.get_property_number("time-pos",0)-18)<.1 and not mp.get_property_bool("seeking") then
+        next_step(); msg("neon-reload-current")
+    elseif step==4 and s.generation>generation and mp.get_property_number("sid")==3
+        and math.abs(mp.get_property_number("time-pos",0)-18)<.1
+        and math.abs(mp.get_property_number("sub-delay",0)-.35)<.001 then ok() end
+end)
+"""
 RELOAD = r"""
 local generation
 mp.add_periodic_timer(.05,function()
@@ -174,7 +193,7 @@ mp.add_periodic_timer(.05,function()
 end)
 """
 EXTERNAL_CHANGED = r"""
-local generation
+local generation,original_bytes
 local path=os.getenv("NEON_CHANGED_SUB")
 local function external_id()
     for _,track in ipairs(mp.get_property_native("track-list",{})) do
@@ -182,7 +201,7 @@ local function external_id()
     end
 end
 mp.add_periodic_timer(.05,function()
-    if mp.get_time()-start>6 then fail("changed subtitle must not be reattached"); return end
+    if mp.get_time()-start>6 then fail("external replacement or reversion not handled"); return end
     local s=state()
     if not s or s.generation==0 then return end
     if step==1 and selected(2,nil) then
@@ -192,6 +211,7 @@ mp.add_periodic_timer(.05,function()
     elseif step==2 and external_id() then
         msg("neon-select-sub","sid",tostring(external_id()),tostring(s.generation));next_step()
     elseif step==3 and external_id()==mp.get_property_number("sid") and s.subtitles.scope=="file" then
+        local r=assert(io.open(path,"rb"));original_bytes=r:read("*a");r:close()
         local f=assert(io.open(path,"w"))
         f:write("1\n00:00:00,000 --> 00:00:03,000\nChanged caption\n");f:close()
         mp.commandv("seek","18","absolute+exact");next_step()
@@ -200,7 +220,15 @@ mp.add_periodic_timer(.05,function()
     elseif step==5 and s.generation>generation and math.abs(mp.get_property_number("time-pos",0)-18)<.1
         and not mp.get_property_bool("seeking") then
         if external_id() then fail("changed external subtitle was reattached");return end
-        if selected(2,nil) then ok() end
+        if selected(2,nil) then
+            local f=assert(io.open(path,"wb"));f:write(original_bytes);f:close()
+            generation=s.generation
+            msg("neon-reload-current");next_step()
+        end
+    elseif step==6 and s.generation>generation and math.abs(mp.get_property_number("time-pos",0)-18)<.1
+        and not mp.get_property_bool("seeking") and external_id()==mp.get_property_number("sid") then
+        if not external_id() then fail("reverted external identity was not retained");return end
+        ok()
     end
 end)
 """
@@ -876,6 +904,10 @@ def main():
             profile("options", "[subtitles]\nalways_dialogue=true\nprefer_accessibility=true\n"), clip, "--aid=2")
         run("empty_slang_delegates", DELEGATE, profile("delegate", "[subtitles]\nslang=[]\n"), clip,
             "--aid=1", "--slang=en")
+        run("native_keyboard_pick_delegated_reload", NATIVE_DELEGATE_RELOAD,
+            profile("native_delegate", "[subtitles]\nslang=[]\n"), clip, "--aid=1", "--slang=en", ui=True)
+        run("native_keyboard_pick_disabled_scoring_reload", NATIVE_DELEGATE_RELOAD,
+            profile("native_disabled", "[subtitles]\nsmart_subs=false\n"), clip, "--aid=1", "--slang=en", ui=True)
         run("reload_preserves_embedded_selection_visibility_and_timing", RELOAD,
             profile("reload", "[subtitles]\ndefault_mode='primary'\n"), clip, "--aid=1", ui=True)
         run("reload_preserves_external_selection_and_rate", EXTERNAL_RELOAD,

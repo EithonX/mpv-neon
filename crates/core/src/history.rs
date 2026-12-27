@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+pub const HISTORY_EPOCH_FILE: &str = "neon-history.epoch";
 pub const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HISTORY_RECORDS: usize = 200;
 pub const MAX_HISTORY_PATH_BYTES: usize = 32768;
@@ -22,11 +23,15 @@ pub struct HistoryEntry {
     pub time_pos: f64,
     pub duration: f64,
     pub progress: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawHistoryLine {
     path: Option<String>,
+    #[serde(default)]
+    record_id: Option<String>,
     title: Option<String>,
     #[serde(default)]
     time_pos: Option<f64>,
@@ -35,13 +40,36 @@ struct RawHistoryLine {
 }
 
 pub fn serialize_history_line(path: &str, title: &str, time_pos: f64, duration: f64) -> String {
-    serde_json::json!({
+    serialize_history_record(path, title, time_pos, duration, None)
+}
+
+pub fn valid_history_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn new_history_id() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+pub fn serialize_history_record(
+    path: &str,
+    title: &str,
+    time_pos: f64,
+    duration: f64,
+    id: Option<&str>,
+) -> String {
+    let mut record = serde_json::json!({
         "path": path,
         "title": bounded_history_title(title),
         "time_pos": if time_pos.is_finite() { time_pos.max(0.0) } else { 0.0 },
         "duration": if duration.is_finite() { duration.max(0.0) } else { 0.0 },
-    })
-    .to_string()
+    });
+    if let Some(id) = id {
+        record["record_id"] = serde_json::json!(id);
+    }
+    record.to_string()
 }
 
 fn history_line_path(line: &str) -> Option<String> {
@@ -57,7 +85,13 @@ pub fn validate_neon_history(jsonl: &str) -> Result<(), usize> {
             continue;
         }
         let raw = serde_json::from_str::<RawHistoryLine>(line).map_err(|_| index + 1)?;
-        if raw.path.is_none_or(|path| path.trim().is_empty())
+        if raw
+            .path
+            .is_none_or(|path| path.trim().is_empty() || path.len() > MAX_HISTORY_PATH_BYTES)
+            || raw
+                .record_id
+                .as_deref()
+                .is_some_and(|id| !valid_history_id(id))
             || raw
                 .time_pos
                 .is_some_and(|value| value < 0.0 || !value.is_finite())
@@ -144,8 +178,13 @@ pub fn repair_history(bytes: &[u8]) -> HistoryRepair {
             discarded += 1;
             continue;
         }
-        let record =
-            serialize_history_line(&entry.path, &entry.title, entry.time_pos, entry.duration);
+        let record = serialize_history_record(
+            &entry.path,
+            &entry.title,
+            entry.time_pos,
+            entry.duration,
+            entry.record_id.as_deref(),
+        );
         if size + record.len() + 1 > MAX_HISTORY_BYTES {
             discarded += 1;
             continue;
@@ -209,6 +248,7 @@ pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
             time_pos,
             duration,
             progress,
+            record_id: raw.record_id.filter(|id| valid_history_id(id)),
         });
         if out.len() >= limit {
             break;
@@ -221,6 +261,30 @@ pub fn parse_watch_history(jsonl: &str, limit: usize) -> Vec<HistoryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_preserves_record_identity_and_rejects_invalid_identity_or_oversized_path() {
+        let path = if cfg!(windows) {
+            "C:/movie.mkv"
+        } else {
+            "/movie.mkv"
+        };
+        let id = "a".repeat(32);
+        let valid = serialize_history_record(path, "Movie", 30., 100., Some(&id));
+        let invalid = serialize_history_record(path, "Movie", 40., 100., Some("not-an-id"));
+        let oversized =
+            serialize_history_line(&"x".repeat(MAX_HISTORY_PATH_BYTES + 1), "Movie", 30., 100.);
+        assert!(validate_neon_history(&invalid).is_err());
+        assert!(validate_neon_history(&oversized).is_err());
+        let repaired = repair_history(format!("{valid}\n{invalid}\n{oversized}").as_bytes());
+        assert_eq!((repaired.retained, repaired.discarded), (1, 2));
+        assert_eq!(
+            parse_watch_history(&repaired.content, 1)[0]
+                .record_id
+                .as_deref(),
+            Some(id.as_str())
+        );
+    }
 
     #[test]
     fn writer_bounds_title_and_total_serialized_bytes() {

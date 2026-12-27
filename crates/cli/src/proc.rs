@@ -2,7 +2,12 @@ use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "../../unix_process.rs"]
+mod unix;
+
 #[cfg(windows)]
+#[path = "../../windows_process.rs"]
 mod windows;
 
 pub struct BoundedChild {
@@ -14,6 +19,7 @@ pub struct BoundedChild {
 
 impl BoundedChild {
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        neon_core::child_env::strip_secrets(cmd, false);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -42,30 +48,14 @@ impl BoundedChild {
     pub fn exited(&mut self) -> io::Result<bool> {
         #[cfg(unix)]
         {
-            // Keep the leader unreaped until group termination, preventing PID reuse.
-            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: waitid observes our direct child without reaping it.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if rc != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ECHILD) {
+            match unix::observed_exit(self.child.id()) {
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
                     self.finished = true;
-                }
-                return if error.kind() == io::ErrorKind::Interrupted {
-                    Ok(false)
-                } else {
                     Err(error)
-                };
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+                result => result,
             }
-            // SAFETY: successful waitid either fills the info or leaves its pid zero.
-            Ok(unsafe { info.assume_init().si_pid() } != 0)
         }
         #[cfg(windows)]
         {
@@ -79,26 +69,17 @@ impl BoundedChild {
         }
         self.finished = true;
         #[cfg(unix)]
-        let terminated = {
-            let pid = self.child.id();
-            // SAFETY: this unreaped child leads its own process group.
-            if pid > 1 && unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            } else {
-                Ok(())
-            }
-        };
+        {
+            unix::finish_child(&mut self.child)
+        }
         #[cfg(windows)]
-        let terminated = self.job.terminate();
-        let _ = self.child.kill();
-        let status = self.child.wait();
-        terminated?;
-        status
+        {
+            let terminated = self.job.terminate();
+            let _ = self.child.kill();
+            let status = self.child.wait();
+            terminated?;
+            status
+        }
     }
 }
 
@@ -236,6 +217,27 @@ pub fn run_output_timeout_limited(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_helper_preserves_environment_without_credentials() {
+        let mut cmd = Command::new("sh");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C")
+            .env("GITHUB_TOKEN", "fixture")
+            .env("GH_TOKEN", "fixture")
+            .env("NEON_HISTORY_RESUME", "fixture")
+            .env("NEON_OPENSUBTITLES_KEY", "fixture")
+            .env("NEON_OPENSUBTITLES_TOKEN", "fixture")
+            .env("NEON_SUBDL_KEY", "fixture")
+            .args(["-c", r#"test -z "${GITHUB_TOKEN+x}${GH_TOKEN+x}${NEON_HISTORY_RESUME+x}${NEON_OPENSUBTITLES_KEY+x}${NEON_OPENSUBTITLES_TOKEN+x}${NEON_SUBDL_KEY+x}" && test "$LANG" = C && test -n "$PATH""#]);
+        assert!(
+            run_output_timeout(&mut cmd, Duration::from_secs(2))
+                .unwrap()
+                .status
+                .success()
+        );
+    }
 
     #[test]
     fn timed_out_process_cannot_hold_the_caller_with_inherited_pipes() {

@@ -433,6 +433,38 @@ mod tests {
     }
 
     #[test]
+    fn unknown_memory_never_promotes_cache_until_sustained_valid_headroom() {
+        let mut controller = CacheController::default();
+        let target = CacheDecision {
+            active: true,
+            forward_mib: 96,
+            back_mib: 32,
+            cache_secs: 90,
+            bitrate_mbps: 8.,
+        };
+        controller.start(target.clone());
+        for _ in 0..20 {
+            assert!(
+                controller
+                    .update(&target, None, Some(1e7), 2., 8192)
+                    .is_none()
+            );
+        }
+        for _ in 0..2 {
+            assert!(
+                controller
+                    .update(&target, Some(3000), Some(1e7), 2., 8192)
+                    .is_none()
+            );
+        }
+        assert!(
+            controller
+                .update(&target, Some(3000), Some(1e7), 2., 8192)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn demand_and_stall_grow_forward_only_under_ceiling() {
         for speed in [1., 2.] {
             let mut c = CacheController::default();

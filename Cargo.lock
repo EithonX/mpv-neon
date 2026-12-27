@@ -2130,6 +2130,7 @@ dependencies = [
 name = "neon-core"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
  "hex",
  "serde",
  "serde_json",

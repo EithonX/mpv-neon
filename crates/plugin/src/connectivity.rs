@@ -1,13 +1,27 @@
 #[cfg(windows)]
-fn probe() -> Option<windows_sys::Win32::Networking::WinSock::NL_NETWORK_CONNECTIVITY_HINT> {
+use windows_sys::Win32::Networking::WinSock::NL_NETWORK_CONNECTIVITY_HINT;
+
+#[cfg(windows)]
+type Probe = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
+
+#[cfg(windows)]
+static CONNECTIVITY_PROBE: std::sync::OnceLock<Option<Probe>> = std::sync::OnceLock::new();
+
+#[cfg(all(test, windows))]
+static RESOLVE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn resolve_probe() -> Option<Probe> {
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::Networking::WinSock::NL_NETWORK_CONNECTIVITY_HINT;
     use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
-    type Probe = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
 
-    // Resolve the optional API on demand so pre-2004 Windows can load the plugin.
+    #[cfg(test)]
+    RESOLVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // Resolve the optional export only once; older Windows can still load Neon.
     let dll = unsafe {
         LoadLibraryExW(
             windows_sys::w!("iphlpapi.dll"),
@@ -18,18 +32,34 @@ fn probe() -> Option<windows_sys::Win32::Networking::WinSock::NL_NETWORK_CONNECT
     if dll.is_null() {
         return None;
     }
-    let mut info = NL_NETWORK_CONNECTIVITY_HINT::default();
-    // SAFETY: the system export has the documented Probe ABI. The module stays loaded through the call.
-    let success = unsafe {
-        let result = GetProcAddress(dll, c"GetNetworkConnectivityHint".as_ptr().cast())
-            .is_some_and(|address| {
-                let probe: Probe = std::mem::transmute(address);
-                probe(&mut info) == 0
-            });
+    // SAFETY: the System32 export uses the documented ABI. Pin its providing
+    // system module for host lifetime before releasing our LoadLibrary reference.
+    // The cached pointer remains valid even across plugin unload; repeated
+    // plugin loads do not retain a fresh loader reference.
+    unsafe {
+        let result = GetProcAddress(dll, c"GetNetworkConnectivityHint".as_ptr().cast()).and_then(
+            |address| {
+                let mut pinned = std::ptr::null_mut();
+                (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    address as *const () as *const u16,
+                    &mut pinned,
+                ) != 0)
+                    .then(|| std::mem::transmute::<_, Probe>(address))
+            },
+        );
         FreeLibrary(dll);
         result
-    };
-    success.then_some(info)
+    }
+}
+
+#[cfg(windows)]
+fn probe() -> Option<NL_NETWORK_CONNECTIVITY_HINT> {
+    let probe = (*CONNECTIVITY_PROBE.get_or_init(resolve_probe))?;
+    let mut info = NL_NETWORK_CONNECTIVITY_HINT::default();
+    // SAFETY: resolution pins the system module; this initialized storage is
+    // the output structure required by the export.
+    (unsafe { probe(&mut info) } == 0).then_some(info)
 }
 
 #[cfg(windows)]
@@ -58,6 +88,15 @@ mod windows_tests {
         NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityCostHintFixed,
         NetworkConnectivityCostHintUnrestricted, NetworkConnectivityCostHintVariable,
     };
+
+    #[test]
+    fn optional_connectivity_api_is_resolved_once_across_repeated_probes() {
+        for _ in 0..4 {
+            let _ = probe();
+        }
+        assert!(CONNECTIVITY_PROBE.get().is_some());
+        assert_eq!(RESOLVE_COUNT.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn every_nonzero_win32_boolean_means_constrained() {

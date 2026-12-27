@@ -1,9 +1,9 @@
+import gzip
 import hashlib
 import io
 import json
 import os
 import platform
-import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -88,8 +88,22 @@ def run_case(
                 entry = tarfile.TarInfo("../outside.txt")
                 entry.size = len(payload)
                 tar.addfile(entry, io.BytesIO(payload))
+            elif archive_fault == "entry_limit":
+                for index in range(1025):
+                    tar.addfile(tarfile.TarInfo(f"ui/neon_ui/filler_{index:04d}.lua"))
+            elif archive_fault == "duplicate":
+                tar.add(bundle / "neon", arcname="neon")
         if archive_fault == "truncated":
             archive.write_bytes(archive.read_bytes()[:-8])
+        elif archive_fault in ("header_checksum", "late_header_checksum"):
+            raw = bytearray(gzip.decompress(archive.read_bytes()))
+            if archive_fault == "late_header_checksum":
+                with tarfile.open(archive, "r:gz") as valid:
+                    offset = valid.getmembers()[-1].offset
+                raw[offset] ^= 1
+            else:
+                raw[0] ^= 1
+            archive.write_bytes(gzip.compress(raw))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (release / "SHA256SUMS.txt").write_text(f"{'0' * 64 if bad_hash else digest}  {ARCHIVE}\n")
         (release / "releases.json").write_text(json.dumps([
@@ -127,17 +141,6 @@ def run_case(
             'cp "$RELEASE/${url##*/}" "$out"\n'
         )
         curl.chmod(0o755)
-        tar_wrapper = tools / "tar"
-        tar_wrapper.write_text(
-            '#!/bin/sh\n'
-            'printf "%s\\n" "$1" >> "$TAR_LOG"\n'
-            'if [ "$ARCHIVE_FAULT" = verbose_failure ] && [ "$1" = -tvzf ]; then\n'
-            '  "$REAL_TAR" "$@" || exit $?\n'
-            '  exit 3\n'
-            'fi\n'
-            'exec "$REAL_TAR" "$@"\n'
-        )
-        tar_wrapper.chmod(0o755)
         install_dir = home / ("mpv config ü" if spaced_dir else "mpv")
         if symlinked_dir:
             alias = root / "home-alias"
@@ -184,8 +187,7 @@ def run_case(
                    XDG_CONFIG_HOME=str(home / "config"), SHELL="/bin/bash",
                    PATH=f"{tools}:{os.environ['PATH']}", RELEASE=str(release),
                    FAIL_DOWNLOAD=str(int(failed_download)), NO_COLOR="1",
-                   TAR_LOG=str(root / "tar.log"), REAL_TAR=shutil.which("tar"),
-                   ARCHIVE_FAULT=archive_fault or "", STABLE_FAULT=stable_fault or "")
+                   STABLE_FAULT=stable_fault or "")
         env.pop("NEON_CHANNEL", None)
         env.pop("NEON_DIR", None)
         args = ["bash", SCRIPT, "--channel", "beta" if beta else "stable", "--dir", install_dir]
@@ -244,17 +246,10 @@ def run_case(
                 if success:
                     assert (release / "handoff-tag").read_text().strip() == tag, name
         if archive_fault:
-            expected = {
-                "symlink": "release archive contains a link entry",
-                "large_symlink": "release archive contains a link entry",
-                "hardlink": "release archive contains a link entry",
-                "fifo": "release archive contains an unsupported entry",
-                "traversal": "unsafe path in release archive",
-                "truncated": "could not list",
-                "verbose_failure": "could not inspect",
-            }[archive_fault]
-            assert expected in result.stderr, (name, result)
-            assert "-xzf" not in (root / "tar.log").read_text().splitlines(), (name, "extraction attempted")
+            assert "release archive is invalid or exceeds extraction limits" in result.stderr, (name, result)
+            assert not (release / "handoff-tag").exists(), (name, "unverified manager ran")
+            if archive_fault == "entry_limit":
+                assert "Too many archive entries" in result.stderr, (name, result)
             assert not (root / "external" / "evil.txt").exists(), name
         print(f"{name}: passed")
 
@@ -283,7 +278,10 @@ if __name__ == "__main__":
     run_case("FIFO rejected before extraction", archive_fault="fifo")
     run_case("path traversal rejected before extraction", archive_fault="traversal")
     run_case("truncated archive rejected before extraction", archive_fault="truncated")
-    run_case("failed verbose inspection rejected", archive_fault="verbose_failure")
+    run_case("bad tar header checksum rejected", archive_fault="header_checksum")
+    run_case("bad later tar header rejected", archive_fault="late_header_checksum")
+    run_case("too many tar entries rejected", archive_fault="entry_limit")
+    run_case("duplicate tar entry rejected", archive_fault="duplicate")
     run_case("spaced non-ascii install dir", spaced_dir=True)
     run_case("symlinked install parent records the canonical root", symlinked_dir=True)
     run_case("foreign PATH manager preserved on current release", foreign=True)

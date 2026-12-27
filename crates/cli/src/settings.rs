@@ -67,6 +67,9 @@ pub enum Action {
         file: PathBuf,
         #[arg(long)]
         apply: bool,
+        /// Confirm the replacement without an interactive prompt.
+        #[arg(long, requires = "apply")]
+        yes: bool,
         #[arg(long, conflicts_with = "preserve_legacy_values")]
         inherit_legacy_defaults: bool,
         #[arg(long, conflicts_with = "inherit_legacy_defaults")]
@@ -119,6 +122,22 @@ impl ConfigFile {
 }
 
 pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitCode, String>> {
+    if let Action::Import {
+        file,
+        apply: true,
+        yes,
+        inherit_legacy_defaults,
+        preserve_legacy_values,
+    } = action
+    {
+        return Some(import_reviewed(
+            paths,
+            file,
+            *yes,
+            *inherit_legacy_defaults,
+            *preserve_legacy_values,
+        ));
+    }
     let (target, edit, yes) = match action {
         Action::Path { file } => (*file, false, false),
         Action::Edit { file, yes } => (*file, true, *yes),
@@ -173,7 +192,7 @@ pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitC
             }
             .into()
         });
-        Command::new(editor)
+        neon_core::child_env::command(editor)
             .arg(&path)
             .spawn()
             .map_err(|e| format!("Open editor: {e}"))?;
@@ -191,6 +210,56 @@ pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitC
         }
         Ok(ExitCode::SUCCESS)
     })())
+}
+
+fn import_reviewed(
+    paths: &InstallPaths,
+    file: &Path,
+    yes: bool,
+    inherit: bool,
+    preserve: bool,
+) -> Result<ExitCode, String> {
+    check_missing_config(paths)?;
+    let revision = Revision::capture(paths)?;
+    let ownership = atomic::require_install_ownership(&paths.config_dir)?;
+    let source = read(file)?;
+    let updated = transfer_preferences(&source, inherit, preserve, false, true)?;
+    NeonConfig::from_install(&updated, &paths.config_dir).map_err(|e| e.to_string())?;
+    if updated == revision.raw {
+        println!("Preferences already match. Nothing changed.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !approval::confirm(
+        "Replace Neon preferences?",
+        &[
+            format!("Source: {}", file.display()),
+            format!("Target: {}", paths.neon_toml_path().display()),
+            "Replace all explicit preferences; unspecified settings follow release defaults."
+                .into(),
+            "Keep the current preferences as neon.previous.toml, replacing the previous backup."
+                .into(),
+            "Keep calibration, personal overrides, viewing history, saved moments and media files."
+                .into(),
+        ],
+        "Import preferences",
+        yes,
+        false,
+    )? {
+        ui::error_line("Cancelled. Nothing was changed.");
+        return Ok(ExitCode::from(130));
+    }
+    let _lock = atomic::lock(&paths.root_dir)?;
+    if Revision::capture(paths)? != revision
+        || read(file)? != source
+        || atomic::require_install_ownership(&paths.config_dir)? != ownership
+    {
+        return Err(
+            "Preferences or import source changed during review. Retry to review them.".into(),
+        );
+    }
+    commit_reviewed(paths, &revision.raw, &updated, Some(&revision))?;
+    ui::outro("Preferences imported.");
+    Ok(ExitCode::SUCCESS)
 }
 
 pub fn read(file: &Path) -> Result<String, String> {
@@ -354,7 +423,7 @@ fn report_migration(previous: &NeonConfig, preview: &MigrationPreview) -> Result
     }
     if preview.resolved.effective.skip.aniskip {
         println!(
-            "AniSkip stays enabled (online requests). Disable with neon config set skip.aniskip false."
+            "Online skip lookups stay enabled. Disable with neon config set skip.aniskip false."
         );
     }
     Ok(())
@@ -619,21 +688,23 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
         Action::Import {
             file,
             apply,
+            yes: _,
             inherit_legacy_defaults,
             preserve_legacy_values,
         } => {
+            if apply {
+                return Err("Preference import requires reviewed confirmation.".into());
+            }
             let updated = transfer_preferences(
                 &read(&file)?,
                 inherit_legacy_defaults,
                 preserve_legacy_values,
-                !apply,
+                true,
                 true,
             )?;
-            if apply {
-                commit(paths, &raw, &updated)?;
-            } else {
-                println!("Replacement preview (use --apply to replace settings)\n{updated}");
-            }
+            println!(
+                "Replacement preview (use --apply to review and confirm replacement)\n{updated}"
+            );
         }
     }
     Ok(())

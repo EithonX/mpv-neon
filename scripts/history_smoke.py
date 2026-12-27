@@ -61,18 +61,23 @@ mp.add_periodic_timer(0.05,function()
             mp.commandv("quit","1")
             return
         end
-    elseif mode=="ui_resume" or mode=="ui_changed" or mode=="ui_stale" then
+    elseif mode=="ui_resume" or mode=="ui_changed" or mode=="ui_stale" or mode=="ui_progress" or mode=="ui_restart" then
         if not sent then
             if not mp.get_property_bool("idle-active") or #items~=1 then return end
             package.path="ui/neon_ui/?.lua;"..package.path
             local widgets=require "widgets"
             local _,hits=widgets.render_idle_hub(items,1,1280,720,{})
-            if mode=="ui_stale" then
+            if mode=="ui_stale" or mode=="ui_progress" then
                 local f=assert(io.open(os.getenv("HISTORY_FILE"),"w"))
-                f:write(utils.format_json({path=items[1].path,time_pos=20,duration=items[1].duration}).."\n")
+                f:write(utils.format_json({path=items[1].path,time_pos=20,duration=items[1].duration,
+                    record_id=items[1].record_id}).."\n")
                 f:close()
             end
-            hits[1].action()
+            if mode=="ui_restart" then
+                local pages=require "pages"
+                pages.recent=hits[1]
+                pages.build_page("recent",{}).items[2].action()
+            else hits[1].action() end
             sent,sent_at=true,mp.get_time()
             return
         end
@@ -86,13 +91,28 @@ mp.add_periodic_timer(0.05,function()
         else
             local pos=mp.get_property_number("time-pos")
             if not pos or mp.get_property_bool("seeking") then return end
-            local target=mode=="ui_resume" and 18 or 0
+            local target=mode=="ui_progress" and 20 or (mode=="ui_resume" and 18 or 0)
             if math.abs(pos-target)>0.2 then
                 print("Wrong hub position",mode,pos,target)
                 mp.commandv("quit","1")
                 return
             end
         end
+    elseif mode=="explicit_optout" then
+        local resume=tonumber((mp.get_property_native("user-data/neon/resume")))
+        local pos=mp.get_property_number("time-pos")
+        if not pos or mp.get_property_bool("seeking") or not resume then return end
+        if #items~=0 or resume~=0 then
+            print("Runtime opt-out exposed history",#items,resume);mp.commandv("quit","1");return
+        end
+        if not sent then
+            if pos>.2 then print("Runtime opt-out resumed",pos);mp.commandv("quit","1");return end
+            sent=true
+            mp.set_property_number("volume",37)
+            mp.commandv("seek","27","absolute+exact")
+            return
+        end
+        if math.abs(pos-27)>.15 or mp.get_time()-start<1.25 then return end
     elseif mode=="hidden" or mode=="private" or mode=="brief" then
         local resume=tonumber((mp.get_property_native("user-data/neon/resume")))
         if not resume or not mp.get_property_number("time-pos") then return end
@@ -157,6 +177,24 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not history.exists()
     print("Private playback, hidden resume, remove and clear passed")
 
+    (root / "neon.toml").write_text("schema_version=2\n")
+    record = dict(path=str(clips[0]), time_pos=18, duration=40)
+    for option in ("--save-watch-history=no", "--save-position-on-quit=no"):
+        history.write_text(initial)
+        prefs = root / "neon-state.json"
+        prefs.unlink(missing_ok=True)
+        result = subprocess.run([
+            "mpv", f"--config-dir={root}", f"--script={driver}", f"--script={plugin}",
+            "--idle=yes", "--vo=null", "--ao=null", "--pause", "--resume-playback=no",
+            "--term-status-msg=", option, clips[0]], capture_output=True, text=True, timeout=12,
+            env=dict(os.environ, HISTORY_CASE="explicit_optout", NEON_OFFLINE="1", NEON_PRIVATE="0",
+                     NEON_HISTORY_RESUME=json.dumps(record)))
+        if result.returncode or "HISTORY_OK" not in result.stdout:
+            raise SystemExit(option+" failed\n"+result.stdout+result.stderr)
+        assert history.read_text() == initial, "Explicit runtime opt-out changed history"
+        assert json.loads(prefs.read_text())["volume"] == 37, "History opt-out disabled volume preferences"
+    print("Explicit native history and position opt-outs preserve unrelated preferences")
+
     changed = root / "Changed edition.mkv"
     subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=s=160x90:r=24:d=60",
                     "-c:v","ffv1",changed],check=True)
@@ -180,8 +218,140 @@ with tempfile.TemporaryDirectory() as tmp:
         print(mode,"passed")
 
 
+    for mode in ("ui_progress", "ui_restart"):
+        record = dict(path=str(clips[0]), time_pos=18, duration=40, record_id="a" * 32)
+        history.write_text(json.dumps(record)+"\n")
+        env=dict(os.environ,HISTORY_CASE=mode,HISTORY_FILE=str(history),NEON_OFFLINE="1",NEON_PRIVATE="0")
+        env.pop("NEON_HISTORY_RESUME", None)
+        result = subprocess.run([
+            "mpv", f"--config-dir={root}", f"--script={driver}", f"--script={plugin}",
+            "--idle=yes", "--vo=null", "--ao=null", "--pause", "--resume-playback=no",
+            "--term-status-msg="], env=env, capture_output=True, text=True, timeout=12)
+        if result.returncode or "HISTORY_OK" not in result.stdout:
+            raise SystemExit(mode+" failed\n"+result.stdout+result.stderr)
+        if mode == "ui_restart":
+            assert json.loads(history.read_text().splitlines()[-1])["time_pos"] == 0, "Restart restored old resume"
+        print(mode, "passed")
+
+    # A live player must not restore records cleared by an idle second player.
+    record = dict(path=str(clips[0]), time_pos=18, duration=40, record_id="b" * 32)
+    history.write_text(json.dumps(record)+"\n")
+    ready, release = root / "ready", root / "release"
+    live_driver = root / "live-history.lua"
+    live_driver.write_text(r'''local mp=require "mp"
+local sent=false
+mp.add_periodic_timer(0.05,function()
+    local pos=mp.get_property_number("time-pos")
+    if not pos or mp.get_property_bool("seeking") or not mp.get_property_native("user-data/neon/resume") then return end
+    if not sent then
+        sent=true
+        mp.commandv("seek","25","absolute+exact")
+        return
+    end
+    if math.abs(pos-25)>0.2 then return end
+    local f=assert(io.open(os.getenv("HISTORY_READY"),"w")); f:close()
+    f=io.open(os.getenv("HISTORY_RELEASE"),"r")
+    if f then f:close(); mp.commandv("quit","0") end
+end)
+''')
+    common = ["mpv", f"--config-dir={root}", f"--script={plugin}",
+              "--idle=yes", "--vo=null", "--ao=null", "--pause", "--resume-playback=no", "--term-status-msg="]
+    env = dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="0",
+               HISTORY_READY=str(ready), HISTORY_RELEASE=str(release))
+    env.pop("NEON_HISTORY_RESUME", None)
+    with subprocess.Popen([*common, f"--script={live_driver}", str(clips[0])], env=env,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as player:
+        try:
+            deadline=time.monotonic()+8
+            while not ready.exists() and player.poll() is None and time.monotonic()<deadline:
+                time.sleep(0.05)
+            assert ready.exists() and player.poll() is None, "Live player did not reach seek position"
+            result=subprocess.run([*common, f"--script={driver}"], env=dict(env,HISTORY_CASE="clear"),
+                                  capture_output=True, text=True, timeout=12)
+            if result.returncode or "HISTORY_OK" not in result.stdout:
+                raise SystemExit("Concurrent clear failed\n"+result.stdout+result.stderr)
+            assert not history.exists(), "Other player did not clear history"
+            release.touch()
+            assert player.wait(timeout=8)==0
+            assert not history.exists(), "Live player resurrected removed history"
+        finally:
+            if player.poll() is None: player.kill()
+            player.wait(timeout=8)
+    print("Concurrent clear survived live player exit")
+
+    # The OS lock must not delay Neon handling EndFile; retry idle and final shutdown separately.
+    if os.name == "posix":
+        import fcntl
+
+        contention_driver = root / "history-contention.lua"
+        contention_driver.write_text(r'''local mp=require "mp"
+local utils=require "mp.utils"
+local function signal(name)
+    local f=assert(io.open(os.getenv(name),"w")); f:close()
+end
+local function exists(name)
+    local f=io.open(os.getenv(name),"r")
+    if not f then return false end
+    f:close(); return true
+end
+local generation
+local stopped=false
+mp.add_periodic_timer(0.02,function()
+    local raw=mp.get_property_native("user-data/neon/state")
+    local state=raw and utils.parse_json(raw)
+    if not state or not state.generation or state.generation==0 then return end
+    if not stopped then
+        local pos=mp.get_property_number("time-pos")
+        if not pos or math.abs(pos-20)>0.2 or mp.get_property_bool("seeking")
+            or not mp.get_property_native("user-data/neon/resume") then return end
+        signal("HISTORY_READY")
+        if not exists("HISTORY_GO") then return end
+        generation=state.generation
+        stopped=true
+        mp.commandv("stop")
+    elseif state.generation~=generation then
+        signal("HISTORY_STOPPED")
+        if os.getenv("HISTORY_QUIT_NOW")=="1" or exists("HISTORY_RELEASE") then mp.commandv("quit","0") end
+    end
+end)
+''')
+        def wait_file(path, process, seconds):
+            deadline = time.monotonic() + seconds
+            while not path.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            return path.exists()
+
+        for quit_now in (False, True):
+            history.unlink(missing_ok=True)
+            markers = {key:root / key for key in ("HISTORY_READY","HISTORY_GO","HISTORY_STOPPED","HISTORY_RELEASE")}
+            for path in markers.values(): path.unlink(missing_ok=True)
+            contention_env = dict(env, **{key:str(path) for key,path in markers.items()},
+                                  HISTORY_QUIT_NOW="1" if quit_now else "0")
+            with subprocess.Popen([*common, f"--script={contention_driver}", "--start=20", str(clips[0])],
+                                  env=contention_env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) as player:
+                try:
+                    assert wait_file(markers["HISTORY_READY"],player,8), "History player not initialized"
+                    with open(root / "neon-history.jsonl.lock","a+b") as lock:
+                        fcntl.flock(lock,fcntl.LOCK_EX)
+                        markers["HISTORY_GO"].touch()
+                        responsive = wait_file(markers["HISTORY_STOPPED"],player,1.5)
+                        assert not history.exists(), "History wrote despite held external lock"
+                        fcntl.flock(lock,fcntl.LOCK_UN)
+                    assert responsive, "EndFile waited for external history lock"
+                    if not quit_now:
+                        assert wait_file(history,player,6), "Idle history retry did not write"
+                        markers["HISTORY_RELEASE"].touch()
+                    assert player.wait(timeout=8)==0
+                    saved=json.loads(history.read_text().splitlines()[-1])
+                    assert abs(saved["time_pos"]-20)<0.2, saved
+                finally:
+                    if player.poll() is None: player.kill()
+                    player.wait(timeout=8)
+        print("History lock contention stayed responsive and saved on idle retry and final shutdown")
+
     # A player killed without end-file/shutdown must leave a usable checkpoint.
-    history.unlink()
+    history.unlink(missing_ok=True)
     env = dict(os.environ, NEON_OFFLINE="1", NEON_PRIVATE="0")
     env.pop("NEON_HISTORY_RESUME", None)
     command = ["mpv", f"--config-dir={root}", f"--script={plugin}",

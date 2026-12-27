@@ -87,7 +87,7 @@ impl WorkloadMode {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Calibration {
     pub workload: Option<Workload>,
     pub tier: Option<HardwareTier>,
@@ -95,7 +95,11 @@ pub struct Calibration {
 
 impl Calibration {
     pub fn load(dir: &Path) -> Self {
-        if let Some(workload) = Workload::load(dir) {
+        Self::from_workload(dir, Workload::load(dir))
+    }
+
+    fn from_workload(dir: &Path, workload: Option<Workload>) -> Self {
+        if let Some(workload) = workload {
             let tier = Some(workload.maximum_tier());
             Self {
                 workload: Some(workload),
@@ -116,6 +120,92 @@ impl Calibration {
             workload: None,
             tier,
         }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PowerCalibration {
+    pub ac: Calibration,
+    pub battery: Option<Workload>,
+}
+
+impl PowerCalibration {
+    pub fn load(dir: &Path) -> Self {
+        let mut fingerprints = Fingerprints::new(dir);
+        Self {
+            ac: Calibration::from_workload(
+                dir,
+                Workload::load_record(dir, "neon-calibration.json", &mut fingerprints),
+            ),
+            battery: Workload::load_record(dir, "neon-battery.json", &mut fingerprints),
+        }
+    }
+}
+
+struct Fingerprints<'a> {
+    dir: &'a Path,
+    payloads: std::collections::BTreeMap<&'static str, Option<Vec<u8>>>,
+    hashes: std::collections::BTreeMap<WorkloadMode, Option<String>>,
+}
+
+impl<'a> Fingerprints<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            payloads: Default::default(),
+            hashes: Default::default(),
+        }
+    }
+
+    fn read_payload(dir: &Path, name: &str) -> Option<Vec<u8>> {
+        let path = dir.join("shaders").join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => {
+                use std::io::Read;
+                let mut payload = meta.len().to_le_bytes().to_vec();
+                std::fs::File::open(path)
+                    .ok()?
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut payload)
+                    .ok()?;
+                (payload.len() as u64 == 8 + meta.len()).then_some(payload)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(vec![0]),
+            _ => None,
+        }
+    }
+
+    fn fingerprint(&mut self, mode: WorkloadMode) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if let Some(cached) = self.hashes.get(&mode) {
+            return cached.clone();
+        }
+        let targeted: Vec<_> = mode
+            .shader_chain(HardwareTier::Balanced)
+            .iter()
+            .chain(mode.shader_chain(HardwareTier::High))
+            .copied()
+            .collect();
+        let mut hash = Sha256::new();
+        for &name in if mode == WorkloadMode::Standard {
+            SHADER_FINGERPRINT_FILES
+        } else {
+            targeted.as_slice()
+        } {
+            let payload = self
+                .payloads
+                .entry(name)
+                .or_insert_with(|| Self::read_payload(self.dir, name));
+            let Some(payload) = payload else {
+                self.hashes.insert(mode, None);
+                return None;
+            };
+            hash.update(name.as_bytes());
+            hash.update(payload);
+        }
+        let fingerprint = hex::encode(hash.finalize());
+        self.hashes.insert(mode, Some(fingerprint.clone()));
+        Some(fingerprint)
     }
 }
 
@@ -176,40 +266,16 @@ impl Workload {
     }
 
     pub fn fingerprint_for(dir: &Path, mode: WorkloadMode) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        let targeted: Vec<_> = mode
-            .shader_chain(HardwareTier::Balanced)
-            .iter()
-            .chain(mode.shader_chain(HardwareTier::High))
-            .copied()
-            .collect();
-        for name in if mode == WorkloadMode::Standard {
-            SHADER_FINGERPRINT_FILES
-        } else {
-            targeted.as_slice()
-        } {
-            let path = dir.join("shaders").join(name);
-            hash.update(name.as_bytes());
-            match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.is_file() && m.len() <= 4 * 1024 * 1024 => {
-                    hash.update(m.len().to_le_bytes());
-                    hash.update(std::fs::read(path).ok()?);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
-                _ => return None,
-            }
-        }
-        Some(hex::encode(hash.finalize()))
+        Fingerprints::new(dir).fingerprint(mode)
     }
 
     pub fn load(dir: &Path) -> Option<Self> {
-        Self::load_record(dir, "neon-calibration.json")
+        Self::load_record(dir, "neon-calibration.json", &mut Fingerprints::new(dir))
     }
     pub fn load_battery(dir: &Path) -> Option<Self> {
-        Self::load_record(dir, "neon-battery.json")
+        Self::load_record(dir, "neon-battery.json", &mut Fingerprints::new(dir))
     }
-    fn load_record(dir: &Path, name: &str) -> Option<Self> {
+    fn load_record(dir: &Path, name: &str, fingerprints: &mut Fingerprints<'_>) -> Option<Self> {
         let path = dir.join(name);
         let meta = std::fs::symlink_metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > 1024 {
@@ -219,7 +285,7 @@ impl Workload {
         let mut data: Self = serde_json::from_slice(&base).ok()?;
         if data.mode != WorkloadMode::Standard
             || data.matrix_version != 0
-            || !data.valid(dir)
+            || !data.valid(fingerprints)
             || !data.additional.is_empty()
         {
             return None;
@@ -261,7 +327,7 @@ impl Workload {
             if candidate.mode != WorkloadMode::Standard
                 && candidate.matrix_version == 1
                 && candidate.additional.is_empty()
-                && candidate.valid(dir)
+                && candidate.valid(fingerprints)
                 && candidate.api == data.api
                 && candidate.gpu == data.gpu
                 && candidate.driver == data.driver
@@ -292,7 +358,7 @@ impl Workload {
         })
     }
 
-    fn valid(&self, dir: &Path) -> bool {
+    fn valid(&self, fingerprints: &mut Fingerprints<'_>) -> bool {
         self.matrix_version <= 1
             && self
                 .mode
@@ -302,7 +368,7 @@ impl Workload {
             && self.fast <= self.cinema
             && (!self.cinema_tight || self.cinema == HardwareTier::Balanced)
             && (self.fast_qualified != Some(false) || self.fast == HardwareTier::Lite)
-            && Self::fingerprint_for(dir, self.mode).as_ref() == Some(&self.shaders)
+            && fingerprints.fingerprint(self.mode).as_ref() == Some(&self.shaders)
             && matches!(self.api.as_str(), "vulkan" | "d3d11" | "opengl")
     }
 
@@ -411,6 +477,44 @@ impl Workload {
 mod tests {
     use super::*;
     use HardwareTier::*;
+    #[test]
+    fn startup_fingerprints_share_shader_bytes_only_within_one_snapshot() {
+        let dir =
+            std::env::temp_dir().join(format!("neon-fingerprint-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        for name in SHADER_FINGERPRINT_FILES {
+            std::fs::write(dir.join("shaders").join(name), name.as_bytes()).unwrap();
+        }
+        use sha2::{Digest, Sha256};
+        let mut legacy_hash = Sha256::new();
+        for name in SHADER_FINGERPRINT_FILES {
+            let bytes = std::fs::read(dir.join("shaders").join(name)).unwrap();
+            legacy_hash.update(name.as_bytes());
+            legacy_hash.update((bytes.len() as u64).to_le_bytes());
+            legacy_hash.update(&bytes);
+        }
+        assert_eq!(
+            Workload::fingerprint(&dir).unwrap(),
+            hex::encode(legacy_hash.finalize())
+        );
+        let mode = WorkloadMode::Native1080p;
+        let expected_native = Workload::fingerprint_for(&dir, mode).unwrap();
+        let mut snapshot = Fingerprints::new(&dir);
+        let expected = snapshot.fingerprint(WorkloadMode::Standard).unwrap();
+        assert_eq!(snapshot.payloads.len(), 4);
+        std::fs::write(dir.join("shaders/CfL_Prediction.glsl"), b"changed").unwrap();
+        assert_eq!(
+            snapshot.fingerprint(WorkloadMode::Standard),
+            Some(expected.clone())
+        );
+        assert_eq!(snapshot.fingerprint(mode), Some(expected_native.clone()));
+        assert_eq!(snapshot.payloads.len(), 4);
+        assert_ne!(Workload::fingerprint_for(&dir, mode), Some(expected_native));
+        assert_ne!(Workload::fingerprint(&dir), Some(expected));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn matrix_preserves_legacy_base_and_qualifies_only_matching_geometry_and_chain() {
         let dir = std::env::temp_dir().join(format!("neon-workload-matrix-{}", std::process::id()));

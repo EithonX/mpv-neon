@@ -36,6 +36,7 @@ pub struct Governor {
     drop_governor_enabled: bool,
     battery_guard_enabled: bool,
     power_source: PowerSource,
+    observed_power: PowerSource,
     file_loaded_at: f64,
     last_seek_at: f64,
     last_sample_drops: Option<u64>,
@@ -43,6 +44,7 @@ pub struct Governor {
     grace_rebaseline: bool,
     last_step_down_at: Option<f64>,
     headroom: Option<(f64, f64)>,
+    paused_headroom: Option<f64>,
     trial_used: bool,
     trial_active: bool,
 }
@@ -62,6 +64,7 @@ impl Governor {
             drop_governor_enabled,
             battery_guard_enabled,
             power_source: PowerSource::Unknown,
+            observed_power: PowerSource::Unknown,
             file_loaded_at: 0.0,
             last_seek_at: -10.0,
             last_sample_drops: None,
@@ -69,6 +72,7 @@ impl Governor {
             grace_rebaseline: true,
             last_step_down_at: None,
             headroom: None,
+            paused_headroom: None,
             trial_used: false,
             trial_active: false,
         }
@@ -78,7 +82,7 @@ impl Governor {
         let tier = limit.unwrap_or(HardwareTier::High);
         if self.workload != tier {
             self.workload = tier;
-            self.headroom = None;
+            self.reset_headroom();
             self.prev_delta = 0;
             self.grace_rebaseline = true;
         }
@@ -118,13 +122,13 @@ impl Governor {
         self.battery_ceiling = HardwareTier::High;
         self.grace_rebaseline = true;
         self.last_step_down_at = None;
-        self.headroom = None;
+        self.reset_headroom();
         self.trial_used = false;
         self.trial_active = false;
     }
 
     pub fn on_seek(&mut self, now_secs: f64, current_drops: u64) {
-        self.headroom = None;
+        self.reset_headroom();
         self.last_seek_at = now_secs;
         self.last_sample_drops = Some(current_drops);
         self.prev_delta = 0;
@@ -136,11 +140,17 @@ impl Governor {
         new_source: PowerSource,
         smooth_pans_pref: bool,
     ) -> GovernorAction {
-        if new_source != self.power_source || new_source == PowerSource::Unknown {
-            self.headroom = None;
-        }
+        let previous_observation = std::mem::replace(&mut self.observed_power, new_source);
         if new_source == PowerSource::Unknown {
+            if previous_observation == PowerSource::Ac {
+                self.paused_headroom = self.headroom.take().map(|(first, last)| last - first);
+            } else {
+                self.reset_headroom();
+            }
             return GovernorAction::None;
+        }
+        if new_source != self.power_source {
+            self.reset_headroom();
         }
         if !self.battery_guard_enabled || new_source == self.power_source {
             self.power_source = new_source;
@@ -170,23 +180,42 @@ impl Governor {
         }
     }
 
+    fn reset_headroom(&mut self) {
+        self.headroom = None;
+        self.paused_headroom = None;
+    }
+
     pub fn can_recover(&self) -> bool {
-        self.power_source == PowerSource::Ac && self.drop_ceiling.is_some() && !self.trial_used
+        self.observed_power == PowerSource::Ac
+            && self.power_source == PowerSource::Ac
+            && self.drop_ceiling.is_some()
+            && !self.trial_used
+    }
+
+    pub fn needs_headroom_sample(&self) -> bool {
+        self.can_recover() || self.paused_headroom.is_some()
     }
 
     pub fn record_headroom(&mut self, now: f64, stable: bool) {
-        self.headroom = if stable && self.can_recover() {
-            let start = self
-                .headroom
-                .filter(|&(_, last)| (0.0..=3.5).contains(&(now - last)))
-                .map_or(now, |(first, _)| first);
-            Some((start, now))
+        if !stable || !now.is_finite() {
+            self.reset_headroom();
+            return;
+        }
+        if !self.can_recover() {
+            return;
+        }
+        let start = if let Some(paused) = self.paused_headroom.take() {
+            now - paused
         } else {
-            None
+            self.headroom
+                .filter(|&(_, last)| (0.0..=3.5).contains(&(now - last)))
+                .map_or(now, |(first, _)| first)
         };
+        self.headroom = Some((start, now));
     }
 
     pub fn on_paused_seek(&mut self, now: f64) -> bool {
+        self.paused_headroom = None;
         let Some((start, last)) = self.headroom.take() else {
             return false;
         };
@@ -211,7 +240,7 @@ impl Governor {
         self.last_sample_drops = None;
         self.prev_delta = 0;
         self.grace_rebaseline = true;
-        self.headroom = None;
+        self.reset_headroom();
     }
 
     /// Expected to be called every ~2.0 seconds with current mpv frame-drop-count.
@@ -265,7 +294,7 @@ impl Governor {
             }
             if let Some(next_ceiling) = before.step_down() {
                 self.trial_active = false;
-                self.headroom = None;
+                self.reset_headroom();
                 if self.power_source == PowerSource::Battery && self.battery_guard_enabled {
                     self.battery_ceiling = next_ceiling;
                 } else {
@@ -540,6 +569,72 @@ mod tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    fn stepped_down() -> Governor {
+        let mut g = Governor::new(HardwareTier::High, true, true);
+        g.on_file_loaded(0., 0);
+        g.on_power_update(PowerSource::Ac, false);
+        for (t, drops) in [(4., 0), (6., 2), (8., 4)] {
+            g.on_sample(t, false, false, drops);
+        }
+        assert_eq!(g.current_tier(), HardwareTier::Balanced);
+        g
+    }
+
+    #[test]
+    fn isolated_unknown_pauses_ac_headroom_without_counting_uncertain_time() {
+        let mut g = stepped_down();
+        for t in 10..=60 {
+            g.record_headroom(f64::from(t), true);
+        }
+        g.on_power_update(PowerSource::Unknown, false);
+        assert_eq!(g.power_source(), PowerSource::Ac); // maintain the existing playing tier
+        assert!(!g.can_recover());
+        for t in 61..=70 {
+            g.record_headroom(f64::from(t), true);
+        }
+        assert!(!g.clone().on_paused_seek(71.));
+        g.on_power_update(PowerSource::Ac, false);
+        assert!(!g.clone().on_paused_seek(71.));
+        for t in 71..=109 {
+            g.record_headroom(f64::from(t), true);
+        }
+        assert!(!g.clone().on_paused_seek(110.));
+        g.record_headroom(111., true); // 50 before unknown, 40 after
+        assert!(g.on_paused_seek(112.));
+    }
+
+    #[test]
+    fn prolonged_unknown_battery_and_unstable_observations_reset_headroom() {
+        for reset in ["unknown", "battery", "unstable", "seek", "missed-sample"] {
+            let mut g = stepped_down();
+            for t in 10..=90 {
+                g.record_headroom(f64::from(t), true);
+            }
+            g.on_power_update(PowerSource::Unknown, false);
+            match reset {
+                "unknown" => {
+                    g.on_power_update(PowerSource::Unknown, false);
+                }
+                "battery" => {
+                    g.on_power_update(PowerSource::Battery, false);
+                }
+                "unstable" => g.record_headroom(92., false),
+                "seek" => g.on_seek(92., 4),
+                "missed-sample" => g.on_unobserved_sample(),
+                _ => unreachable!(),
+            }
+            g.on_power_update(PowerSource::Ac, false);
+            for t in 101..=120 {
+                g.record_headroom(f64::from(t), true);
+            }
+            assert!(!g.clone().on_paused_seek(121.), "{reset}");
+            for t in 121..=191 {
+                g.record_headroom(f64::from(t), true);
+            }
+            assert!(g.on_paused_seek(192.), "{reset}");
+        }
+    }
 
     #[test]
     fn bounded_recovery_needs_continuous_ac_headroom_and_a_boundary() {

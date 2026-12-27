@@ -7,6 +7,35 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+const SLOW_DISK_IO: Duration = Duration::from_millis(150);
+const FAST_DISK_IO: Duration = Duration::from_millis(20);
+const FAST_DISK_SAMPLES: u8 = 8;
+
+#[derive(Default)]
+struct DiskPressure {
+    reduced: bool,
+    fast_samples: u8,
+}
+
+impl DiskPressure {
+    fn observe(&mut self, bytes: usize, elapsed: Duration) {
+        if elapsed > SLOW_DISK_IO {
+            self.reduced = true;
+            self.fast_samples = 0;
+        } else if self.reduced {
+            if elapsed > FAST_DISK_IO {
+                self.fast_samples = 0;
+            } else if bytes >= BLOCK / 2 {
+                self.fast_samples += 1;
+                if self.fast_samples >= FAST_DISK_SAMPLES {
+                    self.reduced = false;
+                    self.fast_samples = 0;
+                }
+            }
+        }
+    }
+}
+
 struct State {
     disk: Option<Storage>,
     tags: Vec<Option<u64>>,
@@ -19,7 +48,7 @@ struct State {
     prefetch_reduced: bool,
     retry_at: Option<Instant>,
     retrying: bool,
-    slow: bool,
+    pressure: DiskPressure,
     hits: u64,
     received: u64,
     sampled: Instant,
@@ -39,29 +68,67 @@ impl State {
     fn retire_disk(&mut self) {
         self.disk = None;
         self.tags.fill(None);
+        self.pressure = DiskPressure::default();
     }
     fn store(&mut self, block: u64, part: &[u8]) -> bool {
+        let started = Instant::now();
+        self.store_measured(block, part, || started.elapsed())
+    }
+    fn store_measured(
+        &mut self,
+        block: u64,
+        part: &[u8],
+        elapsed: impl FnOnce() -> Duration,
+    ) -> bool {
         let slot = self.slot(block);
         self.tags[slot] = None;
         let Some(disk) = self.disk.as_mut() else {
             return false;
         };
-        let start = Instant::now();
         if disk.put(block, part).is_err() {
             self.retire_disk();
             return false;
         }
-        if start.elapsed() > Duration::from_millis(150) {
-            self.slow = true;
-        }
+        self.pressure.observe(part.len(), elapsed());
         self.tags[slot] = Some(block);
         true
+    }
+    fn load(&mut self, block: u64, data: &mut [u8]) -> bool {
+        let started = Instant::now();
+        self.load_measured(block, data, || started.elapsed())
+    }
+    fn load_measured(
+        &mut self,
+        block: u64,
+        data: &mut [u8],
+        elapsed: impl FnOnce() -> Duration,
+    ) -> bool {
+        if self
+            .disk
+            .as_mut()
+            .is_none_or(|disk| disk.get(block, data).is_err())
+        {
+            self.retire_disk();
+            return false;
+        }
+        self.pressure.observe(data.len(), elapsed());
+        true
+    }
+    fn request_blocks(&self, index: u64) -> usize {
+        if index == self.current() || self.pressure.reduced || self.prefetch_reduced {
+            return 1;
+        }
+        let remaining = (self.current() + self.ahead as u64 + 1).saturating_sub(index);
+        (index..index + remaining.min(4))
+            .take_while(|i| !self.cached(*i))
+            .count()
+            .max(1)
     }
     fn next(&self, size: u64) -> Option<u64> {
         let start = self.current();
         let count = if self.disk.is_none() || self.prefetch_failure.is_some() {
             0
-        } else if self.slow || self.prefetch_reduced {
+        } else if self.pressure.reduced || self.prefetch_reduced {
             self.ahead.min(2)
         } else {
             self.ahead
@@ -113,7 +180,10 @@ impl Prepared {
             return None;
         }
         let mut tags = vec![None; disk.slots];
+        let started = Instant::now();
         disk.put(0, &first).ok()?;
+        let mut pressure = DiskPressure::default();
+        pressure.observe(first.len(), started.elapsed());
         tags[0] = Some(0);
         let state = State {
             disk: Some(disk),
@@ -127,7 +197,7 @@ impl Prepared {
             prefetch_reduced: false,
             retry_at: None,
             retrying: false,
-            slow: false,
+            pressure,
             hits: 0,
             received: 0,
             sampled: Instant::now(),
@@ -228,15 +298,7 @@ impl Shared {
                 }
                 s.retry_at = None;
                 let speculative = index != s.current();
-                let remaining = (s.current() + s.ahead as u64 + 1).saturating_sub(index);
-                let blocks = if !speculative || s.slow || s.prefetch_reduced {
-                    1
-                } else {
-                    (index..index + remaining.min(4))
-                        .take_while(|i| !s.cached(*i))
-                        .count()
-                        .max(1)
-                };
+                let blocks = s.request_blocks(index);
                 (index, blocks, speculative)
             };
             let mut result = origin.read(index, blocks, &self.stop);
@@ -362,17 +424,13 @@ impl Shared {
                     let len = (self.size - index * BLOCK as u64).min(BLOCK as u64) as usize;
                     let mut data = s.hot.take().map_or_else(Vec::new, |(_, d)| d);
                     data.resize(len, 0);
-                    let start = Instant::now();
-                    if s.disk
-                        .as_mut()
-                        .is_none_or(|disk| disk.get(index, &mut data).is_err())
-                    {
-                        s.retire_disk();
+                    let was_slow = s.pressure.reduced;
+                    if !s.load(index, &mut data) {
                         self.ready.notify_all();
                         continue;
                     }
-                    if start.elapsed() > Duration::from_millis(150) {
-                        s.slow = true;
+                    if was_slow && !s.pressure.reduced {
+                        self.ready.notify_all();
                     }
                     s.hot = Some((index, data));
                     s.hits += 1;
@@ -432,7 +490,7 @@ impl Shared {
         Some(
             serde_json::json!({
                 "ahead":end-start, "limit":s.tags.len(), "hits":s.hits,
-                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.slow, "failed":s.failed, "reason":s.reason, "retrying":s.retrying, "rate":s.rate,
+                "metered":constrained,"ram_only":s.disk.is_none(), "slow":s.pressure.reduced, "failed":s.failed, "reason":s.reason, "retrying":s.retrying, "rate":s.rate,
                 "prefetch_failure":s.prefetch_failure.map(Failure::reason),
                 "prefetch_reduced":s.prefetch_reduced
             })
@@ -579,7 +637,7 @@ mod tests {
                 prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
-                slow: false,
+                pressure: DiskPressure::default(),
                 hits: 0,
                 received: 0,
                 sampled: Instant::now(),
@@ -776,7 +834,7 @@ mod tests {
             prefetch_reduced: false,
             retry_at: None,
             retrying: false,
-            slow: false,
+            pressure: DiskPressure::default(),
             hits: 0,
             received: 0,
             sampled: Instant::now(),
@@ -943,7 +1001,7 @@ mod tests {
                 prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
-                slow: false,
+                pressure: DiskPressure::default(),
                 hits: 0,
                 received: 0,
                 sampled: Instant::now(),
@@ -990,7 +1048,7 @@ mod tests {
             prefetch_reduced: false,
             retry_at: None,
             retrying: false,
-            slow: false,
+            pressure: DiskPressure::default(),
             hits: 0,
             received: 0,
             sampled: Instant::now(),
@@ -1025,7 +1083,7 @@ mod tests {
                 prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
-                slow: false,
+                pressure: DiskPressure::default(),
                 hits: 0,
                 received: 0,
                 sampled: Instant::now(),
@@ -1053,7 +1111,7 @@ mod tests {
                 prefetch_reduced: false,
                 retry_at: None,
                 retrying: false,
-                slow: false,
+                pressure: DiskPressure::default(),
                 hits: 0,
                 received: 0,
                 sampled: Instant::now(),
@@ -1080,6 +1138,64 @@ mod tests {
     }
 
     #[test]
+    fn transient_slow_disk_recovers_full_prefetch_after_fast_operations() {
+        let dir = super::super::storage::fixture_dir();
+        let disk = Storage::open_at(&dir, super::super::storage::fixture_space).unwrap();
+        let mut s = State {
+            tags: vec![None; disk.slots],
+            disk: Some(disk),
+            pos: 0,
+            ahead: 8,
+            hot: None,
+            failed: false,
+            reason: None,
+            prefetch_failure: None,
+            prefetch_reduced: false,
+            retry_at: None,
+            retrying: false,
+            pressure: DiskPressure::default(),
+            hits: 0,
+            received: 0,
+            sampled: Instant::now(),
+            rate: None,
+        };
+        let data = vec![7; BLOCK];
+        let size = 10 * BLOCK as u64;
+        assert!(s.store_measured(0, &data, || Duration::from_millis(151)));
+        assert!(s.pressure.reduced);
+        assert_eq!(s.next(size), Some(1));
+        assert_eq!(s.request_blocks(1), 1);
+        for _ in 0..FAST_DISK_SAMPLES - 1 {
+            assert!(s.store_measured(0, &data, || Duration::from_millis(5)));
+        }
+        assert!(s.pressure.reduced);
+        assert!(s.store_measured(0, &data, || Duration::from_millis(50)));
+        assert_eq!(s.pressure.fast_samples, 0);
+        // A fast tail read is too small to establish full-block throughput.
+        let mut tail = [0; 16];
+        assert!(s.load_measured(0, &mut tail, || Duration::from_millis(1)));
+        assert_eq!(tail, [7; 16]);
+        assert_eq!(s.pressure.fast_samples, 0);
+        for _ in 0..FAST_DISK_SAMPLES / 2 {
+            assert!(s.store_measured(0, &data, || Duration::from_millis(5)));
+            let mut decoded = vec![0; BLOCK];
+            assert!(s.load_measured(0, &mut decoded, || Duration::from_millis(5)));
+            assert_eq!(decoded, data);
+        }
+        assert!(!s.pressure.reduced);
+        assert_eq!(s.request_blocks(1), 4);
+        s.tags[1] = Some(1);
+        s.tags[2] = Some(2);
+        assert_eq!(s.next(size), Some(3));
+        // Transport degradation is independent and still keeps requests small.
+        s.prefetch_reduced = true;
+        assert_eq!(s.next(size), None);
+        assert_eq!(s.request_blocks(1), 1);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn x32_slow_disk_caps_prefetch_to_single_demand_block() {
         let s = State {
             disk: Some(Storage::read_only_fixture()),
@@ -1093,7 +1209,10 @@ mod tests {
             prefetch_reduced: false,
             retry_at: None,
             retrying: false,
-            slow: true,
+            pressure: DiskPressure {
+                reduced: true,
+                fast_samples: 0,
+            },
             hits: 0,
             received: 0,
             sampled: Instant::now(),

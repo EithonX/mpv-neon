@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-#[cfg(not(windows))]
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -16,6 +14,7 @@ use crate::ui;
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../../manifest.json");
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 const NEON_RELEASES_BASE: &str = "https://github.com/EithonX/mpv-neon/releases";
 const NEON_RELEASES_API: &str =
     "https://api.github.com/repos/EithonX/mpv-neon/releases?per_page=100";
@@ -139,6 +138,9 @@ pub fn extract_zip_safe(
 ) -> Result<u64, String> {
     let file = File::open(archive_path).map_err(|e| format!("open zip: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read zip: {e}"))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("Zip archive exceeds entry limit".into());
+    }
     if archive.has_duplicate_names() {
         return Err("Duplicate zip entry rejected".into());
     }
@@ -190,6 +192,9 @@ pub fn extract_zip_member_safe(
 ) -> Result<u64, String> {
     let cursor = io::Cursor::new(archive_bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("read zip: {e}"))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("Zip archive exceeds entry limit".into());
+    }
     if archive.has_duplicate_names() {
         return Err(format!("Duplicate zip entry rejected: {member_path}"));
     }
@@ -316,6 +321,9 @@ fn http_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         let background = std::env::var("NEON_BACKGROUND_PROBE").as_deref() == Ok("1");
         ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
             .timeout_global(background.then_some(Duration::from_secs(6)))
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
@@ -385,32 +393,138 @@ fn render_progress(
     ui::status_live(phase, &detail);
 }
 
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
+
+fn validated_download_uri(raw: &str) -> Result<ureq::http::Uri, String> {
+    let uri = raw
+        .parse::<ureq::http::Uri>()
+        .map_err(|_| "Invalid provisioning URL".to_owned())?;
+    let allowed = [
+        "api.github.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "gist.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ];
+    if uri.scheme_str() != Some("https")
+        || !uri
+            .host()
+            .is_some_and(|host| allowed.iter().any(|h| host.eq_ignore_ascii_case(h)))
+        || uri
+            .authority()
+            .is_none_or(|authority| authority.as_str().contains('@'))
+        || uri.port_u16().is_some_and(|port| port != 443)
+    {
+        return Err("Provisioning requires an approved GitHub HTTPS origin".into());
+    }
+    Ok(uri)
+}
+
+fn download_redirect(uri: &ureq::http::Uri, location: &str) -> Result<ureq::http::Uri, String> {
+    if location.starts_with('/') && !location.starts_with("//") {
+        return validated_download_uri(&format!(
+            "https://{}{}",
+            uri.authority().ok_or("Missing provisioning origin")?,
+            location
+        ));
+    }
+    validated_download_uri(location)
+}
+
+fn github_api_origin(uri: &ureq::http::Uri) -> bool {
+    uri.host()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.github.com"))
+}
+
+fn download_error(uri: &ureq::http::Uri, error: &ureq::Error) -> String {
+    let host = uri.host().unwrap_or("GitHub");
+    match error {
+        ureq::Error::StatusCode(code) if github_api_origin(uri) && matches!(code, 403 | 429) => {
+            format!(
+                "HTTPS request to {host} failed ({code}); GitHub API rate limit may be exceeded; set GITHUB_TOKEN or retry later"
+            )
+        }
+        ureq::Error::StatusCode(code) => format!("HTTPS request to {host} failed ({code})"),
+        ureq::Error::Timeout(_) => format!("HTTPS request to {host} timed out"),
+        ureq::Error::HostNotFound => format!("Could not resolve {host}"),
+        _ => format!("HTTPS request to {host} failed"),
+    }
+}
+
+fn follow_download_redirects<T>(
+    original: ureq::http::Uri,
+    mut request: impl FnMut(&ureq::http::Uri, bool) -> Result<(u16, Option<String>, T), String>,
+) -> Result<T, String> {
+    let mut uri = original;
+    let mut allow_auth = github_api_origin(&uri);
+    for redirects in 0..=MAX_DOWNLOAD_REDIRECTS {
+        let (status, location, response) = request(&uri, allow_auth)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if redirects == MAX_DOWNLOAD_REDIRECTS {
+                return Err("Provisioning exceeded redirect limit".into());
+            }
+            uri = download_redirect(
+                &uri,
+                location.as_deref().ok_or("Missing redirect destination")?,
+            )?;
+            allow_auth &= github_api_origin(&uri);
+        } else if (200..300).contains(&status) {
+            return Ok(response);
+        } else {
+            return Err(format!("Unexpected provisioning response ({status})"));
+        }
+    }
+    Err("Provisioning exceeded redirect limit".into())
+}
+
+fn download_response(
+    original: ureq::http::Uri,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let token = std::env::var("GITHUB_TOKEN").ok();
+    let started = Instant::now();
+    let global_limit = http_agent().config().timeouts().global;
+    follow_download_redirects(original, |uri, allow_auth| {
+        let mut request = http_agent()
+            .get(uri.clone())
+            .header("User-Agent", "neon-cli/0.1");
+        if allow_auth
+            && let Some(token) = token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+        {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(limit) = global_limit {
+            let remaining = limit
+                .checked_sub(started.elapsed())
+                .filter(|time| !time.is_zero())
+                .ok_or("Provisioning request timed out")?;
+            request = request.config().timeout_global(Some(remaining)).build();
+        }
+        let response = request
+            .call()
+            .map_err(|error| download_error(uri, &error))?;
+        let status = response.status().as_u16();
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok((status, location, response))
+    })
+}
+
 pub fn download_bytes_labeled(
     url: &str,
     phase: Option<&str>,
     label: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let mut req = http_agent().get(url).header("User-Agent", "neon-cli/0.1");
-    if url.starts_with("https://api.github.com/")
-        && let Ok(token) = std::env::var("GITHUB_TOKEN")
-        && !token.trim().is_empty()
-    {
-        req = req.header("Authorization", &format!("Bearer {}", token.trim()));
-    }
-    let mut resp = req.call().map_err(|e| {
-        ui::clear_live();
-        if url.starts_with("https://api.github.com/")
-            && (matches!(e, ureq::Error::StatusCode(403 | 429))
-                || e.to_string().contains("403")
-                || e.to_string().contains("429"))
-        {
-            format!(
-                "HTTP GET {url} failed: {e} (GitHub API rate limit may be exceeded; set GITHUB_TOKEN or retry later)"
-            )
-        } else {
-            format!("HTTP GET {url} failed: {e}")
-        }
-    })?;
+    let original = validated_download_uri(url)?;
+    let host = original.host().unwrap_or("GitHub").to_owned();
+    let mut resp = download_response(original).inspect_err(|_| ui::clear_live())?;
     let total = resp
         .headers()
         .get("content-length")
@@ -436,9 +550,9 @@ pub fn download_bytes_labeled(
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     loop {
-        let n = reader.read(&mut chunk).map_err(|e| {
+        let n = reader.read(&mut chunk).map_err(|_| {
             ui::clear_live();
-            format!("Read body {url} failed: {e}")
+            format!("Reading provisioning response from {host} failed")
         })?;
         if n == 0 {
             break;
@@ -467,7 +581,7 @@ pub fn download_bytes_labeled(
     }
     if total.is_some_and(|len| len != buf.len() as u64) {
         return Err(format!(
-            "Download from {url} was truncated ({} of {} bytes)",
+            "Download from {host} was truncated ({} of {} bytes)",
             buf.len(),
             total.unwrap_or_default()
         ));
@@ -951,7 +1065,7 @@ pub fn provision_runtime_binaries(
 
 #[cfg(not(target_os = "windows"))]
 fn check_unix_system_binaries() -> ProvisionSummary {
-    let mpv_ok = Command::new("mpv")
+    let mpv_ok = neon_core::child_env::command("mpv")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
@@ -1286,7 +1400,11 @@ pub fn fetch_and_stage_neon_release(
 
     let cache = root.join(".neon-release");
     let mut downloaded_count = 0usize;
-    let archive_bytes = if !versions.force && digest(&cache).is_ok_and(|h| &h == expected_hash) {
+    let archive_bytes = if !versions.force
+        && crate::atomic::regular_file_metadata(&cache)
+            .is_ok_and(|meta| meta.is_some_and(|m| m.len() <= DEFAULT_MAX_EXTRACT_BYTES))
+        && digest(&cache).is_ok_and(|h| &h == expected_hash)
+    {
         ui::status_live("Release", &format!("using cached {archive_name}..."));
         std::fs::read(&cache).map_err(|e| format!("read {}: {e}", cache.display()))?
     } else {
@@ -1297,12 +1415,6 @@ pub fn fetch_and_stage_neon_release(
         )?;
         downloaded_count = 1;
         verify_sha256(&data, expected_hash)?;
-        if cache.is_file() {
-            std::fs::remove_file(&cache).map_err(|e| format!("remove {}: {e}", cache.display()))?;
-        }
-        File::create_new(&cache)
-            .and_then(|mut f| f.write_all(&data))
-            .map_err(|e| format!("write {}: {e}", cache.display()))?;
         data
     };
     let total_bytes = archive_bytes.len() as u64;
@@ -1327,6 +1439,10 @@ pub fn fetch_and_stage_neon_release(
     }
     versions.record("neon", expected_hash.clone(), &dest_dir.join(bin))?;
     versions.release_tag = Some(release.tag.clone());
+    if downloaded_count != 0 {
+        crate::atomic::validate_destination_ancestors(root, &cache)?;
+        crate::atomic::write_atomic(&cache, &archive_bytes)?;
+    }
     let _ = std::fs::remove_file(&archive_path);
     ui::clear_live();
     Ok(ProvisionSummary {
@@ -1337,54 +1453,95 @@ pub fn fetch_and_stage_neon_release(
     })
 }
 
+fn tar_field(raw: &[u8]) -> io::Result<&str> {
+    let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
+    std::str::from_utf8(&raw[..end]).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+fn tar_header_checksum(header: &[u8; 512]) -> u64 {
+    header
+        .iter()
+        .enumerate()
+        .map(|(index, &byte)| {
+            u64::from(if (148..156).contains(&index) {
+                b' '
+            } else {
+                byte
+            })
+        })
+        .sum()
+}
+
 fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-    let mut input = flate2::read::GzDecoder::new(bytes).take(DEFAULT_MAX_EXTRACT_BYTES);
+    let mut input = flate2::read::MultiGzDecoder::new(bytes).take(DEFAULT_MAX_EXTRACT_BYTES + 1);
     let mut header = [0; 512];
     let mut pax_path: Option<String> = None;
     let mut tracker = ArchiveEntryTracker::default();
     for _ in 0..1024 {
         input.read_exact(&mut header)?;
         if header == [0; 512] {
-            return Ok(());
-        }
-        let field = |raw: &[u8]| {
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            String::from_utf8(raw[..end].to_vec()).map_err(|_| invalid())
-        };
-        let size =
-            u64::from_str_radix(field(&header[124..136])?.trim(), 8).map_err(|_| invalid())?;
-        let name = field(&header[..100])?;
-        let prefix = field(&header[345..500])?;
-        let full_name = if let Some(p) = pax_path.take() {
-            p
-        } else if !prefix.is_empty() {
-            format!("{prefix}/{name}")
-        } else {
-            name
-        };
-        let kind = header[156];
-        match kind {
-            b'x' | b'g' => {
-                if size > 64 * 1024 {
+            if pax_path.is_some() {
+                return Err(invalid());
+            }
+            input.read_exact(&mut header)?;
+            if header != [0; 512] {
+                return Err(invalid());
+            }
+            loop {
+                let count = input.read(&mut header)?;
+                if input.limit() == 0 || header[..count].iter().any(|&byte| byte != 0) {
                     return Err(invalid());
                 }
-                let pax_len = usize::try_from(size).map_err(|_| invalid())?;
-                let mut pax = vec![0u8; pax_len];
-                input.read_exact(&mut pax)?;
-                let pad = usize::try_from((512 - size % 512) % 512).map_err(|_| invalid())?;
-                input.read_exact(&mut header[..pad])?;
-                if kind == b'x' {
-                    pax_path = parse_pax_path(&pax);
+                if count == 0 {
+                    return Ok(());
                 }
-                continue;
             }
-            b'5' if size == 0 => continue,
-            b'0' | 0 => {}
-            _ => return Err(invalid()),
+        }
+        let checksum =
+            u64::from_str_radix(tar_field(&header[148..156])?.trim(), 8).map_err(|_| invalid())?;
+        if checksum != tar_header_checksum(&header) {
+            return Err(invalid());
+        }
+        let size =
+            u64::from_str_radix(tar_field(&header[124..136])?.trim(), 8).map_err(|_| invalid())?;
+        let kind = header[156];
+        if matches!(kind, b'x' | b'g') {
+            if size > 64 * 1024 || pax_path.is_some() {
+                return Err(invalid());
+            }
+            let pax_len = usize::try_from(size).map_err(|_| invalid())?;
+            let mut pax = vec![0u8; pax_len];
+            input.read_exact(&mut pax)?;
+            let pad = usize::try_from((512 - size % 512) % 512).map_err(|_| invalid())?;
+            input.read_exact(&mut header[..pad])?;
+            let path = parse_pax_path(&pax)?;
+            if kind == b'g' && path.is_some() {
+                return Err(invalid());
+            }
+            pax_path = path;
+            continue;
+        }
+        let name = tar_field(&header[..100])?;
+        let prefix = tar_field(&header[345..500])?;
+        let full_name = pax_path.take().unwrap_or_else(|| {
+            if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        });
+        if kind == b'5' && size == 0 && matches!(full_name.as_str(), "." | "./") {
+            continue;
         }
         let path = validate_relative_path(&full_name).map_err(|_| invalid())?;
-        if tracker.record(&path, false) {
+        if kind == b'5' && size == 0 {
+            if tracker.record(&path, true) {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if !matches!(kind, b'0' | 0) || tracker.record(&path, false) {
             return Err(invalid());
         }
         let out = dest.join(path);
@@ -1400,25 +1557,28 @@ fn unpack_tar(bytes: &[u8], dest: &Path) -> io::Result<()> {
     Err(invalid())
 }
 
-fn parse_pax_path(payload: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(payload).ok()?;
-    let mut rest = text;
+fn parse_pax_path(payload: &[u8]) -> io::Result<Option<String>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut rest = std::str::from_utf8(payload).map_err(|_| invalid())?;
+    let mut path = None;
     while !rest.is_empty() {
-        let space = rest.find(' ')?;
-        let len: usize = rest[..space].parse().ok()?;
+        let space = rest.find(' ').ok_or_else(invalid)?;
+        let len: usize = rest[..space].parse().map_err(|_| invalid())?;
         if len <= space + 1 || len > rest.len() || !rest.is_char_boundary(len) {
-            return None;
+            return Err(invalid());
         }
-        let record = &rest[space + 1..len];
-        if !record.ends_with('\n') {
-            return None;
-        }
-        if let Some(val) = record.strip_prefix("path=") {
-            return Some(val.trim_end_matches('\n').to_string());
+        let record = rest[space + 1..len]
+            .strip_suffix('\n')
+            .ok_or_else(invalid)?;
+        let (key, value) = record.split_once('=').ok_or_else(invalid)?;
+        match key {
+            "path" => path = Some(value.to_owned()),
+            "mtime" | "atime" | "ctime" | "uid" | "gid" | "uname" | "gname" => (),
+            _ => return Err(invalid()),
         }
         rest = &rest[len..];
     }
-    None
+    Ok(path)
 }
 
 pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
@@ -1541,6 +1701,159 @@ mod tests {
     }
 
     #[test]
+    fn provisioning_redirects_are_bounded_and_auth_never_crosses_origin() {
+        assert!(http_agent().config().https_only());
+        assert_eq!(http_agent().config().max_redirects(), 0);
+        for url in [
+            "http://api.github.com/repos/x",
+            "https://evil.example/a?secret=canary",
+            "https://api.github.com@evil.example/a",
+            "https://api.github.com:8443/repos/x",
+            "https://secret:canary@api.github.com/repos/x",
+        ] {
+            let error = validated_download_uri(url).unwrap_err();
+            assert!(!error.contains("canary"), "{error}");
+        }
+        let start = validated_download_uri("https://api.github.com/repos/x?secret=canary").unwrap();
+        let error = download_error(&start, &ureq::Error::BadUri("canary".into()));
+        assert!(!error.contains("canary"), "{error}");
+        let mut redirects = [
+            (
+                "api.github.com",
+                true,
+                Some("https://release-assets.githubusercontent.com/a?secret=canary"),
+            ),
+            (
+                "release-assets.githubusercontent.com",
+                false,
+                Some("https://api.github.com/repos/x"),
+            ),
+            ("api.github.com", false, None),
+        ]
+        .into_iter();
+        assert_eq!(
+            follow_download_redirects(start.clone(), |uri, auth| {
+                let (host, expected_auth, next) = redirects.next().unwrap();
+                assert_eq!(uri.host(), Some(host));
+                assert_eq!(auth, expected_auth);
+                Ok((
+                    if next.is_some() { 302 } else { 200 },
+                    next.map(str::to_owned),
+                    "ok",
+                ))
+            })
+            .unwrap(),
+            "ok"
+        );
+        for destination in [
+            "http://github.com/a",
+            "https://evil.example/a",
+            "//evil.example/a",
+        ] {
+            let mut calls = 0;
+            assert!(
+                follow_download_redirects(start.clone(), |_, _| {
+                    calls += 1;
+                    Ok((302, Some(destination.into()), ()))
+                })
+                .is_err()
+            );
+            assert_eq!(calls, 1);
+        }
+        let mut calls = 0;
+        assert!(
+            follow_download_redirects(start, |_, _| {
+                calls += 1;
+                Ok((302, Some("/repos/x".into()), ()))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, MAX_DOWNLOAD_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn zip_entry_limit_rejects_zero_length_members_before_creating_files() {
+        let root = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let zip_path = root.join("many.zip");
+        let mut archive = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for index in 0..=MAX_ARCHIVE_ENTRIES {
+            archive
+                .start_file(format!("entry-{index}"), SimpleFileOptions::default())
+                .unwrap();
+        }
+        archive.finish().unwrap();
+        let dest = root.join("out");
+        assert!(
+            extract_zip_safe(&zip_path, &dest, 1024)
+                .unwrap_err()
+                .contains("entry limit")
+        );
+        assert!(!dest.exists());
+        let member = dest.join("single");
+        assert!(
+            extract_zip_member_safe(&std::fs::read(&zip_path).unwrap(), "entry-0", &member, 1024)
+                .unwrap_err()
+                .contains("entry limit")
+        );
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pax_last_path_wins_without_stripping_embedded_newline() {
+        fn record(value: &str) -> String {
+            let base = format!(" path={value}\n");
+            let mut length = base.len() + 1;
+            loop {
+                let next = base.len() + length.to_string().len();
+                if next == length {
+                    return format!("{length}{base}");
+                }
+                length = next;
+            }
+        }
+        let payload = format!("{}{}", record("old"), record("new\n"));
+        assert_eq!(
+            parse_pax_path(payload.as_bytes()).unwrap().as_deref(),
+            Some("new\n")
+        );
+        assert!(validate_relative_path("new\n").is_err());
+        let bad = format!("{payload}1 x");
+        assert!(parse_pax_path(bad.as_bytes()).is_err());
+        assert!(parse_pax_path(b"10 size=1\n").is_err());
+    }
+
+    #[test]
+    fn tar_checksum_and_complete_gzip_are_required() {
+        use flate2::{Compression, write::GzEncoder};
+        let mut archive = [0u8; 2048];
+        archive[..7].copy_from_slice(b"fixture");
+        archive[124..135].copy_from_slice(b"00000000001");
+        archive[156] = b'0';
+        let header: &[u8; 512] = archive[..512].try_into().unwrap();
+        let checksum = format!("{:06o}\0 ", tar_header_checksum(header));
+        archive[148..156].copy_from_slice(checksum.as_bytes());
+        archive[512] = b'x';
+        let encode = |raw: &[u8]| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(raw).unwrap();
+            encoder.finish().unwrap()
+        };
+        let root = crate::atomic::staging(&std::env::temp_dir()).unwrap();
+        let mut bad = archive;
+        bad[0] ^= 1;
+        assert!(unpack_tar(&encode(&bad), &root).is_err());
+        assert!(!root.join("fixture").exists());
+        assert!(unpack_tar(&encode(&archive), &root).is_ok());
+        assert_eq!(std::fs::read(root.join("fixture")).unwrap(), b"x");
+        std::fs::remove_file(root.join("fixture")).unwrap();
+        let mut truncated = encode(&archive);
+        truncated.truncate(truncated.len() - 8);
+        assert!(unpack_tar(&truncated, &root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tar_only_materializes_regular_relative_files() {
         use flate2::{Compression, write::GzEncoder};
         let dir = crate::atomic::staging(&std::env::temp_dir()).unwrap();
@@ -1549,10 +1862,13 @@ mod tests {
             ("../bad", b'0', false),
             ("link", b'2', false),
         ] {
-            let mut archive = [0; 1536];
+            let mut archive = [0; 2048];
             archive[..name.len()].copy_from_slice(name.as_bytes());
             archive[124..135].copy_from_slice(b"00000000001");
             archive[156] = kind;
+            let header: &[u8; 512] = archive[..512].try_into().unwrap();
+            let checksum = format!("{:06o}\0 ", tar_header_checksum(header));
+            archive[148..156].copy_from_slice(checksum.as_bytes());
             archive[512] = b'x';
             let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
             encoder.write_all(&archive).unwrap();
@@ -1738,12 +2054,15 @@ mod tests {
 
     #[test]
     fn parses_pax_paths_and_rejects_malformed_lengths() {
-        assert_eq!(parse_pax_path(b"1 x"), None);
-        assert_eq!(parse_pax_path("8 path=é\n".as_bytes()), None);
-        assert_eq!(parse_pax_path("9 path=é".as_bytes()), None);
+        assert!(parse_pax_path(b"1 x").is_err());
+        assert!(parse_pax_path("8 path=é\n".as_bytes()).is_err());
+        assert!(parse_pax_path("9 path=é".as_bytes()).is_err());
         let body = "path=dir/a\n";
         let payload = format!("{} {body}", body.len() + 3);
-        assert_eq!(parse_pax_path(payload.as_bytes()).as_deref(), Some("dir/a"));
+        assert_eq!(
+            parse_pax_path(payload.as_bytes()).unwrap().as_deref(),
+            Some("dir/a")
+        );
     }
 
     #[test]

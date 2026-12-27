@@ -797,6 +797,7 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
     let compiled = compiler::compile_all(cfg, TargetOs::current(), user_input.as_deref())
         .map_err(|e| format!("compile config for {}: {e}", config_dir.display()))?;
 
+    atomic::validate_destination_ancestors(config_dir, &config_dir.join("script-opts/neon"))?;
     std::fs::create_dir_all(config_dir.join("script-opts"))
         .map_err(|e| format!("create script-opts: {e}"))?;
     let header = launch::stamp(cfg, user_input.as_deref())?;
@@ -810,7 +811,8 @@ fn compile_into_dir(cfg: &NeonConfig, config_dir: &Path) -> Result<(), String> {
     .map_err(|e| format!("write input.conf: {e}"))?;
 
     for (name, body) in compiled.script_opts {
-        atomic::write_atomic(
+        atomic::write_atomic_in(
+            config_dir,
             &config_dir.join("script-opts").join(name),
             launch::generated(&body).as_bytes(),
         )
@@ -1072,13 +1074,17 @@ fn cmd_open(
         })?;
     }
     let mut cmd = Command::new(&paths.mpv_bin);
+    neon_core::child_env::strip_secrets(
+        &mut cmd,
+        !private && !safe && std::env::var("NEON_OFFLINE").as_deref() != Ok("1"),
+    );
     cmd.env_remove("NEON_HISTORY_RESUME");
     if let Some(entry) = history_resume {
         cmd.args(["--resume-playback=no", "--start=0"]);
         cmd.env(
             "NEON_HISTORY_RESUME",
             serde_json::json!({
-                "path":entry.path, "time_pos":entry.time_pos, "duration":entry.duration
+                "path":entry.path, "time_pos":entry.time_pos, "duration":entry.duration, "record_id":entry.record_id
             })
             .to_string(),
         );
@@ -1585,9 +1591,11 @@ fn cmd_install_with_manifest(
         Ok(())
     };
     validate()?;
-    if !atomic::known_managed_files(&paths.config_dir).is_empty() {
-        let _ = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
-    }
+    let snapshot = if atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        Some(atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?)
+    } else {
+        None
+    };
     validate()?;
     let expected = initial
         .as_deref()
@@ -1599,6 +1607,9 @@ fn cmd_install_with_manifest(
         &paths.config_dir,
         Some(&expected),
     )?;
+    if let Some(snapshot) = snapshot {
+        atomic::prune_after_snapshot(&paths.root_dir, &snapshot)?;
+    }
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
     drop(player_guard);
 
@@ -1934,6 +1945,7 @@ fn cmd_update_reviewed(
         &paths.config_dir,
         Some(&expected_digest),
     )?;
+    atomic::prune_after_snapshot(&paths.root_dir, &snap)?;
     let snap_name = snap.file_name().map_or_else(
         || snap.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -2573,7 +2585,7 @@ fn schedule_windows_self_cleanup(root_dir: &Path, expected: Option<&str>) -> Res
     let powershell = platform::env_absolute_path("SystemRoot")
         .ok_or("Cannot locate Windows PowerShell")?
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    Command::new(powershell)
+    neon_core::child_env::command(powershell)
         .current_dir(std::env::temp_dir())
         .args([
             "-NoProfile",
@@ -3079,6 +3091,7 @@ fn purge_extra_user_files(paths: &InstallPaths) -> Vec<PathBuf> {
             let temp = [
                 "neon-state.json.",
                 "neon-history.jsonl.",
+                "neon-history.epoch.",
                 "neon-moments.json.",
             ]
             .iter()
@@ -3209,6 +3222,7 @@ fn uninstall_plan(
             "neon-state.json.lock",
             "neon-history.jsonl",
             "neon-history.jsonl.lock",
+            neon_core::history::HISTORY_EPOCH_FILE,
             "neon-moments.json",
             "neon-moments.json.lock",
             "watch-history",
@@ -3402,6 +3416,12 @@ fn run_uninstall(
             }
         }
     }
+    if touch_host_integration {
+        platform::preflight_path_removal(
+            &paths.root_dir,
+            path_manager.as_ref().is_some_and(|status| status.owned),
+        )?;
+    }
     for path in &plan.managed {
         remove_path(path, &mut failures);
     }
@@ -3532,6 +3552,7 @@ fn run_uninstall(
             "user-input.conf",
             "neon-state.json",
             "neon-history.jsonl",
+            neon_core::history::HISTORY_EPOCH_FILE,
             "neon-moments.json",
         ]
         .iter()
@@ -3838,12 +3859,13 @@ echo neon-compiled-v1
                 .contains(&paths.config_dir.join("scripts/neon_ui"))
         );
         assert!(!plan.managed.contains(&paths.root_dir.join("mpv.exe")));
-        assert_eq!(plan.user.len(), 15);
+        assert_eq!(plan.user.len(), 16);
         for rel in [
             "neon.previous.toml",
             "neon.pre-migration.toml",
             "neon-moments.json",
             "neon-moments.json.lock",
+            neon_core::history::HISTORY_EPOCH_FILE,
         ] {
             assert!(
                 plan.user.contains(&paths.config_dir.join(rel)),

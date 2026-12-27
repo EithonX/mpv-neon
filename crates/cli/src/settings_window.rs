@@ -98,7 +98,7 @@ fn label(key: &str) -> &str {
         "cache.disk_buffer" => "Temporary disk buffer",
         "cache.ram_override_mib" => "RAM cap (MiB)",
         "skip.enabled" => "Chapter detection",
-        "skip.aniskip" => "Online chapter lookup",
+        "skip.aniskip" => "Online skip lookups",
         "skip.auto_skip" => "Automatic skipping",
         "ui.accent_color" => "Player accent",
         "ui.idle_hub" => "Show home when idle",
@@ -1596,7 +1596,7 @@ fn open_folder(path: &std::path::Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener)
+    neon_core::child_env::command(opener)
         .arg(path)
         .spawn()
         .map(|_| ())

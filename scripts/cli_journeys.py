@@ -96,10 +96,24 @@ def main():
         media = base / "movie.mkv"
         media.write_bytes(b"untouched media")
         history = root / "neon-history.jsonl"
-        history.write_text(json.dumps({"path": str(media), "title": "Movie", "time_pos": 50, "duration": 100}) + "\n")
-        result = subprocess.run([BIN, "--dir", root, "history", "--json"], check=True, capture_output=True)
-        rows = json.loads(result.stdout)
-        assert rows[0]["id"] == hashlib.sha256(str(media).encode()).hexdigest()[:12]
+        record = {"path": str(media), "title": "Movie", "time_pos": 50, "duration": 100, "record_id": "a" * 32}
+        def write_history():
+            history.write_text(json.dumps(record) + "\n")
+        def list_history():
+            result = subprocess.run([BIN, "--dir", root, "history", "--json"], check=True, capture_output=True)
+            return json.loads(result.stdout)
+        write_history()
+        rows = list_history()
+        assert len(rows) == 1 and rows[0]["item"]["record_id"] == record["record_id"]
+        stable_id = rows[0]["id"]
+        assert len(stable_id) == 12 and all(c in "0123456789abcdef" for c in stable_id)
+        record["time_pos"] = 55
+        write_history()
+        assert list_history()[0]["id"] == stable_id, "Progress change invalidated record identity"
+        record["record_id"] = "b" * 32
+        write_history()
+        rows = list_history()
+        assert rows[0]["id"] != stable_id, "New record incarnation reused stale identity"
         valid_history = history.read_text()
         fake_bin = base / "fake-bin"
         fake_bin.mkdir()
@@ -123,8 +137,11 @@ def main():
             raise AssertionError("Player launch was not captured")
         opened = launch(["open", str(media)])
         assert opened[0] == "" and "--start=0" not in opened, opened
+        captured.unlink(missing_ok=True)
+        stale_resume = subprocess.run([BIN, "--dir", root, "history", "resume", stable_id], env=env, capture_output=True)
+        assert stale_resume.returncode != 0 and not captured.exists(), stale_resume
         resumed = launch(["history", "resume", rows[0]["id"]])
-        assert json.loads(resumed[0]) == {"path":str(media),"time_pos":50,"duration":100}, resumed
+        assert json.loads(resumed[0]) == {"path":str(media),"time_pos":55,"duration":100,"record_id":"b"*32}, resumed
         assert "--start=0" in resumed and "--resume-playback=no" in resumed
         assert resumed[resumed.index("--")+1:] == [str(media)]
         captured.unlink()
@@ -175,7 +192,14 @@ def main():
         assert denied.returncode != 0 and archive.exists()
         subprocess.run([BIN, "--dir", root, "cache", "clear", "--yes"], check=True, capture_output=True)
         assert not archive.exists() and receipt.exists()
-        # A corrupt ownership receipt is not a blank install, even with force.
+        # Missing ownership must fail closed before an offline mutation, even if
+        # a versions receipt exists. Then isolate the corrupt versions receipt.
+        missing = subprocess.run([BIN, "--dir", root, "update", "--offline", "--yes"], capture_output=True, timeout=5)
+        assert missing.returncode != 0 and b"Ownership receipt is missing" in missing.stderr, missing
+        ownership = root / ".neon-ownership.json"
+        assert not ownership.exists()
+        ownership.write_text(json.dumps({"schema_version":1,"config_files":["installed-versions.json"],"runtime_files":[]}))
+        # A corrupt versions receipt is not a blank install, even with force.
         receipt.write_text("{corrupt", encoding="utf-8")
         for update in (["update", "--yes"], ["update", "--force", "--yes"], ["update", "--offline", "--yes"]):
             result = subprocess.run([BIN, "--dir", root, *update], capture_output=True, timeout=5)

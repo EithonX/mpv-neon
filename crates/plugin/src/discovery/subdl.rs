@@ -45,7 +45,7 @@ fn key() -> Result<String> {
 }
 
 fn valid_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 512 && key.bytes().all(|b| b.is_ascii_graphic())
+    super::valid_header_key(key)
 }
 
 pub(super) fn configured() -> bool {
@@ -202,12 +202,20 @@ impl Search {
     fn titles(&self, value: &Value) -> Result<Answer> {
         let mut seen = HashSet::new();
         let mut choices = Vec::new();
+        let mut malformed = false;
         for row in rows(value, "results")?.iter().take(30) {
-            let (id, query_id) = title_id(&row["sd_id"]).ok_or(BAD)?;
-            let name = clean(row["name"].as_str().ok_or(BAD)?);
-            let kind = row["type"].as_str().ok_or(BAD)?;
+            let (Some((id, query_id)), Some(name), Some(kind)) = (
+                title_id(&row["sd_id"]),
+                row["name"].as_str(),
+                row["type"].as_str(),
+            ) else {
+                malformed = true;
+                continue;
+            };
+            let name = clean(name);
             if name.is_empty() || name.contains("://") || !matches!(kind, "movie" | "tv") {
-                return Err(BAD);
+                malformed = true;
+                continue;
             }
             if kind != self.kind() || !seen.insert(id) {
                 continue;
@@ -228,7 +236,7 @@ impl Search {
             });
         }
         if choices.is_empty() {
-            return Err(EMPTY);
+            return Err(if malformed { BAD } else { EMPTY });
         }
         Ok(Answer::Choices(choices))
     }
@@ -239,14 +247,17 @@ impl Search {
         if matches.is_empty() && subtitles.is_empty() {
             return Err(EMPTY);
         }
-        let first = matches.first().ok_or(BAD)?;
-        if title_id(&first["sd_id"]).is_none_or(|(id, _)| id != title.id)
-            || first["type"] != self.kind()
-            || title
-                .imdb
-                .as_ref()
-                .is_some_and(|imdb| imdb_id(&first["imdb_id"]).as_ref() != Some(imdb))
-        {
+        if matches.is_empty() {
+            return Err(BAD);
+        }
+        if matches.iter().any(|matched| {
+            title_id(&matched["sd_id"]).is_none_or(|(id, _)| id != title.id)
+                || matched["type"] != self.kind()
+                || title
+                    .imdb
+                    .as_ref()
+                    .is_some_and(|imdb| imdb_id(&matched["imdb_id"]).as_ref() != Some(imdb))
+        }) {
             return Err("SubDL returned a different title");
         }
         if subtitles.is_empty() {
@@ -255,30 +266,55 @@ impl Search {
 
         let mut seen = HashSet::new();
         let mut ranked = Vec::new();
+        let mut malformed = None;
         for subtitle in subtitles.iter().take(200) {
-            let parent = subtitle["n_id"]
-                .as_str()
-                .filter(|s| file_id(s))
-                .ok_or(BAD)?;
-            let files = subtitle["unpack_files"].as_array().ok_or(BAD)?;
+            let (Some(parent), Some(files)) = (
+                subtitle["n_id"].as_str().filter(|s| file_id(s)),
+                subtitle["unpack_files"].as_array(),
+            ) else {
+                malformed = Some(BAD);
+                continue;
+            };
             for file in files.iter().take(150) {
-                let format = file["format"].as_str().ok_or(BAD)?;
-                let language = file["language"].as_str().ok_or(BAD)?;
+                let (Some(format), Some(language)) =
+                    (file["format"].as_str(), file["language"].as_str())
+                else {
+                    malformed = Some(BAD);
+                    continue;
+                };
                 if !format.eq_ignore_ascii_case("srt")
                     || !language.eq_ignore_ascii_case(&self.lang)
                     || !self.matches_episode(file)
                 {
                     continue;
                 }
-                let size = file["size"].as_u64().ok_or(BAD)?;
+                let Some(size) = file["size"].as_u64() else {
+                    malformed = Some(BAD);
+                    continue;
+                };
                 if size == 0 || size > LIMIT as u64 {
                     continue;
                 }
-                let id = file["file_n_id"].as_str().ok_or(BAD)?;
-                let url = direct_url(parent, id, file["url"].as_str().ok_or(BAD)?)?;
-                let filename = clean(file["name"].as_str().ok_or(BAD)?);
+                let (Some(id), Some(link), Some(name), Some(hearing)) = (
+                    file["file_n_id"].as_str(),
+                    file["url"].as_str(),
+                    file["name"].as_str(),
+                    file["hi"].as_bool(),
+                ) else {
+                    malformed = Some(BAD);
+                    continue;
+                };
+                let url = match direct_url(parent, id, link) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        malformed = Some(error);
+                        continue;
+                    }
+                };
+                let filename = clean(name);
                 if filename.is_empty() || filename.contains("://") {
-                    return Err(BAD);
+                    malformed = Some(BAD);
+                    continue;
                 }
                 let release = clean(file["release_name"].as_str().unwrap_or(&filename));
                 let release = if release.is_empty() || release.contains("://") {
@@ -292,7 +328,6 @@ impl Search {
                 {
                     continue;
                 }
-                let hearing = file["hi"].as_bool().ok_or(BAD)?;
                 let track = SubTrack {
                     title: super::public::role_hint(&filename, ""),
                     hearing_impaired: hearing,
@@ -307,6 +342,7 @@ impl Search {
                         role: kind,
                         fps: None,
                         episode: self.episode.map(|_| super::EpisodeEvidence::MetadataMatch),
+                        title_unverified: false,
                     }),
                     action: Action::Subdl(Box::new(Task::Fetch {
                         url,
@@ -320,7 +356,7 @@ impl Search {
         }
         ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
         if ranked.is_empty() {
-            return Err("No matching SRT files on SubDL");
+            return Err(malformed.unwrap_or("No matching SRT files on SubDL"));
         }
         Ok(Answer::Choices(
             ranked
@@ -696,6 +732,26 @@ mod tests {
         assert_eq!(
             q.tracks(&title(), &payload(&[file], "tv")).err(),
             Some("Unsafe SubDL download link")
+        );
+    }
+
+    #[test]
+    fn malformed_individual_rows_do_not_hide_verified_subtitle_candidates() {
+        let q = search("Example S01E02 | en");
+        let good = part("correct", 1, 2, "srt", "EN");
+        let mut bad = good.clone();
+        bad["url"] = json!("https://evil.invalid/wrong");
+        let data = payload(&[bad, json!({"format":"srt"}), good], "tv");
+        let Answer::Choices(found) = q.tracks(&title(), &data).unwrap() else {
+            panic!("valid subtitle list")
+        };
+        assert_eq!(found.len(), 1);
+        let mut contradictory = data;
+        let wrong = json!({"sd_id":99999,"type":"tv"});
+        contradictory["results"].as_array_mut().unwrap().push(wrong);
+        assert_eq!(
+            q.tracks(&title(), &contradictory).err(),
+            Some("SubDL returned a different title")
         );
     }
 

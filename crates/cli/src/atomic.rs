@@ -228,7 +228,8 @@ fn write_path_manager_marker(root: &Path, digest: &str) -> Result<(), String> {
     {
         return Err("Missing PATH manager".into());
     }
-    write_atomic(
+    write_atomic_in(
+        &home,
         &manager.with_file_name(PATH_MANAGER_MARKER),
         marker_content(root, digest)?.as_bytes(),
     )
@@ -526,63 +527,138 @@ pub fn sync_dir(dir: &Path) {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let root = path
+        .parent()
+        .ok_or_else(|| format!("Missing parent directory for {}", path.display()))?;
+    write_atomic_in(root, path, data)
+}
+
+fn unlinked_directory(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let redirected = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let redirected = meta.is_symlink();
+            if redirected || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing redirected or blocked directory: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Inspect {}: {e}", path.display())),
+    }
+}
+
+pub fn write_atomic_in(root: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("Missing parent directory for {}", path.display()))?;
-    regular_file_metadata(path).map_err(|e| e.to_string())?;
-
+    unlinked_directory(root)?;
+    validate_destination_ancestors(root, path)?;
+    let original = regular_file_metadata(path).map_err(|e| e.to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    unlinked_directory(root)?;
+    validate_destination_ancestors(root, path)?;
+
+    let canonical_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(parent)
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(windows)]
+    let directory = crate::windows_directory::DirectoryIdentity::capture(parent)
+        .map_err(|e| format!("Cannot identify write directory: {e}"))?;
+    let check_parent = || -> Result<(), String> {
+        unlinked_directory(root)?;
+        validate_destination_ancestors(root, path)?;
+        if parent.canonicalize().as_ref().ok() != Some(&canonical_parent) {
+            return Err("Write directory changed; retry.".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let before = directory.metadata().map_err(|e| e.to_string())?;
+            let current = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+            if current.is_symlink()
+                || (before.dev(), before.ino()) != (current.dev(), current.ino())
+            {
+                return Err("Write directory changed; retry.".into());
+            }
+        }
+        #[cfg(windows)]
+        if crate::windows_directory::DirectoryIdentity::capture(parent)
+            .as_ref()
+            .ok()
+            != Some(&directory)
+        {
+            return Err("Write directory changed; retry.".into());
+        }
+        Ok(())
+    };
+
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("neon-file");
-    let tmp = parent.join(format!(
+    let temp = parent.join(format!(
         ".{name}.neon-tmp-{}-{}",
         stamp(),
         std::process::id()
     ));
-    let write_res = (|| -> Result<(), String> {
+    check_parent()?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|e| format!("create temp {}: {e}", temp.display()))?;
+    let result = (|| -> Result<(), String> {
         use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
         file.write_all(data)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("write {}: {e}", temp.display()))?;
         #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
+        if let Some(meta) = &original {
             use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o7777;
-            file.set_permissions(fs::Permissions::from_mode(mode))
-                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+            file.set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o7777,
+            ))
+            .map_err(|e| format!("chmod {}: {e}", temp.display()))?;
         }
         file.sync_all()
-            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("fsync {}: {e}", temp.display()))?;
+        drop(file);
+        check_parent()?;
+        let current = regular_file_metadata(path).map_err(|e| e.to_string())?;
+        if current.is_some() != original.is_some() {
+            return Err("Write destination appeared or disappeared; retry.".into());
+        }
+        #[cfg(unix)]
+        if let (Some(before), Some(after)) = (&original, &current) {
+            use std::os::unix::fs::MetadataExt;
+            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+                return Err("Write destination was replaced; retry.".into());
+            }
+        }
+        fs::rename(&temp, path)
+            .map_err(|e| format!("rename {} -> {}: {e}", temp.display(), path.display()))?;
+        sync_dir(parent);
         Ok(())
     })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    if result.is_err() && check_parent().is_ok() {
+        let _ = fs::remove_file(&temp);
     }
-    #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(path) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(
-            &tmp,
-            fs::Permissions::from_mode(meta.permissions().mode() & 0o7777),
-        );
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "rename {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        ));
-    }
-    sync_dir(parent);
-    Ok(())
+    result
 }
 
 pub struct ManagerLock(fs::File);
@@ -1306,11 +1382,17 @@ pub fn lock_closed_player(config: &Path, action: &str) -> Result<Option<ManagerL
     }
 }
 
-fn stamp() -> u128 {
-    SystemTime::now()
+pub(crate) fn stamp() -> u128 {
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
+        .as_nanos();
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *last = now.max(last.saturating_add(1));
+    *last
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -1345,11 +1427,41 @@ pub(crate) fn is_orphan_name(name: &str) -> bool {
     false
 }
 
+fn snapshot_key(name: &str) -> Option<(u128, u32)> {
+    let (time, pid) = name.strip_prefix("snap-")?.split_once('-')?;
+    if !all_digits(time) || !all_digits(pid) {
+        return None;
+    }
+    Some((time.parse().ok()?, pid.parse().ok()?))
+}
+
 fn is_snapshot_name(name: &str) -> bool {
-    name.strip_prefix("snap-").is_some_and(|rest| {
-        let parts: Vec<&str> = rest.split('-').collect();
-        parts.len() == 2 && parts.iter().all(|part| all_digits(part))
-    })
+    snapshot_key(name).is_some()
+}
+
+fn snapshot_path_key(path: &Path) -> Option<(u128, u32)> {
+    snapshot_key(path.file_name()?.to_str()?)
+}
+
+fn create_snapshot_directory(directory: &Path, observed_clock: u128) -> Result<PathBuf, String> {
+    let mut next = observed_clock;
+    for entry in fs::read_dir(directory).map_err(|e| format!("Read snapshot directory: {e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Some((stamp, _)) = snapshot_path_key(&entry.path()) {
+            next = next.max(stamp.checked_add(1).ok_or("Snapshot numbering exhausted")?);
+        }
+    }
+    for _ in 0..64 {
+        let candidate = directory.join(format!("snap-{next}-{}", std::process::id()));
+        match create_private_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                next = next.checked_add(1).ok_or("Snapshot numbering exhausted")?;
+            }
+            Err(error) => return Err(format!("Create snapshot directory: {error}")),
+        }
+    }
+    Err("Snapshot naming conflict; retry.".into())
 }
 
 pub fn cleanup_removable_swaps(root: &Path, config: &Path) -> Result<(), String> {
@@ -1591,8 +1703,7 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     }
     fs::create_dir_all(&snaps_dir).map_err(|e| format!("create snapshots dir: {e}"))?;
 
-    let snap_dir = snaps_dir.join(format!("snap-{}-{}", stamp(), std::process::id()));
-    create_private_dir(&snap_dir).map_err(|e| format!("create snapshot dir: {e}"))?;
+    let snap_dir = create_snapshot_directory(&snaps_dir, stamp())?;
     for tool in TOOLS {
         let src = root_dir.join(tool);
         if ownership
@@ -1726,9 +1837,16 @@ pub fn apply_staged_config_with_guard(
     config: &Path,
     expected_toml_sha256: Option<&str>,
 ) -> Result<(), String> {
-    commit(stage, root, config, false, expected_toml_sha256)?;
-    prune_old_snapshots(&root.join("snapshots"), MAX_SNAPSHOTS, &[])
-        .map_err(|e| format!("applied, but pruning snapshots failed: {e}"))
+    commit(stage, root, config, false, expected_toml_sha256)
+}
+
+pub fn prune_after_snapshot(root: &Path, protected: &Path) -> Result<(), String> {
+    prune_old_snapshots(
+        &root.join("snapshots"),
+        MAX_SNAPSHOTS,
+        &[protected.to_path_buf()],
+    )
+    .map_err(|e| format!("Changes applied, but pruning snapshots failed: {e}"))
 }
 
 fn commit(
@@ -2378,7 +2496,7 @@ pub fn list_snapshots(root_dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| complete(p))
         .collect();
-    dirs.sort();
+    dirs.sort_by_key(|path| snapshot_path_key(path));
     dirs
 }
 
@@ -2517,7 +2635,7 @@ fn prune_old_snapshots(snaps_dir: &Path, keep: usize, protected: &[PathBuf]) -> 
                 .map_err(|e| format!("remove empty snapshot {}: {e}", path.display()))?;
         }
     }
-    dirs.sort();
+    dirs.sort_by_key(|path| snapshot_path_key(path));
     while dirs.len() > keep {
         let Some(oldest) = dirs.iter().find(|p| !protected.contains(p)).cloned() else {
             break;
@@ -2645,6 +2763,27 @@ mod tests {
         assert_eq!(fs::read_to_string(b).unwrap(), "old");
         assert!(!dir.join(JOURNAL_FILE).exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_linked_destination_and_nested_parent() {
+        let base = staging(&std::env::temp_dir()).unwrap();
+        let scope = base.join("scope");
+        let outside = base.join("outside");
+        fs::create_dir(&scope).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let original = outside.join("protected");
+        fs::write(&original, "keep").unwrap();
+        std::os::unix::fs::symlink(&original, scope.join("link")).unwrap();
+        assert!(write_atomic(&scope.join("link"), b"overwrite").is_err());
+        assert!(scope.join("link").is_symlink());
+        std::os::unix::fs::symlink(&outside, scope.join("redirect")).unwrap();
+        assert!(write_atomic_in(&scope, &scope.join("redirect/new-file"), b"unexpected").is_err());
+        assert!(write_atomic(&scope.join("redirect/protected"), b"overwrite").is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"keep");
+        assert!(!outside.join("new-file").exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -3142,6 +3281,50 @@ mod tests {
                 .contains("stable")
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_allocation_and_pruning_survive_clock_rollback() {
+        let root = staging(&std::env::temp_dir()).unwrap();
+        let snaps = root.join("snapshots");
+        fs::create_dir(&snaps).unwrap();
+        let plugin = crate::platform::InstallPaths::resolve(Some(&root)).plugin_filename;
+        let complete_fixture = |path: &Path| {
+            fs::create_dir_all(path.join("scripts/neon_ui")).unwrap();
+            for rel in essential_bundle_files(plugin) {
+                let data = if rel == format!("scripts/{plugin}") {
+                    crate::tests::native_plugin_bytes()
+                } else {
+                    b"-- fixture".to_vec()
+                };
+                fs::write(path.join(rel), data).unwrap();
+            }
+            fs::write(path.join("manager"), "manager").unwrap();
+            fs::write(path.join("complete"), inventory(path).unwrap()).unwrap();
+            assert!(verify_snapshot(path).is_ok());
+        };
+        let oldest = snaps.join("snap-9-1");
+        let latest = snaps.join("snap-100-1");
+        complete_fixture(&oldest);
+        complete_fixture(&latest);
+        let after_rollback = create_snapshot_directory(&snaps, 1).unwrap();
+        assert_eq!(snapshot_path_key(&after_rollback).unwrap().0, 101);
+        complete_fixture(&after_rollback);
+        assert_eq!(
+            list_snapshots(&root),
+            vec![oldest.clone(), latest.clone(), after_rollback.clone()]
+        );
+        prune_old_snapshots(&snaps, 2, std::slice::from_ref(&after_rollback)).unwrap();
+        assert!(!oldest.exists());
+        assert!(latest.exists() && after_rollback.exists());
+
+        let manually_numbered = snaps.join("snap-2-1");
+        complete_fixture(&manually_numbered);
+        prune_old_snapshots(&snaps, 2, std::slice::from_ref(&manually_numbered)).unwrap();
+        assert!(manually_numbered.exists() && after_rollback.exists());
+        assert!(!latest.exists());
+        assert!(stamp() < stamp());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3676,6 +3859,11 @@ mod tests {
         let toml = cfg.join("neon.toml");
         fs::write(&dll, "genA-dll").unwrap();
         fs::write(&toml, "genA-toml").unwrap();
+        fs::write(
+            ownership_path(&cfg),
+            r#"{"schema_version":1,"config_files":["scripts/neon.dll"],"runtime_files":[]}"#,
+        )
+        .unwrap();
         fs::write(stage.join("scripts/neon.dll"), "genB-dll").unwrap();
         fs::write(stage.join("neon.toml"), "genB-toml").unwrap();
 

@@ -117,7 +117,13 @@ impl Search {
         let mut choices = vec![];
         for r in rows.iter().take(40) {
             let Some(id) = r["id"].as_str() else { continue };
-            let name = clean(r["name"].as_str().unwrap_or_default());
+            let Some(raw_name) = r["name"]
+                .as_str()
+                .filter(|name| super::same_title(name, name))
+            else {
+                continue;
+            };
+            let name = clean(raw_name);
             if name.is_empty() || !seen.insert(id) {
                 continue;
             }
@@ -146,9 +152,11 @@ impl Search {
                 }
             };
             let label = format!("{name} · {detail}");
+            let mut choice = self.clone();
+            choice.title = raw_name.to_owned();
             choices.push(Choice {
                 label,
-                action: Action::Public(Box::new(Task::Tracks(self.clone(), id.to_owned()))),
+                action: Action::Public(Box::new(Task::Tracks(choice, id.to_owned()))),
                 display: None,
             });
         }
@@ -167,6 +175,12 @@ impl Search {
                 || data["episode"]["number"].as_u64() != Some(u64::from(episode))
             {
                 return Err("Source returned missing or different episode metadata");
+            }
+            if !data["episode"]["show"]
+                .as_str()
+                .is_some_and(|show| super::same_title(&self.title, show))
+            {
+                return Err("Source returned missing or different title metadata");
             }
         }
         let rows = data[if gest {
@@ -283,6 +297,7 @@ impl Search {
                         role: kind,
                         fps: rate.map(|v| f64::from(v) / 1000.),
                         episode: evidence,
+                        title_unverified: false,
                     }),
                 },
             ));
@@ -341,10 +356,19 @@ fn stremio_file(url: &str) -> bool {
     else {
         return false;
     };
+    let Some((locale, path)) = path.split_once('/') else {
+        return false;
+    };
+    let language = |code: &str| code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase());
+    let locale_ok = language(locale)
+        || locale
+            .split_once('-')
+            .is_some_and(|(lang, region)| language(lang) && language(region));
     n.len() <= 2
         && n.bytes().all(|b| b.is_ascii_digit())
+        && locale_ok
         && path
-            .strip_prefix("en/download/subencoding-stremio-utf8/src-api/file/")
+            .strip_prefix("download/subencoding-stremio-utf8/src-api/file/")
             .is_some_and(|id| {
                 !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
             })
@@ -520,6 +544,8 @@ mod tests {
             "https://opensubtitles-v3.strem.io/subtitles/series/tt22248376:1:1.json"
         );
         assert_eq!(LangTag::parse("nld").unwrap().base, q.lang);
+        let data = json!({"subtitles":[{"lang":"nld","url":"https://subs5.strem.io/nl/download/subencoding-stremio-utf8/src-api/file/1","season":1,"episode":1}]});
+        assert_eq!(rows(q.tracks(&data).unwrap()).len(), 1);
     }
 
     #[test]
@@ -641,6 +667,12 @@ mod tests {
             assert_eq!(urls, expected_urls);
             if source == Source::Gest {
                 let mut invalid = data[tracks].clone();
+                invalid["episode"]["show"] = json!("Another Series");
+                assert!(selected.tracks(&invalid).is_err());
+                invalid = data[tracks].clone();
+                invalid["episode"].as_object_mut().unwrap().remove("show");
+                assert!(selected.tracks(&invalid).is_err());
+                invalid = data[tracks].clone();
                 invalid["episode"]["number"] = json!(4);
                 assert!(selected.tracks(&invalid).is_err());
                 invalid.as_object_mut().unwrap().remove("episode");

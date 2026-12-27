@@ -118,7 +118,7 @@ fn clean_title(title: &str) -> Option<String> {
     let title = title.trim();
     (!title.is_empty()
         && title.chars().count() <= MAX_TITLE
-        && !title.chars().any(char::is_control))
+        && !title.chars().any(neon_core::title::unsafe_display_char))
     .then(|| title.to_owned())
 }
 

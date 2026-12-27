@@ -35,7 +35,10 @@ with tempfile.TemporaryDirectory(prefix="neon-settings-") as directory:
                 pass
             time.sleep(0.2)
         if not window:
-            raise RuntimeError("Native Settings window did not appear")
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                raise RuntimeError(f"Native Settings exited before opening a window: {stdout!r} {stderr!r}")
+            raise RuntimeError("Native Settings process remained alive but no visible window appeared")
         xdo("windowfocus", "--sync", window)
         xdo("key", "ctrl+k")
         xdo("type", "subtitle")

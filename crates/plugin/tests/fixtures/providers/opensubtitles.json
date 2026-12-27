@@ -8,7 +8,8 @@
         "feature_details": {
           "feature_type": "Episode",
           "season_number": 2,
-          "episode_number": 3
+          "episode_number": 3,
+          "parent_title": "Example Series"
         },
         "release": "Example Series WEB",
         "files": [
@@ -26,7 +27,8 @@
         "language": "en",
         "feature_details": {
           "feature_type": "Episode",
-          "episode_number": 3
+          "episode_number": 3,
+          "parent_title": "Example Series"
         },
         "release": "Example Series WEB",
         "files": [
@@ -45,7 +47,8 @@
         "feature_details": {
           "feature_type": "Episode",
           "season_number": 2,
-          "episode_number": 4
+          "episode_number": 4,
+          "parent_title": "Example Series"
         },
         "release": "Example Series WEB",
         "files": [
@@ -81,7 +84,8 @@
         "feature_details": {
           "feature_type": "Episode",
           "season_number": "2",
-          "episode_number": 3
+          "episode_number": 3,
+          "parent_title": "Example Series"
         },
         "release": "Example Series WEB",
         "files": [
@@ -100,7 +104,8 @@
         "feature_details": {
           "feature_type": "Episode",
           "season_number": 2,
-          "episode_number": 3
+          "episode_number": 3,
+          "parent_title": "Example Series"
         },
         "release": "Example Series WEB",
         "files": [
@@ -119,7 +124,8 @@
         "feature_details": {
           "feature_type": "Episode",
           "season_number": 2,
-          "episode_number": 3
+          "episode_number": 3,
+          "parent_title": "Example Series"
         },
         "release": "Example Series WEB",
         "files": [
@@ -129,6 +135,46 @@
           }
         ],
         "machine_translated": true
+      }
+    },
+    {
+      "type": "subtitle",
+      "id": "308",
+      "attributes": {
+        "language": "en",
+        "feature_details": {
+          "feature_type": "Episode",
+          "season_number": 2,
+          "episode_number": 3,
+          "parent_title": "Wrong Series"
+        },
+        "release": "Example Series WEB",
+        "files": [
+          {
+            "file_id": 308,
+            "file_name": "Example.Series.S02E03.en.srt"
+          }
+        ]
+      }
+    },
+    {
+      "type": "subtitle",
+      "id": "309",
+      "attributes": {
+        "language": "en",
+        "feature_details": {
+          "feature_type": "Episode",
+          "season_number": 2,
+          "episode_number": 3,
+          "parent_title": null
+        },
+        "release": "Example Series WEB",
+        "files": [
+          {
+            "file_id": 309,
+            "file_name": "Example.Series.S02E03.en.srt"
+          }
+        ]
       }
     }
   ]

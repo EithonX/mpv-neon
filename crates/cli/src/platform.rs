@@ -1,6 +1,4 @@
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct InstallPaths {
@@ -170,11 +168,21 @@ fn windows_protected_path(raw: &str) -> bool {
     second == "users" && parts.len() <= 3
 }
 
+fn invalid_path_text(path: &Path) -> bool {
+    path.to_str().is_none_or(|text| {
+        text.chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    })
+}
+
 pub fn validate_install_root(root: &Path) -> Result<(), String> {
     if root.as_os_str().is_empty() {
         return Err("Refusing empty install directory".into());
     }
     let norm = canonicalize_or_normalize(root);
+    if invalid_path_text(root) || invalid_path_text(&norm) {
+        return Err("Install directory must be valid Unicode without control characters or line separators.".into());
+    }
     if norm.parent().is_none() {
         return Err(format!(
             "Refusing filesystem root as install directory: {}",
@@ -328,7 +336,7 @@ const MEDIA_EXTS: &str =
 
 #[cfg(target_os = "windows")]
 fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
-    let out = Command::new("reg.exe")
+    let out = neon_core::child_env::command("reg.exe")
         .args(["add", key])
         .args(value_args)
         .arg("/f")
@@ -347,7 +355,7 @@ fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn reg_delete(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("reg.exe")
+    let out = neon_core::child_env::command("reg.exe")
         .args(["delete"])
         .args(args)
         .output()
@@ -375,7 +383,7 @@ fn windows_shortcut_target() -> Result<Option<String>, String> {
         return Ok(None);
     }
     let ps = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NEON_LNK);[Console]::Out.Write($s.TargetPath)";
-    let out = Command::new("powershell.exe")
+    let out = neon_core::child_env::command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -428,7 +436,7 @@ fn create_windows_shortcut(mpv_path: &str, root_path: &str, manager: &str) -> Re
         "$s.Description='Neon Media Player';",
         "$s.Save()"
     );
-    let out = Command::new("powershell.exe")
+    let out = neon_core::child_env::command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -746,6 +754,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                     .into(),
             );
         };
+        let body = format_linux_desktop_entry(paths)?;
         if let Some(parent) = desktop_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 format!(
@@ -754,8 +763,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
                 )
             })?;
         }
-        let body = format_linux_desktop_entry(paths);
-        std::fs::write(&desktop_path, body).map_err(|e| {
+        crate::atomic::write_atomic(&desktop_path, body.as_bytes()).map_err(|e| {
             format!(
                 "desktop entry not created at {}: {e}",
                 desktop_path.display()
@@ -791,7 +799,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
             std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| format!("launcher not made executable: {e}")),
         );
-        let mut lsregister = Command::new(
+        let mut lsregister = neon_core::child_env::command(
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
         );
         lsregister.arg("-f").arg(&app_dir);
@@ -886,12 +894,19 @@ pub fn unregister_file_associations(paths: &InstallPaths) -> Result<bool, String
 fn desktop_entry_belongs(content: &str, paths: &InstallPaths) -> bool {
     let legacy_manager = env_absolute_path("HOME")
         .map_or_else(|| PathBuf::from("neon"), |h| h.join(".local/bin/neon"));
-    if content == format_linux_desktop_entry_for(paths, &paths.root_dir.join("neon"))
-        || content == format_linux_desktop_entry_for(paths, &legacy_manager)
+    if format_linux_desktop_entry_for(paths, &paths.root_dir.join("neon"))
+        .is_ok_and(|expected| content == expected)
+        || format_linux_desktop_entry_for(paths, &legacy_manager)
+            .is_ok_and(|expected| content == expected)
     {
         return true;
     }
-    let old_flag = escape_desktop_exec_arg(&format!("--config-dir={}", paths.config_dir.display()));
+    let Some(config) = paths.config_dir.to_str() else {
+        return false;
+    };
+    let Ok(old_flag) = escape_desktop_exec_arg(&format!("--config-dir={config}")) else {
+        return false;
+    };
     if content.lines().any(|line|line==format!("Exec=mpv --player-operation-mode=pseudo-gui --idle=yes --force-window=yes {old_flag} -- %U")) && content.lines().any(|line|line=="Name=Neon"){return true}
     is_default_root(&paths.config_dir)
         && content.contains("Name=Neon")
@@ -950,7 +965,7 @@ pub fn remove_from_user_path(
             "  } catch {}",
             "}"
         );
-        let out = Command::new("powershell.exe")
+        let out = neon_core::child_env::command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -974,35 +989,128 @@ pub fn remove_from_user_path(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let Some(home) = env_absolute_path("HOME") else {
-            return Err("HOME is not set or not absolute; PATH entries not removed".into());
-        };
-        let local_bin = home.join(".local").join("bin");
-        let only_neon = match std::fs::read_dir(&local_bin) {
-            Ok(entries) => entries.flatten().all(|entry| {
+        let edits = profile_removal_plan(root_dir, remove_local_bin_entry)?;
+        for edit in &edits {
+            apply_profile_edit(edit)?;
+        }
+        Ok(!edits.is_empty())
+    }
+}
+
+pub fn preflight_path_removal(root: &Path, remove_local_bin_entry: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let _ = (root, remove_local_bin_entry);
+    #[cfg(not(windows))]
+    profile_removal_plan(root, remove_local_bin_entry)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+struct ProfileEdit {
+    target: PathBuf,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+#[cfg(not(windows))]
+fn read_profile(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX: u64 = 16 * 1024 * 1024;
+    let file = crate::atomic::open_regular_read(path)
+        .map_err(|e| format!("Read shell profile {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX {
+        return Err(format!(
+            "Shell profile {} exceeds the review limit.",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(windows))]
+fn profile_removal_plan(
+    root: &Path,
+    remove_local_bin_entry: bool,
+) -> Result<Vec<ProfileEdit>, String> {
+    let home = env_absolute_path("HOME")
+        .ok_or("HOME is not set or not absolute; PATH entries not removed")?;
+    let local_bin = home.join(".local/bin");
+    let only_neon = match std::fs::read_dir(&local_bin) {
+        Ok(entries) => entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
                 entry.file_name() == "neon"
                     || entry.file_name() == crate::atomic::PATH_MANAGER_MARKER
                     || entry.file_name() == crate::atomic::PATH_MANAGER_LOCK
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        };
-        let remove_local_bin_entry = remove_local_bin_entry && only_neon;
-        let mut changed = false;
-        for path in profile_paths(&home) {
-            let content = match std::fs::read_to_string(&path) {
-                Ok(content) => content,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("read {}: {e}", path.display())),
-            };
-            let stripped = strip_path_lines(&content, root_dir, remove_local_bin_entry);
-            if stripped != content {
-                write_profile(&path, &stripped)?;
-                changed = true;
-            }
+            })
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    let remove_local_bin_entry = remove_local_bin_entry && only_neon;
+    let mut edits = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for path in profile_paths(&home) {
+        if let Some(edit) = profile_edit(&path, root, remove_local_bin_entry)?
+            && seen.insert(edit.target.clone())
+        {
+            edits.push(edit);
         }
-        Ok(changed)
     }
+    Ok(edits)
+}
+
+#[cfg(not(windows))]
+fn ensure_profile_writable(path: &Path) -> Result<(), String> {
+    if crate::atomic::regular_file_metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_none_or(|meta| meta.permissions().readonly())
+    {
+        return Err(format!(
+            "Shell profile {} is read-only or unavailable; PATH entries not removed.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn profile_edit(
+    path: &Path,
+    root: &Path,
+    remove_local_bin_entry: bool,
+) -> Result<Option<ProfileEdit>, String> {
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Read shell profile {}: {e}", path.display())),
+    };
+    let before = read_profile(&target)?;
+    let after = strip_path_bytes(&before, root, remove_local_bin_entry);
+    if before == after {
+        return Ok(None);
+    }
+    ensure_profile_writable(&target)?;
+    Ok(Some(ProfileEdit {
+        target,
+        before,
+        after,
+    }))
+}
+
+#[cfg(not(windows))]
+fn apply_profile_edit(edit: &ProfileEdit) -> Result<(), String> {
+    ensure_profile_writable(&edit.target)?;
+    if read_profile(&edit.target)? != edit.before {
+        return Err(format!(
+            "Shell profile changed during PATH cleanup: {}",
+            edit.target.display()
+        ));
+    }
+    crate::atomic::write_atomic(&edit.target, &edit.after)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1017,52 +1125,46 @@ fn profile_paths(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-#[cfg(not(target_os = "windows"))]
-fn write_profile(path: &Path, content: &str) -> Result<(), String> {
-    let target = if path.is_symlink() {
-        path.canonicalize()
-            .map_err(|e| format!("resolve {}: {e}", path.display()))?
-    } else {
-        path.to_path_buf()
-    };
-    if std::fs::metadata(&target).is_ok_and(|meta| meta.permissions().readonly()) {
-        return Err(format!(
-            "shell profile {} is read-only; PATH entries not removed",
-            path.display()
-        ));
-    }
-    crate::atomic::write_atomic(&target, content.as_bytes())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn strip_path_lines(content: &str, root_dir: &Path, remove_local_bin_line: bool) -> String {
+#[cfg(not(windows))]
+fn strip_path_bytes(content: &[u8], root_dir: &Path, remove_local_bin_line: bool) -> Vec<u8> {
     let root = root_dir.to_string_lossy();
     let root = root.trim_end_matches('/');
-    let mut out = String::with_capacity(content.len());
-    for line in content.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let installer_line = trimmed == r#"export PATH="$HOME/.local/bin:$PATH""#
-            || trimmed == r#"fish_add_path "$HOME/.local/bin""#;
-        let root_line = !root.is_empty()
-            && [
-                format!(r#"export PATH="{root}:$PATH""#),
-                format!(r#"export PATH="$PATH:{root}""#),
-                format!("export PATH='{root}:$PATH'"),
-                format!("export PATH='$PATH:{root}'"),
-                format!(r#"PATH="{root}:$PATH""#),
-                format!(r#"PATH="$PATH:{root}""#),
-                format!(r#"fish_add_path "{root}""#),
-                format!("fish_add_path '{root}'"),
-                format!("fish_add_path {root}"),
-            ]
-            .iter()
-            .any(|candidate| candidate == trimmed);
-        if (installer_line && remove_local_bin_line) || root_line {
-            continue;
+    let root_lines = [
+        format!(r#"export PATH="{root}:$PATH""#),
+        format!(r#"export PATH="$PATH:{root}""#),
+        format!("export PATH='{root}:$PATH'"),
+        format!("export PATH='$PATH:{root}'"),
+        format!(r#"PATH="{root}:$PATH""#),
+        format!(r#"PATH="$PATH:{root}""#),
+        format!(r#"fish_add_path "{root}""#),
+        format!("fish_add_path '{root}'"),
+        format!("fish_add_path {root}"),
+    ];
+    let mut out = Vec::with_capacity(content.len());
+    for line in content.split_inclusive(|&byte| byte == b'\n') {
+        if let Ok(text) = std::str::from_utf8(line) {
+            let trimmed = text.trim();
+            let installer_line = trimmed == r#"export PATH="$HOME/.local/bin:$PATH""#
+                || trimmed == r#"fish_add_path "$HOME/.local/bin""#;
+            let root_line =
+                !root.is_empty() && root_lines.iter().any(|candidate| candidate == trimmed);
+            if (installer_line && remove_local_bin_line) || root_line {
+                continue;
+            }
         }
-        out.push_str(line);
+        out.extend_from_slice(line);
     }
     out
+}
+
+#[cfg(all(test, not(windows)))]
+fn strip_path_lines(content: &str, root_dir: &Path, remove_local_bin_line: bool) -> String {
+    String::from_utf8(strip_path_bytes(
+        content.as_bytes(),
+        root_dir,
+        remove_local_bin_line,
+    ))
+    .unwrap()
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
@@ -1112,7 +1214,7 @@ fn normalize_win_path(p: &Path) -> String {
 
 #[cfg(target_os = "windows")]
 fn registered_install_location() -> Option<PathBuf> {
-    let out = Command::new("reg.exe")
+    let out = neon_core::child_env::command("reg.exe")
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon",
@@ -1164,7 +1266,15 @@ pub fn is_registered_install(root_dir: &Path) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn escape_desktop_exec_arg(arg: &str) -> String {
+fn escape_desktop_exec_arg(arg: &str) -> Result<String, String> {
+    if arg
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(
+            "Desktop entry argument contains a control character or line separator.".into(),
+        );
+    }
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
     for ch in arg.chars() {
@@ -1178,11 +1288,11 @@ fn escape_desktop_exec_arg(arg: &str) -> String {
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn format_linux_desktop_entry(paths: &InstallPaths) -> String {
+fn format_linux_desktop_entry(paths: &InstallPaths) -> Result<String, String> {
     // Legacy installs may only have the PATH copy until their first update.
     let installed = paths.root_dir.join("neon");
     let manager = if installed.is_file() {
@@ -1195,13 +1305,22 @@ fn format_linux_desktop_entry(paths: &InstallPaths) -> String {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn format_linux_desktop_entry_for(paths: &InstallPaths, manager: &Path) -> String {
+fn format_linux_desktop_entry_for(paths: &InstallPaths, manager: &Path) -> Result<String, String> {
     let command = format!(
         "{} --dir {} open -- %U",
-        escape_desktop_exec_arg(&manager.to_string_lossy()),
-        escape_desktop_exec_arg(&paths.root_dir.to_string_lossy())
+        escape_desktop_exec_arg(
+            manager
+                .to_str()
+                .ok_or("Desktop manager path is not valid Unicode")?
+        )?,
+        escape_desktop_exec_arg(
+            paths
+                .root_dir
+                .to_str()
+                .ok_or("Desktop install path is not valid Unicode")?
+        )?
     );
-    format!(
+    Ok(format!(
         concat!(
             "[Desktop Entry]\n",
             "Name=Neon\n",
@@ -1215,12 +1334,29 @@ fn format_linux_desktop_entry_for(paths: &InstallPaths, manager: &Path) -> Strin
             "MimeType=video/x-matroska;video/mp4;video/webm;video/x-msvideo;video/quicktime;video/x-m4v;video/mp2t;video/x-flv;video/x-ms-wmv;audio/mpeg;audio/flac;audio/opus;audio/ogg;audio/mp4;audio/wav;audio/x-wav;\n"
         ),
         command = command
-    )
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_install_root_control_characters_before_registration() {
+        for ch in ['\n', '\r', '\0', '\u{2028}'] {
+            let name = format!("neon-test{ch}Exec=unexpected");
+            let path = std::env::temp_dir().join(name);
+            assert!(validate_install_root(&path).is_err());
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let paths = InstallPaths::resolve(Some(&path));
+                assert!(format_linux_desktop_entry(&paths).is_err());
+                assert!(format_linux_desktop_entry_for(&paths, Path::new("neon")).is_err());
+                let ordinary = InstallPaths::resolve(Some(&std::env::temp_dir().join("neon-test")));
+                assert!(format_linux_desktop_entry_for(&ordinary, &path).is_err());
+            }
+        }
+    }
 
     #[test]
     fn refuses_protected_install_roots() {
@@ -1251,17 +1387,27 @@ mod tests {
         let paths = InstallPaths::resolve(Some(&custom));
         let other_paths = InstallPaths::resolve(Some(&other));
         assert!(desktop_entry_belongs(
-            &format_linux_desktop_entry(&paths),
+            &format_linux_desktop_entry(&paths).unwrap(),
             &paths
         ));
         assert!(!desktop_entry_belongs(
-            &format_linux_desktop_entry(&other_paths),
+            &format_linux_desktop_entry(&other_paths).unwrap(),
             &paths
         ));
         assert!(!desktop_entry_belongs(
             "[Desktop Entry]\nName=Other\n",
             &paths
         ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn path_cleanup_keeps_non_utf8_profile_bytes() {
+        let content = b"# retained \xff\nexport PATH=\"$HOME/.local/bin:$PATH\"\n# final \xfe";
+        assert_eq!(
+            strip_path_bytes(content, Path::new("/opt/neon"), true),
+            b"# retained \xff\n# final \xfe"
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1298,23 +1444,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("dotfiles")).unwrap();
         let target = base.join("dotfiles/bashrc");
-        std::fs::write(&target, "old\n").unwrap();
+        std::fs::write(&target, "export PATH=\"/opt/neon:$PATH\"\nnew\n").unwrap();
         let link = base.join(".bashrc");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        write_profile(&link, "new\n").unwrap();
+        let edit = profile_edit(&link, Path::new("/opt/neon"), false)
+            .unwrap()
+            .unwrap();
+        apply_profile_edit(&edit).unwrap();
         assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
         let paths = profile_paths(&base);
         assert!(paths.contains(&base.join(".bash_profile")));
         assert!(paths.iter().any(|path| path.ends_with("fish/config.fish")));
         use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&target, "export PATH=\"/opt/neon:$PATH\"\nnew\n").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let result = write_profile(&link, "changed\n");
+        let result = profile_edit(&link, Path::new("/opt/neon"), false);
         let kept = std::fs::read_to_string(&target).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
         assert!(result.is_err());
-        assert_eq!(kept, "new\n");
+        assert_eq!(kept, "export PATH=\"/opt/neon:$PATH\"\nnew\n");
     }
 
     #[test]
@@ -1357,12 +1507,12 @@ mod tests {
     fn linux_desktop_entry_honors_custom_dir() {
         let custom = std::env::temp_dir().join("neon custom%dir");
         let paths = InstallPaths::resolve(Some(&custom));
-        let entry = format_linux_desktop_entry(&paths);
+        let entry = format_linux_desktop_entry(&paths).unwrap();
         assert!(entry.contains("--dir") && entry.contains("open -- %U"));
         assert!(entry.contains("neon custom%%dir"));
 
         let default_paths = InstallPaths::resolve(None);
-        let default_entry = format_linux_desktop_entry(&default_paths);
+        let default_entry = format_linux_desktop_entry(&default_paths).unwrap();
         assert!(!default_entry.contains("--config-dir="));
         for mime in [
             "video/x-matroska",

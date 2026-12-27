@@ -25,7 +25,7 @@ local now, idle, mock_json = 100, false, nil
 local timers, commands, periodic = {}, {}, 0
 package.loaded["mp"] = {
     create_osd_overlay = function()
-        local ov = { data = "", update = function() end, remove = function() end }
+        local ov = { data = "", updates=0, update = function(self) self.updates=self.updates+1; return {} end, remove = function() end }
         overlays[#overlays + 1] = ov return ov
     end,
     register_script_message = function(n, f) handlers[n] = f end,
@@ -206,6 +206,28 @@ do
         dialogue("sid","next").action(); warned("unavailable cache does not fake a jump","Text lines unavailable")
         props["sub-lines"]={}
         dialogue("sid","next").action(); warned("empty cache reports no next line","No next text line in memory")
+        props["sub-lines"]=lines
+        props["sub-speed"],props["sub-delay"],props.duration=1,0,6000
+        props["time-pos"]=9
+        props["sub-lines"]={{start=8,["end"]=8.3,text="Expired"},{start=2,["end"]=10,text="Active"},
+            {start=1,["end"]=1.5,text="Earlier"}}
+        dialogue("sid","previous").action()
+        jumped("unsorted overlapping lines preserve predecessor of active cue",1.01)
+        local huge={}
+        for i=1,50000 do huge[i]={start=i*.1,["end"]=i*.1+.08,text="Large dialogue"} end
+        props["sub-lines"],props["time-pos"]=huge,2500.05
+        local target=dialogue("sid","previous")
+        local original_match,calls=string.match,0
+        string.match=function(text,pattern,...)
+            if pattern=="%S" and text=="Large dialogue" then calls=calls+1 end
+            return original_match(text,pattern,...)
+        end
+        local started=os.clock()
+        target.action()
+        string.match=original_match
+        jumped("50k previous line remains precise",2499.91)
+        print(string.format("50k previous dialogue: %.1fms, %d text validations",(os.clock()-started)*1000,calls))
+        check("previous dialogue validates each cue at most once",calls<=#huge,calls)
         props["sub-lines"]=lines
     end
 
@@ -1010,7 +1032,11 @@ mock_json={hist_a,hist_b,hist_c}
 observers["user-data/neon/history"]("history","[]")
 keys["neon-hub-home"]() keys["neon-hub-down"]()
 mock_json={hist_c,hist_a,hist_b}
+local hub_calls,old_hub=0,Widgets.render_idle_hub
+Widgets.render_idle_hub=function(...) hub_calls=hub_calls+1;return old_hub(...) end
 observers["user-data/neon/history"]("history","[]")
+Widgets.render_idle_hub=old_hub
+check("history reorder renders the selected hub once",hub_calls==1,hub_calls)
 commands={}
 keys["neon-hub-enter"]()
 check("history reorder retains selected media identity",commands[#commands] and commands[#commands][3]==hist_b.path,commands[#commands] and commands[#commands][3])
@@ -1852,10 +1878,10 @@ do
         local new_ticket=c[7]
         mock_json={generation=gen,request=23,ui_ticket=new_ticket,slot="secondary-sid",
             items={"FR · SDH · Series.S02E03.1080p.WEB-DL-GRP"},commits={true},
-            display={{release="Series.S02E03.1080p.WEB-DL-GRP",role="SDH",fps=23.976,episode="unverified"}}}
+            display={{release="Series.S02E03.1080p.WEB-DL-GRP",role="SDH",fps=23.976,episode="unverified",title_unverified=true}}}
         observers["user-data/neon/finder"]("x","{}")
         local release=row("1080p.WEB-DL-GRP")
-        check("release rows show distinguishing suffix, role and rate",release and release.value=="Episode unverified · SDH · 23.976 fps")
+        check("release rows show distinguishing suffix, role and rate",release and release.value=="Title unverified · Episode unverified · SDH · 23.976 fps")
         if release then release.action() end
         mock_json={generation=gen,request=24,ui_ticket=new_ticket,slot="secondary-sid",outcome={status="track_ready",track=7}}
         observers["user-data/neon/finder"]("x","{}")
@@ -1926,8 +1952,8 @@ do
     check("recent resume requests exact stored snapshot",commands[#commands][2]=="neon-history-open"
         and commands[#commands][3]=="/a b.mkv" and commands[#commands][4]=="11" and commands[#commands][5]=="60")
     recent.items[2].action()
-    check("recent explicit restart",commands[#commands][2].options.start=="0"
-        and commands[#commands][2].options["resume-playback"]=="no")
+    check("recent explicit restart",commands[#commands][2]=="neon-history-restart"
+        and commands[#commands][3]=="/a b.mkv")
     recent.items[4].action()
     check("remove uses identity and position",commands[#commands][3]=="/a b.mkv" and commands[#commands][4]=="11")
     check("clear defaults to cancel",Pages.build_page("clear_history",{}).items[1].label=="Cancel")
@@ -2455,6 +2481,90 @@ do
     props.playlist,props["playlist-pos"],props["playlist-playing-pos"],props["playlist-count"]=old_list,old_pos,old_playing,old_count
     props["loop-playlist"],props.speed,props.volume=nil,old_speed,85
     mock_json=nil
+end
+
+do
+    close_all()
+    local saved={}
+    for key,value in pairs(props) do saved[key]=value end
+    local old_build=Pages.build_page
+    local counts={}
+    Pages.build_page=function(id,st)
+        counts[id]=(counts[id] or 0)+1
+        return old_build(id,st)
+    end
+    idle=false
+    props["chapter-list"]={}
+    for i=1,1000 do props["chapter-list"][i]={title="Chapter "..i,time=i*5} end
+    props.chapter=499
+    props["playlist-playing-pos"],props["playlist/0/id"]=0,17
+    mock_json={generation=9400,revision=1,hud_visible=false}
+    observers["user-data/neon/state"]("state","{}")
+    act(function() handlers["neon-menu-open-standalone"]("root") end)
+    act(function() keys["neon-menu-down"](); keys["neon-menu-right"]() end)
+    check("large chapters cascade opened",top().id=="chapters" and top().items[top().selected].label=="Chapter 500")
+    counts={}
+    local menu_updates=overlays[1].updates
+    local started=os.clock()
+    for i=1,10 do
+        props.volume=50+i
+        observers.volume("volume",props.volume)
+        props["sub-delay"]=i*.01
+        observers["sub-delay"]("sub-delay",props["sub-delay"])
+    end
+    print(string.format("chapter cascade: 20 irrelevant updates %.1fms, root=%d chapters=%d submissions=%d",
+        (os.clock()-started)*1000,counts.root or 0,counts.chapters or 0,overlays[1].updates-menu_updates))
+    check("unrelated volume/timing changes do not rebuild root or chapters",not counts.root and not counts.chapters)
+    check("unrelated chapter changes do not submit unchanged ASS",overlays[1].updates==menu_updates)
+    props.chapter=500
+    act(function() observers.chapter("chapter",500) end)
+    check("chapter change still refreshes current marker",counts.root==1 and counts.chapters==1
+        and top().items[502].pill=="NOW")
+    close_all()
+    local widget_updates=overlays[2].updates
+    for i=2,11 do
+        mock_json={generation=9400,revision=i,hud_visible=false}
+        observers["user-data/neon/state"]("state","{}")
+    end
+    check("HUD-off identical widget output does not submit",overlays[2].updates-widget_updates<=1)
+    Pages.build_page=old_build
+    mock_json=nil
+    for key in pairs(props) do props[key]=nil end
+    for key,value in pairs(saved) do props[key]=value end
+end
+
+do
+    local old_chars=R.utf8_chars
+    local calls=0
+    R.utf8_chars=function(value) calls=calls+1; return old_chars(value) end
+    local _,rect=Widgets.render_skip_pill({active=true,label=string.rep("長",500)},320,240,{})
+    R.utf8_chars=old_chars
+    check("long skip pill bounded UTF8 passes",calls<=5,calls)
+    check("long skip pill remains on screen",rect and rect.x+rect.w<=320)
+end
+
+do
+    close_all()
+    local mp=package.loaded.mp
+    local prior_periodic,prior_disk,prior_mode,prior_network=mp.add_periodic_timer,props["user-data/neon/disk"],
+        props["user-data/neon/disk-mode"],props["demuxer-via-network"]
+    local tick
+    mp.add_periodic_timer=function(_,callback) tick=callback;return {kill=function() tick=nil end} end
+    props["user-data/neon/disk"],props["user-data/neon/disk-mode"],props["demuxer-via-network"]=nil,nil,true
+    act(function() handlers["neon-menu-open-standalone"]("buffer") end)
+    local initial_renders=#rendered
+    local initial_updates=overlays[1].updates
+    for i=1,10 do now=now+1.1;tick() end
+    check("unchanged periodic signal refresh does not rerender or submit",
+        #rendered==initial_renders and overlays[1].updates==initial_updates)
+    props["user-data/neon/disk-mode"]="fallback"
+    now=now+1.1;act(tick)
+    local found=false
+    for _,row in ipairs(top().items) do if row.label=="Disk buffer" and row.value=="RAM only" then found=true end end
+    check("periodic signal refresh preserves new row label and value",found)
+    close_all()
+    mp.add_periodic_timer=prior_periodic
+    props["user-data/neon/disk"],props["user-data/neon/disk-mode"],props["demuxer-via-network"]=prior_disk,prior_mode,prior_network
 end
 
 do

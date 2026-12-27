@@ -563,6 +563,11 @@ impl Continuity {
         self.set_sub_status(slot, Status::Manual);
     }
 
+    pub fn clear_sub(&mut self, slot: usize) {
+        self.subtitles[slot] = None;
+        self.set_sub_status(slot, Status::Automatic);
+    }
+
     pub fn clear_subs(&mut self) {
         self.subtitles = [None, None];
         self.status.primary = Status::Automatic;

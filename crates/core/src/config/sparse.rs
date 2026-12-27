@@ -1032,7 +1032,7 @@ pub const SETTINGS_DESCRIPTORS: &[SettingDescriptor] = &[
         key: "skip.aniskip",
         section: "skip",
         field: "aniskip",
-        summary: "Allow online AniSkip lookup when local chapters are absent",
+        summary: "Allow online skip lookups (AniList, AniSkip and SkipDB)",
         accepted_values: "true | false",
         scope: "global",
         restart_behavior: "restart_required",

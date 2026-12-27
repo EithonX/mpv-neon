@@ -166,6 +166,24 @@ impl TrackKey {
         })
     }
 
+    fn matches_selected(&self, mpv: &MpvHandle, id: i64) -> bool {
+        let tracks = parse_track_list(mpv).2;
+        let Some(track) = tracks.iter().find(|track| track.id == id) else {
+            return false;
+        };
+        if track.codec != self.codec {
+            return false;
+        }
+        if let Some(external) = &self.external {
+            track.external
+                && ExternalKey::capture(mpv, id).is_some_and(|current| {
+                    current.path == external.path && current.digest == external.digest
+                })
+        } else {
+            !track.external && id == self.id && track.lang == self.lang && track.title == self.title
+        }
+    }
+
     fn resolve(&self, mpv: &MpvHandle) -> Option<i64> {
         let Some(external) = &self.external else {
             return parse_track_list(mpv)
@@ -227,7 +245,9 @@ pub struct RetrySelection {
 }
 
 fn current_entry(mpv: &MpvHandle) -> Option<i64> {
-    let pos = mpv.get_property_i64("playlist-pos").filter(|i| *i >= 0)?;
+    let pos = mpv
+        .get_property_i64("playlist-playing-pos")
+        .filter(|i| *i >= 0)?;
     mpv.get_property_i64(&format!("playlist/{pos}/id"))
 }
 
@@ -259,11 +279,9 @@ impl RetrySelection {
     pub fn snapshot(mpv: &MpvHandle, write: SubtitleWrite, pins: [bool; 2]) -> Option<Self> {
         if write.failed
             || !pins.contains(&true)
-            || write.ids
-                != [
-                    mpv.get_property_i64("sid"),
-                    mpv.get_property_i64("secondary-sid"),
-                ]
+            || write.ids.map(Some)
+                != crate::continuity::SUB_SLOTS
+                    .map(|slot| crate::continuity::observed_slot(mpv, slot))
         {
             return None;
         }
@@ -301,6 +319,44 @@ impl RetrySelection {
         })
     }
 
+    fn matches_media(&self, mpv: &MpvHandle) -> bool {
+        mpv.get_property_string("path").as_deref() == Some(self.path.as_str())
+            && mpv.get_property_i64("current-edition") == self.edition
+            && current_entry(mpv) == Some(self.entry)
+            && mpv.get_property_i64("file-size") == Some(self.size)
+            && mpv
+                .get_property_f64("duration")
+                .is_some_and(|d| (d - self.duration).abs() < 1.)
+    }
+
+    pub fn retain_unchanged(&mut self, mpv: &MpvHandle, keep: [bool; 2]) -> bool {
+        if !self.matches_media(mpv) {
+            return false;
+        }
+        for (i, slot) in crate::continuity::SUB_SLOTS.into_iter().enumerate() {
+            if !self.pins[i] {
+                continue;
+            }
+            let visibility = ["sub-visibility", "secondary-sub-visibility"][i];
+            let matched = keep[i]
+                && !self.unavailable[i]
+                && self.visible[i].is_some()
+                && mpv.get_property_flag(visibility) == self.visible[i]
+                && match (&self.keys[i], crate::continuity::observed_slot(mpv, slot)) {
+                    (None, Some(None)) => true,
+                    (Some(key), Some(Some(id))) => key.matches_selected(mpv, id),
+                    _ => false,
+                };
+            if !matched {
+                self.keys[i] = None;
+                self.pins[i] = false;
+                self.unavailable[i] = false;
+                self.visible[i] = None;
+            }
+        }
+        self.pins.contains(&true)
+    }
+
     fn reload_requested(&self, mpv: &MpvHandle) -> bool {
         mpv.get_property_json("user-data/neon/reload-entry")
             .as_ref()
@@ -323,8 +379,7 @@ impl RetrySelection {
         let retrying = mpv.get_property_flag("user-data/neon/retrying") == Some(true)
             && crate::cache_ctrl::is_network_path(&self.path);
         if !(retrying || self.reload_requested(mpv))
-            || mpv.get_property_string("path").as_deref() != Some(self.path.as_str())
-            || mpv.get_property_i64("current-edition") != self.edition
+            || !self.matches_media(mpv)
             || (retrying
                 && matches!(
                     mpv.get_property_json("user-data/neon/disk-identity")
@@ -332,11 +387,6 @@ impl RetrySelection {
                         .and_then(serde_json::Value::as_str),
                     Some("changed" | "unverified")
                 ))
-            || current_entry(mpv) != Some(self.entry)
-            || mpv.get_property_i64("file-size") != Some(self.size)
-            || !mpv
-                .get_property_f64("duration")
-                .is_some_and(|d| (d - self.duration).abs() < 1.)
         {
             return None;
         }
@@ -581,6 +631,16 @@ fn write_slots_with_visibility(
         set(name, &value);
         if manual || !mpv.explicit_option(visibility) {
             set(visibility, if id.is_some() { "yes" } else { "no" });
+        }
+    }
+    if manual {
+        for (i, visibility) in ["sub-visibility", "secondary-sub-visibility"]
+            .into_iter()
+            .enumerate()
+        {
+            if !preserve[i] && mpv.get_property_flag(visibility) != Some(ids[i].is_some()) {
+                failed = true;
+            }
         }
     }
     SubtitleWrite { ids, failed }

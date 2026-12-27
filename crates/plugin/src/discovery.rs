@@ -18,9 +18,32 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 fn clean(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .filter(|c| !neon_core::title::unsafe_display_char(*c))
         .take(120)
         .collect()
+}
+
+fn valid_header_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 512 && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn title_key(name: &str) -> Option<String> {
+    if name.len() > 512 || name.chars().any(neon_core::title::unsafe_display_char) {
+        return None;
+    }
+    let key = name
+        .to_lowercase()
+        .split(|c: char| {
+            c.is_ascii_punctuation() || c.is_whitespace() || matches!(c, '\u{2013}' | '\u{2014}')
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!key.is_empty()).then_some(key)
+}
+
+fn same_title(expected: &str, actual: &str) -> bool {
+    title_key(expected).is_some_and(|key| title_key(actual).as_ref() == Some(&key))
 }
 
 fn media_name(path: &str) -> Option<String> {
@@ -398,7 +421,15 @@ fn episode_hint_compatible(wanted: Option<(u32, u32)>, name: &str) -> bool {
     if !has_episode_marker(name) {
         return true;
     }
-    let Some(parsed) = parse_anime_episode(name) else {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let first = base.split([' ', '.', '_']).next().unwrap_or_default();
+    let parsed = parse_anime_episode(name).or_else(|| {
+        // The core parser requires a title; bare provider filenames carry only an episode hint.
+        has_episode_marker(first)
+            .then(|| parse_anime_episode(&format!("Provider {base}")))
+            .flatten()
+    });
+    let Some(parsed) = parsed else {
         return wanted.is_none();
     };
     match wanted {
@@ -415,6 +446,7 @@ struct ChoiceDisplay {
     role: &'static str,
     fps: Option<f64>,
     episode: Option<EpisodeEvidence>,
+    title_unverified: bool,
 }
 #[derive(Clone)]
 enum Action {
@@ -695,8 +727,7 @@ impl Finder {
             && enabled("NEON_ONLINE_SUBS");
         let gest = online && enabled("NEON_GESTDOWN");
         let stremio = online && enabled("NEON_STREMIO_SUBS");
-        let keyed =
-            online && std::env::var("NEON_OPENSUBTITLES_KEY").is_ok_and(|s| !s.trim().is_empty());
+        let keyed = online && provider::configured();
         let subdl = online && subdl::configured();
         let language = langs
             .first()
@@ -1260,6 +1291,34 @@ impl Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_provider_episode_hint_still_rejects_contradictions_and_multi_episode_files() {
+        assert!(episode_hint_compatible(Some((2, 3)), "S02E03.en.srt"));
+        assert!(!episode_hint_compatible(Some((2, 3)), "S02E04.en.srt"));
+        assert!(!episode_hint_compatible(Some((2, 3)), "S02E03E04.en.srt"));
+        assert!(!episode_hint_compatible(Some((2, 3)), "S02E03-04.en.srt"));
+        assert!(!episode_hint_compatible(None, "S02E03.en.srt"));
+    }
+
+    #[test]
+    fn display_controls_and_header_values_are_consistently_rejected() {
+        assert_eq!(
+            clean("A\u{200f}B\u{061c}C\u{200b}D\u{feff}E\u{2028}F"),
+            "ABCDEF"
+        );
+        assert_eq!(clean("বাংলা"), "বাংলা");
+        assert!(same_title("Example.Series", "example series"));
+        assert!(!same_title("Example Series", "Example Series 2"));
+        assert!(!same_title("কলা", "কালি"));
+        assert!(!same_title("Movie", "Movie\u{200f}"));
+        assert!(valid_header_key("canary-key_123"));
+        assert!(!valid_header_key(""));
+        assert!(!valid_header_key("with space"));
+        assert!(!valid_header_key("inject\r\nHeader"));
+        assert!(!valid_header_key("é"));
+        assert!(!valid_header_key(&"x".repeat(513)));
+    }
 
     #[test]
     fn removing_online_tracks_releases_capacity_without_deleting_referenced_files() {

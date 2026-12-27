@@ -1,8 +1,8 @@
 use crate::{InstallPaths, approval, atomic, provision, settings, ui};
 use clap::Subcommand;
 use neon_core::history::{
-    HistoryEntry, MAX_HISTORY_BYTES, MAX_HISTORY_RECORDS, parse_watch_history, repair_history,
-    validate_neon_history,
+    HISTORY_EPOCH_FILE, HistoryEntry, MAX_HISTORY_BYTES, MAX_HISTORY_RECORDS, new_history_id,
+    parse_watch_history, repair_history, validate_neon_history,
 };
 use neon_core::moments::{MAX_STORE_BYTES, MomentStore, repair_moments};
 use std::io::{Read, Write};
@@ -77,10 +77,7 @@ fn replace_private_store(paths: &InstallPaths, name: &str, bytes: &[u8]) -> Resu
     let path = paths.config_dir.join(name);
     atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
     atomic::regular_file_metadata(&path).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
+    let stamp = atomic::stamp();
     let temp = paths
         .config_dir
         .join(format!("{name}.{}.{stamp}.tmp", std::process::id()));
@@ -122,6 +119,10 @@ fn mutate_store(
     let _store_lock = atomic::lock_file(&lock)?;
     if store_snapshot(paths, name)?.as_ref() != Some(expected) {
         return Err("Store changed during review. Retry to review the current data.".into());
+    }
+    if name == "neon-history.jsonl" {
+        let id = new_history_id().map_err(|_| "Cannot create history deletion marker")?;
+        replace_private_store(paths, HISTORY_EPOCH_FILE, id.as_bytes())?;
     }
     if let Some(bytes) = replacement {
         replace_private_store(paths, name, bytes)
@@ -320,8 +321,13 @@ fn clear_history(paths: &InstallPaths, yes: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn history_id(path: &str) -> String {
-    settings::content_sha256(path)[..12].to_owned()
+fn history_id(entry: &HistoryEntry) -> String {
+    let identity = entry
+        .record_id
+        .clone()
+        .unwrap_or_else(|| format!("{}:{}", entry.duration, entry.time_pos));
+    settings::content_sha256(&format!("{}:{}:{identity}", entry.path.len(), entry.path))[..12]
+        .to_owned()
 }
 
 fn local_entries(raw: &str) -> Vec<HistoryEntry> {
@@ -354,6 +360,11 @@ pub fn history(
     if let Some(HistoryAction::Repair { yes }) = action {
         return repair_local_history(paths, *yes);
     }
+    if !crate::load_existing_config(paths)?.ui.hub_history {
+        return Err(
+            "Saved history is disabled. Enable history to view or resume saved items.".into(),
+        );
+    }
     let before = history_raw(paths)
         .map_err(|e| format!("{e}. Run neon history repair or neon history clear."))?;
     let raw = before.as_deref().unwrap_or_default();
@@ -366,7 +377,7 @@ pub fn history(
     let all = local_entries(raw);
     match action {
         Some(HistoryAction::Resume { id }) => {
-            let mut matching = all.iter().filter(|entry| history_id(&entry.path) == *id);
+            let mut matching = all.iter().filter(|entry| history_id(entry) == *id);
             let entry = matching
                 .next()
                 .ok_or("No such history item. Run neon history.")?;
@@ -415,7 +426,7 @@ pub fn history(
             if json {
                 let rows: Vec<_> = entries
                     .iter()
-                    .map(|(_, e)| serde_json::json!({"id": history_id(&e.path), "item":e}))
+                    .map(|(_, e)| serde_json::json!({"id": history_id(e), "item":e}))
                     .collect();
                 println!(
                     "{}",
@@ -436,7 +447,7 @@ pub fn history(
                     let percent = e.progress * 100.0;
                     println!(
                         "{}  {}  ·  {:.0}%{}",
-                        history_id(&e.path),
+                        history_id(e),
                         ui::sanitize_text(&e.title),
                         percent,
                         if Path::new(&e.path).is_file() {
@@ -593,6 +604,65 @@ pub fn cache(
 mod tests {
     use super::*;
     #[test]
+    fn history_ids_follow_record_identity_not_progress() {
+        let line = neon_core::history::serialize_history_record(
+            "/movie.mkv",
+            "Movie",
+            18.,
+            40.,
+            Some(&"a".repeat(32)),
+        );
+        let mut entry = parse_watch_history(&line, 1).pop().unwrap();
+        let first = history_id(&entry);
+        entry.time_pos = 20.;
+        assert_eq!(history_id(&entry), first);
+        entry.record_id = Some("b".repeat(32));
+        assert_ne!(history_id(&entry), first);
+    }
+
+    #[test]
+    fn disabled_history_blocks_listing_and_resume_not_clear() {
+        let root =
+            std::env::temp_dir().join(format!("neon-history-disabled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = InstallPaths::resolve(Some(&root));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.neon_toml_path(),
+            "schema_version=2\n[ui]\nhub_history=false\n",
+        )
+        .unwrap();
+        let path = paths.config_dir.join("movie.mkv");
+        std::fs::write(&path, "fixture").unwrap();
+        let raw =
+            neon_core::history::serialize_history_line(path.to_str().unwrap(), "Movie", 20., 100.);
+        std::fs::write(paths.config_dir.join("neon-history.jsonl"), &raw).unwrap();
+        let id = history_id(&parse_watch_history(&raw, 1)[0]);
+        assert!(
+            history(&paths, None, None, false)
+                .unwrap_err()
+                .contains("disabled")
+        );
+        assert!(
+            history(&paths, Some(&HistoryAction::Resume { id }), None, false)
+                .unwrap_err()
+                .contains("disabled")
+        );
+        assert_eq!(
+            history(
+                &paths,
+                Some(&HistoryAction::Clear { yes: true }),
+                None,
+                false
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!paths.config_dir.join("neon-history.jsonl").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn history_rejects_network_and_relative_entries() {
         let raw = r#"{"path":"https://host/private.mkv","title":"Private"}
 {"path":"relative.mkv","title":"Relative"}
@@ -611,12 +681,17 @@ mod tests {
         let history_file = paths.config_dir.join("neon-history.jsonl");
         let personal = paths.config_dir.join("user.conf");
         std::fs::write(&personal, "keep-open=yes").unwrap();
+        let mut previous = None;
         for data in [vec![b'x'; 4 * 1024 * 1024 + 1], vec![0xff, 0xfe]] {
             std::fs::write(&history_file, &data).unwrap();
             assert!(history_raw(&paths).is_err());
             let cleared = clear_history(&paths, true);
             assert!(cleared.is_ok(), "{cleared:?}");
             assert!(!history_file.exists());
+            let id = std::fs::read_to_string(paths.config_dir.join(HISTORY_EPOCH_FILE)).unwrap();
+            assert!(neon_core::history::valid_history_id(&id));
+            assert_ne!(previous.as_deref(), Some(id.as_str()));
+            previous = Some(id);
             assert_eq!(std::fs::read_to_string(&personal).unwrap(), "keep-open=yes");
         }
         std::fs::write(&history_file, "before").unwrap();

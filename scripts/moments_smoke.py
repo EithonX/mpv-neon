@@ -106,9 +106,11 @@ local function run()
         local page="moment:"..first.id
         local confirm=row(page,"Delete moment").submenu
         assert(confirm=="moment-delete:"..first.id)
-        row(confirm,"Cancel").action()
+        local cancel=row(confirm,"Cancel")
+        assert(cancel.back==true and cancel.action==nil and cancel.submenu==nil)
         settle()
-        assert(#read("moments").items==2)
+        local unchanged=read("moments")
+        assert(unchanged.revision==initial.revision and #unchanged.items==2)
         mp.commandv("script-message","neon-moment",tostring(initial.generation),"delete",initial.revision,first.id)
         settle()
         assert(#read("moments").items==2)

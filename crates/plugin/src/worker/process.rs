@@ -1,38 +1,35 @@
-use std::io::{self, Read};
+use std::io;
+#[cfg(not(windows))]
+use std::io::Read;
 use std::process::{Child, ChildStdout, Command, ExitStatus};
+
+#[cfg(unix)]
+#[path = "../../../unix_process.rs"]
+mod unix;
+
+#[cfg(windows)]
+#[path = "../../../windows_process.rs"]
+mod windows;
 
 pub struct Process {
     child: Child,
     finished: bool,
     #[cfg(windows)]
-    job: std::os::windows::io::OwnedHandle,
+    job: windows::Job,
 }
 
 impl Process {
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        neon_core::child_env::strip_secrets(cmd, false);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        #[cfg(windows)]
-        let job = windows_job()?;
+        #[cfg(unix)]
         let child = cmd.spawn()?;
         #[cfg(windows)]
-        let child = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-            // SAFETY: both handles are live and owned for the duration of the call.
-            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
-            {
-                let error = io::Error::last_os_error();
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-            child
-        };
+        let (child, job) = windows::Job::spawn(cmd)?;
         Ok(Self {
             child,
             finished: false,
@@ -48,30 +45,14 @@ impl Process {
     pub fn exited(&mut self) -> io::Result<bool> {
         #[cfg(unix)]
         {
-            // Observe without reaping, so the process group ID cannot be recycled before cleanup.
-            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: waitid targets our own child and writes into initialized siginfo storage.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if rc != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ECHILD) {
+            match unix::observed_exit(self.child.id()) {
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
                     self.finished = true;
-                }
-                return if error.kind() == io::ErrorKind::Interrupted {
-                    Ok(false)
-                } else {
                     Err(error)
-                };
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+                result => result,
             }
-            // SAFETY: waitid succeeded and an empty nonblocking observation leaves si_pid zero.
-            Ok(unsafe { info.assume_init().si_pid() } != 0)
         }
         #[cfg(not(unix))]
         {
@@ -80,24 +61,22 @@ impl Process {
     }
 
     pub fn finish(&mut self) -> io::Result<ExitStatus> {
+        if self.finished {
+            return Err(io::Error::other("Child already released"));
+        }
         self.finished = true;
         #[cfg(unix)]
         {
-            let pid = self.child.id();
-            if pid > 1 {
-                // SAFETY: the child leads its own group and has not been reaped.
-                let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            }
+            unix::finish_child(&mut self.child)
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-            // SAFETY: the job handle belongs to this subprocess invocation.
-            let _ = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+            let terminated = self.job.terminate();
+            let _ = self.child.kill();
+            let status = self.child.wait();
+            terminated?;
+            status
         }
-        let _ = self.child.kill();
-        self.child.wait()
     }
 }
 
@@ -129,67 +108,86 @@ pub fn prepare_stdout(stdout: &ChildStdout) -> io::Result<()> {
 pub fn read_stdout(stdout: &mut ChildStdout, out: &mut [u8]) -> io::Result<usize> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{
-            ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
-        };
-        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-        let mut available = 0;
-        // SAFETY: this worker is the only pipe reader; PeekNamedPipe writes the available byte count.
-        if unsafe {
-            PeekNamedPipe(
-                stdout.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => Ok(0),
-                _ => Err(error),
-            };
-        }
-        if available == 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        let len = out.len().min(available as usize);
-        stdout.read(&mut out[..len])
+        windows::read_available(stdout, out)
     }
     #[cfg(not(windows))]
     stdout.read(out)
 }
 
-#[cfg(windows)]
-fn windows_job() -> io::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{
-        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
-    };
-    // SAFETY: null arguments create a private, unnamed job with default security attributes.
-    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if raw.is_null() {
-        return Err(io::Error::last_os_error());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const ROLE: &str = "NEON_TEST_PLUGIN_CHILD_ROLE";
+    const DIRECTORY: &str = "NEON_TEST_PLUGIN_CHILD_DIRECTORY";
+
+    fn fixture(role: &str, directory: &Path) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "worker::process::tests::fixture_child",
+            "--nocapture",
+        ])
+        .env(ROLE, role)
+        .env(DIRECTORY, directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        cmd
     }
-    // SAFETY: CreateJobObjectW returned a valid owned handle.
-    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: the information class matches the initialized structure and size.
-    if unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+
+    #[test]
+    fn fixture_child() {
+        let Some(role) = std::env::var_os(ROLE) else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+        if role == "leader" {
+            let mut child = fixture("writer", &directory).spawn().unwrap();
+            let _ = child.wait();
+        } else if role == "writer" {
+            std::fs::write(directory.join("ready"), b"started").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !directory.join("trigger").is_file() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if directory.join("trigger").is_file() {
+                std::fs::write(directory.join("late-write"), b"escaped").unwrap();
+            }
+        } else {
+            panic!("unexpected fixture role");
+        }
     }
-    Ok(job)
+
+    #[test]
+    fn owned_process_cancellation_stops_a_started_grandchild() {
+        let directory =
+            std::env::temp_dir().join(format!("neon-plugin-job-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let mut process = Process::spawn(&mut fixture("leader", &directory)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !directory.join("ready").is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            directory.join("ready").is_file(),
+            "grandchild never started"
+        );
+        assert!(
+            !directory.join("late-write").exists(),
+            "fixture completed before cancellation"
+        );
+        process.finish().unwrap();
+        std::fs::write(directory.join("trigger"), b"after cancellation").unwrap();
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(
+            !directory.join("late-write").exists(),
+            "owned grandchild escaped cancellation"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

@@ -551,7 +551,13 @@ fn migrate_edit_export_import_and_reject_invalid_edits() {
     assert!(!reset.contains("dual"));
     run(&["config", "import", export.to_str().unwrap()]);
     assert_eq!(fs::read_to_string(&file).unwrap(), reset);
-    run(&["config", "import", export.to_str().unwrap(), "--apply"]);
+    run(&[
+        "config",
+        "import",
+        export.to_str().unwrap(),
+        "--apply",
+        "--yes",
+    ]);
     let updated = fs::read_to_string(&file).unwrap();
     assert!(updated.contains("dual"));
     run(&["config", "undo"]);
@@ -618,7 +624,9 @@ fn open_refreshes_before_spawning_and_private_ignores_cached_notice() {
     fs::write(
         &bin,
         r#"#!/bin/sh
-printf '%s\n' "$NEON_UPDATE_AVAILABLE" "$NEON_PRIVATE" "$@" > "$HOME/record.tmp"
+printf '%s\n' "$NEON_UPDATE_AVAILABLE" "$NEON_PRIVATE" > "$HOME/record.tmp"
+printf 'credentials:%s:%s:%s:%s:%s:%s:%s\n' "${GITHUB_TOKEN-unset}" "${GH_TOKEN-unset}" "${NEON_OPENSUBTITLES_KEY-unset}" "${NEON_OPENSUBTITLES_TOKEN-unset}" "${NEON_SUBDL_KEY-unset}" "${NEON_ENV_CANARY-unset}" "${LANG-unset}" >> "$HOME/record.tmp"
+printf '%s\n' "$@" >> "$HOME/record.tmp"
 mv "$HOME/record.tmp" "$HOME/record"
 "#,
     )
@@ -641,11 +649,19 @@ mv "$HOME/record.tmp" "$HOME/record"
             .to_string(),
     )
     .unwrap();
-    let launch = |flags: &[&str]| {
+    let launch = |flags: &[&str], offline: bool| {
         let out = Command::new(env!("CARGO_BIN_EXE_neon"))
             .env_clear()
             .env("HOME", &home)
             .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("GITHUB_TOKEN", "github-fixture")
+            .env("GH_TOKEN", "gh-fixture")
+            .env("NEON_OPENSUBTITLES_KEY", "opensubs-key-fixture")
+            .env("NEON_OPENSUBTITLES_TOKEN", "opensubs-token-fixture")
+            .env("NEON_SUBDL_KEY", "subdl-fixture")
+            .env("NEON_ENV_CANARY", "keep-fixture")
+            .env("LANG", "C")
+            .env("NEON_OFFLINE", if offline { "1" } else { "0" })
             .arg("--dir")
             .arg(&root)
             .arg("open")
@@ -669,17 +685,67 @@ mv "$HOME/record.tmp" "$HOME/record"
     };
     let raw = "schema_version = 2\n[audio]\nalang = [\"ja\"]\n";
     fs::write(root.join("neon.toml"), raw).unwrap();
-    let normal = launch(&["--", "--file name.mkv"]);
+    let normal = launch(&["--", "--file name.mkv"], false);
     assert!(normal.starts_with("1\n\n") && normal.ends_with("--\n--file name.mkv\n"));
+    assert!(normal.contains("credentials:unset:unset:opensubs-key-fixture:opensubs-token-fixture:subdl-fixture:keep-fixture:C"));
     assert!(
         fs::read_to_string(root.join("mpv.conf"))
             .unwrap()
             .contains("alang=ja")
     );
-    let private = launch(&["--private"]);
+    let private = launch(&["--private"], false);
     assert!(private.starts_with("\n1\n") && private.contains("--save-watch-history=no"));
+    assert!(private.contains("credentials:unset:unset:unset:unset:unset:keep-fixture:C"));
+    let offline = launch(&["--", "clip.mkv"], true);
+    assert!(offline.contains("credentials:unset:unset:unset:unset:unset:keep-fixture:C"));
+
+    let editor = home.join("editor");
+    fs::write(&editor, r#"#!/bin/sh
+test -z "${GITHUB_TOKEN+x}${GH_TOKEN+x}${NEON_HISTORY_RESUME+x}${NEON_OPENSUBTITLES_KEY+x}${NEON_OPENSUBTITLES_TOKEN+x}${NEON_SUBDL_KEY+x}" || exit 1
+test "$LANG" = C && test "$NEON_ENV_CANARY" = keep-fixture || exit 2
+printf '%s' "$1" > "$HOME/editor-record"
+"#).unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    let edit = Command::new(env!("CARGO_BIN_EXE_neon"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("EDITOR", &editor)
+        .env("LANG", "C")
+        .env("NEON_ENV_CANARY", "keep-fixture")
+        .env("GITHUB_TOKEN", "fixture")
+        .env("GH_TOKEN", "fixture")
+        .env("NEON_HISTORY_RESUME", "fixture")
+        .env("NEON_OPENSUBTITLES_KEY", "fixture")
+        .env("NEON_OPENSUBTITLES_TOKEN", "fixture")
+        .env("NEON_SUBDL_KEY", "fixture")
+        .args([
+            "--dir",
+            root.to_str().unwrap(),
+            "config",
+            "edit",
+            "user.conf",
+        ])
+        .output()
+        .unwrap();
+    assert!(edit.status.success(), "{edit:?}");
+    let edited = home.join("editor-record");
+    for _ in 0..100 {
+        if edited.is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(edited).unwrap(),
+        root.join("user.conf").to_str().unwrap()
+    );
     fs::write(root.join("neon.toml"), "invalid = [").unwrap();
-    assert!(launch(&["--safe"]).contains("--no-config"));
+    let safe = launch(&["--safe"], false);
+    assert!(
+        safe.contains("--no-config")
+            && safe.contains("credentials:unset:unset:unset:unset:unset:keep-fixture:C")
+    );
     let movie = home.join("local.mkv");
     fs::write(&movie, "fixture").unwrap();
     let rejected = Command::new(env!("CARGO_BIN_EXE_neon"))
@@ -695,7 +761,7 @@ mv "$HOME/record.tmp" "$HOME/record"
     assert!(!rejected.status.success(), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("neon open --safe"));
     assert!(!home.join("record").exists());
-    let local = launch(&["--safe", movie.to_str().unwrap()]);
+    let local = launch(&["--safe", movie.to_str().unwrap()], false);
     assert!(
         local.starts_with("\n1\n")
             && local.contains("--no-config")
@@ -760,7 +826,13 @@ fn schema_less_preferences_preview_transfer_edit_and_migrate_without_panics() {
         fs::read_to_string(root.join("neon-calibration.json")).unwrap(),
         "\"lite\""
     );
-    run(&["config", "import", export.to_str().unwrap(), "--apply"]);
+    run(&[
+        "config",
+        "import",
+        export.to_str().unwrap(),
+        "--apply",
+        "--yes",
+    ]);
     assert!(
         fs::read_to_string(&file)
             .unwrap()
@@ -770,6 +842,62 @@ fn schema_less_preferences_preview_transfer_edit_and_migrate_without_panics() {
         fs::read_to_string(root.join("neon-calibration.json")).unwrap(),
         "\"lite\""
     );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn import_replacement_requires_consent_before_mutating_the_installation() {
+    let home = std::env::temp_dir().join(format!("neon-import-consent-{}", std::process::id()));
+    let root = home.join("config/mpv");
+    seed_complete_install(&root);
+    let file = root.join("neon.toml");
+    let previous = root.join("neon.previous.toml");
+    let imported = home.join("preferences.toml");
+    let original = "schema_version=2\n[audio]\ndefault_volume=42\n";
+    let backup = "schema_version=2\n[audio]\ndefault_volume=33\n";
+    fs::write(&file, original).unwrap();
+    fs::write(&previous, backup).unwrap();
+    fs::write(&imported, "schema_version=2\n[audio]\ndefault_volume=55\n").unwrap();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let preview = run_neon(
+        exe,
+        &home,
+        &["config", "import", imported.to_str().unwrap()],
+    );
+    assert!(preview.status.success());
+    let refused = run_neon(
+        exe,
+        &home,
+        &["config", "import", imported.to_str().unwrap(), "--apply"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Confirmation required"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(fs::read_to_string(&previous).unwrap(), backup);
+    assert_eq!(
+        fs::read_to_string(root.join("mpv.conf")).unwrap(),
+        "vo=gpu-next\n"
+    );
+    assert!(!root.join(".neon-manager").exists());
+
+    let accepted = run_neon(
+        exe,
+        &home,
+        &[
+            "config",
+            "import",
+            imported.to_str().unwrap(),
+            "--apply",
+            "--yes",
+        ],
+    );
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("default_volume = 55")
+    );
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -798,7 +926,13 @@ fn edited_legacy_template_requires_a_choice_before_migration_or_transfer() {
     for args in [
         vec!["config", "migrate", "--apply"],
         vec!["config", "export", output.to_str().unwrap()],
-        vec!["config", "import", source.to_str().unwrap(), "--apply"],
+        vec![
+            "config",
+            "import",
+            source.to_str().unwrap(),
+            "--apply",
+            "--yes",
+        ],
     ] {
         let unsuccessful = run(&args);
         assert!(!unsuccessful.status.success(), "{args:?} {unsuccessful:?}");
@@ -820,9 +954,14 @@ fn edited_legacy_template_requires_a_choice_before_migration_or_transfer() {
         source.to_str().unwrap(),
         "--preserve-legacy-values",
         "--apply",
+        "--yes",
     ]);
     assert!(explicit.status.success(), "{explicit:?}");
-    assert!(String::from_utf8_lossy(&explicit.stdout).contains("online requests"));
+    let disclosure = String::from_utf8_lossy(&explicit.stdout);
+    assert!(
+        disclosure.contains("Online skip lookups stay enabled")
+            && disclosure.contains("neon config set skip.aniskip false")
+    );
     let actual = fs::read_to_string(&file).unwrap();
     assert!(actual.contains("aniskip = true") && actual.contains("battery_guard = true"));
     fs::remove_dir_all(home).unwrap();
@@ -1273,5 +1412,45 @@ fn missing_ownership_receipt_never_adopts_unverified_named_assets() {
     assert!(!confirmed.exists());
     assert_eq!(fs::read(&modernz).unwrap(), b"-- user's ModernZ");
     assert_eq!(fs::read(&font).unwrap(), b"user font");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn uninstall_preflights_shell_profile_edits_and_preserves_non_utf8_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!(
+        "neon-uninstall-profile-bytes-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    let manager = home.join(".local/bin/neon");
+    fs::create_dir_all(manager.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_neon"), &manager).unwrap();
+    write_marker(&manager, &root, &fs::read(&manager).unwrap());
+    seed_complete_install(&root);
+
+    let profile = home.join(".bashrc");
+    let body = b"# preserve invalid byte \xff\nexport PATH=\"$HOME/.local/bin:$PATH\"\n# end \xfe";
+    fs::write(&profile, body).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o444)).unwrap();
+    let denied = run_neon(&manager, &home, &["uninstall", "--yes"]);
+    assert!(!denied.status.success(), "{denied:?}");
+    assert!(root.join(".neon-ownership.json").exists());
+    assert!(root.join("mpv.conf").exists() && root.join("input.conf").exists());
+    assert_eq!(fs::read(&profile).unwrap(), body);
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o644)).unwrap();
+    let result = run_neon(&manager, &home, &["uninstall", "--yes"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!root.join("mpv.conf").exists());
+    assert_eq!(
+        fs::read(&profile).unwrap(),
+        b"# preserve invalid byte \xff\n# end \xfe"
+    );
     fs::remove_dir_all(base).unwrap();
 }

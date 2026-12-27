@@ -99,9 +99,7 @@ function M.render_skip_pill(skip, osd_w, osd_h, telemetry)
     local scale = R.scale_for(osd_h)
     local label = T(tostring(skip.label or "Skip"))
     local max_label_w = math.max(60, osd_w - R.scaled(150, scale))
-    while R.estimate_width(label, R.scaled(15, scale)) > max_label_w and #label > 4 do
-        label = R.utf8_truncate(label, #R.utf8_chars(label) - 4)
-    end
+    label = R.fit_text(label,R.scaled(15,scale),max_label_w)
     local chip_w = R.scaled(46, scale)
     local w = R.estimate_width(label, R.scaled(15, scale)) + chip_w + R.scaled(44, scale)
     local h = R.scaled(48, scale)
@@ -159,7 +157,7 @@ local function clipboard_action()
     require("pages").open_clipboard()
 end
 
-function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
+function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus_key)
     if telemetry and telemetry.idle_hub == false then
         return "", {}
     end
@@ -181,6 +179,13 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
     local max_rows = math.max(0, math.floor((osd_h - R.scaled(96, scale) - title_h - actions_h) / row_h))
     local count = math.min(#all, math.max(1, math.min(6, max_rows)))
     if #all == 0 then count = 0 end
+    selected_idx=math.max(1,math.min(selected_idx or 1,count+2))
+    if focus_key then
+        local matching
+        for i=1,count do if focus_key=="history:"..all[i].path then matching=i end end
+        if focus_key=="action:clipboard" then matching=count+2 end
+        selected_idx=matching or count+1
+    end
 
     local w = math.min(R.scaled(700, scale), math.max(160, osd_w - R.scaled(32, scale)))
     local body_h = (count > 0) and (count * row_h) or R.scaled(48, scale)
@@ -275,7 +280,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
                 if type(e) ~= "table" or type(e.path) ~= "string" or e.path == "" then return end
                 if type(e.time_pos)=="number" and e.time_pos>5 and e.time_pos<math.huge
                     and type(e.duration)=="number" and e.duration>e.time_pos and e.duration<math.huge then
-                    mp.commandv("script-message","neon-history-open",e.path,tostring(e.time_pos),tostring(e.duration))
+                    mp.commandv("script-message","neon-history-open",e.path,tostring(e.time_pos),tostring(e.duration),e.record_id or "")
                 else
                     R.notice(T("Saved position unavailable"),1.6)
                 end
@@ -331,7 +336,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry)
         })
     end
 
-    return table.concat(lines, "\n"), hit_rows
+    return table.concat(lines, "\n"), hit_rows, selected_idx
 end
 
 function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry, slot)

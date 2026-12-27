@@ -420,6 +420,7 @@ fn metadata_agent() -> Result<ureq::Agent, &'static str> {
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(Duration::from_secs(6)))
         .http_status_as_error(false)
+        .https_only(true)
         .max_redirects(0);
     if let Some(path) = std::env::var_os("NEON_METADATA_CA_BUNDLE") {
         builder = builder.tls_config(
@@ -1285,6 +1286,14 @@ exit 0
     }
 
     #[test]
+    fn metadata_agent_refuses_cleartext_before_network_io() {
+        assert!(matches!(
+            metadata_agent().unwrap().get("http://127.0.0.1:1/").call(),
+            Err(ureq::Error::RequireHttpsOnly(_))
+        ));
+    }
+
+    #[test]
     fn skipdb_uses_explicit_identity_duration_and_never_requests_shifted_times() {
         let movie = neon_core::skip::skipdb::Title::new("tt0816692", None).unwrap();
         assert_eq!(
@@ -1471,10 +1480,21 @@ exit 0
     #[test]
     fn bounded_subtitle_reader_accepts_complete_output_and_rejects_oversize() {
         let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            "printf '1\\n00:00:01,000 --> 00:00:02,000\\nAlpha\\n'",
-        ]);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C")
+            .env("GITHUB_TOKEN", "fixture")
+            .env("NEON_HISTORY_RESUME", "fixture")
+            .env("NEON_OPENSUBTITLES_KEY", "fixture")
+            .env("NEON_OPENSUBTITLES_TOKEN", "fixture")
+            .env("NEON_SUBDL_KEY", "fixture")
+            .args([
+                "-c",
+                r#"test -z "${GITHUB_TOKEN+x}${NEON_HISTORY_RESUME+x}${NEON_OPENSUBTITLES_KEY+x}${NEON_OPENSUBTITLES_TOKEN+x}${NEON_SUBDL_KEY+x}" && test "$LANG" = C && printf '1
+00:00:01,000 --> 00:00:02,000
+Alpha
+'"#,
+            ]);
         assert_eq!(run_ffmpeg(&mut cmd, &|| false, 5).unwrap()[0].text, "Alpha");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 8388609 /dev/zero"]);

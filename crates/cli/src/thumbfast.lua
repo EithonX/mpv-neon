@@ -4,6 +4,29 @@ local source = assert(mp.find_config_file("scripts/.thumbfast-upstream.inc"))
 local enabled = os.getenv("NEON_ONLINE_PREVIEWS") == "1" and os.getenv("NEON_PRIVATE") ~= "1"
     and os.getenv("NEON_OFFLINE") ~= "1" and os.getenv("NEON_METERED") ~= "1"
 
+local secrets = {
+    GITHUB_TOKEN=true, GH_TOKEN=true, GH_ENTERPRISE_TOKEN=true, GITHUB_ENTERPRISE_TOKEN=true,
+    NEON_HISTORY_RESUME=true, NEON_OPENSUBTITLES_KEY=true, NEON_OPENSUBTITLES_TOKEN=true, NEON_SUBDL_KEY=true
+}
+local function secret(entry)
+    local key = entry:match("^([^=]+)=")
+    return key and secrets[key:upper()]
+end
+local function scrub(request)
+    if type(request)~="table" or request.name~="subprocess" then return request end
+    local env=request.env or utils.get_env_list()
+    if type(env)=="string" then env={env} end
+    local filtered={}
+    for _,entry in ipairs(env) do
+        if not secret(entry) then filtered[#filtered+1]=entry end
+    end
+    request.env=filtered
+    return request
+end
+local run, run_async=mp.command_native,mp.command_native_async
+mp.command_native=function(request,...) return run(scrub(request),...) end
+mp.command_native_async=function(request,...) return run_async(scrub(request),...) end
+
 local observe = mp.observe_property
 mp.observe_property = function(key, kind, fn)
     if key ~= "demuxer-via-network" then return observe(key,kind,fn) end

@@ -28,10 +28,25 @@ pub(super) fn agent() -> Result<ureq::Agent> {
     Ok(crate::http_transport::agent(builder.build()))
 }
 fn key() -> Result<String> {
-    std::env::var("NEON_OPENSUBTITLES_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("OpenSubtitles key missing")
+    let key = std::env::var("NEON_OPENSUBTITLES_KEY").map_err(|error| match error {
+        std::env::VarError::NotPresent => "OpenSubtitles key missing",
+        std::env::VarError::NotUnicode(_) => "OpenSubtitles key invalid",
+    })?;
+    if !super::valid_header_key(&key) {
+        return Err("OpenSubtitles key invalid");
+    }
+    Ok(key)
+}
+fn token() -> Result<Option<String>> {
+    match std::env::var("NEON_OPENSUBTITLES_TOKEN") {
+        Ok(value) if value.is_empty() => Ok(None),
+        Ok(value) if super::valid_header_key(&value) => Ok(Some(value)),
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => Err("OpenSubtitles token invalid"),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+    }
+}
+pub(super) fn configured() -> bool {
+    key().is_ok()
 }
 fn error(e: &ureq::Error) -> &'static str {
     match e {
@@ -73,7 +88,7 @@ pub(super) fn query(text: &str) -> Result<Query> {
     if title.is_empty()
         || title.len() > 200
         || title.contains(['|', '/', '\\', '?', '@', '=', '#', '%'])
-        || title.chars().any(char::is_control)
+        || title.chars().any(neon_core::title::unsafe_display_char)
         || lang.len() != 2
         || !lang.bytes().all(|b| b.is_ascii_lowercase())
     {
@@ -133,6 +148,35 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
         else {
             continue;
         };
+        let identity = &f[if wanted.is_some() {
+            "parent_title"
+        } else {
+            "title"
+        }];
+        let title_unverified = match identity {
+            Value::Null => true,
+            Value::String(name) if name.trim().is_empty() => true,
+            Value::String(name) => {
+                let year = f["year"].as_u64().map(|year| year.to_string());
+                let query_matches_year = wanted.is_none()
+                    && year.as_deref().is_some_and(|year| {
+                        let query = q.title.trim_end_matches(')').trim_end();
+                        query.strip_suffix(year).is_some_and(|base| {
+                            base.ends_with([' ', '(', '-', '.'])
+                                && super::same_title(
+                                    base.trim_end_matches([' ', '(', '-', '.']),
+                                    name,
+                                )
+                        })
+                    });
+                if !super::same_title(&q.title, name) && !query_matches_year {
+                    continue;
+                }
+                false
+            }
+            _ => continue,
+        };
+
         let Some(files) = a["files"].as_array() else {
             continue;
         };
@@ -174,16 +218,23 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
             let year = f["year"]
                 .as_u64()
                 .map_or(String::new(), |y| format!(" ({y})"));
-            let warning = if evidence == Some(super::EpisodeEvidence::Unverified) {
+            let episode_warning = if evidence == Some(super::EpisodeEvidence::Unverified) {
                 " · Episode unverified"
             } else {
                 ""
             };
+            let title_warning = if title_unverified {
+                " · Title unverified"
+            } else {
+                ""
+            };
+            let warning = format!("{title_warning}{episode_warning}");
             let label = format!(
                 "{} · {kind} · {detail}{year}{warning}",
                 q.lang.to_uppercase()
             );
             let rank = (
+                !title_unverified,
                 evidence != Some(super::EpisodeEvidence::Unverified),
                 context.rank(&q.lang, kind, &name, a["fps"].as_f64()),
             );
@@ -196,6 +247,7 @@ fn choices(q: &Query, context: &super::MatchContext, data: &Value) -> Result<Vec
                         role: kind,
                         fps: a["fps"].as_f64().filter(|v| (10.0..=120.0).contains(v)),
                         episode: evidence,
+                        title_unverified,
                     }),
                     action: Action::Download(
                         id,
@@ -256,9 +308,11 @@ pub(super) fn store(data: &str, title: String, lang: String) -> Result<File> {
         || data
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        || data
-            .lines()
-            .any(|line| line.len() > 16384 || line.trim().eq_ignore_ascii_case("[events]"))
+        || data.lines().any(|line| {
+            line.len() > 16384
+                || line.trim().eq_ignore_ascii_case("[events]")
+                || line.trim().eq_ignore_ascii_case("[script info]")
+        })
         || lines
             .next()
             .is_none_or(|s| s.trim().parse::<u32>().is_err())
@@ -317,9 +371,7 @@ pub(super) fn download(
         .header("Api-Key", key()?)
         .header("User-Agent", AGENT)
         .header("Content-Type", "application/json");
-    if let Ok(token) = std::env::var("NEON_OPENSUBTITLES_TOKEN")
-        && !token.is_empty()
-    {
+    if let Some(token) = token()? {
         request = request.header("Authorization", format!("Bearer {token}"))
     }
     if cancelled() {
@@ -396,7 +448,7 @@ mod tests {
         let q = query("Signs S01E02 | en").unwrap();
         let item = |id: u64, name: &str, ep: u64, file: &str| {
             json!({"attributes":{
-                "language":"en","release":name,"feature_details":{"episode_number":ep,"season_number":1},
+                "language":"en","release":name,"feature_details":{"episode_number":ep,"season_number":1,"parent_title":"Signs"},
                 "files":[{"file_id":id,"file_name":file}]
             }})
         };
@@ -439,7 +491,10 @@ mod tests {
                 _ => panic!("download action"),
             })
             .collect();
-        assert_eq!(ids, [301, 302]);
+        assert_eq!(ids, [301, 302, 309]);
+        assert!(found[2].display.as_ref().unwrap().title_unverified);
+        assert!(found[2].label.contains("Title unverified"));
+        assert!(!found[0].display.as_ref().unwrap().title_unverified);
         assert_eq!(
             found[0].display.as_ref().unwrap().episode,
             Some(super::super::EpisodeEvidence::MetadataMatch)
@@ -449,6 +504,24 @@ mod tests {
             Some(super::super::EpisodeEvidence::Unverified)
         );
         assert!(found[1].label.contains("Episode unverified"));
+    }
+
+    #[test]
+    fn movie_identity_uses_provider_title_and_explicit_year_only() {
+        let q = query("Example Movie (2024) | en").unwrap();
+        let row = |id, title: Value, year| {
+            json!({"attributes":{"language":"en",
+            "feature_details":{"feature_type":"Movie","title":title,"year":year},
+            "files":[{"file_id":id,"file_name":"Movie.en.srt"}]}})
+        };
+        let data = json!({"data":[row(1,json!("Example Movie"),2024),row(2,json!("Another Movie"),2024),
+            row(3,Value::Null,2024),row(4,json!("Example Movie"),2025)]});
+        let results = choices(&q, &Default::default(), &data).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(matches!(results[0].action, Action::Download(1, ..)));
+        assert!(matches!(results[1].action, Action::Download(3, ..)));
+        assert!(results[1].label.contains("Title unverified"));
+        assert!(results[1].display.as_ref().unwrap().title_unverified);
     }
 
     #[test]
@@ -471,6 +544,7 @@ mod tests {
             "<html>Access denied</html>",
             "1\n00:00:00,000 --> 00:00:01,000\nhello\x01",
             "1\n00:00:00,000 --> 00:00:01,000\nhello\n[Events]",
+            "1\n00:00:00,000 --> 00:00:01,000\nhello\n[Script Info]",
             "1\nx --> x\ntext",
             "1\n00:00:00,000 --> 00:00:01,000\n\0",
         ] {

@@ -61,6 +61,18 @@ local function moments_data(state)
     return data
 end
 
+local function watched(...)
+    local result={}
+    for _,name in ipairs({...}) do result[name]=true end
+    return result
+end
+
+local root_changes=watched("idle","playlist","playlist-pos","playlist-playing-pos","chapter-list","chapter",
+    "track-list","aid","sid","vid","current-tracks/video","speed","edition-list","current-edition","duration","path","user-data/neon/moments")
+local function root_state_key(state)
+    return state and (state.shader_mode or true) or false
+end
+
 local function build_root(state)
     if mp.get_property_bool("idle-active") then
         local items = {
@@ -73,7 +85,7 @@ local function build_root(state)
             {kind="separator"},
             {label=T("Quit"),action=function() mp.commandv("quit") end},
         }
-        return {width=320,items=items}
+        return {width=320,items=items,changes=root_changes,state_key=root_state_key}
     end
     local playlist_count = mp.get_property_number("playlist-count",0)
     local chapters = mp.get_property_native("chapter-list") or {}
@@ -86,6 +98,8 @@ local function build_root(state)
     local page = {
         title = nil,
         width = 370,
+        changes = root_changes,
+        state_key = root_state_key,
         items = {
             { label = T("Playlist"), value = tostring(playlist_count), submenu = "playlist" },
             { label = T("Chapters"), value = chapter_value, submenu = "chapters" },
@@ -190,7 +204,8 @@ function M.finder_update(data)
                 release=type(info)=="table" and info.release or nil,
                 role=type(info)=="table" and info.role or nil,
                 fps=type(info)=="table" and info.fps or nil,
-                episode=type(info)=="table" and info.episode or nil}
+                episode=type(info)=="table" and info.episode or nil,
+                title_unverified=type(info)=="table" and info.title_unverified==true}
         end
     elseif view.outcome then
         pending_finder = nil
@@ -1015,31 +1030,45 @@ local function build_segment_detail(id,state)
     return {title=segment_labels[item.label],width=380,items=items}
 end
 
+local chapter_changes=watched("chapter-list","chapter","playlist","playlist-playing-pos","path","user-data/neon/segments")
+local function chapter_state_key(state)
+    return state and state.generation or false
+end
+
+local chapter_row={__index=function(row,key)
+    local value
+    if key=="label" then value=safe_label(row.title) or ("Chapter "..row.index)
+    elseif key=="value" then value=format_time(row.time)
+    elseif key=="action" then
+        local idx,time,title,entry_id=row.index-1,row.time,row.title,row.entry_id
+        value=function()
+            local pos=playing_position()
+            local now=(mp.get_property_native("chapter-list") or {})[idx+1]
+            if mp.get_property_number("playlist/"..pos.."/id",-1)==entry_id
+                and now and now.time==time and now.title==title then
+                mp.set_property_number("chapter",idx)
+            else
+                R.notice(T("Chapters changed"),1.4)
+            end
+        end
+    end
+    if value~=nil then rawset(row,key,value) end
+    return value
+end}
+
 local function build_chapters(state)
     local items = {}
     local chaps = mp.get_property_native("chapter-list") or {}
     local cur = mp.get_property_number("chapter", -1)
     local entry = playing_position()
     local entry_id = mp.get_property_number("playlist/" .. entry .. "/id", -1)
-    for i, ch in ipairs(chaps) do
-        local idx = i - 1
-        items[#items + 1] = {
-            label = safe_label(ch.title) or ("Chapter " .. i),
-            key = "chapter:"..i..":"..tostring(ch.time),
-            value = format_time(ch.time),
-            pill = (idx == cur) and "NOW" or nil,
-            pill_active = (idx == cur),
-            action = function()
-                local pos = playing_position()
-                local now = (mp.get_property_native("chapter-list") or {})[idx+1]
-                if mp.get_property_number("playlist/" .. pos .. "/id", -1) == entry_id
-                    and now and now.time == ch.time and now.title == ch.title then
-                    mp.set_property_number("chapter", idx)
-                else
-                    R.notice(T("Chapters changed"), 1.4)
-                end
-            end,
-        }
+    for i,ch in ipairs(chaps) do
+        local active=i-1==cur
+        items[i]=setmetatable({
+            index=i,time=ch.time,title=ch.title,entry_id=entry_id,
+            key="chapter:"..i..":"..tostring(ch.time),
+            pill=active and "NOW" or nil,pill_active=active,
+        },chapter_row)
     end
     if #items == 0 then
         items[#items + 1] = { label = T("No chapters"), disabled = true }
@@ -1050,7 +1079,8 @@ local function build_chapters(state)
         table.insert(items,1,{label=T("Skip segments"),value=tostring(segments.total),submenu="segments"})
         offset=offset+1
     end
-    return { title = T("Chapters"), focus = cur >= 0 and cur+1+offset or nil, width = 390, items = items }
+    return { title = T("Chapters"), focus = cur >= 0 and cur+1+offset or nil, width = 390, items = items,
+        changes=chapter_changes,state_key=chapter_state_key }
 end
 
 local function device_present(devices, name)
@@ -1688,6 +1718,7 @@ local function online_rows(items,state,prop)
             elseif choice.episode=="metadata_match" then
                 detail=T("Episode metadata match")..(detail and " · "..detail or "")
             end
+            if choice.title_unverified==true then detail=T("Title unverified")..(detail and " · "..detail or "") end
             if rate then detail=detail and detail.." · "..rate or rate end
             if label then
                 items[#items+1]={key="online:"..view.request..":"..i,label=label,
@@ -1975,14 +2006,16 @@ end
 
 local function dialogue_target(lines, pos, duration, speed, delay, operation)
     local active,active_seek,next_line,next_seek,previous,previous_seek
+    local starts,seeks
+    if operation=="previous" then starts,seeks={},{} end
     local function bounds(line)
-        if type(line)~="table" or type(line.text)~="string" or not line.text:match("%S")
+        if type(line)~="table" or type(line.text)~="string"
             or not finite(line.start)
             or (line["end"]~=nil and (not finite(line["end"]) or line["end"]<=line.start)) then return end
         local at=line.start*speed+delay
         if not finite(at) or at<0 or at>=duration then return end
         local finish=line["end"] and math.min(duration,line["end"]*speed+delay) or duration
-        if finish<=at then return end
+        if finish<=at or not line.text:match("%S") then return end
         -- Like mpv's sub-seek, cross the timestamp boundary so the cue is visible on the landed frame.
         return at,at+math.min(.01,(finish-at)/2),line["end"] and finish
     end
@@ -1993,14 +2026,20 @@ local function dialogue_target(lines, pos, duration, speed, delay, operation)
                 active,active_seek=at,seek_at
             end
             if at>pos+0.001 and (not next_line or at<next_line) then next_line,next_seek=at,seek_at end
+            if starts and at<pos+0.001 then
+                starts[#starts+1],seeks[#seeks+1]=at,seek_at
+            end
         end
     end
     if operation=="replay" then return active_seek end
     if operation=="next" then return next_seek end
     local boundary=active or pos
-    for _,line in ipairs(lines) do
-        local at,seek_at=bounds(line)
-        if at and at<boundary-0.001 and (not previous or at>previous) then previous,previous_seek=at,seek_at end
+    -- The native cue list may be unsorted, and overlapping cues can move the
+    -- predecessor boundary backwards. Reuse validated timestamps, not text.
+    for i,at in ipairs(starts or {}) do
+        if at<boundary-0.001 and (not previous or at>previous) then
+            previous,previous_seek=at,seeks[i]
+        end
     end
     return previous_seek
 end
@@ -2333,13 +2372,11 @@ local function recent_actions()
             items[#items+1] = {label=T("Resume"), value=format_time(e.time_pos), action=hit.action}
         end
         items[#items+1] = {label=T("Play from start"), action=function()
-            local _,err=mp.command_native({name="loadfile",url=e.path,flags="replace",
-                options={start="0",["resume-playback"]="no"}})
-            if err then R.notice(T("Could not open file"),1.6) end
+            mp.commandv("script-message","neon-history-restart",e.path,tostring(e.time_pos),tostring(e.duration),e.record_id or "")
         end}
         items[#items+1] = {kind="separator"}
         items[#items+1] = {label=T("Remove from recent"), action=function()
-            mp.commandv("script-message","neon-history-forget",e.path,tostring(e.time_pos),tostring(e.duration))
+            mp.commandv("script-message","neon-history-forget",e.path,tostring(e.time_pos),tostring(e.duration),e.record_id or "")
         end}
         items[#items+1] = {label=T("Clear Neon history"), submenu="clear_history"}
     end
@@ -2669,6 +2706,7 @@ local function build_playback(state)
         },
     }
     local saved=tonumber(mp.get_property_native("user-data/neon/resume") or "")
+    local saved_id=mp.get_property_native("user-data/neon/resume-id") or ""
     local id=active_entry()
     if id and live_target() then
         table.insert(page.items,2,{label=T("Go live"),action=function()
@@ -2681,7 +2719,7 @@ local function build_playback(state)
     if saved and saved>5 and id and state and type(state.generation)=="number" and mp.get_property_bool("seekable") then
         table.insert(page.items,2,{label=T("Saved position"),value=format_time(saved),action=function()
             if id==active_entry() then
-                mp.commandv("script-message","neon-history-seek",string.format("%.0f",state.generation),tostring(saved))
+                mp.commandv("script-message","neon-history-seek",string.format("%.0f",state.generation),tostring(saved),saved_id)
             else R.notice(T("Saved position unavailable"),1.6) end
         end})
     end

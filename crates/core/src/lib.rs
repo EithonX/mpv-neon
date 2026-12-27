@@ -1,6 +1,7 @@
 pub mod acoustics;
 pub mod actions;
 pub mod cache;
+pub mod child_env;
 pub mod config;
 pub mod governor;
 pub mod history;

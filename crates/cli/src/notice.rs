@@ -118,11 +118,11 @@ pub fn cached(paths: &InstallPaths) -> Result<Option<bool>, String> {
 }
 
 pub fn schedule(paths: &InstallPaths) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut cmd = Command::new(exe);
+    let mut cmd = neon_core::child_env::command(exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -132,7 +132,6 @@ pub fn schedule(paths: &InstallPaths) {
         .arg("--dir")
         .arg(&paths.root_dir)
         .arg("probe-update")
-        .env_remove("GITHUB_TOKEN")
         .env("NEON_BACKGROUND_PROBE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

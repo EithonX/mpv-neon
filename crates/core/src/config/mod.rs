@@ -202,6 +202,21 @@ impl NeonConfig {
         Ok(cfg)
     }
 
+    pub fn from_install_with_measurements(
+        src: &str,
+        dir: &std::path::Path,
+    ) -> Result<(Self, crate::workload::PowerCalibration), ConfigError> {
+        let sparse = sparse::SparseConfig::from_toml_str(src)?;
+        let mut cfg = sparse::resolve_sparse(&sparse, &Self::default())?.effective;
+        let measurements = crate::workload::PowerCalibration::load(dir);
+        if sparse.schema_version == sparse::SPARSE_SCHEMA_VERSION
+            && let Some(tier) = measurements.ac.tier
+        {
+            cfg.hardware.calibrated_tier = tier;
+        }
+        Ok((cfg, measurements))
+    }
+
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
         self.validate()?;
         Ok(toml::to_string_pretty(self)?)
@@ -222,7 +237,13 @@ impl NeonConfig {
         if !(12..=120).contains(&self.subtitles.font_size) {
             return Err(ConfigError::InvalidFontSize(self.subtitles.font_size));
         }
-        if self.subtitles.font.contains(['\r', '\n', '\'']) {
+        if self.subtitles.font.contains('\'')
+            || self
+                .subtitles
+                .font
+                .chars()
+                .any(crate::title::unsafe_display_char)
+        {
             return Err(ConfigError::InvalidFont(self.subtitles.font.clone()));
         }
         for lang in self.audio.alang.iter().chain(self.subtitles.slang.iter()) {
@@ -552,6 +573,17 @@ mod tests {
 
     #[test]
     fn validates_font_and_language_codes_against_injection() {
+        for control in [
+            '\0', '\u{001b}', '\u{0085}', '\u{2028}', '\u{2029}', '\u{200f}',
+        ] {
+            let mut cfg = NeonConfig::default();
+            cfg.subtitles.font = format!("Noto{control}Sans");
+            assert!(matches!(cfg.validate(), Err(ConfigError::InvalidFont(_))));
+        }
+        let mut cfg = NeonConfig::default();
+        cfg.subtitles.font = "নোটো সান্স".into();
+        assert!(cfg.validate().is_ok());
+
         let mut bad_font_nl = NeonConfig::default();
         bad_font_nl.subtitles.font = "Noto Sans\nvo=null".to_string();
         assert!(matches!(

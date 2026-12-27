@@ -9,6 +9,18 @@ local Widgets = require "widgets"
 local menu_ov = mp.create_osd_overlay("ass-events")
 local widget_ov = mp.create_osd_overlay("ass-events")
 
+local overlay_frames={}
+local function submit_overlay(overlay,w,h,data)
+    local previous=overlay_frames[overlay]
+    if previous and previous.w==w and previous.h==h and previous.data==data then return end
+    overlay.res_x,overlay.res_y,overlay.data=w,h,data
+    if overlay:update() then
+        overlay_frames[overlay]={w=w,h=h,data=data}
+    else
+        overlay_frames[overlay]=nil
+    end
+end
+
 local telemetry = nil
 local function apply_restored_timing(slot,item,current)
     if current==item.delay then return true end
@@ -309,6 +321,9 @@ local function layout_panel(page_id, anchor_x, anchor_y)
         id = page_id,
         title = page.title,
         items = page.items,
+        changes = page.changes,
+        state_key = page.state_key,
+        previous_state_key = page.state_key and page.state_key(telemetry),
         x = x,
         y = y,
         w = w,
@@ -369,28 +384,13 @@ render_widgets = function()
             if hub_selected < 1 then
                 hub_selected = 1
             end
-            local txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry)
+            local txt, hits, selected = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry,hub_focus_key)
             if txt ~= "" then
                 parts[#parts + 1] = txt
                 hub_hits = hits
                 hub_visible = true
-                local selected = math.max(1, math.min(hub_selected, #hub_hits))
-                if hub_focus_key then
-                    local matching, open
-                    for i,hit in ipairs(hub_hits) do
-                        if hit.key==hub_focus_key then matching=i end
-                        if hit.key=="action:open" then open=i end
-                    end
-                    selected=matching or open or selected
-                end
-                if selected~=hub_selected then
-                    hub_selected=selected
-                    txt, hits = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry)
-                    parts[#parts] = txt
-                    hub_hits = hits
-                end
+                hub_selected=selected
                 hub_focus_key=hub_hits[hub_selected] and hub_hits[hub_selected].key
-
             end
         elseif skip_state and skip_state.active and skip_remaining>0 and not locked then
             local txt, rect = Widgets.render_skip_pill(skip_state, osd_w, osd_h, telemetry)
@@ -404,10 +404,7 @@ render_widgets = function()
     sync_hub_keys(hub_visible)
     skip_visibility(skip_rect~=nil)
 
-    widget_ov.res_x = osd_w
-    widget_ov.res_y = osd_h
-    widget_ov.data = table.concat(parts, "\n")
-    widget_ov:update()
+    submit_overlay(widget_ov,osd_w,osd_h,table.concat(parts,"\n"))
 end
 
 local function visible_start(last)
@@ -446,11 +443,8 @@ end
 
 local function render_menus()
     local osd_w, osd_h = osd_dims()
-    menu_ov.res_x = osd_w
-    menu_ov.res_y = osd_h
     if not menu_open or #panels == 0 then
-        menu_ov.data = ""
-        menu_ov:update()
+        submit_overlay(menu_ov,osd_w,osd_h,"")
         return
     end
     local accent = current_accent()
@@ -458,8 +452,7 @@ local function render_menus()
     for i = visible_start(), #panels do
         parts[#parts + 1] = R.render_panel(panels[i], i == #panels and accent or nil, marquee_offset)
     end
-    menu_ov.data = table.concat(parts, "\n")
-    menu_ov:update()
+    submit_overlay(menu_ov,osd_w,osd_h,table.concat(parts,"\n"))
 end
 
 local transport_keys = {"MBTN_BACK","MBTN_FORWARD","PLAY","PAUSE","PLAYPAUSE","PLAYONLY","PAUSEONLY",
@@ -802,8 +795,21 @@ local queue_pages = {playlist=true,queue_item=true,clear_upcoming=true}
 local queue_changes = {playlist=true,["playlist-pos"]=true,["playlist-playing-pos"]=true,["loop-playlist"]=true,
     ["user-data/neon/catalog"]=true,generation=true,["queue-action"]=true}
 
+local direct_changes={generation=true,action=true,slider=true,["queue-action"]=true}
+local function should_rebuild(panel,reason)
+    if reason==nil then return true end
+    if reason=="sleep" then return panel.id=="sleep_timer" or panel.id=="playback" end
+    if reason=="signal-tick" then return panel.id=="buffer" or panel.id=="audio_signal" or panel.id=="video_signal" end
+    if queue_pages[panel.id] then return queue_changes[reason]==true end
+    if direct_changes[reason] or not panel.changes then return true end
+    if reason=="telemetry" and panel.state_key then
+        return panel.state_key(telemetry)~=panel.previous_state_key
+    end
+    return panel.changes[reason]==true
+end
+
 local function rebuild_panels(reason)
-    local refresh_queue = reason==nil or queue_changes[reason]
+    local changed=false
     for i = 1, #panels do
         local old = panels[i]
         local parent_row
@@ -822,17 +828,19 @@ local function rebuild_panels(reason)
             if not parent_row then
                 while #panels >= i do table.remove(panels) end
                 slider_drag = nil
+                changed=true
                 break
             end
         end
-        if queue_pages[old.id] and not refresh_queue then
-            if parent_row then
+        if not should_rebuild(old,reason) then
+            if parent_row and changed then
                 local fresh={}
                 for k,v in pairs(old) do fresh[k]=v end
                 position_child(i-1,parent_row,fresh)
                 panels[i]=fresh
             end
         else
+            changed=true
             local fresh = layout_panel(old.id, old.x, old.y)
             fresh.parent_key = old.parent_key
             if parent_row then position_child(i-1, parent_row, fresh) end
@@ -888,6 +896,7 @@ local function rebuild_panels(reason)
         end
     end
     if hover_pending and not valid_hover(hover_pending) then cancel_hover_switch() end
+    return changed
 end
 
 Pages.on_sleep_update = function()
@@ -1233,24 +1242,33 @@ local function open_menu(page_id, at_mouse)
     marquee_timer = mp.add_periodic_timer(0.25, function()
         if menu_open and mp.get_time() >= refresh_at then
             refresh_at = mp.get_time() + 1
-            local changed = false
+            local changed,structure_changed = false,false
             for _, panel in ipairs(panels) do
                 if panel.id == "buffer" or panel.id == "audio_signal" or panel.id == "video_signal" then
                     local fresh = Pages.build_page(panel.id, telemetry)
-                    for i, item in ipairs(panel.items) do
-                        if fresh.items[i] then item.value = fresh.items[i].value end
+                    if #fresh.items~=#panel.items then structure_changed=true
+                    else
+                        for i, item in ipairs(panel.items) do
+                            local next_item=fresh.items[i]
+                            if item.label~=next_item.label or item.kind~=next_item.kind or item.disabled~=next_item.disabled then
+                                structure_changed=true
+                            elseif item.value~=next_item.value then
+                                item.value=next_item.value
+                                changed=true
+                            end
+                        end
                     end
-                    changed = true
                 elseif panel.id == "tools" then
                     for _, item in ipairs(panel.items) do
                         if item.submenu == "buffer" then
-                            item.value = Pages.buffer_summary()
-                            changed = true
+                            local value=Pages.buffer_summary()
+                            if item.value~=value then item.value=value;changed=true end
                         end
                     end
                 end
             end
-            if changed then render_menus() end
+            if structure_changed then rebuild_panels("signal-tick") end
+            if changed or structure_changed then render_menus() end
         end
         if menu_open and selected_needs_marquee() then
             marquee_offset = marquee_offset + 1
@@ -1719,11 +1737,13 @@ mp.observe_property("user-data/neon/state", "native", function(_, val)
         return
     end
     local generation_changed=(telemetry and telemetry.generation)~=(next_t and next_t.generation)
+    local accent_before=current_accent()
     telemetry = next_t
     restore_pending_sub_timing()
     if menu_open then
-        rebuild_panels(generation_changed and "generation" or "telemetry")
-        render_menus()
+        if rebuild_panels(generation_changed and "generation" or "telemetry") or accent_before~=current_accent() then
+            render_menus()
+        end
     end
     render_widgets()
 end)
@@ -1785,7 +1805,7 @@ for _, prop in ipairs({
     "sub-visibility", "secondary-sub-visibility", "audio-delay", "sub-delay", "sub-speed",
     "sub-scale", "deband", "fullscreen", "ontop", "border", "title-bar",
     "audio-device", "video-aspect-override", "video-rotate",
-    "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid",
+    "track-list", "chapter-list", "playlist", "edition-list", "current-edition", "vid", "current-tracks/video", "duration",
     "path", "seekable", "eof-reached", "ab-loop-a", "ab-loop-b", "ab-loop-count", "remaining-ab-loops", "remaining-file-loops", "keep-open", "keep-open-pause", "media-title",
     "af", "interpolation", "video-sync", "tscale",
     "user-data/neon/resume", "user-data/neon/catalog", "user-data/neon/segments", "user-data/neon/moments",
@@ -1805,8 +1825,7 @@ for _, prop in ipairs({
             request_search()
             render_widgets()
         end
-        if menu_open then
-            rebuild_panels(prop)
+        if menu_open and rebuild_panels(prop) then
             render_menus()
         end
     end)

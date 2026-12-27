@@ -165,10 +165,15 @@ struct PluginRuntime {
 impl PluginRuntime {
     #[cfg(test)]
     fn new(mpv: &MpvHandle) -> Self {
-        Self::with_config(mpv, None, NeonConfig::default())
+        Self::with_config(mpv, None, NeonConfig::default(), Default::default())
     }
 
-    fn with_config(mpv: &MpvHandle, config_dir: Option<PathBuf>, mut cfg: NeonConfig) -> Self {
+    fn with_config(
+        mpv: &MpvHandle,
+        config_dir: Option<PathBuf>,
+        mut cfg: NeonConfig,
+        measurements: neon_core::workload::PowerCalibration,
+    ) -> Self {
         if let Some(dir) = config_dir.as_deref()
             && mpv.get_property_flag("options/config") != Some(false)
         {
@@ -245,30 +250,36 @@ impl PluginRuntime {
                 Err(_) => true,
             }
         });
-        let save_watch_history = !private && cfg.ui.hub_history && !opted_out;
+        let commandline_opt_out =
+            ["save-watch-history", "save-position-on-quit"]
+                .iter()
+                .any(|key| {
+                    mpv.get_property_flag(&format!("option-info/{key}/set-from-commandline"))
+                        == Some(true)
+                        && mpv.get_property_flag(&format!("options/{key}")) == Some(false)
+                });
+        let save_watch_history =
+            !private && cfg.ui.hub_history && !opted_out && !commandline_opt_out;
         let worker = BackgroundWorker::spawn(mpv.waker());
         let now = Instant::now();
 
-        let workload = config_dir
-            .as_deref()
-            .and_then(neon_core::workload::Workload::load)
-            .filter(|w| {
-                cfg.hardware.tier == neon_core::config::TierSetting::Auto
-                    && w.maximum_tier() == base_tier
-            });
+        let workload = measurements.ac.workload.filter(|w| {
+            cfg.hardware.tier == neon_core::config::TierSetting::Auto
+                && w.maximum_tier() == base_tier
+        });
         let mut rt = Self {
             workload,
             workload_evidence: None,
             pending_ac: None,
             observed_power: initial_power,
-            battery_workload: config_dir
-                .as_deref()
-                .and_then(neon_core::workload::Workload::load_battery),
+            battery_workload: measurements.battery,
             config_dir,
             settings_child: None,
             volume_initialized: false,
             history: HistoryState::new(save_watch_history),
-            pending_history_resume: (!private).then(ResumeRequest::from_launch).flatten(),
+            pending_history_resume: save_watch_history
+                .then(ResumeRequest::from_launch)
+                .flatten(),
             moments: moments::Moments::new(private),
             history_error: None,
             shader_mode: cfg.video.shader_mode,
@@ -424,6 +435,12 @@ impl PluginRuntime {
         let single_edition = mpv
             .get_property_json("edition-list")
             .is_some_and(|list| list.as_array().is_some_and(|editions| editions.len() <= 1));
+        if self.history.save
+            && let Some(local) = history::local_path(&path)
+        {
+            self.history
+                .begin(self.config_dir.as_deref(), &local, false);
+        }
         let resume = match (
             self.config_dir
                 .as_deref()
@@ -432,7 +449,7 @@ impl PluginRuntime {
             mpv.get_property_f64("duration"),
         ) {
             (Some(dir), Some(local), Some(duration)) => {
-                match HistoryState::resume(dir, &local, duration) {
+                match HistoryState::resume_entry(dir, &local, duration) {
                     Ok(position) => {
                         self.observe_history_read(mpv, None);
                         position
@@ -447,8 +464,19 @@ impl PluginRuntime {
         };
         let _ = mpv.set_property_string(
             "user-data/neon/resume",
-            &resume.unwrap_or_default().to_string(),
+            &resume
+                .as_ref()
+                .map_or(0., |entry| entry.time_pos)
+                .to_string(),
         );
+        let _ = mpv.set_property_string(
+            "user-data/neon/resume-id",
+            resume
+                .as_ref()
+                .and_then(|entry| entry.record_id.as_deref())
+                .unwrap_or(""),
+        );
+
         if let Some(request) = self.pending_history_resume.take() {
             let result = match (
                 self.config_dir.as_deref(),
@@ -457,6 +485,7 @@ impl PluginRuntime {
             ) {
                 (Some(dir), Some(local), Some(duration))
                     if local == request.path
+                        && self.history.save
                         && single_edition
                         && mpv.get_property_flag("seekable") == Some(true) =>
                 {
@@ -465,6 +494,7 @@ impl PluginRuntime {
                 _ => Ok(None),
             };
             match result {
+                Ok(Some(_)) if request.restart => self.history.request_restart(),
                 Ok(Some(position)) => {
                     if mpv.command(&["seek", &position.to_string(), "absolute+exact"]) < 0 {
                         mpv.show_text("Could not resume saved position", 1800);
@@ -534,14 +564,7 @@ impl PluginRuntime {
                     );
                 }
             }
-            self.retry_selection = subs_ctrl::RetrySelection::snapshot(
-                mpv,
-                subs_ctrl::SubtitleWrite {
-                    ids: SUB_SLOTS.map(|slot| mpv.get_property_i64(slot)),
-                    failed: false,
-                },
-                self.sub_pins,
-            );
+            self.retry_selection = Some(saved);
         }
         if transition.reload {
             self.reconcile_explicit_subtitles(mpv);
@@ -760,8 +783,8 @@ impl PluginRuntime {
             .as_ref()
             .map_or_else(Vec::new, |saved| saved.retained_paths(mpv));
         self.finder.reset(mpv, &retained);
-        self.persist_current_history(mpv);
         self.history.finish();
+        self.persist_pending_history(mpv);
         mpv.restore_initial_properties(&[
             "glsl-shaders",
             "scale",
@@ -1243,7 +1266,7 @@ impl PluginRuntime {
             && duration > 0.
             && mpv.get_property_i64("editions").unwrap_or(0) <= 1;
         let available = can_lookup && self.cfg.skip.aniskip;
-        let skipdb_capability = if can_lookup {
+        let skipdb_capability = if available {
             self.gen_id.to_string()
         } else {
             String::new()
@@ -1348,7 +1371,9 @@ impl PluginRuntime {
             || !self.cfg.skip.aniskip
             || !self.skip.chapters_available()
             || self.file_loaded_at.is_none()
-            || mpv.get_property_i64("editions").unwrap_or(0) > 1
+            || !mpv
+                .get_property_json("edition-list")
+                .is_some_and(|list| list.as_array().is_some_and(|editions| editions.len() <= 1))
             || !duration_secs.is_finite()
             || duration_secs <= 0.
             || !(1..=4999).contains(&episode)
@@ -1429,6 +1454,7 @@ impl PluginRuntime {
     fn lookup_skipdb(&mut self, mpv: &MpvHandle, title: neon_core::skip::skipdb::Title) {
         let duration = mpv.get_property_f64("duration").unwrap_or_default();
         if !self.allow_online_segments
+            || !self.cfg.skip.aniskip
             || !self.cfg.skip.enabled
             || self.file_loaded_at.is_none()
             || !self.skip.chapters_available()
@@ -1590,6 +1616,9 @@ impl PluginRuntime {
 
     fn apply_sub_selection(&mut self, mpv: &MpvHandle, slot: usize, id: i64) {
         let before = SUB_SLOTS.map(|key| observed_slot(mpv, key));
+        let visibility = ["sub-visibility", "secondary-sub-visibility"];
+        let before_visible = visibility.map(|key| mpv.get_property_flag(key));
+        let (_, before_inventory) = Self::subtitle_snapshot(mpv);
         let old_pins = self.sub_pins;
         if let Some(mut write) =
             subs_ctrl::manual(mpv, slot, (id > 0).then_some(id), &mut self.sub_pins)
@@ -1614,9 +1643,39 @@ impl PluginRuntime {
                     self.learn_primary_subtitle(mpv, write.ids[0]);
                 }
             } else {
-                self.sub_pins = old_pins;
-                self.retry_selection = None;
-                self.continuity.set_sub_status(slot, TrackStatus::Failed);
+                let after_visible = visibility.map(|key| mpv.get_property_flag(key));
+                let (audio, inventory) = Self::subtitle_snapshot(mpv);
+                let unchanged: [bool; 2] = std::array::from_fn(|i| {
+                    before[i].is_some()
+                        && before[i] == observed[i]
+                        && before_visible[i].is_some()
+                        && before_visible[i] == after_visible[i]
+                        && before[i].flatten().is_none_or(|id| {
+                            let old = before_inventory.iter().find(|track| track.id == id);
+                            old.is_some() && old == inventory.iter().find(|track| track.id == id)
+                        })
+                });
+                self.sub_pins = std::array::from_fn(|i| old_pins[i] && unchanged[i]);
+                if self
+                    .retry_selection
+                    .as_mut()
+                    .is_some_and(|saved| !saved.retain_unchanged(mpv, self.sub_pins))
+                {
+                    self.retry_selection = None;
+                }
+                for i in 0..2 {
+                    if old_pins[i] && !unchanged[i] {
+                        self.continuity.clear_sub(i);
+                        self.continuity.set_sub_status(i, TrackStatus::Failed);
+                    }
+                }
+                if !self.sub_pins[slot] {
+                    self.continuity.set_sub_status(slot, TrackStatus::Failed);
+                }
+                self.sub_audio = audio;
+                self.sub_inventory = inventory;
+                self.refresh_dual_available(mpv);
+                self.observe_external_timing(mpv, unchanged.map(|same| !same));
                 write.failed = true;
                 mpv.show_text("Subtitle selection not applied", 1500);
             }
@@ -1971,7 +2030,7 @@ impl PluginRuntime {
         };
         let manager = root.join(if cfg!(windows) { "neon.exe" } else { "neon" });
         state_io::open_read(&manager).map_err(|e| format!("Neon manager unavailable: {e}"))?;
-        let mut command = std::process::Command::new(manager);
+        let mut command = neon_core::child_env::command(manager);
         command
             .arg("--dir")
             .arg(root)
@@ -2008,13 +2067,24 @@ impl PluginRuntime {
             }
             return;
         }
-        if cmd == "neon-history-open" {
+        if matches!(cmd, "neon-history-open" | "neon-history-restart") {
             let request = match args {
-                [_, path, position, duration] => position
+                [_, path, position, duration] | [_, path, position, duration, _] => position
                     .parse::<f64>()
                     .ok()
                     .zip(duration.parse::<f64>().ok())
-                    .and_then(|(p, d)| ResumeRequest::new(path.clone(), p, d)),
+                    .and_then(|(p, d)| {
+                        ResumeRequest::new(
+                            path.clone(),
+                            p,
+                            d,
+                            args.get(4).filter(|id| !id.is_empty()).cloned(),
+                        )
+                    })
+                    .map(|mut request| {
+                        request.restart = cmd == "neon-history-restart";
+                        request
+                    }),
                 _ => None,
             };
             if !self.history.save
@@ -2051,7 +2121,7 @@ impl PluginRuntime {
         }
         if cmd == "neon-history-seek" {
             let expected = match args {
-                [_, generation, position]
+                [_, generation, position] | [_, generation, position, _]
                     if generation.parse::<u64>().ok() == Some(self.gen_id) =>
                 {
                     position.parse::<f64>().ok().filter(|p| p.is_finite())
@@ -2076,26 +2146,44 @@ impl PluginRuntime {
                             list.as_array().is_some_and(|editions| editions.len() <= 1)
                         }) =>
                 {
-                    HistoryState::resume(dir, &path, duration)
+                    HistoryState::resume_entry(dir, &path, duration)
                 }
                 _ => Ok(None),
             };
             match current {
-                Ok(Some(position)) if (expected - position).abs() < 0.001 => {
-                    if mpv.command(&["seek", &position.to_string(), "absolute+exact"]) < 0 {
+                Ok(Some(entry))
+                    if args
+                        .get(3)
+                        .filter(|id| !id.is_empty())
+                        .map_or((expected - entry.time_pos).abs() < 0.001, |id| {
+                            entry.record_id.as_ref() == Some(id)
+                        }) =>
+                {
+                    if mpv.command(&["seek", &entry.time_pos.to_string(), "absolute+exact"]) < 0 {
                         mpv.show_text("Could not resume saved position", 1800);
                     }
                 }
                 Ok(position) => {
                     let _ = mpv.set_property_string(
                         "user-data/neon/resume",
-                        &position.unwrap_or_default().to_string(),
+                        &position
+                            .as_ref()
+                            .map_or(0., |entry| entry.time_pos)
+                            .to_string(),
+                    );
+                    let _ = mpv.set_property_string(
+                        "user-data/neon/resume-id",
+                        position
+                            .as_ref()
+                            .and_then(|e| e.record_id.as_deref())
+                            .unwrap_or(""),
                     );
                     mpv.show_text("Saved position changed or unavailable", 1800);
                 }
                 Err(error) => {
                     self.observe_history_read(mpv, Some(error));
                     let _ = mpv.set_property_string("user-data/neon/resume", "0");
+                    let _ = mpv.set_property_string("user-data/neon/resume-id", "");
                     mpv.show_text(error, 1800);
                 }
             }
@@ -2110,10 +2198,18 @@ impl PluginRuntime {
             {
                 let ok = match args {
                     [_, all] if all == "clear-confirmed" => HistoryState::forget(dir, None),
-                    [_, path, time, duration] => {
+                    [_, path, time, duration] | [_, path, time, duration, _] => {
                         match (time.parse::<f64>(), duration.parse::<f64>()) {
                             (Ok(t), Ok(d)) if t.is_finite() && d.is_finite() => {
-                                HistoryState::forget(dir, Some((path, t, d)))
+                                HistoryState::forget(
+                                    dir,
+                                    Some((
+                                        path,
+                                        t,
+                                        d,
+                                        args.get(4).filter(|id| !id.is_empty()).map(String::as_str),
+                                    )),
+                                )
                             }
                             _ => false,
                         }
@@ -2121,7 +2217,7 @@ impl PluginRuntime {
                     _ => false,
                 };
                 if ok {
-                    self.history.forget_pending(if args.len() == 4 {
+                    self.history.forget_pending(if args.len() >= 4 {
                         args.get(1).map(String::as_str)
                     } else {
                         None
@@ -3003,9 +3099,10 @@ impl PluginRuntime {
                 .iter()
                 .any(|p| mpv.get_property_flag(p) == Some(true));
             let idle = mpv.get_property_flag("idle-active").unwrap_or(true);
-            if idle && self.history.has_pending() {
-                self.persist_current_history(mpv);
-                self.refresh_history(mpv);
+            if self.history.has_pending() {
+                if self.persist_pending_history(mpv) && idle {
+                    self.refresh_history(mpv);
+                }
             } else if !idle && !paused {
                 match self
                     .history
@@ -3015,7 +3112,10 @@ impl PluginRuntime {
                         self.set_history_error(mpv, None);
                         let _ =
                             mpv.set_property_string("user-data/neon/resume", &position.to_string());
-                        self.refresh_history(mpv);
+                        let _ = mpv.set_property_string(
+                            "user-data/neon/resume-id",
+                            self.history.current_record_id().unwrap_or(""),
+                        );
                     }
                     Ok(None) => {}
                     Err(error) => self.set_history_error(mpv, Some(error)),
@@ -3053,7 +3153,7 @@ impl PluginRuntime {
                 self.pressure_label = pressure;
                 let _ = mpv.set_property_string("user-data/neon/pressure", pressure);
             }
-            if self.governor.can_recover() {
+            if self.governor.needs_headroom_sample() {
                 let stable = pressure == "Stable"
                     && self.comparison.is_none()
                     && self.shader_mode == ShaderMode::Auto
@@ -3185,12 +3285,39 @@ impl PluginRuntime {
         ) else {
             return;
         };
-        self.history.track(TrackedMedia {
-            path,
-            title,
-            time_pos,
-            duration,
-        });
+        self.history.track(
+            TrackedMedia {
+                path,
+                title,
+                time_pos,
+                duration,
+            },
+            self.config_dir.as_deref(),
+        );
+    }
+
+    fn persist_pending_history(&mut self, mpv: &MpvHandle) -> bool {
+        let overflowed = self.history.take_overflow();
+        let saved = match self
+            .history
+            .try_persist_pending(self.config_dir.as_deref(), Instant::now())
+        {
+            Ok(true) => {
+                self.set_history_error(mpv, None);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                if self.history_error != Some("History queue full; new position not queued") {
+                    self.set_history_error(mpv, Some(error));
+                }
+                false
+            }
+        };
+        if overflowed {
+            self.set_history_error(mpv, Some("History queue full; new position not queued"));
+        }
+        saved
     }
 
     fn persist_current_history(&mut self, mpv: &MpvHandle) {
@@ -3503,10 +3630,12 @@ impl PluginRuntime {
     }
 }
 
-fn load_config_dir(dir: &Path) -> Result<NeonConfig, String> {
+fn load_config_dir(
+    dir: &Path,
+) -> Result<(NeonConfig, neon_core::workload::PowerCalibration), String> {
     let text = state_io::read_text(&dir.join("neon.toml"), 1024 * 1024)
         .map_err(|e| format!("Cannot read neon.toml: {e}"))?;
-    NeonConfig::from_install(&text, dir).map_err(|e| e.to_string())
+    NeonConfig::from_install_with_measurements(&text, dir).map_err(|e| e.to_string())
 }
 
 #[cfg(any(unix, windows))]
@@ -3550,7 +3679,15 @@ impl StartupError {
 
 fn startup_config(
     mpv: &MpvHandle,
-) -> Result<(PathBuf, NeonConfig, Option<PlayerSession>), StartupError> {
+) -> Result<
+    (
+        PathBuf,
+        NeonConfig,
+        neon_core::workload::PowerCalibration,
+        Option<PlayerSession>,
+    ),
+    StartupError,
+> {
     let dir = mpv
         .expand_path("~~/")
         .filter(|s| !s.is_empty())
@@ -3584,8 +3721,8 @@ fn startup_config(
     };
     #[cfg(not(any(unix, windows)))]
     let session = None;
-    let cfg = load_config_dir(&dir).map_err(StartupError::Config)?;
-    Ok((dir, cfg, session))
+    let (cfg, measurements) = load_config_dir(&dir).map_err(StartupError::Config)?;
+    Ok((dir, cfg, measurements, session))
 }
 
 fn current_mpv_dir() -> Option<PathBuf> {
@@ -3630,7 +3767,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
         return -1;
     }
 
-    let (config_dir, cfg, _player_session_guard) = match startup_config(&mpv) {
+    let (config_dir, cfg, measurements, _player_session_guard) = match startup_config(&mpv) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("neon: {}; plugin disabled", error.detail());
@@ -3673,7 +3810,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
     mpv.observe_property(7, "track-list", mpv_abi::MPV_FORMAT_NONE);
     mpv.observe_property(6, "display-fps", mpv_abi::MPV_FORMAT_NONE);
 
-    let mut rt = PluginRuntime::with_config(&mpv, Some(config_dir), cfg);
+    let mut rt = PluginRuntime::with_config(&mpv, Some(config_dir), cfg, measurements);
     if rt.history.save {
         mpv.observe_property(15, "time-pos", MPV_FORMAT_DOUBLE);
     }
@@ -3752,6 +3889,7 @@ fn run_plugin(handle: *mut c_void) -> i32 {
                     rt.publish_telemetry(&mpv);
                 }
                 rt.governor.on_seek(rt.elapsed_secs(), drops);
+                rt.history.mark_seek();
                 rt.update_tracked_media(&mpv);
             }
             OwnedMpvEvent::PlaybackRestart => {
@@ -3924,6 +4062,43 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_settings_child_is_reaped_without_reopening_preferences() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        rt.settings_child = Some(child);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.settings_child.is_some() && Instant::now() < deadline {
+            rt.periodic_tick(mock.handle());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            rt.settings_child.is_none(),
+            "exited settings process was retained"
+        );
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: observe only; WNOWAIT avoids reaping even if the old PID were recycled.
+        let observed = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(observed, -1, "settings process remained waitable");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
 
     #[test]
     fn exact_reload_preserves_manual_deband_and_next_media_resets_it() {
@@ -4105,7 +4280,7 @@ mod tests {
         std::fs::write(dir.join("neon.toml"), "[video]\nsmooth_pan = true\n").unwrap();
         assert!(load_config_dir(&dir).unwrap_err().contains("smooth_pan"));
         std::fs::write(dir.join("neon.toml"), "[video]\nsmooth_pans = true\n").unwrap();
-        assert!(load_config_dir(&dir).unwrap().video.smooth_pans);
+        assert!(load_config_dir(&dir).unwrap().0.video.smooth_pans);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4192,7 +4367,7 @@ mod tests {
         ]);
         let mut config = NeonConfig::default();
         config.hardware.battery_guard = true;
-        let mut rt = PluginRuntime::with_config(mock.handle(), None, config);
+        let mut rt = PluginRuntime::with_config(mock.handle(), None, config, Default::default());
         rt.update_power_source(mock.handle(), neon_core::governor::PowerSource::Ac);
         rt.handle_client_message(mock.handle(), &["neon-toggle-smooth-pans".into()]);
         assert!(rt.smooth_pans);
@@ -4415,6 +4590,17 @@ mod tests {
                 "neon-select-sub".into(),
                 "sid".into(),
                 "2".into(),
+                (rt.gen_id + 1).to_string(),
+                current.into(),
+            ],
+        );
+        assert_eq!(mock.prop("sid").as_deref(), Some("1"));
+        rt.handle_client_message(
+            mock.handle(),
+            &[
+                "neon-select-sub".into(),
+                "sid".into(),
+                "2".into(),
                 generation.clone(),
                 stale.into(),
             ],
@@ -4526,6 +4712,73 @@ mod tests {
         rt.sub_pins = [false, false];
         rt.apply_smart_subtitles(mock.handle());
         assert!(rt.retry_selection.is_some());
+    }
+
+    #[test]
+    fn failed_subtitle_pick_preserves_only_still_verified_external_intent() {
+        for changed in [false, true] {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("neon-failed-sub-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("good.srt");
+            std::fs::write(&file, b"original caption").unwrap();
+            let mut mock = mpv_abi::test_support::MockMpv::new(&[
+                ("sid", "1"),
+                ("secondary-sid", "no"),
+                ("sub-visibility", "yes"),
+                ("secondary-sub-visibility", "no"),
+                ("playlist-pos", "0"),
+                ("playlist-playing-pos", "0"),
+                ("playlist/0/id", "7"),
+                ("path", "/movie.mkv"),
+                ("file-size", "100000"),
+                ("duration", "30"),
+            ]);
+            let tracks = serde_json::json!([
+                {"type":"sub","id":1,"lang":"eng","title":"Dialogue","codec":"subrip"},
+                {"type":"sub","id":2,"lang":"eng","title":"Good","codec":"subrip","external":true,"external-filename":file},
+                {"type":"sub","id":3,"lang":"eng","title":"Other","codec":"subrip"},
+            ]);
+            mock.set_prop("track-list", &tracks.to_string());
+            let mut rt = PluginRuntime::new(mock.handle());
+            rt.file_loaded_at = Some(Instant::now());
+            rt.subs_ready_for_file = true;
+            rt.apply_sub_selection(mock.handle(), 0, 2);
+            assert!(rt.retry_selection.is_some());
+            assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+            if changed {
+                std::fs::write(&file, b"replacement text").unwrap();
+            }
+            mock.fail_property("sid", -1);
+            rt.apply_sub_selection(mock.handle(), 0, 3);
+            assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+            assert!(rt.sub_write.is_some_and(|w| w.failed));
+            assert_eq!(rt.retry_selection.is_some(), !changed);
+            if let Some(saved) = rt.retry_selection.take() {
+                mock.fail_writes(0);
+                mock.set_prop("sid", "1");
+                mock.set_prop("user-data/neon/reload-entry", "7");
+                let mut pins = [false; 2];
+                mock.set_prop("playlist-playing-pos", "1");
+                mock.set_prop("playlist/1/id", "8");
+                assert_eq!(saved.restore(mock.handle(), &mut pins), None);
+                mock.set_prop("playlist-playing-pos", "0");
+                std::fs::write(&file, b"replacement text").unwrap();
+                assert_eq!(
+                    saved.restore(mock.handle(), &mut pins),
+                    Some([false, false])
+                );
+                assert_eq!(mock.prop("sid").as_deref(), Some("1"));
+                std::fs::write(&file, b"original caption").unwrap();
+                assert_eq!(saved.restore(mock.handle(), &mut pins), Some([true, false]));
+                assert_eq!(mock.prop("sid").as_deref(), Some("2"));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -5138,7 +5391,7 @@ mod tests {
         let mut cfg = NeonConfig::default();
         cfg.video.smooth_pans = true;
         cfg.hardware.battery_guard = true;
-        let mut rt = PluginRuntime::with_config(mock.handle(), None, cfg);
+        let mut rt = PluginRuntime::with_config(mock.handle(), None, cfg, Default::default());
         assert_eq!(mock.prop("interpolation").as_deref(), Some("no"));
         rt.governor.on_power_update(PowerSource::Battery, true);
         rt.pending_ac = Some(neon_core::config::HardwareTier::Balanced);

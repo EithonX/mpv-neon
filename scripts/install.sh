@@ -24,9 +24,6 @@ esac
 if ! command -v curl >/dev/null 2>&1; then
     die "curl is required but was not found on PATH"
 fi
-if ! command -v tar >/dev/null 2>&1; then
-    die "tar is required but was not found on PATH"
-fi
 
 REPO="EithonX/mpv-neon"
 CHANNEL="${NEON_CHANNEL:-stable}"
@@ -286,8 +283,8 @@ print(tag)
 }
 
 download() {
-    local url="$1" out="$2"
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 "$url" -o "$out" \
+    local url="$1" out="$2" limit="$3"
+    curl -fsSL --proto "=https" --proto-redir "=https" --max-redirs 5 --max-filesize "$limit" --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 180 "$url" -o "$out" \
         || die "download failed: $url"
 }
 
@@ -338,8 +335,8 @@ BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
 TMP_DIR="$(mktemp -d)" || die "could not create a temporary directory"
 
 if [[ "$IS_TTY" -eq 1 ]]; then printf 'Preparing Neon...' >&2; DOWNLOADING=1; fi
-download "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
-download "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
+download "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}" 536870912
+download "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 262144
 [[ -s "${TMP_DIR}/${ARCHIVE}" ]] || { die "downloaded ${ARCHIVE} is empty"; }
 [[ -s "${TMP_DIR}/SHA256SUMS.txt" ]] || { die "downloaded SHA256SUMS.txt is empty; refusing to install unverified bytes"; }
 
@@ -362,25 +359,118 @@ fi
 
 BUNDLE_DIR="${TMP_DIR}/bundle"
 mkdir -p "$BUNDLE_DIR"
-archive_entries="$TMP_DIR/archive.entries"
-archive_modes="$TMP_DIR/archive.modes"
-tar -tzf "${TMP_DIR}/${ARCHIVE}" > "$archive_entries" || die "could not list ${ARCHIVE}"
-[[ -s "$archive_entries" ]] || die "release archive is empty"
-while IFS= read -r entry; do
-    case "$entry" in
-        ""|/*|..|../*|*/../*|*/..)
-            die "unsafe path in release archive: $entry" ;;
-    esac
-done < "$archive_entries"
-tar -tvzf "${TMP_DIR}/${ARCHIVE}" > "$archive_modes" || die "could not inspect ${ARCHIVE}"
-[[ -s "$archive_modes" ]] || die "release archive inspection returned no entries"
-if grep -Eq '^[lh]| link to ' "$archive_modes"; then
-    die "release archive contains a link entry; refusing to extract"
-fi
-if grep -q '^[^d-]' "$archive_modes"; then
-    die "release archive contains an unsupported entry; refusing to extract"
-fi
-tar --no-same-owner -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BUNDLE_DIR" || { die "could not extract ${ARCHIVE}"; }
+python3 - "${TMP_DIR}/${ARCHIVE}" "$BUNDLE_DIR" "$PLUGIN" <<'PYTHON' || die "release archive is invalid or exceeds extraction limits"
+import gzip
+import pathlib
+import re
+import sys
+
+limit = 512 * 1024 * 1024
+archive, bundle, plugin = sys.argv[1:]
+bundle = pathlib.Path(bundle)
+allowed = {"neon", plugin, "manifest.json", "LICENSE", "THIRD_PARTY_NOTICES.txt"}
+directories = {".", "ui", "ui/neon_ui"}
+
+def pax_path(payload):
+    path = None
+    while payload:
+        prefix, _, _ = payload.partition(b" ")
+        if not prefix.isdigit():
+            raise ValueError("Invalid PAX length")
+        length = int(prefix)
+        if not len(prefix) + 2 < length <= len(payload) or payload[length - 1] != 10:
+            raise ValueError("Invalid PAX record")
+        key, sep, value = payload[len(prefix) + 1:length - 1].partition(b"=")
+        if not sep:
+            raise ValueError("Invalid PAX record")
+        if key == b"path":
+            path = value.decode("utf-8")
+        elif key not in (b"mtime", b"atime", b"ctime", b"uid", b"gid", b"uname", b"gname"):
+            raise ValueError("Unsupported PAX record")
+        payload = payload[length:]
+    return path
+
+def field(data):
+    return data.split(b"\0", 1)[0].decode("utf-8")
+
+try:
+    seen = set()
+    override = None
+    remaining = limit
+    with gzip.open(archive, "rb") as compressed:
+        def read(count, exact=True):
+            global remaining
+            if not 0 <= count <= remaining + 1:
+                raise ValueError("Decompressed archive exceeds limit")
+            data = compressed.read(count)
+            remaining -= len(data)
+            if remaining < 0:
+                raise ValueError("Decompressed archive exceeds limit")
+            if exact and len(data) != count:
+                raise ValueError("Truncated archive")
+            return data
+
+        for _ in range(1024):
+            header = read(512)
+            if header == bytes(512):
+                if override is not None or read(512) != bytes(512):
+                    raise ValueError("Missing tar end marker")
+                while True:
+                    padding = read(min(64 * 1024, remaining + 1), False)
+                    if not padding:
+                        break
+                    if any(padding):
+                        raise ValueError("Unexpected data after tar end marker")
+                break
+            checksum = sum(header[:148]) + 8 * 32 + sum(header[156:])
+            if int(field(header[148:156]).strip(), 8) != checksum:
+                raise ValueError("Invalid tar header checksum")
+            size = int(field(header[124:136]).strip(), 8)
+            kind = header[156:157]
+            if not 0 <= size <= remaining:
+                raise ValueError("Invalid archive entry size")
+            if kind in (b"x", b"g"):
+                if size > 64 * 1024 or override is not None:
+                    raise ValueError("Invalid PAX entry")
+                override = pax_path(read(size))
+                read(-size % 512)
+                if kind == b"g" and override is not None:
+                    raise ValueError("Unsupported global PAX path")
+                continue
+            prefix = field(header[345:500])
+            name = override if override is not None else (
+                prefix + "/" + field(header[:100]) if prefix else field(header[:100])
+            )
+            override = None
+            name = name[2:] if name.startswith("./") else name
+            if kind == b"5" and size == 0:
+                name = name.rstrip("/") or "."
+                if name not in directories or name in seen:
+                    raise ValueError("Unsupported or duplicate directory")
+                seen.add(name)
+                continue
+            if (
+                name in seen or kind not in (b"0", b"\0")
+                or not (name in allowed or re.fullmatch(r"ui/neon_ui/[A-Za-z0-9_]+\.lua", name))
+            ):
+                raise ValueError("Unsupported or duplicate release entry")
+            seen.add(name)
+            target = bundle / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as output:
+                left = size
+                while left:
+                    data = read(min(left, 64 * 1024))
+                    output.write(data)
+                    left -= len(data)
+            read(-size % 512)
+            target.chmod(0o755 if name in {"neon", plugin} else 0o644)
+        else:
+            raise ValueError("Too many archive entries")
+except (OSError, EOFError, ValueError) as exc:
+    print("Invalid release archive:", str(exc) if isinstance(exc, ValueError) else type(exc).__name__, file=sys.stderr)
+    sys.exit(1)
+PYTHON
 for required in neon "$PLUGIN" manifest.json ui/neon_ui/main.lua ui/neon_ui/pages.lua ui/neon_ui/renderer.lua ui/neon_ui/widgets.lua ui/neon_ui/neon_i18n.lua; do
     if [[ ! -s "${BUNDLE_DIR}/${required}" ]]; then
         die "incomplete release archive: missing or empty ${required}"

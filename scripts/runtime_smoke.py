@@ -312,7 +312,7 @@ def workload_provenance_journey():
 ANISKIP_DRIVER = r"""
 local mp=require "mp"
 local utils=require "mp.utils"
-local blocked=os.getenv("NEON_OFFLINE")=="1" or os.getenv("NEON_PRIVATE")=="1"
+local blocked=os.getenv("NEON_OFFLINE")=="1" or os.getenv("NEON_PRIVATE")=="1" or os.getenv("NEON_TEST_LOOKUPS")=="0"
 local step,start=1,mp.get_time()
 local function fail(reason,state)
     print("ANISKIP_FAIL",reason,utils.format_json(state or {}))
@@ -323,11 +323,12 @@ mp.add_periodic_timer(.025,function()
     if mp.get_time()-start>5 then return fail("timeout",state) end
     if not state or state.generation==0 or not mp.get_property_number("time-pos") then return end
     if blocked then
-        if state.aniskip_status or mp.get_property_native("user-data/neon/lookup","")~=""
+        if state.aniskip_status or state.skipdb_status or mp.get_property_native("user-data/neon/skipdb-lookup","")~="" or mp.get_property_native("user-data/neon/lookup","")~=""
             or mp.get_property_native("user-data/neon/anilist","")~="" then
             return fail("private/offline request accepted",state)
         end
         if step==1 then
+            mp.commandv("script-message","neon-lookup-skipdb",tostring(state.generation),"tt1234567")
             mp.commandv("script-message","neon-anilist-search",tostring(state.generation),"Fixture")
             mp.commandv("script-message","neon-lookup-episode",tostring(state.generation),"12345","2")
             step,start=2,mp.get_time()
@@ -336,7 +337,8 @@ mp.add_periodic_timer(.025,function()
             mp.commandv("quit","0")
         end
     elseif step==1 and state.aniskip_status=="Find title on AniList or enter MAL ID" then
-        if mp.get_property_native("user-data/neon/lookup","")~=tostring(state.generation) then
+        if mp.get_property_native("user-data/neon/lookup","")~=tostring(state.generation)
+            or mp.get_property_native("user-data/neon/skipdb-lookup","")~=tostring(state.generation) then
             return fail("manual lookup capability missing",state)
         end
         if mp.get_property_native("user-data/neon/aniskip-episode-hint","")~=tostring(state.generation)..":3" then
@@ -352,6 +354,9 @@ mp.add_periodic_timer(.025,function()
             step,start=3,mp.get_time()
         end
     elseif step==3 and state.aniskip_status=="Invalid metadata CA bundle" then
+        mp.commandv("script-message","neon-lookup-skipdb",tostring(state.generation),"tt1234567")
+        step,start=4,mp.get_time()
+    elseif step==4 and state.skipdb_status=="Invalid metadata CA bundle" then
         print("ANISKIP_DIRECT_OK")
         mp.commandv("quit","0")
     end
@@ -372,18 +377,21 @@ def aniskip_identity_journey():
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                         "color=size=160x90:duration=3", "-c:v", "mpeg4", str(clip)],
                        check=True, timeout=20)
-        for private, offline in (("0", "0"), ("1", "0"), ("0", "1")):
+        for private, offline, enabled in (("0", "0", True), ("1", "0", True), ("0", "1", True), ("0", "0", False)):
+            (root / "neon.toml").write_text(
+                f"schema_version=2\n[skip]\nenabled=true\naniskip={str(enabled).lower()}\n"
+                '[video]\nshader_mode="anime"\n')
             result = subprocess.run([
                 "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
                 "--vo=null", "--ao=null", "--pause", "--term-status-msg=", str(clip)
             ], env=dict(os.environ, HOME=str(root), USERPROFILE=str(root),
-                        NEON_PRIVATE=private, NEON_OFFLINE=offline,
+                        NEON_PRIVATE=private, NEON_OFFLINE=offline, NEON_TEST_LOOKUPS="1" if enabled else "0",
                         NEON_METADATA_CA_BUNDLE=str(root / "missing-ca.pem")),
                 text=True, capture_output=True, timeout=15)
-            marker = "ANISKIP_DIRECT_OK" if (private, offline) == ("0", "0") else "ANISKIP_BLOCKED_OK"
+            marker = "ANISKIP_DIRECT_OK" if (private, offline, enabled) == ("0", "0", True) else "ANISKIP_BLOCKED_OK"
             if result.returncode or marker not in result.stdout:
                 raise SystemExit(result.stdout + result.stderr)
-        print("Explicit AniList and direct MAL routing, and private/offline gates passed without HTTP")
+        print("All skip providers respect explicit consent and private/offline gates without HTTP")
 
 
 if __name__ == "__main__":
