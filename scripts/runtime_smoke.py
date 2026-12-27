@@ -20,7 +20,8 @@ local function msg(...) mp.commandv("script-message", ...) end
 local function advance()
     print("OBSERVATION=" .. utils.format_json({
         step=step, generation=state.generation, revision=state.revision,
-        subtitles=state.subtitles, picture=state.picture,
+        subtitles=state.subtitles, picture=state.picture, tier=state.tier,
+        shader_count=#(mp.get_property_native("glsl-shaders") or {}),
         deband=mp.get_property_bool("deband"), position=mp.get_property_number("playlist-pos")
     }))
     step, start = step + 1, mp.get_time()
@@ -129,9 +130,15 @@ def main():
             raise SystemExit("Missing runtime observations")
         if [row["position"] for row in observations] != [0,1,1,1,1,2,2,2,2,2,2,3]:
             raise SystemExit("Wrong playlist order")
-        for row, source in ((observations[0], "estimated"), (observations[9], "manual")):
-            workload = row["picture"]["workload"]
-            assert workload["source"] == source and workload.get("limit") is None, workload
+        # An unmeasured Auto workload must not be presented as a usable hardware estimate.
+        auto = observations[0]
+        assert auto["picture"]["workload"] == {"source": "unmatched", "limit": "lite"}, auto
+        assert auto["tier"] == "lite" and auto["shader_count"] == 0, auto
+        # Explicit Purist is a manual choice, not a measured limit.
+        manual = observations[9]
+        assert manual["picture"]["workload"]["source"] == "manual", manual
+        assert manual["picture"]["workload"].get("limit") is None, manual
+        assert manual["shader_count"] == 0, manual
         if any(row["picture"]["applied"]!="bypassed" or row["deband"] for row in observations[6:8]):
             raise SystemExit("Compare did not preserve base picture")
         if not observations[5]["deband"] or observations[8]["deband"]:
@@ -261,6 +268,7 @@ local mp=require "mp"
 local utils=require "mp.utils"
 local loaded_generation=nil
 local start=mp.get_time()
+local manual=os.getenv("NEON_TEST_WORKLOAD_MODE")=="manual"
 mp.add_periodic_timer(.05,function()
     local state=utils.parse_json(mp.get_property_native("user-data/neon/state","") or "")
     if mp.get_time()-start>5 then
@@ -271,8 +279,14 @@ mp.add_periodic_timer(.05,function()
     local workload=state and state.picture and state.picture.workload
     if not state then return end
     if not loaded_generation and state.generation>0 and mp.get_property_number("time-pos") then
-        if not workload or workload.limit~="lite" or workload.source~="unmatched" or state.tier~="lite" then
-            print("WORKLOAD_WRONG",utils.format_json(state))
+        local expected_source=manual and "manual" or "unmatched"
+        local expected_tier=manual and "high" or "lite"
+        local wrong_limit=not workload or (manual and workload.limit~=nil)
+            or (not manual and workload.limit~="lite")
+        local shaders=mp.get_property_native("glsl-shaders") or {}
+        if wrong_limit or workload.source~=expected_source or state.tier~=expected_tier
+            or (not manual and #shaders~=0) then
+            print("WORKLOAD_WRONG",utils.format_json(state),utils.format_json(shaders))
             mp.commandv("quit","1")
             return
         end
@@ -295,33 +309,55 @@ def workload_provenance_journey():
     _, plugin = locate_binaries()
     with tempfile.TemporaryDirectory(prefix="neon-workload-") as tmp:
         root = Path(tmp)
-        (root / "neon.toml").write_text("schema_version=2\n")
-        fingerprint = hashlib.sha256()
-        for name in ("ArtCNN_C4F16.glsl", "ArtCNN_C4F32.glsl", "CfL_Prediction_Lite.glsl",
-                     "CfL_Prediction.glsl"):
-            fingerprint.update(name.encode("ascii"))
-            fingerprint.update(b"\x00")
-        (root / "neon-calibration.json").write_text(json.dumps({
-            "source": [1280, 720], "cinema": "high", "fast": "balanced",
-            "width": 1920, "height": 1080, "api": "vulkan",
-            "shaders": fingerprint.hexdigest(),
-        }))
+        record = root / "neon-calibration.json"
+
+        def receipt(mode, names):
+            # Missing shader files are fingerprinted with a zero marker. These
+            # receipts have valid geometry/fingerprints but the null VO and
+            # different API cannot supply matching renderer evidence.
+            fingerprint = hashlib.sha256()
+            for name in names:
+                fingerprint.update(name.encode("ascii"))
+                fingerprint.update(b"\x00")
+            return {
+                "mode": mode,
+                "source": [1280, 720], "cinema": "high", "fast": "balanced",
+                "width": 1920, "height": 1080, "api": "vulkan",
+                "shaders": fingerprint.hexdigest(),
+            }
+
+        legacy = receipt("standard", ("ArtCNN_C4F16.glsl", "ArtCNN_C4F32.glsl",
+                                      "CfL_Prediction_Lite.glsl", "CfL_Prediction.glsl"))
+        chroma = receipt("standard-chroma", ("CfL_Prediction_Lite.glsl", "CfL_Prediction.glsl"))
         clip = root / "workload.mkv"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                         "color=size=160x90:duration=3", "-c:v", "mpeg4", str(clip)],
                        check=True, timeout=20)
         driver = root / "workload.lua"
         driver.write_text(WORKLOAD_DRIVER)
-        result = subprocess.run([
-            "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
-            "--vo=null", "--ao=null", "--gpu-api=opengl", "--pause", "--idle=yes",
-            "--term-status-msg=", str(clip)
-        ], env=dict(os.environ, NEON_PRIVATE="1", NEON_OFFLINE="1"),
-            text=True, capture_output=True, timeout=15)
-        if result.returncode or "WORKLOAD_OK" not in result.stdout:
-            raise SystemExit(result.stdout + result.stderr)
-        print("Unmatched calibration reports Lite safety cap and clears on stop")
-
+        for name, calibration, manual in (
+            ("no receipt", None, False),
+            ("hardware estimate only", "high", False),
+            ("legacy receipt with unmatched renderer", legacy, False),
+            ("chroma receipt with unmatched renderer", chroma, False),
+            ("explicit fixed High", None, True),
+        ):
+            record.unlink(missing_ok=True)
+            if calibration is not None:
+                record.write_text(json.dumps(calibration))
+            (root / "neon.toml").write_text(
+                f'schema_version=2\n[hardware]\ntier="{("high" if manual else "auto")}"\n'
+                'battery_guard=false\ndrop_governor=false\n')
+            result = subprocess.run([
+                "mpv", f"--config-dir={root}", f"--script={plugin}", f"--script={driver}",
+                "--vo=null", "--ao=null", "--gpu-api=opengl", "--pause", "--idle=yes",
+                "--term-status-msg=", str(clip)
+            ], env=dict(os.environ, NEON_PRIVATE="1", NEON_OFFLINE="1",
+                        NEON_TEST_WORKLOAD_MODE="manual" if manual else "auto"),
+                text=True, capture_output=True, timeout=15)
+            if result.returncode or "WORKLOAD_OK" not in result.stdout:
+                raise SystemExit(f"{name}:\n" + result.stdout + result.stderr)
+            print(f"Workload provenance and stop cleanup passed: {name}")
 
 ANISKIP_DRIVER = r"""
 local mp=require "mp"
