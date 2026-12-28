@@ -32,6 +32,7 @@ pub(super) fn style(ctx: &egui::Context) {
             v.extreme_bg_color = rgb(base);
             v.faint_bg_color = rgb(panel);
             v.override_text_color = Some(rgb(text));
+            v.text_cursor.stroke.color = rgb(text);
             v.weak_text_color = Some(rgb(muted));
             v.error_fg_color = rgb(if dark { 0xf38c88 } else { 0xb42318 });
             v.hyperlink_color = rgb(text);
@@ -272,6 +273,8 @@ pub(super) fn about_link(ui: &mut egui::Ui, title: &str, url: &str) {
 }
 
 pub(super) fn search_icon(ui: &egui::Ui, c: egui::Pos2) {
+    // The circle's visual mass sits above its diagonal handle.
+    let c = c + egui::vec2(0.0, 0.5);
     let p = ui.painter();
     let stroke = egui::Stroke::new(1.4_f32, ui.visuals().weak_text_color());
     p.circle_stroke(c - egui::vec2(1.5, 1.5), 4.2, stroke);

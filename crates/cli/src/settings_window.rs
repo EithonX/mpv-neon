@@ -198,6 +198,10 @@ fn matches_search(desc: &SettingDescriptor, query: &str) -> bool {
     .contains(query)
 }
 
+fn content_column_width(available: f32) -> f32 {
+    (available - 12.0).clamp(1.0, 740.0)
+}
+
 fn reveal_focus(response: egui::Response) -> egui::Response {
     if response.gained_focus() {
         response.scroll_to_me(None);
@@ -2281,20 +2285,17 @@ impl App {
         } else {
             204.0
         };
+        let mut field_focus = None;
         egui::SidePanel::left("sections")
             .resizable(false)
             .exact_width(rail_width)
             .frame(
                 egui::Frame::new()
                     .fill(ctx.style().visuals.faint_bg_color)
-                    .inner_margin(egui::Margin::symmetric(11, 14))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        ctx.style().visuals.widgets.noninteractive.bg_stroke.color,
-                    )),
+                    .inner_margin(egui::Margin::symmetric(11, 14)),
             )
             .show(ctx, |ui| {
-                egui::Frame::new()
+                let search_frame = egui::Frame::new()
                     .fill(ui.visuals().panel_fill)
                     .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
                     .corner_radius(5)
@@ -2322,16 +2323,34 @@ impl App {
                                 .add_sized(
                                     [(ui.available_width() - shortcut_width).max(76.0), 26.0],
                                     egui::TextEdit::singleline(&mut self.search)
+                                        .id_salt("settings-search")
                                         .frame(false)
-                                        .hint_text(
-                                            RichText::new("Search settings").weak().size(12.0),
-                                        ),
+                                        .font(egui::FontId::proportional(12.0))
+                                        .vertical_align(egui::Align::Center)
+                                        // Keep the same hit area while centering
+                                        // the text's optical ink, not its ascender box.
+                                        .margin(egui::Margin {
+                                            left: 4,
+                                            right: 4,
+                                            top: 1,
+                                            bottom: 3,
+                                        })
+                                        .hint_text(RichText::new("Search settings").weak()),
                                 )
                                 .on_hover_text(if cfg!(target_os = "macos") {
                                     "Search settings · ⌘K"
                                 } else {
                                     "Search settings · Ctrl+K"
                                 });
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    egui::Id::new("settings-search-field"),
+                                    search.rect,
+                                );
+                                data.insert_temp(egui::Id::new("settings-search-id"), search.id);
+                                data.insert_temp(egui::Id::new("settings-search-icon"), rect);
+                            });
                             if !shortcut.is_empty() {
                                 ui.label(RichText::new(shortcut).monospace().size(9.5).weak());
                             }
@@ -2343,16 +2362,45 @@ impl App {
                             {
                                 search.request_focus();
                             }
-                            if search.has_focus() {
-                                ui.painter().rect_stroke(
-                                    ui.min_rect().expand(3.0),
-                                    4.0,
-                                    egui::Stroke::new(1.0_f32, ui_accent(ui)),
-                                    egui::StrokeKind::Outside,
-                                );
-                            }
-                        });
+                            (search.has_focus(), search.id)
+                        })
+                        .inner
                     });
+                let (search_focused, search_id) = search_frame.inner;
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new("settings-search-frame"),
+                        search_frame.response.rect,
+                    );
+                });
+                let search_pointer = self.dialog.is_none()
+                    && self.language.is_none()
+                    && !egui::Popup::is_any_open(ctx)
+                    && ui.rect_contains_pointer(search_frame.response.rect);
+                let focus_from_field = search_pointer
+                    && ctx.input(|i| {
+                        i.pointer.button_pressed(egui::PointerButton::Primary)
+                            || i.pointer.primary_clicked()
+                    });
+                if search_pointer {
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
+                }
+                // Do not put a clickable overlay over TextEdit: its own caret
+                // and selection still own pointer events. The surrounding field
+                // (including its non-interactive magnifier and shortcut) focuses
+                // the same editor.
+                if focus_from_field {
+                    field_focus = Some(search_id);
+                }
+                if search_focused || focus_from_field {
+                    ui.painter().rect_stroke(
+                        search_frame.response.rect,
+                        5.0,
+                        egui::Stroke::new(1.0_f32, ui_accent(ui)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.add_space(9.0);
                 let nav_height = (ui.available_height() - 72.0).max(64.0);
                 egui::ScrollArea::vertical()
@@ -2409,46 +2457,65 @@ impl App {
                     .weak(),
                 );
             });
-        if self.draft.dirty() || self.notice.is_some() {
-            egui::TopBottomPanel::bottom("draft_footer").show(ctx, |ui| {
-                if let Some((message, error)) = self.notice.clone() {
-                    ui.horizontal_wrapped(|ui| {
-                        let color = if error {
-                            ui.visuals().error_fg_color
-                        } else {
-                            ui.visuals().weak_text_color()
-                        };
-                        ui.label(RichText::new(message).color(color).small());
-                        if ui.button("Dismiss").clicked() {
-                            self.notice = None;
-                        }
-                    });
-                }
-                if self.draft.dirty() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Unsaved preferences").strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(primary("Apply")).clicked()
-                                && let Err(error) = self.apply(ctx)
-                            {
-                                self.result(Err(error), "");
-                            }
-                            if ui.button("Review").clicked() {
-                                self.open_dialog(Dialog::Review);
-                            }
-                            if ui.button("Discard").clicked() {
-                                self.open_dialog(Dialog::Discard);
-                            }
-                        });
-                    });
-                }
-            });
-        }
         let margin = if ctx.content_rect().width() < 700.0 {
             15
         } else {
             28
         };
+        if self.draft.dirty() || self.notice.is_some() {
+            egui::TopBottomPanel::bottom("draft_footer")
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.panel_fill)
+                        .inner_margin(egui::Margin::symmetric(margin, 8)),
+                )
+                .show(ctx, |ui| {
+                    centered_column(ui, content_column_width(ui.available_width()), |ui| {
+                        if let Some((message, error)) = self.notice.clone() {
+                            ui.horizontal_wrapped(|ui| {
+                                let color = if error {
+                                    ui.visuals().error_fg_color
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                };
+                                ui.label(RichText::new(message).color(color).small());
+                                if ui.button("Dismiss").clicked() {
+                                    self.notice = None;
+                                }
+                            });
+                        }
+                        if self.draft.dirty() {
+                            let mut actions = |ui: &mut egui::Ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(primary("Apply")).clicked()
+                                            && let Err(error) = self.apply(ctx)
+                                        {
+                                            self.result(Err(error), "");
+                                        }
+                                        if ui.button("Review").clicked() {
+                                            self.open_dialog(Dialog::Review);
+                                        }
+                                        if ui.button("Discard").clicked() {
+                                            self.open_dialog(Dialog::Discard);
+                                        }
+                                    },
+                                );
+                            };
+                            if ui.available_width() < 380.0 {
+                                ui.label(RichText::new("Unsaved preferences").strong());
+                                actions(ui);
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Unsaved preferences").strong());
+                                    actions(ui);
+                                });
+                            }
+                        }
+                    });
+                });
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2458,7 +2525,7 @@ impl App {
             .show(ctx, |ui| {
                 // Reserve a gutter even while the floating scroll thumb is inactive.
                 // The heading and cards share the same bounded, centered column.
-                let width = (ui.available_width() - 12.0).clamp(1.0, 740.0);
+                let width = content_column_width(ui.available_width());
                 let about = self.page == Page::About && self.search.trim().is_empty();
                 if !about {
                     centered_column(ui, width, |ui| self.heading(ui));
@@ -2488,6 +2555,15 @@ impl App {
             });
         self.language_dialog(ctx);
         self.dialogs(ctx);
+        // The central scroll area's focus lookup reads the editor response.
+        // egui treats a click outside the editor's own text rect as focus loss,
+        // so focus the surrounding field after all widget responses are read.
+        if self.dialog.is_none()
+            && self.language.is_none()
+            && let Some(id) = field_focus
+        {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
     }
 }
 
@@ -4646,6 +4722,169 @@ mod tests {
                     ratio >= 6.0,
                     "{theme:?} error text contrast {ratio:.2} is too low"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn search_hint_and_editable_text_share_optical_baseline_and_selection() {
+        fn text_shape<'a>(
+            shape: &'a egui::Shape,
+            value: &str,
+        ) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == value => Some(text),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_shape(shape, value))
+                }
+                _ => None,
+            }
+        }
+        let (paths, _cleanup) = native_test_paths("search-baseline", "schema_version=2\n");
+        for scale in [1.0, 1.25, 1.5] {
+            for size in [egui::vec2(1060.0, 710.0), egui::vec2(560.0, 440.0)] {
+                let ctx = egui::Context::default();
+                style(&ctx);
+                let mut app = App::new(
+                    settings::Draft::open(&paths).unwrap(),
+                    Page::Subtitles,
+                    &ctx,
+                );
+                let mut tick = 0.0;
+                let mut frame = |app: &mut App, events| {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        time: Some(tick),
+                        events,
+                        ..Default::default()
+                    };
+                    tick += 0.1;
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    ctx.run(input, |ctx| app.render(ctx))
+                };
+                frame(&mut app, vec![]);
+                let empty = frame(&mut app, vec![]);
+                let field = clip(&ctx, "settings-search-field");
+                let icon = clip(&ctx, "settings-search-icon");
+                let hint = empty
+                    .shapes
+                    .iter()
+                    .find_map(|shape| text_shape(&shape.shape, "Search settings"))
+                    .unwrap();
+                let ink = hint.galley.mesh_bounds.translate(hint.pos.to_vec2());
+                assert!(field.contains_rect(ink), "hint clipped at {scale}: {ink:?}");
+                assert!(
+                    (hint.pos.y + hint.galley.rect.center().y - (field.center().y - 1.0)).abs()
+                        <= 1.0 / scale
+                );
+                assert!((icon.center().y - field.center().y).abs() <= 1.0 / scale);
+                let id = ctx
+                    .data(|data| data.get_temp::<egui::Id>(egui::Id::new("settings-search-id")))
+                    .unwrap();
+                let outer = clip(&ctx, "settings-search-frame");
+                for point in [
+                    icon.center(),
+                    outer.left_center() + egui::vec2(2.0, 0.0),
+                    outer.right_center() - egui::vec2(2.0, 0.0),
+                ] {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    for pressed in [true, false] {
+                        frame(
+                            &mut app,
+                            vec![
+                                egui::Event::PointerMoved(point),
+                                egui::Event::PointerButton {
+                                    pos: point,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                    assert!(
+                        ctx.memory(|memory| memory.has_focus(id)),
+                        "field click at {point:?} must focus actual editor"
+                    );
+                }
+                ctx.memory_mut(|memory| memory.surrender_focus(id));
+                let key = |key, modifiers| {
+                    vec![
+                        egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                        },
+                        egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: false,
+                            repeat: false,
+                            modifiers,
+                        },
+                    ]
+                };
+                frame(&mut app, key(egui::Key::K, egui::Modifiers::COMMAND));
+                frame(&mut app, vec![egui::Event::Text("Search settings".into())]);
+                let typed = frame(&mut app, vec![]);
+                assert_eq!(app.search, "Search settings");
+                let text = typed
+                    .shapes
+                    .iter()
+                    .find_map(|shape| text_shape(&shape.shape, "Search settings"))
+                    .unwrap();
+                assert!(
+                    (text.pos.y - hint.pos.y).abs() <= 1.0 / scale,
+                    "typed text jumps from hint at {scale}"
+                );
+                assert_eq!(
+                    text.galley.job.sections[0].format.font_id,
+                    hint.galley.job.sections[0].format.font_id
+                );
+                frame(&mut app, key(egui::Key::A, egui::Modifiers::COMMAND));
+                assert!(ctx.memory(|memory| memory.has_focus(id)));
+                let range = egui::TextEdit::load_state(&ctx, id)
+                    .unwrap()
+                    .cursor
+                    .char_range()
+                    .unwrap();
+                assert_eq!(
+                    range.primary.index.abs_diff(range.secondary.index),
+                    app.search.chars().count()
+                );
+                // A click inside the selected text must still be delivered to
+                // TextEdit itself, positioning its caret instead of an overlay.
+                let point = field.left_center() + egui::vec2(14.0, 0.0);
+                for pressed in [true, false] {
+                    frame(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(point),
+                            egui::Event::PointerButton {
+                                pos: point,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                let caret = egui::TextEdit::load_state(&ctx, id)
+                    .unwrap()
+                    .cursor
+                    .char_range()
+                    .unwrap();
+                assert_eq!(caret.primary.index, caret.secondary.index);
+                assert!(caret.primary.index < app.search.chars().count());
+                frame(&mut app, key(egui::Key::Escape, egui::Modifiers::NONE));
+                assert!(app.search.is_empty());
+                assert!(!app.draft.dirty());
             }
         }
     }
