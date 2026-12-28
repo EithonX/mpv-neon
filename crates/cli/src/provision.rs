@@ -1763,7 +1763,7 @@ pub fn current_release_target() -> (&'static str, &'static str) {
     }
 }
 
-fn valid_beta(tag: &str) -> bool {
+pub(crate) fn valid_beta(tag: &str) -> bool {
     let Some((version, number)) = tag.strip_prefix('v').and_then(|v| v.split_once("-beta.")) else {
         return false;
     };

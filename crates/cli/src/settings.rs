@@ -146,6 +146,21 @@ impl ConfigFile {
 }
 
 pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitCode, String>> {
+    file_action_with_editor(paths, action, false)
+}
+
+pub fn terminal_file_action(
+    paths: &InstallPaths,
+    action: &Action,
+) -> Option<Result<ExitCode, String>> {
+    file_action_with_editor(paths, action, true)
+}
+
+fn file_action_with_editor(
+    paths: &InstallPaths,
+    action: &Action,
+    wait_for_editor: bool,
+) -> Option<Result<ExitCode, String>> {
     if let Action::Import {
         file,
         apply: true,
@@ -174,6 +189,9 @@ pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitC
         if !edit {
             println!("{}", path.display());
             return Ok(ExitCode::SUCCESS);
+        }
+        if atomic::has_transaction_journal(&paths.root_dir) {
+            return Err("An update is incomplete. Run neon doctor to inspect or neon update to recover before editing.".into());
         }
         if !paths.config_dir.is_dir()
             || (!matches!(target, ConfigFile::User | ConfigFile::UserInput) && metadata.is_none())
@@ -206,23 +224,62 @@ pub fn file_action(paths: &InstallPaths, action: &Action) -> Option<Result<ExitC
                 return Err("The configuration changed during review. Retry.".into());
             }
         }
-        let editor = std::env::var_os("EDITOR").unwrap_or_else(|| {
-            if cfg!(windows) {
-                "notepad.exe"
-            } else if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
+        // Desktop file openers cannot open a nonexistent override. Create only the
+        // explicitly requested file and never replace an existing or linked path.
+        if metadata.is_none() {
+            let _manager = atomic::lock(&paths.root_dir)?;
+            if atomic::has_transaction_journal(&paths.root_dir) {
+                return Err(
+                    "An update is incomplete. Recover it before creating an override.".into(),
+                );
             }
-            .into()
-        });
-        neon_core::child_env::command(editor)
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Open editor: {e}"))?;
+            atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(&path)
+                .map_err(|e| format!("Create override {}: {e}", path.display()))?;
+            atomic::sync_dir(&paths.config_dir);
+            if wait_for_editor {
+                println!(
+                    "Created override: {}",
+                    ui::single_line(&path.to_string_lossy())
+                );
+            }
+        }
+        let editor = std::env::var_os("EDITOR")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "notepad.exe"
+                } else if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                }
+                .into()
+            });
+        let mut command = neon_core::child_env::command(&editor);
+        command.arg(&path);
+        if wait_for_editor {
+            let status = command.status().map_err(|e| format!("Open editor: {e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "Editor exited unsuccessfully ({status}). Review {} before applying changes.",
+                    path.display()
+                ));
+            }
+        } else {
+            command.spawn().map_err(|e| format!("Open editor: {e}"))?;
+        }
         if target.generated() {
             println!(
-                "Generated configuration opened. Persistent overrides belong in {}.",
+                "Editor launched. Persistent overrides belong in {}.",
                 if matches!(target, ConfigFile::Mpv) {
                     "user.conf"
                 } else {
@@ -584,10 +641,23 @@ fn migrate(
             return Err(format!("{LEGACY_CHOICE} Then use --apply."));
         }
         commit(paths, raw, &updated)?;
+        ui::outro("Preferences migrated. Reopen Neon to use the updated configuration.");
     } else {
         println!("Preview only. Applying backs up the original.\n{updated}");
     }
     Ok(())
+}
+
+pub fn print_reference() {
+    print!("{}", render_settings_reference(&NeonConfig::default()));
+}
+
+fn report_edit(original: &str, updated: &str, message: &str) {
+    if original == updated {
+        ui::outro("Preferences already match. Nothing changed.");
+    } else {
+        ui::outro(message);
+    }
 }
 
 pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
@@ -601,6 +671,11 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
             NeonConfig::from_install(&previous, &paths.config_dir).map_err(|e| e.to_string())?;
             if apply {
                 commit(paths, &raw, &previous)?;
+                report_edit(
+                    &raw,
+                    &previous,
+                    "Previous preferences restored. Reopen Neon to use them.",
+                );
             } else {
                 println!("Previous settings (use --apply to restore)\n{previous}");
             }
@@ -621,7 +696,7 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
         Action::Path { .. } | Action::Edit { .. } => {
             unreachable!("file actions are handled before locking")
         }
-        Action::Reference => print!("{}", render_settings_reference(&NeonConfig::default())),
+        Action::Reference => print_reference(),
         Action::Show => print!(
             "{}",
             load_existing_config(paths)?
@@ -698,11 +773,23 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
                 })
                 .map_err(|e| e.to_string())?;
             commit(paths, &raw, &updated)?;
+            let message = if section == "updates" && key == "channel" {
+                "Release channel saved. Run neon check to compare it."
+            } else {
+                "Preference saved. Reopen Neon to apply it."
+            };
+            report_edit(&raw, &updated, message);
         }
         Action::Reset { key } => {
             let (section, key) = key.split_once('.').ok_or("Use section.key")?;
             let updated = reset_toml_leaf(&raw, section, key).map_err(|e| e.to_string())?;
             commit(paths, &raw, &updated)?;
+            let message = if section == "updates" && key == "channel" {
+                "Release channel reset to the release default. Run neon check to compare it."
+            } else {
+                "Preference reset to the release default. Reopen Neon to apply it."
+            };
+            report_edit(&raw, &updated, message);
         }
         Action::Export {
             file,
@@ -716,6 +803,10 @@ pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
                 preserve_legacy_values,
                 true,
             )?;
+            println!(
+                "Preferences exported to {}. Device measurements were not included.",
+                ui::single_line(&file.to_string_lossy())
+            );
         }
         Action::Import {
             file,

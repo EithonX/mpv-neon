@@ -9,11 +9,20 @@ If an interrupted update cannot be recovered normally, `neon recover journal` re
 
 | Command | Description |
 | :--- | :--- |
-| `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Create a new installation with plugin, UI, pinned assets and Windows runtime binaries, then register desktop launchers. Existing installations use `update` or `repair`. |
+| `neon install [--tier <auto\|lite\|balanced\|high>] [--preset <default\|potplayer>] [--channel <stable\|beta>] [--bundle-dir <path>] [--offline] [--skip-binaries] [--skip-calibrate]` | Create a new installation with plugin, UI, pinned assets and Windows runtime binaries, then register desktop launchers. Fresh installs from a beta manager follow beta unless a channel is explicitly chosen; existing preferences keep their selected channel. Existing installations use `update` or `repair`. |
 | `neon update [--channel <stable\|beta>] [--offline\|--force] [--yes]` | Update managed files. Offline mode recompiles configuration. Force bypasses download reuse |
-| `neon check` | Compare the selected channel with the installed release; inspect managed files and generated settings without installing anything |
+| `neon check [--json]` | Compare the selected channel with the installed release, show the release notes link and inspect local managed files without installing anything |
+| `neon status [--json]` | Inspect the local release receipt and configuration without contacting release servers |
+| `neon repair [--yes]` | Restore the exact recorded release after review; requires a valid installed tag and checksum |
 | `neon open [--private] [--safe] [--disk-buffer] [--online-previews] [paths...]` | Start the installed player after verifying its core playback files. Private suppresses Neon history, saved moments, preferences, chapter lookups and title requests. Safe explicitly opens mpv without Neon scripts or user configuration |
+| `neon inspect <file> [--display <width>x<height>] [--json]` | Preview treatment from local media metadata; no playback or benchmark |
+| `neon history [--search <text>] [--json]` | Browse local history; use `resume <id>`, `repair` or `clear` where appropriate |
+| `neon moments [repair\|clear]` | Inspect or manage local moments, including unavailable media |
+| `neon settings [--terminal]` | Open desktop or terminal preferences |
+| `neon config <action>` | Reference, inspect, edit or transfer preferences; use `neon config --help` for all actions |
 | `neon rollback [snapshot] [--yes]` | Restore the latest or named snapshot without touching user overrides |
+| `neon recover <journal\|ownership> [--yes]` | Review damaged installation records, preserving current files and backups |
+| `neon cache [--json]` | Report cache sizes and verification; `neon cache clear` removes only the verified release archive after confirmation |
 | `neon calibrate [--workload <mode>] [--bit-depth 8\|10]` | Measure the selected SDR render workload and save verified limits |
 | `neon apply` | Recompile `mpv.conf`, `input.conf`, and `script-opts/*.conf` from `neon.toml` |
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
@@ -149,7 +158,7 @@ neon config export preferences.toml
 neon config import preferences.toml
 ```
 
-Import previews the replacement. Add `--apply` to review and confirm the full replacement. Use `--apply --yes` for unattended imports. Run `neon config reference` for available keys, `neon config show` for effective settings or `neon config edit` to open the file. Set `EDITOR` to an executable path to choose an editor.
+Import previews the replacement. Add `--apply` to review and confirm the full replacement. Use `--apply --yes` for unattended imports. Run `neon config reference` for available keys, `neon config show` for effective settings or `neon config edit` to open the file. Set `EDITOR` to an executable path to choose an editor. The terminal command waits for the editor or system opener and reports a failure exit; the desktop preferences window launches it asynchronously. Opening a missing `user.conf` or `user-input.conf` from `neon config edit` creates only that empty override. `neon config reference` is available even before installation.
 
 First-run setup presents a review with recommended preferences. Use Up/Down and Enter to customize, Escape to go back, and Ctrl+C to cancel before installing. Language selection supports search, Space to toggle and Alt+Up/Down to reorder. Online skip lookups are off by default in both interactive and unattended setup; opt in to share a provided MyAnimeList ID, episode and duration with AniSkip, explicitly submit a title to AniList, or send an IMDb ID and duration to SkipDB. The existing `skip.aniskip` key controls all three providers; disabling it hides and blocks their lookups. Set `NEON_NONINTERACTIVE=1` for unattended setup or `--plain` for numbered prompts. Local playback history excludes URLs, including authenticated streams. Only unfinished local media appears under Continue watching. Neon removes GitHub credentials from its child processes, and removes subtitle-provider credentials from private, safe and offline player launches and its managed helpers and editors. Regular online playback retains provider credentials for explicit lookups; other mpv scripts and built-in helpers are not isolated from the player environment. Private mode does not conceal playback from a media host.
 
@@ -316,8 +325,7 @@ unverified manager. If the installed receipt is missing or corrupt, preserve
 your personal files and recover a verified backup or install into a new directory.
 
 `neon status` is offline; `neon check` compares with the selected channel. Both inspect the installed release and configuration, not runtime compatibility. Normal playback requires a verified mpv 0.42 or newer; run `neon doctor` to diagnose the runtime. On Windows, a verified alternate runtime is reported by `status` and `doctor`; `update` retries the preferred pinned build, including when the Neon release is already current.
-Both return a failure exit status for unverified local integrity or configuration
-drift. A network error is not reported as a current release.
+Both report the target installation path and manager version; an online comparison includes a link to the published release. Both return a failure exit status for unverified local integrity or configuration drift. A network error is reported separately from local inspection, never as a current release. The quality profile ceiling is a stored cap, not a claim that the current media qualifies for those shaders. An incomplete cache listing or an unverified release download also returns failure without removing anything.
 `neon repair` uses the exact recorded release tag and archive checksum rather
 than silently upgrading. `neon history` lists local records by stable ID;
 `neon history resume ID` and the home-screen Resume command seek only after verifying the current local file, duration and saved history entry. Changed durations, alternate editions or unavailable positions do not receive stale seeks. Existing history matches the path and duration, not a full file fingerprint. New records carry an opaque identity that survives progress updates, not deletion and recreation. Legacy entries use exact snapshots until saved again; relist history after upgrading. A small random deletion marker contains no media information and is removed by uninstall --purge-user. Concurrent protection requires current Neon players; older players must be closed before edits. Normal Open file does not request Neon resume.

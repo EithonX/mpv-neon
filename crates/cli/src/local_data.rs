@@ -343,6 +343,32 @@ fn history_id(entry: &HistoryEntry) -> String {
         .to_owned()
 }
 
+fn has_resume_position(entry: &HistoryEntry) -> bool {
+    entry.time_pos.is_finite()
+        && entry.duration.is_finite()
+        && entry.duration > 30.0
+        && entry.time_pos > 5.0
+        && entry.time_pos < entry.duration - 5.0
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResumeState {
+    Unavailable,
+    NoPosition,
+    Ready,
+}
+
+fn resume_state(entry: &HistoryEntry) -> ResumeState {
+    if !Path::new(&entry.path).is_file() {
+        ResumeState::Unavailable
+    } else if !has_resume_position(entry) {
+        ResumeState::NoPosition
+    } else {
+        ResumeState::Ready
+    }
+}
+
 fn local_entries(raw: &str) -> Vec<HistoryEntry> {
     parse_watch_history(raw, MAX_HISTORY_RECORDS)
         .into_iter()
@@ -397,16 +423,14 @@ pub fn history(
             if matching.next().is_some() {
                 return Err("Ambiguous history identifier. Open the file directly.".into());
             }
-            if !Path::new(&entry.path).is_file() {
-                return Err("Media file is no longer available.".into());
-            }
-            if !entry.time_pos.is_finite()
-                || !entry.duration.is_finite()
-                || entry.duration <= 30.0
-                || entry.time_pos <= 5.0
-                || entry.time_pos >= entry.duration - 5.0
-            {
-                return Err("No saved resume position. Open the file directly to play it.".into());
+            match resume_state(entry) {
+                ResumeState::Unavailable => return Err("Media file is no longer available.".into()),
+                ResumeState::NoPosition => {
+                    return Err(
+                        "No saved resume position. Open the file directly to play it.".into(),
+                    );
+                }
+                ResumeState::Ready => {}
             }
             crate::cmd_open(
                 paths,
@@ -439,7 +463,7 @@ pub fn history(
             if json {
                 let rows: Vec<_> = entries
                     .iter()
-                    .map(|(_, e)| serde_json::json!({"id": history_id(e), "item":e}))
+                    .map(|(_, e)| serde_json::json!({"id": history_id(e), "item":e, "resume": resume_state(e)}))
                     .collect();
                 println!(
                     "{}",
@@ -456,21 +480,30 @@ pub fn history(
                 );
             } else {
                 println!("Recently watched\n");
+                let mut resumable = false;
                 for (_, e) in entries {
                     let percent = e.progress * 100.0;
+                    let status = match resume_state(e) {
+                        ResumeState::Unavailable => " · unavailable",
+                        ResumeState::NoPosition => " · no resume position",
+                        ResumeState::Ready => {
+                            resumable = true;
+                            ""
+                        }
+                    };
                     println!(
                         "{}  {}  ·  {:.0}%{}",
                         history_id(e),
                         ui::single_line(&e.title),
                         percent,
-                        if Path::new(&e.path).is_file() {
-                            ""
-                        } else {
-                            " · unavailable"
-                        }
+                        status
                     );
                 }
-                println!("\nResume with neon history resume <id>.");
+                if resumable {
+                    println!("\nResume with neon history resume <id>.");
+                } else {
+                    println!("\nNo resumable local items. Open available media directly.");
+                }
             }
         }
     }
@@ -508,6 +541,15 @@ fn cache_size(paths: &InstallPaths, folder: &Path) -> Result<u64, String> {
         }
         atomic::validate_destination_ancestors(&paths.root_dir, &path)?;
         match std::fs::symlink_metadata(&path) {
+            #[cfg(windows)]
+            Ok(meta)
+                if {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0
+                } =>
+            {
+                return Err("Cache contains redirected or special files.".into());
+            }
             Ok(meta) if meta.is_dir() && !meta.is_symlink() => {
                 for child in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
                     stack.push(child.map_err(|e| e.to_string())?.path());
@@ -581,10 +623,12 @@ pub fn cache(
             let bytes = before.as_ref().map_or(0, |(size, _)| *size);
             let shader = cache_size(paths, &paths.config_dir.join("cache/shaders"));
             let calibration = crate::calibration_cache::owned_size(paths);
+            let incomplete = shader.is_err() || calibration.is_err();
+            let unverified = before.is_some() && !verified;
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"release_bytes":bytes,"release_verified":verified,"shader_bytes":shader.as_ref().ok(),"shader_error":shader.err(),"calibration_shader_bytes":calibration.as_ref().ok(),"calibration_shader_error":calibration.err(),"active_stream_buffers":"not inspected or removed"})
+                    serde_json::json!({"status":if incomplete { "partial" } else if unverified { "unverified" } else { "ok" },"release_present":before.is_some(),"release_bytes":bytes,"release_verified":verified,"shader_bytes":shader.as_ref().ok(),"shader_error":shader.err(),"calibration_shader_bytes":calibration.as_ref().ok(),"calibration_shader_error":calibration.err(),"active_stream_buffers":"not inspected or removed"})
                 );
             } else {
                 println!(
@@ -592,7 +636,7 @@ pub fn cache(
                     provision::format_size(bytes),
                     if verified {
                         " · verified"
-                    } else if bytes > 0 {
+                    } else if unverified {
                         " · unverified"
                     } else {
                         ""
@@ -610,10 +654,17 @@ pub fn cache(
                 println!("Stream buffers    Temporary; released by playback.");
                 if verified {
                     println!("\nRun neon cache clear to remove the verified release download.");
+                } else if unverified {
+                    println!(
+                        "\nRelease download could not be verified. Run neon doctor; this file will not be cleared."
+                    );
                 }
                 println!(
                     "Shader and reader files are not cleared while playback could be using them."
                 );
+            }
+            if incomplete || unverified {
+                return Ok(ExitCode::FAILURE);
             }
         }
     }

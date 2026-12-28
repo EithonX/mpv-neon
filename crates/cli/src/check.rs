@@ -1,8 +1,5 @@
-use crate::{
-    InstallPaths, Manifest, install_files_complete, launch, load_existing_config, provision,
-    settings, ui,
-};
-use neon_core::config::UpdateChannel;
+use crate::{InstallPaths, Manifest, install_files_complete, launch, provision, settings, ui};
+use neon_core::config::{NeonConfig, UpdateChannel, sparse::SparseConfig};
 use serde::Serialize;
 use std::process::ExitCode;
 
@@ -109,6 +106,7 @@ impl Report {
     fn text(&self, verbose: bool) -> String {
         let mut out = format!("{}\n", self.title());
         let installed = self.installed.as_deref().unwrap_or("unknown release");
+        let identity_known = self.installed.is_some() && self.installed_checksum.is_some();
         let additional_profiles = self.installed.is_some() && !self.quality_profiles_ready;
         let alternate_runtime = !self.runtime_alternates.is_empty();
         if matches!(self.status, State::NewRelease | State::OlderRelease) {
@@ -120,6 +118,17 @@ impl Report {
             ));
         } else {
             out.push_str(&format!("Neon {installed} · {}\n", self.channel));
+        }
+        if !matches!(self.status, State::NewRelease | State::OlderRelease)
+            && let Some(available) = &self.available
+            && self.installed.as_ref() != Some(available)
+        {
+            out.push_str(&format!("Available: {available}\n"));
+        }
+        if let Some(available) = &self.available {
+            out.push_str(&format!(
+                "Release notes: https://github.com/EithonX/mpv-neon/releases/tag/{available}\n"
+            ));
         }
         if self.managed_files_verified && self.configuration_matches {
             if self.status == State::ReleaseChecksumMismatch {
@@ -151,8 +160,13 @@ impl Report {
                 }
                 out.push('\n');
                 if self.generated_receipt_pending {
-                    out.push_str("Open Neon once to complete the local upgrade step. Check again when online.\n");
+                    out.push_str("Open Neon once to complete the local upgrade step.\n");
+                } else if !identity_known || !self.managed_files_verified {
+                    out.push_str("Run neon doctor to inspect local installation health.\n");
+                } else if !self.configuration_matches {
+                    out.push_str("Run neon apply to rebuild local configuration.\n");
                 }
+                out.push_str("Check again when online.\n");
             }
             State::ConfigDrift => {
                 if additional_profiles || alternate_runtime {
@@ -170,20 +184,25 @@ impl Report {
                     out.push_str("\nRun neon update once more to finish setup and prepare all picture profiles.\n");
                 }
             }
+            State::UnverifiedBuild if !identity_known => {
+                out.push_str("\nRun neon doctor to inspect the release receipt. Exact-release repair requires a valid installed tag and checksum. With verified ownership, neon update can review a known target; otherwise restore a verified backup or install into a new directory.\n")
+            }
             _ if !self.managed_files_verified || self.status == State::UnverifiedBuild => {
-                out.push_str("\nRun neon doctor to inspect installation health, or neon repair to restore a verified release.\n")
+                out.push_str("\nRun neon doctor to inspect installation health, or neon repair to restore the recorded release.\n")
             }
             _ if !self.configuration_matches => {
                 out.push_str("\nRun neon apply to rebuild configuration.\n")
             }
             _ => {}
         }
-        if self.status == State::LocalVerified || self.status == State::LocalAttention {
-            out.push_str(&format!(
-                "Quality profile: {} ({})\nRemote release: not checked.\nPlayback runtime: not checked (neon doctor).\n",
-                self.quality_profile, self.quality_profile_source
-            ));
+        out.push_str(&format!(
+            "Quality profile ceiling: {} ({})\n",
+            self.quality_profile, self.quality_profile_source
+        ));
+        if self.available.is_none() && self.remote_error.is_none() {
+            out.push_str("Remote release: not checked.\n");
         }
+        out.push_str("Playback runtime: not checked (neon doctor).\n");
         if additional_profiles
             && !(self.generated_receipt_pending
                 && !alternate_runtime
@@ -207,12 +226,34 @@ impl Report {
             }
         }
         if verbose {
-            out.push_str(&format!("\nManager          {}\nInstalled hash   {}\nAvailable hash   {}\nQuality profile  {}\n", self.manager_version, self.installed_checksum.as_deref().unwrap_or("missing or invalid"), self.available_checksum.as_deref().unwrap_or("unknown"), self.quality_profile));
+            out.push_str(&format!(
+                "\nInstalled hash   {}\nAvailable hash   {}\n",
+                self.installed_checksum
+                    .as_deref()
+                    .unwrap_or("missing or invalid"),
+                self.available_checksum.as_deref().unwrap_or("unknown")
+            ));
             if let Some(error) = &self.remote_error {
                 out.push_str(&format!("Remote error     {}\n", ui::sanitize_text(error)));
             }
         }
         out
+    }
+}
+
+fn quality_profile_source(calibration: &neon_core::workload::Calibration) -> &'static str {
+    if let Some(profile) = &calibration.workload {
+        if profile.invalid_base {
+            "stored supplemental measurement; base stale"
+        } else if profile.matrix_issue.is_some() {
+            "stored base measurement; supplemental unavailable"
+        } else {
+            "stored measurement"
+        }
+    } else if calibration.tier.is_some() {
+        "stored tier only; no workload qualification"
+    } else {
+        "unmeasured estimate"
     }
 }
 
@@ -227,9 +268,17 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
     if crate::atomic::has_transaction_journal(&paths.root_dir) {
         return Err("An update is incomplete. Recover with neon update.".into());
     }
+    settings::check_missing_config(paths)?;
     let original = settings::read(&paths.neon_toml_path())?;
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
-    let cfg = load_existing_config(paths)?;
+    let (cfg, measurements) =
+        NeonConfig::from_install_with_measurements(&original, &paths.config_dir).map_err(|e| {
+            format!(
+                "Invalid preferences at {}: {e}. Run neon config edit or neon doctor.",
+                paths.neon_toml_path().display()
+            )
+        })?;
+    let sparse = SparseConfig::from_toml_str(&original).map_err(|e| e.to_string())?;
     let receipt = provision::Versions::read_receipt(paths)?;
     let empty = provision::Versions::default();
     let versions = receipt.as_ref().unwrap_or(&empty);
@@ -281,14 +330,10 @@ pub fn report(paths: &InstallPaths, remote: bool) -> Result<Report, String> {
         quality_profile: cfg.effective_tier().as_str().to_owned(),
         quality_profile_source: if cfg.hardware.tier != neon_core::config::TierSetting::Auto {
             "manual"
-        } else if let Some(profile) = neon_core::workload::Workload::load(&paths.config_dir) {
-            if profile.matrix_issue.is_some() {
-                "stored base measurement; supplemental unavailable"
-            } else {
-                "stored measurement"
-            }
+        } else if sparse.schema_version == 1 {
+            "legacy settings; no workload qualification"
         } else {
-            "unmeasured estimate"
+            quality_profile_source(&measurements.ac)
         },
         remote_error: None,
     };
@@ -342,10 +387,30 @@ pub fn run(paths: &InstallPaths, remote: bool, json: bool) -> Result<ExitCode, S
     let report = report(paths, remote)?;
     let code = exit_code(&report);
     if json {
-        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        #[derive(Serialize)]
+        struct CliReport<'a> {
+            #[serde(flatten)]
+            report: &'a Report,
+            install_root: String,
+            release_notes_url: Option<String>,
+        }
+        let text = serde_json::to_string_pretty(&CliReport {
+            install_root: paths.root_dir.to_string_lossy().into_owned(),
+            release_notes_url: report
+                .available
+                .as_ref()
+                .map(|tag| format!("https://github.com/EithonX/mpv-neon/releases/tag/{tag}")),
+            report: &report,
+        })
+        .map_err(|e| e.to_string())?;
         ui::print_text(&format!("{text}\n"));
     } else {
-        ui::print_text(&report.text(ui::verbose()));
+        ui::print_text(&format!(
+            "{}Manager: {}\nInstallation: {}\n",
+            report.text(ui::verbose()),
+            report.manager_version,
+            ui::single_line(&paths.root_dir.to_string_lossy())
+        ));
     }
     Ok(code)
 }
@@ -541,6 +606,72 @@ mod tests {
         );
         report.status = State::ReleaseChecksumMismatch;
         assert!(!report.text(false).contains("Run neon update"));
+
+        report.status = State::UnverifiedBuild;
+        report.installed = None;
+        report.installed_checksum = None;
+        report.managed_files_verified = false;
+        report.available = Some("v0.2.0-beta.1".into());
+        let text = report.text(false);
+        assert!(text.contains("Available: v0.2.0-beta.1"));
+        assert!(text.contains(
+            "Release notes: https://github.com/EithonX/mpv-neon/releases/tag/v0.2.0-beta.1"
+        ));
+        assert!(text.contains("Exact-release repair requires a valid installed tag and checksum"));
+        assert!(!text.contains("neon repair to restore"));
+        assert!(text.contains("Playback runtime: not checked"));
+
+        report.status = State::RemoteUnavailable;
+        report.available = None;
+        report.remote_error = Some("Connection failed".into());
+        let text = report.text(false);
+        assert!(text.contains("Remote release unknown"));
+        assert!(text.contains("Run neon doctor"));
+        assert!(text.contains("Check again when online"));
+        assert!(!text.contains("Release notes:"));
+        assert!(!text.contains("You're up to date"));
+    }
+
+    #[test]
+    fn profile_source_distinguishes_unmeasured_and_stored_tiers() {
+        use neon_core::config::HardwareTier;
+        use neon_core::workload::Calibration;
+        assert_eq!(
+            quality_profile_source(&Calibration::default()),
+            "unmeasured estimate"
+        );
+        let legacy = Calibration {
+            workload: None,
+            tier: Some(HardwareTier::High),
+        };
+        assert_eq!(
+            quality_profile_source(&legacy),
+            "stored tier only; no workload qualification"
+        );
+        let mut workload: neon_core::workload::Workload =
+            serde_json::from_value(serde_json::json!({
+                "cinema":"high", "fast":"lite", "width":1920, "height":1080,
+                "api":"d3d11", "shaders":"fixture"
+            }))
+            .unwrap();
+        workload.matrix_issue = Some("stale".into());
+        let calibration = Calibration {
+            workload: Some(workload.clone()),
+            tier: Some(HardwareTier::High),
+        };
+        assert_eq!(
+            quality_profile_source(&calibration),
+            "stored base measurement; supplemental unavailable"
+        );
+        workload.invalid_base = true;
+        let calibration = Calibration {
+            workload: Some(workload),
+            tier: Some(HardwareTier::High),
+        };
+        assert_eq!(
+            quality_profile_source(&calibration),
+            "stored supplemental measurement; base stale"
+        );
     }
 
     #[test]

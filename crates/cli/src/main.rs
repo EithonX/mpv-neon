@@ -373,6 +373,15 @@ fn run_cli(mut cli: Cli) -> ExitCode {
             }
         };
     }
+    if matches!(
+        &cli.command,
+        Commands::Config {
+            action: settings::Action::Reference
+        }
+    ) {
+        settings::print_reference();
+        return ExitCode::SUCCESS;
+    }
     let explicit_dir = cli.dir.is_some();
     let paths = InstallPaths::resolve(cli.dir.as_deref());
     if let Some(error) = &paths.resolve_error {
@@ -532,7 +541,7 @@ fn run_cli(mut cli: Cli) -> ExitCode {
         };
     }
     if let Commands::Config { action } = &cli.command
-        && let Some(result) = settings::file_action(&paths, action)
+        && let Some(result) = settings::terminal_file_action(&paths, action)
     {
         return match result {
             Ok(code) => code,
@@ -599,7 +608,7 @@ fn run_cli(mut cli: Cli) -> ExitCode {
             return ExitCode::FAILURE;
         }
         let mut cfg = NeonConfig::default();
-        apply_install_flags(&mut cfg, *tier, *preset, *channel);
+        apply_install_flags(&mut cfg, *tier, *preset, *channel, true, BUILD_TAG);
         match setup::run(
             cfg,
             &paths.root_dir,
@@ -1460,7 +1469,9 @@ fn apply_install_flags(
     tier: Option<CliTier>,
     preset: Option<CliPreset>,
     channel: Option<CliChannel>,
-) {
+    created_new: bool,
+    build_tag: &str,
+) -> bool {
     if let Some(tier) = tier {
         cfg.hardware.tier = match tier {
             CliTier::Auto => TierSetting::Auto,
@@ -1475,7 +1486,13 @@ fn apply_install_flags(
             CliPreset::Potplayer => InputPreset::Potplayer,
         };
     }
-    cfg.updates.channel = selected_channel(channel, cfg.updates.channel);
+    let inferred_beta = channel.is_none() && created_new && provision::valid_beta(build_tag);
+    cfg.updates.channel = if inferred_beta {
+        UpdateChannel::Beta
+    } else {
+        selected_channel(channel, cfg.updates.channel)
+    };
+    channel.is_some() || inferred_beta
 }
 
 fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
@@ -1592,7 +1609,14 @@ fn cmd_install_with_manifest(
     let inputs = launch::UpdateInputs::capture(&paths.config_dir)?;
     let hw = HardwareProfile::detect();
     let (mut cfg, created_new) = load_or_default_config(paths, &hw)?;
-    apply_install_flags(&mut cfg, opts.tier, opts.preset, opts.channel);
+    let pin_channel = apply_install_flags(
+        &mut cfg,
+        opts.tier,
+        opts.preset,
+        opts.channel,
+        created_new,
+        BUILD_TAG,
+    );
     let mut profile_keys = Vec::new();
     if let Some(profile) = opts.setup.clone() {
         if !created_new {
@@ -1641,7 +1665,7 @@ fn cmd_install_with_manifest(
     ui::status_live("Plugin", "staging plugin and UI...");
     stage_bundled_plugin_and_ui(paths, opts.bundle_dir.as_deref(), &staging)?;
     ui::phase_done("Plugin", &format!("{} + neon_ui", paths.plugin_filename));
-    if created_new || opts.tier.is_some() || opts.preset.is_some() || opts.channel.is_some() {
+    if created_new || opts.tier.is_some() || opts.preset.is_some() || pin_channel {
         let mut keys = profile_keys;
         if opts.tier.is_some() {
             keys.push("hardware.tier");
@@ -1649,7 +1673,7 @@ fn cmd_install_with_manifest(
         if opts.preset.is_some() {
             keys.push("input.preset");
         }
-        if opts.channel.is_some() {
+        if pin_channel {
             keys.push("updates.channel");
         }
         settings::stage(paths, &staging, &cfg, &keys)?;
@@ -5386,6 +5410,84 @@ echo neon-compiled-v1
         std::fs::copy(std::env::current_exe().unwrap(), &manager).unwrap();
         assert!(!foreign_mpv_install(&paths, &opts));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fresh_beta_bundle_follows_beta_unless_the_user_chose_a_channel() {
+        for (tag, fresh, requested, start, expected, pin) in [
+            (
+                "v0.1.0-beta.1",
+                true,
+                None,
+                UpdateChannel::Stable,
+                UpdateChannel::Beta,
+                true,
+            ),
+            (
+                "v0.1.0-beta.1",
+                false,
+                None,
+                UpdateChannel::Stable,
+                UpdateChannel::Stable,
+                false,
+            ),
+            (
+                "v0.1.0",
+                true,
+                None,
+                UpdateChannel::Stable,
+                UpdateChannel::Stable,
+                false,
+            ),
+            (
+                "0.1.0-dev",
+                true,
+                None,
+                UpdateChannel::Stable,
+                UpdateChannel::Stable,
+                false,
+            ),
+            (
+                "v0.1.0-beta.0",
+                true,
+                None,
+                UpdateChannel::Stable,
+                UpdateChannel::Stable,
+                false,
+            ),
+            (
+                "v0.1.0-beta.1",
+                true,
+                Some(CliChannel::Stable),
+                UpdateChannel::Stable,
+                UpdateChannel::Stable,
+                true,
+            ),
+            (
+                "v0.1.0",
+                false,
+                None,
+                UpdateChannel::Beta,
+                UpdateChannel::Beta,
+                false,
+            ),
+            (
+                "v0.1.0",
+                true,
+                Some(CliChannel::Beta),
+                UpdateChannel::Stable,
+                UpdateChannel::Beta,
+                true,
+            ),
+        ] {
+            let mut cfg = NeonConfig::default();
+            cfg.updates.channel = start;
+            assert_eq!(
+                apply_install_flags(&mut cfg, None, None, requested, fresh, tag),
+                pin
+            );
+            assert_eq!(cfg.updates.channel, expected);
+        }
     }
 
     #[test]

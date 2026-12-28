@@ -238,10 +238,82 @@ def main():
             (b"Choose", b"q\n"),
         ], width=40, height=12)
         assert code == 130 and not install.exists(), output
+        # The settings reference is release documentation and must work without an install.
+        reference = subprocess.run([BIN, "--dir", install, "config", "reference"],
+                                   check=True, capture_output=True)
+        assert b"# [audio]" in reference.stdout and b"# default_volume =" in reference.stdout and not install.exists(), reference
+
+        preferences = base / "preferences"
+        preferences.mkdir()
+        preferences_path = preferences / "neon.toml"
+        preferences_path.write_text("schema_version = 2\n")
+        editor = base / "editor"
+        editor.write_text('#!/bin/sh\ntest -f "$1" || exit 3\nprintf "# edited\\n" > "$1"\n')
+        editor.chmod(0o700)
+        editor_env = dict(os.environ, EDITOR=str(editor))
+        result = subprocess.run([BIN, "--dir", preferences, "config", "edit", "user.conf"],
+                                env=editor_env, check=True, capture_output=True)
+        assert (preferences / "user.conf").read_text() == "# edited\n", result
+        assert b"Created override:" in result.stdout and b"After saving" in result.stdout
+
+        # An explicit failed editor command cannot claim the file was opened.
+        editor.write_text("#!/bin/sh\nexit 7\n")
+        failed = subprocess.run([BIN, "--dir", preferences, "config", "edit", "user.conf"],
+                                env=editor_env, capture_output=True)
+        assert failed.returncode != 0 and b"Editor exited unsuccessfully" in failed.stderr, failed
+        assert b"After saving" not in failed.stdout and (preferences / "user.conf").read_text() == "# edited\n"
+
+        # No new override or editor process while an interrupted update is pending.
+        journal = preferences / ".neon-tx.json"
+        journal.write_text("{}")
+        failed = subprocess.run([BIN, "--dir", preferences, "config", "edit", "user-input.conf"],
+                                env=editor_env, capture_output=True)
+        assert failed.returncode != 0 and not (preferences / "user-input.conf").exists(), failed
+        journal.unlink()
+
+        result = subprocess.run([BIN, "--dir", preferences, "config", "set", "audio.default_volume", "81"],
+                                check=True, capture_output=True)
+        assert b"Preference saved" in result.stderr and "81" in preferences_path.read_text(), result
+        export = base / "preferences.toml"
+        result = subprocess.run([BIN, "--dir", preferences, "config", "export", export],
+                                check=True, capture_output=True)
+        before_export = export.read_bytes()
+        assert b"Preferences exported" in result.stdout and b"81" in before_export, result
+        refused = subprocess.run([BIN, "--dir", preferences, "config", "export", export],
+                                 capture_output=True)
+        assert refused.returncode != 0 and export.read_bytes() == before_export, refused
+        result = subprocess.run([BIN, "--dir", preferences, "config", "reset", "audio.default_volume"],
+                                check=True, capture_output=True)
+        assert b"Preference reset" in result.stderr, result
+        result = subprocess.run([BIN, "--dir", preferences, "config", "undo", "--apply"],
+                                check=True, capture_output=True)
+        assert b"Previous preferences restored" in result.stderr and "81" in preferences_path.read_text(), result
+        # The update channel is active immediately, not after reopening the player.
+        for action, extra, expected, message in (
+            ("set", ["beta"], "beta", b"Release channel saved"),
+            ("reset", [], "stable", b"Release channel reset"),
+        ):
+            result = subprocess.run([BIN, "--dir", preferences, "config", action, "updates.channel", *extra],
+                                    check=True, capture_output=True)
+            assert message in result.stderr and b"Reopen" not in result.stderr, result
+            status = subprocess.run([BIN, "--dir", preferences, "status", "--json"], capture_output=True)
+            assert json.loads(status.stdout)["channel"] == expected, status
+
         root = base / "existing"
         root.mkdir()
         (root / "neon.toml").write_text("schema_version = 2\n")
         before = set(root.iterdir())
+        local_status = subprocess.run([BIN, "--dir", root, "status", "--json"], capture_output=True)
+        status = json.loads(local_status.stdout)
+        assert local_status.returncode != 0 and status["status"] == "unverified_build", local_status
+        assert Path(status["install_root"]).resolve() == root.resolve() and status["runtime_checked"] is False and status["release_notes_url"] is None, status
+        assert status["quality_profile_source"] == "unmeasured estimate", status
+        text_status = subprocess.run([BIN, "--dir", root, "status"], capture_output=True)
+        assert b"Remote release: not checked" in text_status.stdout and b"Playback runtime: not checked" in text_status.stdout
+        assert b"Installation:" in text_status.stdout and str(root).encode() in text_status.stdout
+        assert b"Exact-release repair requires" in text_status.stdout and b"neon repair to restore" not in text_status.stdout
+        assert set(root.iterdir()) == before, "Status created files"
+
         result = subprocess.run([BIN, "--dir", root, "config", "preview", "--json"], check=True, capture_output=True)
         assert b"release_default" in result.stdout
         assert set(root.iterdir()) == before, "Read-only preview mutated installation"
@@ -264,8 +336,15 @@ def main():
         write_history()
         rows = list_history()
         assert len(rows) == 1 and rows[0]["item"]["record_id"] == record["record_id"]
+        assert rows[0]["resume"] == "ready"
         stable_id = rows[0]["id"]
         assert len(stable_id) == 12 and all(c in "0123456789abcdef" for c in stable_id)
+        record["time_pos"] = 99
+        write_history()
+        finished = subprocess.run([BIN, "--dir", root, "history"], check=True, capture_output=True)
+        assert b"no resume position" in finished.stdout and b"No resumable local items" in finished.stdout, finished
+        assert b"Resume with neon history resume" not in finished.stdout
+        assert list_history()[0]["resume"] == "no_position"
         record["time_pos"] = 55
         write_history()
         assert list_history()[0]["id"] == stable_id, "Progress change invalidated record identity"
@@ -411,6 +490,25 @@ def main():
         receipt.write_text(json.dumps({"files": {"neon": [hash_value, hash_value]}, "release_tag": "v0.1.0"}))
         result = subprocess.run([BIN, "--dir", root, "cache", "--json"], check=True, capture_output=True)
         assert json.loads(result.stdout)["release_verified"]
+        # Partial and unverified inspections report distinct nonzero outcomes.
+        archive.write_bytes(b"tampered release")
+        unverified = subprocess.run([BIN, "--dir", root, "cache", "--json"], capture_output=True)
+        report = json.loads(unverified.stdout)
+        assert unverified.returncode != 0 and report["status"] == "unverified", unverified
+        assert report["release_present"] and not report["release_verified"], report
+        refused = subprocess.run([BIN, "--dir", root, "cache", "clear", "--yes"], capture_output=True)
+        assert refused.returncode != 0 and archive.read_bytes() == b"tampered release", refused
+        archive.write_bytes(b"cached release")
+        shader_dir = root / "cache" / "shaders"
+        shader_dir.mkdir(parents=True)
+        sentinel = base / "cache-sentinel"
+        sentinel.write_bytes(b"outside cache")
+        (shader_dir / "redirect").symlink_to(sentinel)
+        partial = subprocess.run([BIN, "--dir", root, "cache", "--json"], capture_output=True)
+        report = json.loads(partial.stdout)
+        assert partial.returncode != 0 and report["status"] == "partial" and report["shader_error"], partial
+        assert sentinel.read_bytes() == b"outside cache" and archive.exists()
+        (shader_dir / "redirect").unlink()
         denied = subprocess.run([BIN, "--dir", root, "cache", "clear"], capture_output=True, stdin=subprocess.DEVNULL)
         assert denied.returncode != 0 and archive.exists()
         subprocess.run([BIN, "--dir", root, "cache", "clear", "--yes"], check=True, capture_output=True)
