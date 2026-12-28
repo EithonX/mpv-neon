@@ -940,17 +940,43 @@ def menu_cascade_journey(cfg, ui, media, plugin, modernz, icons):
         p.command("load-script",disabled/"modernz.lua")
         p.command("load-script",ui)
         p.command("load-script",plugin)
+        def controller_right_click():
+            bindings=json.loads(p.prop("input-bindings") or "[]")
+            return any(b.get("key","").lower()=="mbtn_right" and b.get("priority",-1)>=0
+                       and b.get("section")=="input" and str(b.get("cmd","")).startswith("script-binding modernz/")
+                       for b in bindings)
         p.command("loadfile",media)
-        p.until(lambda _: p.prop("idle-active")=="no" and mode()=="auto"
+        p.until(lambda _: p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no" and mode()=="auto"
                 and p.prop("user-data/neon/state") is not None,6,"disabled home fixture not loaded")
-        p.command("stop")
-        p.until(lambda _: p.prop("idle-active")=="yes" and mode()=="auto"
-                and "neon-hub-enter" not in (p.prop("input-bindings") or ""),4,
-                "disabled home incorrectly retained controller ownership")
-        click(620,340)
-        p.until(lambda _: hidden() and mode()=="never",3,"disabled home menu did not open")
-        close_levels(1)
-        p.until(lambda _: not hidden() and mode()=="auto",3,"disabled home menu did not restore controller")
+        for preferred in ("auto","always","never"):
+            if mode()!=preferred:
+                p.command("script-message","osc-visibility",preferred,"no-osd")
+                p.until(lambda _:mode()==preferred,3,"configured OSC visibility not acknowledged")
+            # Reveal the actual loaded player transport before stop. The
+            # old controller mouse area must not eat the idle right click.
+            move(320,180); p.settle(.08); move(620,340)
+            if preferred!="never":
+                p.until(lambda _:controller_right_click() and json.loads(p.prop("user-data/osc/margins") or "{}").get("b",0)>0,
+                        4,"loaded controller did not own its visible transport")
+            else:
+                p.until(lambda _:not controller_right_click(),3,"disabled controller retained right click")
+            p.command("stop")
+            p.until(lambda _: p.prop("idle-active")=="yes" and mode()==preferred
+                    and "neon-hub-enter" not in (p.prop("input-bindings") or ""),4,
+                    "disabled home incorrectly retained controller ownership")
+            click(620,340)
+            p.until(lambda _: hidden() and mode()=="never",3,"disabled home menu did not open after "+preferred+" controller")
+            close_levels(1)
+            p.until(lambda _: not hidden() and mode()==preferred and not controller_right_click(),3,
+                    "disabled home menu did not restore controller without idle transport input")
+            p.command("loadfile",media)
+            p.until(lambda _:p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no" and mode()==preferred,6,"reload lost preferred controller mode")
+            move(320,180); p.settle(.08); move(620,340)
+            if preferred!="never":
+                p.until(lambda _:controller_right_click() and json.loads(p.prop("user-data/osc/margins") or "{}").get("b",0)>0,
+                        4,"reload did not restore loaded transport input")
+            else:
+                p.until(lambda _:not controller_right_click(),3,"reload enabled intentionally hidden controller")
     finally:
         p.close()
     print("Real pointer corner cascades, compact hover, resize and pinned ModernZ idle ownership passed",flush=True)

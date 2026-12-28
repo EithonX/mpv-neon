@@ -2495,6 +2495,22 @@ mp.observe_property("idle-active", "bool", function(_, idle)
     end
     if menu_open then rebuild_panels("idle"); render_menus() end
     render_widgets()
+    if idle and not osc_hidden and not owns_idle_surface(true,osd_dims()) then
+        -- ModernZ's idle branch can wipe the transport OSD without
+        -- releasing its previous forced mouse section. Reapply the same
+        -- visibility mode through its supported command, which resets
+        -- controller input ownership without changing user preferences.
+        local mode=mp.get_property_native("user-data/osc/visibility")
+        if mode=="auto" or mode=="always" then
+            for _,binding in ipairs(mp.get_property_native("input-bindings",{}) or {}) do
+                if binding.section=="input" and type(binding.cmd)=="string"
+                    and binding.cmd:match("^script%-binding modernz/") and (binding.priority or -1)>=0 then
+                    mp.commandv("script-message-to","modernz","osc-visibility",mode,"no-osd")
+                    break
+                end
+            end
+        end
+    end
 end)
 
 mp.register_script_message("neon-lock-controls", function()
