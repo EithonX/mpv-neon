@@ -216,6 +216,21 @@ local function extender(code)
         or code >= 0x1f3fb and code <= 0x1f3ff
 end
 
+-- Menu typeahead is literal for non-Latin scripts but supports Spanish
+-- accented vowels and ñ in either case, including decomposed keyboard input.
+-- Keep ñ distinct from n; this is not a general Unicode collation algorithm.
+local typeahead_latin = {
+    ["Á"]="a",["á"]="a",["É"]="e",["é"]="e",["Í"]="i",["í"]="i",
+    ["Ó"]="o",["ó"]="o",["Ú"]="u",["ú"]="u",["Ü"]="u",["ü"]="u",
+    ["Ñ"]="ñ",["\204\129"]="",["\204\136"]="",
+}
+
+function M.typeahead_fold(text)
+    local lower=tostring(text or ""):gsub("[A-Z]",function(c) return string.char(c:byte()+32) end)
+    if not lower:find("[\128-\255]") then return lower end
+    return (lower:gsub("n\204\131","ñ"):gsub("[\194-\244][\128-\191]*",typeahead_latin))
+end
+
 function M.utf8_chars(str)
     local chars = {}
     local s = tostring(str or "")
@@ -733,6 +748,11 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
         local center_y = y + pad + header_h/2
         local back = M.back_rect(panel)
         if back then
+            if panel.back_hovered then
+                local gap=M.scaled(3,scale)
+                lines[#lines+1]=M.draw_round_rect(back.x+gap,back.y+gap,back.w-gap*2,
+                    back.h-gap*2,M.scaled(5,scale),M.TOKENS.hover,"00",M.TOKENS.hover,0)
+            end
             lines[#lines + 1] = M.draw_chevron(back.x+back.w/2,center_y,M.scaled(12,scale),true,M.TOKENS.text)
             title_x = back.x + back.w
         end

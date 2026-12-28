@@ -836,6 +836,32 @@ def menu_cascade_journey(cfg, ui, media, plugin, modernz, icons):
         assert not no_card(1260) and not no_card(980)
         p.snapshot("menu-cascade-wide")
 
+        # The middle card's real back arrow must navigate to its own parent,
+        # not be a decorative dead target while another descendant is visible.
+        # A second click at the retired target must not dismiss the root.
+        back_x,back_y=766,child[0]+8+15
+        before=p.pixels_rgb0()
+        move(back_x,back_y)
+        p.settle(.16)
+        hover=p.snapshot("menu-ancestor-back-hover")
+        # The target background is neutral on hover; sample a region rather
+        # than rely on the exact antialiased glyph edge.
+        def hovered_ink(data):
+            return sum(max(data[(y*p.width+x)*4:(y*p.width+x)*4+3])
+                       for y in range(back_y-9,back_y+10)
+                       for x in range(back_x-8,back_x+9))
+        assert hovered_ink(hover)>hovered_ink(before)+500, "ancestor back has no hover feedback"
+        p.command("keypress","MBTN_LEFT")
+        p.settle(.06)
+        p.command("keypress","MBTN_LEFT")
+        p.until(lambda _: hidden() and not no_card(1260) and no_card(980) and no_card(735),
+                3,"ancestor back did not retain only its parent after same-point second click")
+        p.snapshot("menu-ancestor-back-returned")
+        move(1040,root[0]+8+6*33+16)
+        child=card(980,"Playback did not reopen after ancestor back")
+        move(790,child[0]+8+30+2*33+16)
+        card(735,"Speed did not reopen after ancestor back")
+
         # Resizing to one-card geometry retains the open leaf and safe back
         # navigation with the same real bindings.
         size(320,240)
@@ -1329,6 +1355,36 @@ end)
             p.command("keypress","ENTER")
             p.until(lambda n: abs(float(p.prop("time-pos") or 0)-16)<.2,3,"segment menu failed to seek")
             print("Actual chapter marker detail and navigation verified",flush=True)
+
+            # Use real chapter metadata and UTF-8 keypresses, not a mock
+            # label. A typo must not poison the next prompt, and Spanish
+            # accented keys must remain usable without altering other scripts.
+            localized=cfg/"localized-chapters.ffmeta"
+            localized.write_text(";FFMETADATA1\n"+"".join(
+                f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={i*4000}\nEND={(i+1)*4000}\ntitle={title}\n"
+                for i,title in enumerate(("Inicio","óptica","Árabe","ñandú","Navegar"))),encoding="utf8")
+            localized_media=cfg/"Localized chapter fixture.mkv"
+            subprocess.run(["ffmpeg","-v","error","-i",media,"-i",localized,"-map","0",
+                            "-map_chapters","1","-c","copy",localized_media],check=True,timeout=10)
+            p.command("loadfile",localized_media)
+            p.until(lambda _: p.prop("path")==str(localized_media) and p.prop("chapter-list/count")=="5"
+                    and p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no"
+                    and p.prop("user-data/neon/pause-indicator-hidden") not in ("yes","true"),
+                    5,"localized chapter fixture did not load and settle")
+            p.settle(.3)
+            for keys,target in ((("w","a"),2),(("Ó",),1),(("Ñ",),3),(("n",),4)):
+                message("neon-menu-open-standalone","chapters")
+                p.until(lambda n: n>75 and p.prop("user-data/neon/pause-indicator-hidden") in ("yes","true"),
+                        3,"localized chapter menu did not open")
+                for key in keys:
+                    p.command("keypress",key)
+                p.settle(.08)
+                p.snapshot("menu-typeahead-chapter-"+str(target))
+                p.command("keypress","ENTER")
+                p.until(lambda _: p.prop("chapter")==str(target)
+                        and p.prop("user-data/neon/pause-indicator-hidden") not in ("yes","true"), 3,
+                        "localized typeahead selected the wrong chapter: "+str(target))
+            print("Actual chapter typeahead handles typo recovery, accents and ñ",flush=True)
         finally:
             p.close()
         lock_shortcut_journey(cfg, ui, media, plugin)

@@ -856,6 +856,59 @@ act(function() keys["neon-menu-left"]() end) check("Left pops", top().id=="root"
 act(function() keys["neon-menu-left"]() end) check("Left at root keeps menu open", keys["neon-menu-esc"]~=nil and #panels()==1)
 close_all()
 do
+    open_stub()
+    act(function() keys["neon-menu-right"]() end)
+    act(function() keys["neon-menu-down"]() end)
+    act(function() keys["neon-menu-right"]() end)
+    check("ancestor back test has three visible panels",#panels()==3 and top().id=="grand")
+    local mid=panels()[2]
+    local back=R.back_rect(mid)
+    mouse_x,mouse_y=back.x+back.w/2,back.y+back.h/2
+    act(function() keys["neon-menu-move"]({event="press"}) end)
+    check("visible ancestor back affordance has pointer feedback",panels()[2].back_hovered==true)
+    act(function() keys["neon-menu-click"]({event="down"}) keys["neon-menu-click"]({event="up"}) end)
+    check("visible ancestor back returns to its own parent",keys["neon-menu-esc"]~=nil and #panels()==1
+        and top().id=="root" and top().selected==3)
+    close_all()
+    open_stub()
+    act(function() keys["neon-menu-right"]() end)
+    back=R.back_rect(top())
+    mouse_x,mouse_y=back.x+back.w/2,back.y+back.h/2
+    act(function() keys["neon-menu-click"]({event="down"}) keys["neon-menu-click"]({event="up"}) end)
+    check("ordinary pointer back returns to root",keys["neon-menu-esc"]~=nil and top().id=="root")
+    if keys["neon-menu-click"] then
+        act(function() keys["neon-menu-click"]({event="down"}) if keys["neon-menu-click"] then keys["neon-menu-click"]({event="up"}) end end)
+    end
+    check("same-point second click on retired back target never dismisses parent",keys["neon-menu-esc"]~=nil and top().id=="root")
+    close_all()
+end
+do
+    Pages.build_page=function(id)
+        if id=="child" then return {title="Child",width=220,items={{label=string.rep("Long leaf ",30),action=function() end}}} end
+        return {title="Root",width=220,items={{label=string.rep("Long ancestor ",30),submenu="child"}}}
+    end
+    local previous,offsets=R.render_panel,{}
+    local mp=package.loaded.mp
+    local old_periodic,tick=mp.add_periodic_timer,nil
+    mp.add_periodic_timer=function(interval,fn)
+        if interval==.25 then tick=fn end
+        return old_periodic(interval,fn)
+    end
+    R.render_panel=function(panel,accent,offset,...)
+        offsets[panel.id]=offset or 0
+        return previous(panel,accent,offset,...)
+    end
+    open_stub()
+    act(function() keys["neon-menu-right"]() end)
+    advance(.3);tick()
+    check("only active leaf scrolls its overflowing selected label",offsets.child>0 and offsets.root==0)
+    close_all()
+    R.render_panel=previous
+    mp.add_periodic_timer=old_periodic
+    stub()
+end
+
+do
     Pages.build_page=function(id)
         if id=="clear_history" then return orig_build(id,{}) end
         return {title="History",width=300,items={{label="Clear",submenu="clear_history"}}}
@@ -922,8 +975,44 @@ do
     check("new single letter cycles to next match",top().selected==2)
     type_char("k")
     check("repeated letter cycles rather than trapping unmatched prefix",top().selected==1)
+    now=now+2;type_char("w");type_char("l")
+    check("unmatched character never poisons next valid prefix",top().selected==3)
+    close_all()
+    Pages.build_page=function()
+        return {title="Localized typeahead",width=300,focus=0,items={{
+            label="óptica",action=function() end},{label="Árabe",action=function() end},
+            {label="ñandú",action=function() end},{label="Navegar",action=function() end}}}
+    end
+    open_stub()
+    type_char("a")
+    check("Spanish typeahead accepts unaccented vowel for an accented translated label",top().selected==2)
+    now=now+2;type_char("Ó")
+    check("Spanish typeahead accepts uppercase accented vowel",top().selected==1)
+    now=now+2;type_char("Ñ")
+    check("Spanish typeahead folds uppercase ñ without conflating distinct n",top().selected==3)
+    now=now+2;type_char("n")
+    check("Spanish n still selects n rather than ñ",top().selected==4)
+    check("menu typeahead handles precomposed and decomposed Spanish letters without changing other scripts",
+        R.typeahead_fold("A\204\129rabe")=="arabe" and R.typeahead_fold("N\204\131")=="ñ"
+        and R.typeahead_fold("বাংলা हिंदी")=="বাংলা हिंदी")
     close_all()
     stub()
+end
+do
+    local previous,active_accent=R.render_panel,nil
+    R.render_panel=function(panel,accent,...)
+        active_accent=accent
+        return previous(panel,accent,...)
+    end
+    open_stub()
+    mouse_x,mouse_y=row_xy(top(),4)
+    act(function() keys["neon-menu-move"]({event="press"}) end)
+    check("pointer hover is active before no-match key",top().hovered==4 and active_accent==nil)
+    act(function() keys["neon-menu-typeahead"]({event="press",key_text="w"}) end)
+    check("unmatched typeahead still visibly transfers pointer focus to keyboard",
+        top().hovered==nil and active_accent~=nil and top().selected==4)
+    close_all()
+    R.render_panel=previous
 end
 p=open_stub(200,200)
 keys["neon-menu-down"]()

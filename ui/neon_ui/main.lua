@@ -646,7 +646,8 @@ local function render_menus()
     local accent = current_accent()
     local parts = {}
     for i = visible_start(), #panels do
-        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and panels.keyboard_focus and accent or nil, marquee_offset, panels[i+1])
+        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and panels.keyboard_focus and accent or nil,
+            i == #panels and marquee_offset or 0, panels[i+1])
     end
     submit_overlay(menu_ov,osd_w,osd_h,table.concat(parts,"\n"))
 end
@@ -860,8 +861,8 @@ end
 local function clear_hover()
     local changed=false
     for _, panel in ipairs(panels) do
-        if panel.hovered then changed=true end
-        panel.hovered = nil
+        if panel.hovered or panel.back_hovered then changed=true end
+        panel.hovered, panel.back_hovered = nil, nil
     end
     return changed
 end
@@ -988,7 +989,7 @@ end
 
 local function typeahead(char)
     cancel_hover_switch()
-    clear_hover()
+    local focus_changed = clear_hover() or not panels.keyboard_focus
     note_keyboard_input()
     local now = mp.get_time()
     if now > typeahead_until then
@@ -996,14 +997,18 @@ local function typeahead(char)
     end
     typeahead_until = now + 0.8
     if char == "q" or char == "Q" then close_menu(); return end
-    local previous, letter = typeahead_buffer, char:lower()
+    local previous, letter = typeahead_buffer, R.typeahead_fold(char)
+    if letter=="" then
+        if focus_changed then render_menus() end
+        return
+    end
     typeahead_buffer = previous .. letter
     local p = panels[#panels]
     if not p then return end
     local function matches(idx)
         local item=p.items[idx]
         return item and item.kind~="separator" and not item.disabled and item.label
-            and item.label:lower():sub(1,#typeahead_buffer)==typeahead_buffer
+            and R.typeahead_fold(item.label):sub(1,#typeahead_buffer)==typeahead_buffer
     end
     local function next_match()
         local n=#p.items
@@ -1017,7 +1022,7 @@ local function typeahead(char)
         return
     end
     local idx=next_match()
-    if not idx and previous==letter then
+    if not idx and previous~="" then
         typeahead_buffer=letter
         idx=next_match()
     end
@@ -1026,6 +1031,9 @@ local function typeahead(char)
         ensure_scroll(p)
         marquee_offset=0
         render_menus()
+    else
+        typeahead_buffer=""
+        if focus_changed then render_menus() end
     end
 end
 
@@ -1062,14 +1070,20 @@ local function open_child_submenu(parent_idx, item_idx, origin)
     render_menus()
 end
 
-local function pop_panel(from_pointer)
-    if #panels <= 1 then return end
-    local restored_prefix = visible_start() > visible_start(#panels-1)
-    table.remove(panels)
+local function pop_panel(from_pointer, from_index)
+    local index = from_index or #panels
+    if index <= 1 or index > #panels then return end
+    cancel_hover_switch()
+    clear_hover()
+    slider_drag=nil
+    while #panels >= index do table.remove(panels) end
     panels.keyboard_focus = not from_pointer
     typeahead_buffer, typeahead_until = "", 0
     menu_entry_guard = nil
-    if from_pointer and restored_prefix then
+    if from_pointer then
+        -- Whether the parent was visible or restored, the retired header no
+        -- longer owns this point. Do not let its second click hit the parent
+        -- or dismiss it as an outside click.
         local mx, my = mp.get_mouse_pos()
         menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
         note_keyboard_input(true)
@@ -1200,6 +1214,9 @@ local function rebuild_panels(reason)
             if hov and same_layout(old,fresh) and same_row(old.items[hov],fresh.items[hov]) then
                 fresh.hovered = hov
             end
+            if old.back_hovered and same_layout(old,fresh) then
+                fresh.back_hovered = true
+            end
             if old_item and not sel then
                 typeahead_buffer, typeahead_until = "", 0
                 marquee_offset = 0
@@ -1305,6 +1322,17 @@ local function handle_menu_mouse_move()
     end
     for pi = #panels, visible_start(), -1 do
         local p = panels[pi]
+        if R.point_in_rect(mx, my, R.back_rect(p)) then
+            cancel_hover_switch()
+            if not p.back_hovered or panels.keyboard_focus then
+                clear_hover()
+                p.back_hovered = true
+                panels.keyboard_focus = false
+                marquee_offset = 0
+                render_menus()
+            end
+            return
+        end
         local row = row_at(p, mx, my)
         if row then
             local item = p.items[row]
@@ -1361,6 +1389,13 @@ local function handle_menu_mouse_move()
         end
         if pi < #panels and R.point_in_corridor(mx, my, p, panels[pi + 1]) then
             cancel_hover_switch()
+            for _,panel in ipairs(panels) do
+                if panel.back_hovered then
+                    panel.back_hovered=nil
+                    render_menus()
+                    break
+                end
+            end
             return
         end
     end
@@ -1384,8 +1419,8 @@ local function handle_menu_click(ev)
     cancel_hover_switch()
     for pi = #panels, visible_start(), -1 do
         local p = panels[pi]
-        if pi == #panels and R.point_in_rect(mx, my, R.back_rect(p)) then
-            pop_panel(true)
+        if pi > 1 and R.point_in_rect(mx, my, R.back_rect(p)) then
+            pop_panel(true,pi)
             return
         end
         local row = row_at(p, mx, my)
@@ -1477,7 +1512,7 @@ local function open_menu(page_id, at_mouse)
             elseif hover_changed or focus_changed then render_menus() end
         elseif #panels > 1 then
             pop_panel(false)
-        elseif focus_changed then
+        elseif hover_changed or focus_changed then
             render_menus()
         end
     end, { complex = true, repeatable = true })
@@ -1502,7 +1537,7 @@ local function open_menu(page_id, at_mouse)
             elseif hover_changed or focus_changed then render_menus() end
         elseif item and (item.submenu or item.queue_id) then
             open_child_submenu(#panels, p.selected)
-        elseif focus_changed then
+        elseif hover_changed or focus_changed then
             render_menus()
         end
     end, { complex = true, repeatable = true })
