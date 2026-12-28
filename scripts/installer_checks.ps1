@@ -5,13 +5,25 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'install.ps1'), [ref]$tokens, [ref]$errors
 )
 if ($errors.Count) { throw $errors[0] }
-foreach ($name in 'Get-ReleaseVersionKey', 'Resolve-BetaTag', 'Resolve-StableTag', 'Test-InstalledManager', 'Test-ReleaseArchive') {
+foreach ($name in 'Get-ReleaseVersionKey', 'Resolve-BetaTag', 'Resolve-StableTag', 'Test-InstalledManager', 'Test-ReleaseArchive', 'Format-LaunchCommand') {
     $function = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $false)
     if (-not $function) { throw "Missing $name" }
     . ([scriptblock]::Create($function.Extent.Text))
+}
+foreach ($Path in @("C:\Neon Player\neon.exe", "C:\O'Connor\Neon\neon.exe",
+                    ("C:\O" + [char]0x2019 + "Connor\Neon\neon.exe"))) {
+    $Launch = Format-LaunchCommand -Path $Path
+    $LaunchAst = [System.Management.Automation.Language.Parser]::ParseInput($Launch, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw $errors[0] }
+    $Command = $LaunchAst.Find({param($node) $node -is [System.Management.Automation.Language.CommandAst]}, $false)
+    if (-not $Command -or $Command.InvocationOperator -ne 'Ampersand' -or
+        $Command.CommandElements.Count -ne 2 -or $Command.CommandElements[0].Value -cne $Path -or
+        $Command.CommandElements[1].Value -cne 'open') {
+        throw "Launch command did not preserve the exact manager path: $Launch"
+    }
 }
 function Invoke-RestMethod {
     param($TimeoutSec, $Uri, $Headers)

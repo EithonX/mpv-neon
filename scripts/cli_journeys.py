@@ -91,6 +91,32 @@ def destructive_confirmations():
             return {str(path.relative_to(root)): (path.stat().st_ino, path.stat().st_mode,
                     path.read_bytes() if path.is_file() else None) for path in root.rglob("*")}
 
+        recovery = base / "recovery"
+        fixture(recovery)
+        journal = recovery / ".neon-tx.json"
+        journal.write_bytes(b"{broken journal")
+        before = snapshot(recovery)
+        code, output = terminal(["--dir", str(recovery), "recover", "journal"], [
+            (b"Continue? [y/N]", b"\x1b"),
+        ], width=44)
+        assert code == 130 and b"Cancelled. Journal kept." in output, output
+        assert snapshot(recovery) == before, "Cancelled journal recovery changed files"
+        journal.unlink()
+        (recovery / ".neon-ownership.json").unlink()
+        verified = recovery / "scripts" / "pause_indicator_lite.lua"
+        verified.parent.mkdir()
+        verified.write_bytes(b"-- verified fixture\n")
+        (recovery / "installed-versions.json").write_text(json.dumps({
+            "files": {"scripts/pause_indicator_lite.lua": ["fixture",
+                hashlib.sha256(verified.read_bytes()).hexdigest()]}
+        }))
+        before = snapshot(recovery)
+        code, output = terminal(["--dir", str(recovery), "recover", "ownership"], [
+            (b"Continue? [y/N]", b"\x1b"),
+        ], width=44)
+        assert code == 130 and b"Cancelled. Ownership unchanged." in output, output
+        assert snapshot(recovery) == before, "Cancelled ownership recovery changed files"
+
         root = base / "owned"
         fixture(root)
         before = snapshot(root)
@@ -298,6 +324,18 @@ def main():
             assert message in result.stderr and b"Reopen" not in result.stderr, result
             status = subprocess.run([BIN, "--dir", preferences, "status", "--json"], capture_output=True)
             assert json.loads(status.stdout)["channel"] == expected, status
+
+        # Preset selection has exactly one truthful outcome, including repeated selection.
+        args = [BIN, "--dir", preferences, "preset", "potplayer"]
+        changed = subprocess.run(args, check=True, capture_output=True)
+        assert b"PotPlayer preset saved. Reopen Neon to apply it." in changed.stderr, changed
+        assert b"Preference saved." not in changed.stderr and b"Preset applied." not in changed.stderr
+        before = {name: (preferences / name).read_bytes() for name in
+                  ("neon.toml", "neon.previous.toml", "input.conf")}
+        same = subprocess.run(args, check=True, capture_output=True)
+        assert b"PotPlayer preset already selected. Nothing changed." in same.stderr, same
+        assert b"preset saved" not in same.stderr and b"switched" not in same.stderr
+        assert before == {name: (preferences / name).read_bytes() for name in before}
 
         root = base / "existing"
         root.mkdir()

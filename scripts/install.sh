@@ -514,4 +514,5 @@ else
 fi
 if [[ -n "$PATH_SUMMARY" ]]; then printf 'PATH  %s\n' "$PATH_SUMMARY" >&2; fi
 
-printf "\nNeon is installed. Open Neon from your app launcher or run the installed manager.\n" >&2
+installed_root="$(cd -- "$INSTALL_DIR" && pwd -P)" || die "cannot locate the installed manager"
+printf '\nNeon installed. Launch with:\n  %q open\n' "$installed_root/neon" >&2

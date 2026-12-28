@@ -11,6 +11,12 @@ $InteractiveTerminal = -not [Console]::IsOutputRedirected -and -not [Console]::I
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+function Format-LaunchCommand {
+    param([string]$Path)
+    $Quoted = $Path -replace '[\u0027\u2018\u2019]', '$0$0'
+    return ("& '{0}' open" -f $Quoted)
+}
+
 function Get-ReleaseFile {
     param([string]$Uri, [string]$OutFile)
     $Curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
@@ -316,7 +322,8 @@ try {
         Add-UserPathEntry -TargetDir $Dir
         if ($env:NEON_PATH_SUMMARY) { Write-Host "PATH  $env:NEON_PATH_SUMMARY" }
     }
-    Write-Host "Neon is installed. Open Neon from your app launcher or run the installed manager."
+    Write-Host "Neon installed. Launch with:"
+    Write-Host ("  " + (Format-LaunchCommand -Path $ExePath))
 } finally {
     if ($Downloading) { Write-Host ("`r" + [char]27 + "[2K") -NoNewline }
     if ($StagedExe) { Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue }

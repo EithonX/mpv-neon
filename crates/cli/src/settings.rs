@@ -660,6 +660,15 @@ fn report_edit(original: &str, updated: &str, message: &str) {
     }
 }
 
+pub fn set_preset(paths: &InstallPaths, preset: InputPreset) -> Result<bool, String> {
+    check_missing_config(paths)?;
+    let raw = read(&paths.neon_toml_path())?;
+    let value = serde_json::to_string(&preset).map_err(|e| e.to_string())?;
+    let updated = set_toml_leaf(&raw, "input", "preset", &value).map_err(|e| e.to_string())?;
+    commit(paths, &raw, &updated)?;
+    Ok(raw != updated)
+}
+
 pub fn run(paths: &InstallPaths, action: Action) -> Result<(), String> {
     check_missing_config(paths)?;
     let file = paths.neon_toml_path();

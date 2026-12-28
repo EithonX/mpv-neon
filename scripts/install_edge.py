@@ -141,7 +141,7 @@ def run_case(
             'cp "$RELEASE/${url##*/}" "$out"\n'
         )
         curl.chmod(0o755)
-        install_dir = home / ("mpv config ü" if spaced_dir else "mpv")
+        install_dir = home / ("mpv config ü's" if spaced_dir else "mpv")
         if symlinked_dir:
             alias = root / "home-alias"
             alias.symlink_to(home, target_is_directory=True)
@@ -196,6 +196,13 @@ def run_case(
         result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=15)
         success = not (manager_exit or bad_hash or failed_download or missing_ui or archive_fault or missing_handoff or foreign_update or stable_fault or tampered_manager or unrelated_root)
         assert (result.returncode == 0) == success, (name, result)
+        if success and not update:
+            launch = subprocess.check_output(
+                ["bash", "-c", 'printf "%q open" "$1"', "bash", str(install_dir.resolve() / "neon")],
+                env=env, text=True,
+            )
+            assert f"Launch with:\n  {launch}" in result.stderr, (name, result)
+            assert "app launcher" not in result.stderr, (name, result)
         assert profile.exists() == (success and not no_path and not foreign and not unrelated and not update), (name, "unexpected PATH state", result)
         marker = binary.parent / ".neon-manager-owner"
         if success and update:

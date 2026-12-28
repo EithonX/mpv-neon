@@ -1310,6 +1310,26 @@ fn cmd_open(
     Ok(())
 }
 
+fn release_transfer_summary(
+    installed: Option<&str>,
+    target: &str,
+    transfer: &provision::ProvisionSummary,
+) -> String {
+    let release = match installed {
+        Some(from) if from != target => format!("{from} {} {target}", ui::glyph("→", "->")),
+        _ => target.to_owned(),
+    };
+    if transfer.downloaded_count > 0 {
+        format!(
+            "{release} ({} in {:.1}s)",
+            provision::format_size(transfer.total_bytes),
+            transfer.elapsed_secs,
+        )
+    } else {
+        format!("{release} (verified cached archive)")
+    }
+}
+
 fn format_runtime_summary(summary: &provision::ProvisionSummary) -> String {
     let mut text = if summary.downloaded_count > 0 {
         format!(
@@ -1493,6 +1513,27 @@ fn apply_install_flags(
         selected_channel(channel, cfg.updates.channel)
     };
     channel.is_some() || inferred_beta
+}
+
+fn installed_open_command(paths: &InstallPaths) -> String {
+    let manager = paths.root_dir.join(atomic::manager_filename());
+    let Some(path) = manager
+        .to_str()
+        .filter(|path| !path.chars().any(neon_core::title::unsafe_display_char))
+    else {
+        return format!("Run the installed manager at {manager:?} with the open command.");
+    };
+    #[cfg(windows)]
+    let path = platform::strip_unc_prefix(Path::new(path));
+    if cfg!(windows) {
+        let quoted = path
+            .replace('\'', "''")
+            .replace('‘', "‘‘")
+            .replace('’', "’’");
+        format!("Run & '{quoted}' open")
+    } else {
+        format!("Run '{}' open", path.replace('\'', "'\\''"))
+    }
 }
 
 fn cmd_install(paths: &InstallPaths, opts: &InstallOpts) -> Result<(), String> {
@@ -1814,7 +1855,9 @@ fn cmd_install_with_manifest(
             }
             Err(e) => ui::phase_warn(
                 "Desktop",
-                &format!("incomplete: {e}. Retry with neon register"),
+                &format!(
+                    "incomplete: {e}. Retry registration with the installed manager's register command"
+                ),
             ),
         }
     }
@@ -1830,16 +1873,19 @@ fn cmd_install_with_manifest(
         if opts.skip_binaries {
             ui::outro("Installation files ready. Runtime verification was skipped.");
         } else {
-            ui::outro("Ready. Run `neon open` to launch Neon.");
+            ui::outro(&format!("Ready. {}", installed_open_command(paths)));
         }
     } else if std::env::var("NEON_BOOTSTRAP_HANDOFF").as_deref() == Ok("1") {
-        ui::outro("Neon installed. Finishing launcher setup.");
+        ui::outro("Neon installed. Finishing shell setup.");
     } else if opts.skip_binaries {
         ui::outro("Installation files ready. Runtime verification was skipped.");
     } else if desktop_ready {
-        ui::outro("Ready. Open \"Neon\" from your app launcher or run `neon open`.");
+        ui::outro(&format!(
+            "Ready. Open Neon from your app launcher. {}",
+            installed_open_command(paths)
+        ));
     } else {
-        ui::outro("Ready. Run `neon open` to launch Neon.");
+        ui::outro(&format!("Ready. {}", installed_open_command(paths)));
     }
     Ok(())
 }
@@ -1984,10 +2030,6 @@ fn cmd_update_reviewed(
         };
     }
     let repair = matches!(mutation, Some(MutationPlan::Update { repair: true, .. }));
-    let ch_label = match cfg.updates.channel {
-        UpdateChannel::Stable => "stable",
-        UpdateChannel::Beta => "beta",
-    };
     if !suppress_header(no_header) {
         ui::header(if repair {
             "Repairing Neon"
@@ -2075,7 +2117,8 @@ fn cmd_update_reviewed(
             {
                 return Err("Managed files changed during runtime review. Retry.".into());
             }
-            ui::phase_done("Release", &format!("{ch_label} (up to date)"));
+            let tag = &resolved.as_ref().expect("same release resolved").tag;
+            ui::phase_done("Release", &format!("{tag} (up to date)"));
             ui::phase_done("Runtime", &format_runtime_summary(&rt));
             if launch::sync_locked(paths)? {
                 ui::phase_done("Config", "applied local edits");
@@ -2107,15 +2150,8 @@ fn cmd_update_reviewed(
             &paths.root_dir,
             &mut versions,
         )?;
-        let rel_summary = if rel.downloaded_count > 0 {
-            format!(
-                "{ch_label} ({} in {:.1}s)",
-                provision::format_size(rel.total_bytes),
-                rel.elapsed_secs
-            )
-        } else {
-            format!("{ch_label} (up to date)")
-        };
+        let target = &resolved.as_ref().expect("resolved when online").tag;
+        let rel_summary = release_transfer_summary(previous.release_tag(), target, &rel);
         ui::phase_done("Release", &rel_summary);
         stage_bundled_plugin_and_ui(paths, Some(&release), &staging)?;
         let raw = std::fs::read_to_string(release.join("manifest.json"))
@@ -2180,7 +2216,10 @@ fn cmd_update_reviewed(
         ui::status_live("Desktop", "refreshing file associations...");
         match platform::register_file_associations(paths) {
             Ok(()) => ui::phase_done("Desktop", "refreshed desktop integration"),
-            Err(e) => ui::phase_warn("Desktop", &format!("incomplete: {e}")),
+            Err(e) => ui::phase_warn(
+                "Desktop",
+                &format!("incomplete: {e}. Retry with the installed manager's register command"),
+            ),
         }
     }
 
@@ -2211,6 +2250,7 @@ fn cmd_recover(paths: &InstallPaths, action: &RecoveryAction) -> Result<ExitCode
                 *yes,
                 false,
             )? {
+                ui::error_line("Cancelled. Journal kept.");
                 return Ok(ExitCode::from(130));
             }
             let _guard = atomic::lock(&paths.root_dir)?;
@@ -2256,6 +2296,7 @@ fn cmd_recover(paths: &InstallPaths, action: &RecoveryAction) -> Result<ExitCode
                 *yes,
                 false,
             )? {
+                ui::error_line("Cancelled. Ownership unchanged.");
                 return Ok(ExitCode::from(130));
             }
             let _guard = atomic::lock(&paths.root_dir)?;
@@ -2750,25 +2791,18 @@ fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
 }
 
 fn cmd_preset(paths: &InstallPaths, name: CliPreset) -> Result<(), String> {
-    let mut cfg = load_existing_config(paths)?;
     ui::header("Neon Preset");
-    cfg.input.preset = match name {
-        CliPreset::Default => InputPreset::Default,
-        CliPreset::Potplayer => InputPreset::Potplayer,
+    let (preset, label) = match name {
+        CliPreset::Default => (InputPreset::Default, "Default"),
+        CliPreset::Potplayer => (InputPreset::Potplayer, "PotPlayer"),
     };
-    settings::run(
-        paths,
-        settings::Action::Set {
-            key: "input.preset".into(),
-            value: serde_json::to_string(&cfg.input.preset).map_err(|e| e.to_string())?,
-        },
-    )?;
-    let label = match cfg.input.preset {
-        InputPreset::Default => "default",
-        InputPreset::Potplayer => "potplayer",
-    };
-    ui::phase_done("Preset", &format!("switched input bindings to {label}"));
-    ui::outro("Preset applied.");
+    if settings::set_preset(paths, preset)? {
+        ui::outro(&format!("{label} preset saved. Reopen Neon to apply it."));
+    } else {
+        ui::outro(&format!(
+            "{label} preset already selected. Nothing changed."
+        ));
+    }
     Ok(())
 }
 
@@ -5410,6 +5444,38 @@ echo neon-compiled-v1
         std::fs::copy(std::env::current_exe().unwrap(), &manager).unwrap();
         assert!(!foreign_mpv_install(&paths, &opts));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installed_open_command_quotes_custom_install_paths() {
+        let root = std::env::temp_dir().join("Neon player user's path");
+        let paths = InstallPaths::resolve(Some(&root));
+        let text = installed_open_command(&paths);
+        assert!(text.ends_with(" open"));
+        if cfg!(windows) {
+            assert!(text.starts_with("Run & '"));
+            assert!(text.contains("user''s path"));
+            assert!(text.contains("neon.exe'"));
+        } else {
+            assert!(text.starts_with("Run '"));
+            assert!(text.contains("user'\\''s path"));
+            assert!(text.contains("neon'"));
+        }
+    }
+
+    #[test]
+    fn release_transfer_feedback_uses_exact_target_not_channel_or_false_current_claim() {
+        let mut transfer = provision::ProvisionSummary::default();
+        let cached = release_transfer_summary(Some("v0.1.0-beta.1"), "v0.1.0-beta.2", &transfer);
+        assert!(cached.contains("v0.1.0-beta.1") && cached.contains("v0.1.0-beta.2"));
+        assert!(cached.contains("verified cached archive") && !cached.contains("up to date"));
+        let repair = release_transfer_summary(Some("v0.1.0-beta.1"), "v0.1.0-beta.1", &transfer);
+        assert_eq!(repair, "v0.1.0-beta.1 (verified cached archive)");
+        transfer.downloaded_count = 1;
+        transfer.total_bytes = 1024;
+        transfer.elapsed_secs = 1.5;
+        let downloaded = release_transfer_summary(None, "v0.1.0-beta.2", &transfer);
+        assert!(downloaded.starts_with("v0.1.0-beta.2") && downloaded.contains("1.5s"));
     }
 
     #[test]
