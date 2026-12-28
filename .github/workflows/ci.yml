@@ -77,6 +77,8 @@ jobs:
         run: lua5.2 scripts/ui_smoke.lua
       - name: UI interactions
         run: lua5.2 scripts/ui_edge.lua
+      - name: Seeded UI stress
+        run: lua5.2 scripts/ui_stress.lua --seed 20261228 --steps 10000
       - name: Calibration phase isolation
         run: lua5.2 scripts/calibration_smoke.lua
       - name: Manifest and hygiene
@@ -87,6 +89,7 @@ jobs:
           python3 scripts/verify_pe_exports_test.py
           python3 scripts/hygiene_check.py
           python3 -m unittest discover -s scripts -p test_prepare_dependencies.py
+          python3 -m unittest discover -s scripts -p test_stress_suite.py
           python3 scripts/dependency_notices.py --check
           python3 scripts/locale_check.py
           python3 scripts/release_check.py --test
