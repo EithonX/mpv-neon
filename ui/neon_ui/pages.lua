@@ -550,9 +550,9 @@ function M.undo_queue()
             end
             return R.notice(T("Playlist restore incomplete"),1.6)
         end
-        local added=mp.get_property_native("playlist") or {}
-        local id=added[n] and added[n].id
-        if #added~=n or not id or (n~=at and not move(n,at))
+        local count=mp.get_property_number("playlist-count",-1)
+        local id=mp.get_property_native("playlist/"..(n-1).."/id")
+        if count~=n or not id or (n~=at and not move(n,at))
             or mp.get_property_native("playlist/"..(at-1).."/id")~=id then
             return R.notice(T("Playlist restore incomplete"),1.6)
         end
