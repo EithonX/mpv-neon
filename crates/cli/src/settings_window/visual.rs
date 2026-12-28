@@ -22,9 +22,9 @@ pub(super) fn style(ctx: &egui::Context) {
             let v = &mut style.visuals;
             let dark = theme == egui::Theme::Dark;
             let (base, panel, hover, line, text, muted) = if dark {
-                (0x121214, 0x1a1a1e, 0x24242a, 0x2c2c34, 0xf3f3f5, 0xa3a3ad)
+                (0x121214, 0x1a1a1e, 0x29292f, 0x34343b, 0xf3f3f5, 0xb1b1bb)
             } else {
-                (0xffffff, 0xf5f5f7, 0xe9e9ed, 0xd7d7dc, 0x18181c, 0x62626d)
+                (0xf8f8fa, 0xffffff, 0xececf1, 0xd7d7df, 0x18181c, 0x62626d)
             };
             let rgb = |x: u32| Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, x as u8);
             v.panel_fill = rgb(base);
@@ -45,13 +45,15 @@ pub(super) fn style(ctx: &egui::Context) {
                 &mut v.widgets.active,
                 &mut v.widgets.open,
             ] {
-                state.bg_fill = rgb(hover);
-                state.weak_bg_fill = rgb(panel);
+                state.bg_fill = rgb(panel);
+                state.weak_bg_fill = rgb(base);
                 state.bg_stroke = egui::Stroke::new(1.0_f32, rgb(line));
                 state.fg_stroke.color = rgb(text);
-                state.corner_radius = 5.into();
+                state.corner_radius = 6.into();
             }
             v.widgets.hovered.weak_bg_fill = rgb(hover);
+            v.widgets.hovered.bg_fill = rgb(hover);
+            v.widgets.active.weak_bg_fill = rgb(hover);
             let focus = if dark {
                 accent()
             } else {
@@ -77,11 +79,17 @@ pub(super) fn style(ctx: &egui::Context) {
             ]
             .into();
             style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+            style.animation_time = 0.10;
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
             style.spacing.interact_size.y = 29.0;
-            style.spacing.scroll.bar_width = 5.0;
+            style.spacing.scroll = egui::style::ScrollStyle::floating();
+            style.spacing.scroll.bar_width = 8.0;
+            style.spacing.scroll.floating_allocated_width = 0.0;
+            style.spacing.scroll.handle_min_length = 24.0;
+            style.spacing.scroll.active_background_opacity = 0.0;
+            style.spacing.scroll.active_handle_opacity = 0.25;
             style.spacing.window_margin = 16.into();
-            style.spacing.combo_width = 148.0;
+            style.spacing.combo_width = 156.0;
         });
     }
 }
@@ -105,9 +113,34 @@ pub(super) fn hairline(ui: &mut egui::Ui) {
 }
 
 pub(super) fn section(ui: &mut egui::Ui, name: &str) {
-    ui.add_space(18.0);
-    ui.label(RichText::new(name.to_uppercase()).size(11.0).weak());
+    ui.add_space(14.0);
+    ui.label(RichText::new(name).font(egui::FontId::new(13.0, heading_family())));
     ui.add_space(5.0);
+}
+
+pub(super) fn settings_surface(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(14, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+pub(super) fn centered_column(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                contents(ui);
+            },
+        );
+    });
 }
 
 pub(super) fn switch(
@@ -116,8 +149,10 @@ pub(super) fn switch(
     name: &str,
     id: egui::Id,
 ) -> egui::Response {
-    let (_, rect) = ui.allocate_space(egui::vec2(72.0, 29.0));
-    let mut response = ui.interact(rect, id.with("switch"), egui::Sense::click());
+    let (_, rect) = ui.allocate_space(egui::vec2(78.0, 32.0));
+    let mut response = ui
+        .interact(rect, id.with("switch"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         response.request_focus();
         *value = !*value;
@@ -127,8 +162,8 @@ pub(super) fn switch(
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, name)
     });
     let track = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 16.0, rect.center().y),
-        egui::vec2(32.0, 18.0),
+        egui::pos2(rect.right() - 19.0, rect.center().y),
+        egui::vec2(38.0, 21.0),
     );
     let border = if response.has_focus() {
         ui_accent(ui)
@@ -136,13 +171,18 @@ pub(super) fn switch(
         line_color(ui)
     };
     let fill = if *value {
-        Color32::from_rgb(98, 99, 107)
+        ui_accent(ui)
+    } else if response.hovered() {
+        ui.visuals().widgets.hovered.bg_fill
     } else {
-        ui.visuals().selection.bg_fill
+        ui.visuals().panel_fill
     };
+    let light_track =
+        (0.299 * f32::from(fill.r()) + 0.587 * f32::from(fill.g()) + 0.114 * f32::from(fill.b()))
+            > 140.0;
     ui.painter().rect(
         track,
-        9.0,
+        11.0,
         fill,
         egui::Stroke::new(
             if response.has_focus() {
@@ -155,12 +195,16 @@ pub(super) fn switch(
         egui::StrokeKind::Inside,
     );
     let t = ui.ctx().animate_bool(response.id, *value);
-    let x = egui::lerp(track.left() + 9.0..=track.right() - 9.0, t);
+    let x = egui::lerp(track.left() + 10.5..=track.right() - 10.5, t);
     ui.painter().circle_filled(
         egui::pos2(x, track.center().y),
-        6.0,
+        7.0,
         if *value {
-            Color32::from_rgb(245, 245, 247)
+            if light_track {
+                Color32::from_rgb(24, 24, 28)
+            } else {
+                Color32::WHITE
+            }
         } else {
             ui.visuals().weak_text_color()
         },
@@ -180,8 +224,16 @@ pub(super) fn ui_accent(ui: &egui::Ui) -> Color32 {
 }
 
 pub(super) fn about_link(ui: &mut egui::Ui, title: &str, url: &str) {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 31.0), egui::Sense::click());
+    let width = ui.available_width();
+    let galley = ui.painter().layout(
+        title.to_owned(),
+        egui::FontId::proportional(12.5),
+        ui.visuals().text_color(),
+        (width - 25.0).max(20.0),
+    );
+    let height = (galley.size().y + 12.0).max(32.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), title));
     if response.hovered() || response.has_focus() {
@@ -196,11 +248,9 @@ pub(super) fn about_link(ui: &mut egui::Ui, title: &str, url: &str) {
             egui::StrokeKind::Inside,
         );
     }
-    ui.painter().text(
-        rect.left_center() + egui::vec2(0.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        egui::FontId::proportional(12.5),
+    ui.painter().galley(
+        rect.left_center() - egui::vec2(0.0, galley.size().y * 0.5),
+        galley,
         ui.visuals().text_color(),
     );
     let c = rect.right_center() - egui::vec2(6.0, 0.0);
@@ -354,7 +404,8 @@ pub(super) fn nav_icon(ui: &egui::Ui, page: Page, c: egui::Pos2, color: Color32)
 
 pub(super) fn nav_row(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 33.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -365,7 +416,7 @@ pub(super) fn nav_row(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Resp
     });
     if active || response.hovered() {
         ui.painter()
-            .rect_filled(rect, 5.0, ui.visuals().selection.bg_fill);
+            .rect_filled(rect, 6.0, ui.visuals().selection.bg_fill);
     }
     if active {
         ui.painter().rect_filled(

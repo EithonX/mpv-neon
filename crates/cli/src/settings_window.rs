@@ -10,9 +10,9 @@ use std::sync::mpsc::{self, Receiver};
 mod visual;
 use visual::dialog_frame;
 use visual::{
-    about_link, accent, add_path_fonts, bundled_fonts, hairline, heading_family, line_color,
-    nav_icon, nav_row, path_family, primary, search_icon, section, settings_icon, style, switch,
-    ui_accent,
+    about_link, accent, add_path_fonts, bundled_fonts, centered_column, hairline, heading_family,
+    line_color, nav_icon, nav_row, path_family, primary, search_icon, section, settings_icon,
+    settings_surface, style, switch, ui_accent,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -59,6 +59,72 @@ impl Page {
             Self::Updates => "Updates",
             Self::Configuration => "Configuration",
             Self::About => "About",
+        }
+    }
+    // Each visible preference belongs to exactly one page section. Device-only
+    // values stay out of the ordinary Settings controls.
+    fn groups(self) -> &'static [(&'static str, &'static [&'static str])] {
+        match self {
+            Self::Playback => &[
+                ("Chapters and skipping", &["skip.enabled", "skip.auto_skip"]),
+                ("Player home", &["ui.idle_hub"]),
+            ],
+            Self::Picture => &[
+                ("Quality profile", &["hardware.tier"]),
+                (
+                    "Image processing",
+                    &[
+                        "video.shader_mode",
+                        "video.deband_mode",
+                        "video.smooth_pans",
+                        "video.icc_auto",
+                    ],
+                ),
+                (
+                    "Playback protection",
+                    &["hardware.drop_governor", "hardware.battery_guard"],
+                ),
+            ],
+            Self::Sound => &[
+                ("Listening", &["audio.acoustics"]),
+                (
+                    "Playback defaults",
+                    &["audio.alang", "audio.default_volume"],
+                ),
+            ],
+            Self::Subtitles => &[
+                (
+                    "Language and selection",
+                    &[
+                        "subtitles.slang",
+                        "subtitles.smart_subs",
+                        "subtitles.always_dialogue",
+                        "subtitles.prefer_accessibility",
+                        "subtitles.allow_translation_second",
+                        "subtitles.dubtitles_only",
+                    ],
+                ),
+                (
+                    "Presentation",
+                    &["subtitles.default_mode", "subtitles.secondary_position"],
+                ),
+                ("Typography", &["subtitles.font", "subtitles.font_size"]),
+            ],
+            Self::Controls => &[("Input", &["input.preset"])],
+            Self::Streaming => &[
+                (
+                    "Buffering",
+                    &["cache.enabled", "cache.network_only", "cache.disk_buffer"],
+                ),
+                ("Advanced", &["cache.ram_override_mib"]),
+            ],
+            Self::Privacy => &[
+                ("Playback history", &["ui.hub_history", "ui.show_recent"]),
+                ("Online services", &["skip.aniskip"]),
+            ],
+            Self::Appearance => &[("Player", &["ui.accent_color", "ui.render_hud"])],
+            Self::Updates => &[("Release preferences", &["updates.channel"])],
+            Self::Configuration | Self::About => &[],
         }
     }
     fn for_key(key: &str) -> Self {
@@ -634,22 +700,26 @@ impl App {
         note: Option<&str>,
     ) {
         ui.push_id(desc.key, |ui| {
-            ui.add_space(7.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(8.0);
             let available = ui.available_width();
             let control_width = if desc.key == "hardware.tier" {
-                238.0
+                270.0_f32
             } else {
-                164.0
-            };
-            let stacked = available < control_width + 155.0;
+                164.0_f32
+            }
+            .min(available);
+            let stacked = available < control_width + 184.0;
             let description = |ui: &mut egui::Ui, app: &mut Self| {
-                let id = ui.label(RichText::new(label(desc.key)).size(13.5)).id;
-                ui.label(RichText::new(summary(desc)).small().weak());
+                let id = ui
+                    .add(egui::Label::new(RichText::new(label(desc.key)).size(14.0)).wrap())
+                    .id;
+                ui.add(egui::Label::new(RichText::new(summary(desc)).size(12.0).weak()).wrap());
                 if let Some(note) = note {
-                    ui.label(RichText::new(note).small().weak());
+                    ui.add(egui::Label::new(RichText::new(note).small().weak()).wrap());
                 }
                 if pinned(trace) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Custom").small().color(ui_accent(ui)));
                         if ui.button("Follow default").clicked() {
                             app.edit(desc.key, None);
@@ -665,47 +735,41 @@ impl App {
                     } else {
                         "Source: release default · follows updates".to_owned()
                     };
-                    ui.label(RichText::new(source).small().weak());
+                    ui.add(egui::Label::new(RichText::new(source).small().weak()).wrap());
                 }
                 id
             };
             if stacked {
                 let id = description(ui, self);
-                ui.horizontal(|ui| {
-                    ui.add_space(
-                        (available - control_width - ui.spacing().item_spacing.x).max(0.0),
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(control_width, 34.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            self.control(ui, desc, trace, id);
-                        },
-                    );
-                });
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(available, 32.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| self.control(ui, desc, trace, id),
+                );
             } else {
                 ui.horizontal(|ui| {
-                    let name = ui
+                    let gap = 16.0;
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let width = available - control_width - gap;
+                    let id = ui
                         .allocate_ui_with_layout(
-                            egui::vec2(available - control_width - 10.0, 34.0),
+                            egui::vec2(width, 32.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                ui.set_min_width(available - control_width - 10.0);
+                                ui.set_width(width);
                                 description(ui, self)
                             },
                         )
                         .inner;
                     ui.allocate_ui_with_layout(
-                        egui::vec2(control_width, 34.0),
+                        egui::vec2(control_width, 32.0),
                         egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            self.control(ui, desc, trace, name);
-                        },
+                        |ui| self.control(ui, desc, trace, id),
                     );
                 });
             }
-            ui.add_space(7.0);
-            hairline(ui);
+            ui.add_space(8.0);
         });
     }
 
@@ -753,7 +817,12 @@ impl App {
                     self.edit(desc.key, Some(if enabled { "\"on\"" } else { "\"off\"" }));
                 }
             }
-            Ok(Value::String(value)) if desc.key == "hardware.tier" => {
+            Ok(Value::String(value))
+                if matches!(
+                    desc.key,
+                    "hardware.tier" | "input.preset" | "updates.channel"
+                ) =>
+            {
                 egui::Frame::new()
                     .fill(ui.visuals().faint_bg_color)
                     .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
@@ -762,7 +831,17 @@ impl App {
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for option in ["auto", "lite", "balanced", "high"] {
+                            ui.spacing_mut().button_padding.x = 5.0;
+                            let options: &[&str] = match desc.key {
+                                "hardware.tier" => &["auto", "lite", "balanced", "high"],
+                                "input.preset" => &["default", "potplayer"],
+                                _ => &["stable", "beta"],
+                            };
+                            let segment_width = ((ui.available_width()
+                                - 2.0 * (options.len() - 1) as f32)
+                                / options.len() as f32)
+                                .max(20.0);
+                            for &option in options {
                                 let active = option == value;
                                 let text = RichText::new(humanize(option)).color(if active {
                                     ui.visuals().text_color()
@@ -770,7 +849,8 @@ impl App {
                                     ui.visuals().weak_text_color()
                                 });
                                 let response = ui
-                                    .add(
+                                    .add_sized(
+                                        [segment_width, 27.0],
                                         egui::Button::selectable(active, text)
                                             .frame_when_inactive(active)
                                             .min_size(egui::vec2(0.0, 27.0)),
@@ -854,6 +934,12 @@ impl App {
                         .to_string();
                         self.edit(desc.key, Some(&text));
                     }
+                    ui.label(
+                        RichText::new(format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]))
+                            .monospace()
+                            .small()
+                            .weak(),
+                    );
                 }
             }
             Ok(Value::String(value)) => {
@@ -873,6 +959,23 @@ impl App {
         }
     }
 
+    fn heading(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if self.search.trim().is_empty() {
+                    self.page.name()
+                } else {
+                    "Search results"
+                })
+                .font(egui::FontId::new(26.0, heading_family())),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.reload_button(ui);
+            });
+        });
+        ui.add_space(10.0);
+    }
+
     fn main_content(&mut self, ui: &mut egui::Ui) {
         let query = self.search.trim().to_lowercase();
         let searching = !query.is_empty();
@@ -880,25 +983,12 @@ impl App {
             self.about(ui);
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if searching {
-                    "Search results"
-                } else {
-                    self.page.name()
-                })
-                .font(egui::FontId::new(25.0, heading_family())),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.reload_button(ui);
-            });
-        });
-        ui.add_space(12.0);
         if !searching && self.page == Page::Configuration {
             self.configuration(ui);
             return;
         }
         if !searching && self.page == Page::Updates {
+            section(ui, "Installation");
             self.release_card(ui);
         }
         let resolved = match self.draft.resolved() {
@@ -908,137 +998,152 @@ impl App {
                 return;
             }
         };
-        if !searching && self.page == Page::Picture {
-            hairline(ui);
-            self.key_row(ui, &resolved, "hardware.tier");
-            self.calibration(ui, &resolved);
-            section(ui, "Image processing");
-            for key in [
-                "video.shader_mode",
-                "video.deband_mode",
-                "video.smooth_pans",
-                "video.icc_auto",
-            ] {
-                self.key_row(ui, &resolved, key);
+        if searching {
+            let mut count = 0;
+            for page in Page::ALL {
+                let keys = SETTINGS_DESCRIPTORS
+                    .iter()
+                    .filter(|desc| {
+                        desc.scope != "device"
+                            && Page::for_key(desc.key) == page
+                            && matches_search(desc, &query)
+                    })
+                    .map(|desc| desc.key)
+                    .collect::<Vec<_>>();
+                if !keys.is_empty() {
+                    section(ui, page.name());
+                    self.preference_group(ui, &resolved, &keys, &query);
+                    count += keys.len();
+                }
             }
-            section(ui, "Playback protection");
-            for key in ["hardware.drop_governor", "hardware.battery_guard"] {
-                self.key_row(ui, &resolved, key);
+            let links = [
+                (
+                    Page::Configuration,
+                    "Configuration files",
+                    &[
+                        "configuration",
+                        "mpv.conf",
+                        "input.conf",
+                        "neon.toml",
+                        "user.conf",
+                        "user-input.conf",
+                        "setting sources",
+                        "portable preferences",
+                    ][..],
+                ),
+                (
+                    Page::Appearance,
+                    "Settings window theme",
+                    &["theme", "dark", "light", "appearance"][..],
+                ),
+                (
+                    Page::About,
+                    "About Neon",
+                    &[
+                        "about",
+                        "licenses",
+                        "credits",
+                        "release",
+                        "source",
+                        "neon",
+                        "build information",
+                    ][..],
+                ),
+            ];
+            let matched = links
+                .iter()
+                .filter(|(_, _, words)| words.iter().any(|word| word.contains(&query)));
+            let matched: Vec<_> = matched.collect();
+            if !matched.is_empty() {
+                section(ui, "Pages");
+                settings_surface(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (page, title, _) in matched {
+                            if ui.button(*title).clicked() {
+                                self.navigate(*page);
+                            }
+                            count += 1;
+                        }
+                    });
+                });
+            }
+            if count == 0 {
+                settings_surface(ui, |ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("No matching preferences.").strong());
+                    ui.label(RichText::new("Try a different search or choose a section.").weak());
+                    ui.add_space(10.0);
+                });
             }
             return;
         }
-        if searching || self.page != Page::Updates {
-            hairline(ui);
-        }
-        let mut count = 0;
-        for desc in SETTINGS_DESCRIPTORS {
-            if desc.scope == "device" {
-                continue;
-            }
-            let matches = if searching {
-                matches_search(desc, &query)
-            } else {
-                Page::for_key(desc.key) == self.page
-            };
-            if matches && let Some(trace) = resolved.traces.get(desc.key) {
-                self.row(
-                    ui,
-                    desc,
-                    trace,
-                    preference_note(desc.key, &resolved.effective, &query),
-                );
-                count += 1;
+        for &(title, keys) in self.page.groups() {
+            section(ui, title);
+            self.preference_group(ui, &resolved, keys, "");
+            if keys == ["hardware.tier"] {
+                ui.add_space(6.0);
+                settings_surface(ui, |ui| self.calibration(ui, &resolved));
             }
         }
-        if searching {
-            if [
-                "configuration",
-                "mpv.conf",
-                "input.conf",
-                "neon.toml",
-                "user.conf",
-                "user-input.conf",
-                "setting sources",
-                "portable preferences",
-            ]
-            .iter()
-            .any(|s| s.contains(&query))
-            {
-                if ui.button("Configuration files").clicked() {
-                    self.navigate(Page::Configuration);
-                }
-                count += 1;
-            }
-            if ["theme", "dark", "light", "appearance"]
-                .iter()
-                .any(|s| s.contains(&query))
-            {
-                if ui.button("Settings window theme").clicked() {
-                    self.navigate(Page::Appearance);
-                }
-                count += 1;
-            }
-            if [
-                "about",
-                "licenses",
-                "credits",
-                "release",
-                "source",
-                "neon",
-                "build information",
-            ]
-            .iter()
-            .any(|s| s.contains(&query))
-            {
-                if ui.button("About Neon").clicked() {
-                    self.navigate(Page::About);
-                }
-                count += 1;
-            }
-            if count == 0 {
-                ui.label("No matching preferences.");
-            }
-        } else if self.page == Page::Appearance {
+        if self.page == Page::Appearance {
             section(ui, "Settings window");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("theme")
-                        .width(132.0)
-                        .selected_text(match self.appearance {
-                            egui::ThemePreference::System => "System",
-                            egui::ThemePreference::Light => "Light",
-                            egui::ThemePreference::Dark => "Dark",
-                        })
-                        .show_ui(ui, |ui| {
-                            for (theme, text) in [
-                                (egui::ThemePreference::System, "System"),
-                                (egui::ThemePreference::Light, "Light"),
-                                (egui::ThemePreference::Dark, "Dark"),
-                            ] {
-                                if ui
-                                    .selectable_label(self.appearance == theme, text)
-                                    .clicked()
-                                {
-                                    self.appearance = theme;
-                                    ui.ctx().set_theme(theme);
-                                    ui.close();
+            settings_surface(ui, |ui| {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Theme").size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("theme")
+                            .width(144.0)
+                            .selected_text(match self.appearance {
+                                egui::ThemePreference::System => "System",
+                                egui::ThemePreference::Light => "Light",
+                                egui::ThemePreference::Dark => "Dark",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (theme, text) in [
+                                    (egui::ThemePreference::System, "System"),
+                                    (egui::ThemePreference::Light, "Light"),
+                                    (egui::ThemePreference::Dark, "Dark"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.appearance == theme, text)
+                                        .clicked()
+                                    {
+                                        self.appearance = theme;
+                                        ui.ctx().set_theme(theme);
+                                        ui.close();
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                 });
+                ui.add_space(8.0);
             });
-            hairline(ui);
         } else if self.page == Page::Subtitles {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Plain-text subtitle preview").small().weak());
+            section(ui, "Plain-text subtitle preview");
             let family = self.select_preview_font(ui.ctx(), &resolved.effective.subtitles.font);
-            ui.label(
-                RichText::new("A little closer to the stars.").font(egui::FontId::new(
-                    (resolved.effective.subtitles.font_size as f32 * 0.56).clamp(12.0, 45.0),
-                    family,
-                )),
-            );
+            egui::Frame::new()
+                .fill(Color32::from_rgb(20, 20, 23))
+                .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
+                .corner_radius(9)
+                .inner_margin(egui::Margin::symmetric(15, 20))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("A little closer to the stars.")
+                                    .color(Color32::WHITE)
+                                    .font(egui::FontId::new(
+                                        (resolved.effective.subtitles.font_size as f32 * 0.56)
+                                            .clamp(12.0, 45.0),
+                                        family,
+                                    )),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
             if self.preview_font.is_none() {
                 ui.label(
                     RichText::new("Selected font not found; showing a fallback preview.")
@@ -1054,24 +1159,48 @@ impl App {
         }
     }
 
-    fn key_row(&mut self, ui: &mut egui::Ui, resolved: &ResolvedConfig, key: &str) {
-        if let Some(desc) = SETTINGS_DESCRIPTORS.iter().find(|d| d.key == key)
-            && let Some(trace) = resolved.traces.get(key)
-        {
-            self.row(ui, desc, trace, None);
-        }
+    fn preference_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        resolved: &ResolvedConfig,
+        keys: &[&str],
+        query: &str,
+    ) {
+        settings_surface(ui, |ui| {
+            for (index, key) in keys.iter().enumerate() {
+                if let Some(desc) = SETTINGS_DESCRIPTORS.iter().find(|d| d.key == *key)
+                    && let Some(trace) = resolved.traces.get(*key)
+                {
+                    if index != 0 {
+                        hairline(ui);
+                    }
+                    self.row(
+                        ui,
+                        desc,
+                        trace,
+                        preference_note(key, &resolved.effective, query),
+                    );
+                }
+            }
+        });
     }
 
     fn calibration(&self, ui: &mut egui::Ui, resolved: &ResolvedConfig) {
         ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!(
-                "Configured limit: {}",
+        let automatic = resolved.effective.hardware.tier == neon_core::config::TierSetting::Auto;
+        let title = if automatic {
+            if self.draft.workload().is_some() {
+                "Auto uses measured tiers for matching workloads".to_owned()
+            } else {
+                "Auto uses Lite until matching evidence is available".to_owned()
+            }
+        } else {
+            format!(
+                "Fixed quality limit: {}",
                 humanize(resolved.effective.effective_tier().as_str())
-            ))
-            .small()
-            .weak(),
-        );
+            )
+        };
+        ui.label(RichText::new(title).size(13.5).strong());
         if let Some(record) = self.draft.workload() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1122,14 +1251,13 @@ impl App {
             });
         } else {
             ui.label(
-                RichText::new("No validated workload measurement. Auto uses a hardware estimate.")
+                RichText::new("No validated workload measurement.")
                     .small()
                     .weak(),
             );
             self.calibration_copy(ui, "neon calibrate");
         }
         ui.add_space(8.0);
-        hairline(ui);
     }
 
     fn calibration_copy(&self, ui: &mut egui::Ui, command: &str) {
@@ -1224,28 +1352,40 @@ impl App {
                     }
                 });
             });
-        section(ui, "Your files");
-        for (file, detail) in [
+        for (title, files) in [
             (
-                F::Neon,
-                "Your portable Neon preferences and explicit settings.",
+                "Your files",
+                &[
+                    (
+                        F::Neon,
+                        "Your portable Neon preferences and explicit settings.",
+                    ),
+                    (F::User, "Personal mpv options, preserved across updates."),
+                    (
+                        F::UserInput,
+                        "Personal keyboard and mouse bindings, preserved across updates.",
+                    ),
+                ][..],
             ),
-            (F::User, "Personal mpv options, preserved across updates."),
             (
-                F::UserInput,
-                "Personal keyboard and mouse bindings, preserved across updates.",
+                "Managed by Neon",
+                &[
+                    (F::Mpv, "The complete mpv configuration compiled by Neon."),
+                    (F::Input, "Neon's generated keyboard and mouse bindings."),
+                ][..],
             ),
         ] {
-            self.config_row(ui, file, detail);
+            section(ui, title);
+            settings_surface(ui, |ui| {
+                for (index, &(file, detail)) in files.iter().enumerate() {
+                    if index != 0 {
+                        hairline(ui);
+                    }
+                    self.config_row(ui, file, detail);
+                }
+            });
         }
-        section(ui, "Managed by Neon");
-        for (file, detail) in [
-            (F::Mpv, "The complete mpv configuration compiled by Neon."),
-            (F::Input, "Neon's generated keyboard and mouse bindings."),
-        ] {
-            self.config_row(ui, file, detail);
-        }
-        ui.add_space(12.0);
+        ui.add_space(6.0);
         ui.label(RichText::new("For permanent mpv tweaks, use user.conf. Personal options may be superseded by profiles, launch arguments or session changes. Generated files are rebuilt from preferences; direct edits are preserved as backups before rebuilding.").small().weak());
         let mut close_view = false;
         if let Some((file, content)) = &mut self.file {
@@ -1273,20 +1413,24 @@ impl App {
             self.file = None;
         }
         section(ui, "Preferences");
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2((ui.available_width() - 124.0).max(100.0), 35.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.label("Setting sources");
-                    ui.label(
-                        RichText::new("Show which values follow release defaults.")
-                            .small()
-                            .weak(),
-                    );
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        settings_surface(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let width = ui.available_width();
+                let text_width = if width < 350.0 { width } else { width - 128.0 };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_width, 32.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(text_width);
+                        ui.label(RichText::new("Setting sources").size(14.0));
+                        ui.label(
+                            RichText::new("Show which values follow release defaults.")
+                                .small()
+                                .weak(),
+                        );
+                    },
+                );
                 if ui
                     .button(if self.show_sources {
                         "Hide sources"
@@ -1298,100 +1442,126 @@ impl App {
                     self.show_sources = !self.show_sources;
                 }
             });
-        });
-        hairline(ui);
-        ui.add_space(5.0);
-        if ui.button("Review previous preferences").clicked() {
-            let result = self.draft.undo();
-            let loaded = result.is_ok();
-            self.result(result, "Previous preferences loaded into the draft.");
-            if loaded && self.draft.dirty() {
-                self.open_dialog(Dialog::Review);
-            }
-        }
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Import preferences").clicked() {
-                self.transfer_path.clear();
-                self.picked_path = None;
-                self.open_dialog(Dialog::Transfer { import: true });
-            }
-            if ui.button("Export preferences").clicked() {
-                self.transfer_path.clear();
-                self.picked_path = None;
-                self.open_dialog(Dialog::Transfer { import: false });
-            }
+            ui.add_space(8.0);
+            hairline(ui);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Review previous preferences").clicked() {
+                    let result = self.draft.undo();
+                    let loaded = result.is_ok();
+                    self.result(result, "Previous preferences loaded into the draft.");
+                    if loaded && self.draft.dirty() {
+                        self.open_dialog(Dialog::Review);
+                    }
+                }
+                if ui.button("Import preferences").clicked() {
+                    self.transfer_path.clear();
+                    self.picked_path = None;
+                    self.open_dialog(Dialog::Transfer { import: true });
+                }
+                if ui.button("Export preferences").clicked() {
+                    self.transfer_path.clear();
+                    self.picked_path = None;
+                    self.open_dialog(Dialog::Transfer { import: false });
+                }
+            });
+            ui.add_space(8.0);
         });
     }
 
     fn config_row(&mut self, ui: &mut egui::Ui, file: settings::ConfigFile, detail: &str) {
         ui.push_id(file.filename(), |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 30.0), egui::Sense::hover());
-                let stroke = egui::Stroke::new(1.3_f32, ui.visuals().weak_text_color());
-                if matches!(file, settings::ConfigFile::Neon) {
-                    nav_icon(ui, Page::Configuration, rect.center(), stroke.color);
-                } else {
-                    let c = rect.center();
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            c + egui::vec2(-5.0, -7.0),
-                            c + egui::vec2(2.0, -7.0),
-                            c + egui::vec2(5.0, -4.0),
-                            c + egui::vec2(5.0, 7.0),
-                            c + egui::vec2(-5.0, 7.0),
-                            c + egui::vec2(-5.0, -7.0),
-                        ],
-                        stroke,
-                    ));
-                    for y in [0.0, 3.0] {
-                        ui.painter().line_segment(
-                            [c + egui::vec2(-2.5, y), c + egui::vec2(2.5, y)],
-                            stroke,
-                        );
-                    }
-                }
-                let available = ui.available_width();
+            ui.add_space(8.0);
+            let available = ui.available_width();
+            let stacked = available < 380.0;
+            let description = |ui: &mut egui::Ui, width: f32| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2((available - 130.0).max(95.0), 33.0),
+                    egui::vec2(width, 32.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.set_width(width);
                         ui.label(RichText::new(file.filename()).monospace().strong());
-                        ui.label(RichText::new(detail).small().weak());
+                        ui.add(egui::Label::new(RichText::new(detail).small().weak()).wrap());
                     },
                 );
+            };
+            if stacked {
+                description(ui, available);
+                ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(if file.generated() { "Edit" } else { "Open" })
-                        .clicked()
-                    {
-                        if file.generated() {
-                            self.open_dialog(Dialog::Generated(file));
-                        } else {
-                            self.edit_file(file);
-                        }
-                    }
-                    if ui.button("View").clicked() {
-                        match self.draft.view_file(file) {
-                            Ok(content) => {
-                                self.file = Some((file, content));
-                                self.reveal_file = true;
-                                self.notice = None;
-                            }
-                            Err(e) => {
-                                self.file = None;
-                                self.reveal_file = false;
-                                self.notice = Some((e, true));
-                            }
-                        }
-                    }
+                    self.config_actions(ui, file);
                 });
-            });
-            ui.add_space(6.0);
-            hairline(ui);
+            } else {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::hover());
+                    if matches!(file, settings::ConfigFile::Neon) {
+                        nav_icon(
+                            ui,
+                            Page::Configuration,
+                            rect.center(),
+                            ui.visuals().weak_text_color(),
+                        );
+                    } else {
+                        let center = rect.center();
+                        let stroke = egui::Stroke::new(1.2_f32, ui.visuals().weak_text_color());
+                        let points = [
+                            (-5.0, -7.0),
+                            (2.0, -7.0),
+                            (5.0, -4.0),
+                            (5.0, 7.0),
+                            (-5.0, 7.0),
+                            (-5.0, -7.0),
+                        ];
+                        ui.painter().add(egui::Shape::line(
+                            points
+                                .iter()
+                                .map(|&(x, y)| center + egui::vec2(x, y))
+                                .collect(),
+                            stroke,
+                        ));
+                        for y in [0.0, 3.0] {
+                            ui.painter().line_segment(
+                                [center + egui::vec2(-2.5, y), center + egui::vec2(2.5, y)],
+                                stroke,
+                            );
+                        }
+                    }
+                    description(ui, available - 170.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.config_actions(ui, file);
+                    });
+                });
+            }
+            ui.add_space(8.0);
         });
+    }
+
+    fn config_actions(&mut self, ui: &mut egui::Ui, file: settings::ConfigFile) {
+        if ui
+            .button(if file.generated() { "Edit" } else { "Open" })
+            .clicked()
+        {
+            if file.generated() {
+                self.open_dialog(Dialog::Generated(file));
+            } else {
+                self.edit_file(file);
+            }
+        }
+        if ui.button("View").clicked() {
+            match self.draft.view_file(file) {
+                Ok(content) => {
+                    self.file = Some((file, content));
+                    self.reveal_file = true;
+                    self.notice = None;
+                }
+                Err(e) => {
+                    self.file = None;
+                    self.reveal_file = false;
+                    self.notice = Some((e, true));
+                }
+            }
+        }
     }
 
     fn edit_file(&mut self, file: settings::ConfigFile) {
@@ -1405,101 +1575,100 @@ impl App {
     }
 
     fn release_card(&mut self, ui: &mut egui::Ui) {
-        hairline(ui);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 140.0).max(115.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 29.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    if let Some(report) = &self.report {
-                        let title = match report.status {
-                            check::State::LocalVerified => "Release not checked online.",
-                            _ => report.title(),
-                        };
-                        ui.label(RichText::new(title).size(13.0));
-                        if let Some(tag) = &report.available
-                            && report.installed.as_deref() != Some(tag.as_str())
-                        {
-                            ui.label(RichText::new(format!("Available: {tag}")).small().weak());
-                        }
-                        if !report.managed_files_verified {
-                            ui.label(
-                                RichText::new("Managed files need attention. Run neon doctor.")
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                        if !report.runtime_alternates.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "Verified alternate runtime. See neon doctor for details.",
-                                )
-                                .small()
-                                .weak(),
-                            );
-                        }
-                        if !report.configuration_matches {
-                            ui.label(
-                                RichText::new(
-                                    "Generated configuration is out of sync. Run neon apply.",
-                                )
-                                .small()
-                                .weak(),
-                            );
-                        }
-                        if let Some(error) = &report.remote_error {
-                            ui.label(RichText::new(error).small().weak());
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(if self.checking.is_some() {
-                                "Checking installation…"
-                            } else {
-                                "Installed release not yet checked."
-                            })
-                            .small()
-                            .weak(),
-                        );
-                    }
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        self.checking.is_none(),
-                        egui::Button::new(if self.checking.is_some() {
-                            "Checking…"
-                        } else {
-                            "Check for updates"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.check(true, ui.ctx());
-                }
-            });
+        settings_surface(ui, |ui| {
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            if width < 410.0 {
+                self.release_status(ui);
+                ui.add_space(5.0);
+                self.release_action(ui);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width - 156.0, 32.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width - 156.0);
+                            self.release_status(ui);
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.release_action(ui);
+                    });
+                });
+            }
+            ui.add_space(8.0);
         });
-        ui.add_space(8.0);
-        hairline(ui);
+    }
+
+    fn release_status(&self, ui: &mut egui::Ui) {
+        if let Some(report) = &self.report {
+            let title = match report.status {
+                check::State::LocalVerified => "Release not checked online.",
+                _ => report.title(),
+            };
+            ui.label(RichText::new(title).size(13.0));
+            if let Some(tag) = &report.available
+                && report.installed.as_deref() != Some(tag.as_str())
+            {
+                ui.label(RichText::new(format!("Available: {tag}")).small().weak());
+            }
+            if !report.managed_files_verified {
+                ui.label(
+                    RichText::new("Managed files need attention. Run neon doctor.")
+                        .small()
+                        .weak(),
+                );
+            }
+            if !report.runtime_alternates.is_empty() {
+                ui.label(
+                    RichText::new("Verified alternate runtime. See neon doctor for details.")
+                        .small()
+                        .weak(),
+                );
+            }
+            if !report.configuration_matches {
+                ui.label(
+                    RichText::new("Generated configuration is out of sync. Run neon apply.")
+                        .small()
+                        .weak(),
+                );
+            }
+            if let Some(error) = &report.remote_error {
+                ui.label(RichText::new(error).small().weak());
+            }
+        } else {
+            ui.label(
+                RichText::new(if self.checking.is_some() {
+                    "Checking installation…"
+                } else {
+                    "Installed release not yet checked."
+                })
+                .small()
+                .weak(),
+            );
+        }
+    }
+
+    fn release_action(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(
+                self.checking.is_none(),
+                egui::Button::new(if self.checking.is_some() {
+                    "Checking…"
+                } else {
+                    "Check for updates"
+                }),
+            )
+            .clicked()
+        {
+            self.check(true, ui.ctx());
+        }
     }
 
     fn about(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width().min(600.0);
-        let gap = ((ui.available_width() - width) * 0.5).max(0.0);
-        ui.horizontal_top(|ui| {
-            if gap > 0.0 {
-                ui.add_space(gap);
-            }
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    self.about_body(ui);
-                },
-            );
+        centered_column(ui, ui.available_width().min(600.0), |ui| {
+            self.about_body(ui)
         });
     }
 
@@ -1557,34 +1726,37 @@ impl App {
                 || "https://github.com/EithonX/mpv-neon/releases".into(),
                 |tag| format!("https://github.com/EithonX/mpv-neon/releases/tag/{tag}"),
             );
-        for links in [
-            [
-                ("Source code", "https://github.com/EithonX/mpv-neon"),
-                ("Release notes", &release_url),
-            ],
-            [
-                (
-                    "User guide",
-                    "https://github.com/EithonX/mpv-neon/blob/main/docs/guide.md",
-                ),
-                (
-                    "Report an issue",
-                    "https://github.com/EithonX/mpv-neon/issues",
-                ),
-            ],
-        ] {
-            ui.columns(2, |columns| {
-                for (column, (title, url)) in columns.iter_mut().zip(links) {
-                    about_link(column, title, url);
-                }
-            });
-        }
-        ui.columns(2, |columns| {
-            about_link(
-                &mut columns[0],
+        section(ui, "Project");
+        let links = [
+            ("Source code", "https://github.com/EithonX/mpv-neon"),
+            ("Release notes", &release_url),
+            (
+                "User guide",
+                "https://github.com/EithonX/mpv-neon/blob/main/docs/guide.md",
+            ),
+            (
+                "Report an issue",
+                "https://github.com/EithonX/mpv-neon/issues",
+            ),
+            (
                 "GPL-3.0-only license",
                 "https://github.com/EithonX/mpv-neon/blob/main/LICENSE",
-            )
+            ),
+        ];
+        settings_surface(ui, |ui| {
+            if ui.available_width() < 380.0 {
+                for (title, url) in links {
+                    about_link(ui, title, url);
+                }
+            } else {
+                for pair in links.chunks(2) {
+                    ui.columns(2, |columns| {
+                        for (column, &(title, url)) in columns.iter_mut().zip(pair) {
+                            about_link(column, title, url);
+                        }
+                    });
+                }
+            }
         });
         ui.add_space(6.0);
         ui.collapsing("Build information", |ui| {
@@ -2006,11 +2178,7 @@ impl App {
         if let Err(error) = self.draft.refresh_calibration(std::time::Instant::now()) {
             self.result(Err(error), "");
         }
-        if let Ok(resolved) = self.draft.resolved()
-            && let Ok(raw) = u32::from_str_radix(
-                resolved.effective.ui.accent_color.trim_start_matches('#'),
-                16,
-            )
+        if let Ok(raw) = u32::from_str_radix(self.draft.accent_color().trim_start_matches('#'), 16)
         {
             let color = Color32::from_rgb((raw >> 16) as u8, (raw >> 8) as u8, raw as u8);
             if color != self.ui_accent {
@@ -2019,7 +2187,7 @@ impl App {
                     let bg = if theme == egui::Theme::Dark {
                         Color32::from_rgb(18, 18, 20)
                     } else {
-                        Color32::WHITE
+                        Color32::from_rgb(248, 248, 250)
                     };
                     let luma = |c: Color32| {
                         let linear = |v: u8| {
@@ -2192,6 +2360,10 @@ impl App {
                     .auto_shrink([false, false])
                     .max_height(nav_height)
                     .show(ui, |ui| {
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(egui::Id::new("settings-rail-clip"), ui.clip_rect())
+                        });
                         for (title, pages) in [
                             ("Player", &Page::ALL[..6]),
                             ("Preferences", &Page::ALL[6..10]),
@@ -2273,22 +2445,36 @@ impl App {
             });
         }
         let margin = if ctx.content_rect().width() < 700.0 {
-            16
+            15
         } else {
-            34
+            28
         };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin::symmetric(margin, 24)),
+                    .inner_margin(egui::Margin::symmetric(margin, 18)),
             )
             .show(ctx, |ui| {
+                // Reserve a gutter even while the floating scroll thumb is inactive.
+                // The heading and cards share the same bounded, centered column.
+                let width = (ui.available_width() - 12.0).clamp(1.0, 740.0);
+                let about = self.page == Page::About && self.search.trim().is_empty();
+                if !about {
+                    centered_column(ui, width, |ui| self.heading(ui));
+                }
                 egui::ScrollArea::vertical()
                     .id_salt((self.page.name(), &self.search))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        self.main_content(ui);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(egui::Id::new("settings-content-clip"), ui.clip_rect())
+                        });
+                        centered_column(ui, width, |ui| {
+                            self.main_content(ui);
+                            ui.add_space(12.0);
+                        });
                         if let Some(response) = ctx
                             .memory(egui::Memory::focused)
                             .and_then(|id| ctx.read_response(id))
@@ -2473,18 +2659,124 @@ mod tests {
         assert!(calibration_command(std::path::Path::new("bad\nroot"), "neon calibrate").is_none());
     }
 
-    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    fn frame_at(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(560.0, 440.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
             |ctx| app.render(ctx),
         )
+    }
+
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        frame_at(app, ctx, egui::vec2(560.0, 440.0), events)
+    }
+
+    fn clip(ctx: &egui::Context, id: &'static str) -> egui::Rect {
+        ctx.data(|data| data.get_temp(egui::Id::new(id))).unwrap()
+    }
+
+    fn target_rect(bounds: egui::accesskit::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        )
+    }
+
+    fn target(
+        output: &egui::FullOutput,
+        label: &str,
+        role: egui::accesskit::Role,
+        index: usize,
+        in_modal: bool,
+        size: egui::Vec2,
+    ) -> egui::Rect {
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let mut bounds = nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                (node.role() == role && node.label() == Some(label))
+                    .then(|| node.bounds())
+                    .flatten()
+                    .map(target_rect)
+            })
+            .filter(|rect| {
+                !in_modal || egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(*rect)
+            })
+            .collect::<Vec<_>>();
+        bounds.sort_by(|a, b| {
+            a.min
+                .y
+                .total_cmp(&b.min.y)
+                .then(a.min.x.total_cmp(&b.min.x))
+        });
+        *bounds
+            .get(index)
+            .unwrap_or_else(|| panic!("Missing button {label} index {index}"))
+    }
+
+    // Scroll actual clipped content into view using the same wheel events as
+    // a user. Header/footer actions and modal controls do not use page scroll.
+    fn reveal_target(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        label: &str,
+        role: egui::accesskit::Role,
+        index: usize,
+        in_modal: bool,
+    ) -> egui::Pos2 {
+        frame_at(app, ctx, size, vec![]);
+        let mut out = frame_at(app, ctx, size, vec![]);
+        let mut rect = target(&out, label, role, index, in_modal, size);
+        let fixed = ["Reload", "About", "Apply", "Review", "Discard", "Dismiss"];
+        if !in_modal && !fixed.contains(&label) {
+            let viewport = if rect.center().x < clip(ctx, "settings-content-clip").left() {
+                clip(ctx, "settings-rail-clip")
+            } else {
+                clip(ctx, "settings-content-clip")
+            };
+            if !viewport.contains_rect(rect) {
+                frame_at(
+                    app,
+                    ctx,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(viewport.center()),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, viewport.center().y - rect.center().y),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                for _ in 0..24 {
+                    out = frame_at(app, ctx, size, vec![]);
+                }
+                rect = target(&out, label, role, index, in_modal, size);
+            }
+            assert!(
+                viewport.expand(1.0).contains_rect(rect),
+                "Button {label} remains clipped: {rect:?} in {viewport:?}"
+            );
+        }
+        assert!(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(rect),
+            "Button {label} outside window: {rect:?}"
+        );
+        rect.center()
     }
 
     fn click(app: &mut App, ctx: &egui::Context, label: &str, in_modal: bool) {
@@ -2498,26 +2790,8 @@ mod tests {
         role: egui::accesskit::Role,
         in_modal: bool,
     ) {
-        frame(app, ctx, vec![]);
-        let output = frame(app, ctx, vec![]);
-        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-        let bounds = nodes
-            .iter()
-            .filter_map(|(_, node)| {
-                (node.role() == role && node.label() == Some(label))
-                    .then(|| node.bounds())
-                    .flatten()
-            })
-            .find(|bounds| !in_modal || bounds.y1 < 397.0)
-            .unwrap_or_else(|| panic!("Missing visible button {label}"));
-        assert!(
-            bounds.x0 >= 0.0 && bounds.x1 <= 560.0 && bounds.y0 >= 0.0 && bounds.y1 <= 440.0,
-            "Button {label} outside minimum window: {bounds:?}"
-        );
-        let pos = egui::pos2(
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        );
+        let in_modal = in_modal || app.dialog.is_some() || app.language.is_some();
+        let pos = reveal_target(app, ctx, egui::vec2(560.0, 440.0), label, role, 0, in_modal);
         for pressed in [true, false] {
             frame(
                 app,
@@ -2707,12 +2981,10 @@ mod tests {
                 .iter()
                 .any(|s| contains_text(&s.shape, "No validated workload measurement"))
         );
-        assert!(
-            output
-                .shapes
-                .iter()
-                .any(|s| contains_text(&s.shape, "Configured limit: Balanced"))
-        );
+        assert!(output.shapes.iter().any(|s| contains_text(
+            &s.shape,
+            "Auto uses Lite until matching evidence is available"
+        )));
         assert!(
             !output
                 .shapes
@@ -3125,7 +3397,11 @@ mod tests {
         style(&ctx);
         let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Playback, &ctx);
         let visible = |app: &mut App, text: &str| {
-            frame(app, &ctx, vec![])
+            // Semantic assertions use a roomy viewport. Compact scrolling and
+            // keyboard reachability are tested separately using actual clips.
+            let size = egui::vec2(1060.0, 1320.0);
+            frame_at(app, &ctx, size, vec![]);
+            frame_at(app, &ctx, size, vec![])
                 .shapes
                 .iter()
                 .any(|s| contains_text(&s.shape, text))
@@ -3263,7 +3539,11 @@ mod tests {
             &ctx,
         );
         let visible = |app: &mut App, text: &str| {
-            frame(app, &ctx, vec![])
+            // Semantic assertions use a roomy viewport. Compact scrolling and
+            // keyboard reachability are tested separately using actual clips.
+            let size = egui::vec2(1060.0, 1320.0);
+            frame_at(app, &ctx, size, vec![]);
+            frame_at(app, &ctx, size, vec![])
                 .shapes
                 .iter()
                 .any(|s| contains_text(&s.shape, text))
@@ -3404,6 +3684,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
         let mut found = false;
+        let mut reached = std::collections::BTreeSet::new();
         for _ in 0..16 {
             key(&mut app, &ctx, egui::Key::Tab, egui::Modifiers::NONE);
             let mut out = frame(&mut app, &ctx, vec![]);
@@ -3412,18 +3693,29 @@ mod tests {
             }
             let tree = out.platform_output.accesskit_update.unwrap();
             if let Some((_, node)) = tree.nodes.iter().find(|(id, _)| *id == tree.focus)
-                && node.label() == Some("Configuration")
+                && let Some(label) = node.label()
+                && ["Privacy", "Appearance", "Updates", "Configuration"].contains(&label)
             {
                 let bounds = node.bounds().unwrap();
                 assert!(
-                    bounds.y0 >= 50.0 && bounds.y1 <= 364.0,
-                    "keyboard focus is clipped below the rail: {bounds:?}"
+                    clip(&ctx, "settings-rail-clip")
+                        .expand(1.0)
+                        .contains_rect(target_rect(bounds)),
+                    "keyboard focus is clipped in the rail: {label}: {bounds:?}"
                 );
-                found = true;
-                break;
+                reached.insert(label.to_owned());
+                if label == "Configuration" {
+                    found = true;
+                    break;
+                }
             }
         }
         assert!(found, "Tab must reach Configuration");
+        assert_eq!(
+            reached.len(),
+            4,
+            "all lower navigation entries must be visible when focused"
+        );
         key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
         assert!(app.page == Page::Configuration);
         let settled = |app: &mut App| {
@@ -3487,7 +3779,9 @@ mod tests {
             {
                 let bounds = node.bounds().unwrap();
                 assert!(
-                    bounds.y0 >= 24.0 && bounds.y1 <= 416.0,
+                    clip(&ctx, "settings-content-clip")
+                        .expand(1.0)
+                        .contains_rect(target_rect(bounds)),
                     "focused fallback-font control clipped: {bounds:?}"
                 );
                 found = true;
@@ -3691,35 +3985,17 @@ mod tests {
         label: &str,
         index: usize,
     ) -> egui::FullOutput {
-        desktop_frame(app, ctx, vec![]);
-        let output = desktop_frame(app, ctx, vec![]);
-        let mut bounds: Vec<_> = output
-            .platform_output
-            .accesskit_update
-            .unwrap()
-            .nodes
-            .iter()
-            .filter_map(|(_, node)| {
-                (node.label() == Some(label) && node.role() == egui::accesskit::Role::Button)
-                    .then(|| node.bounds())
-                    .flatten()
-            })
-            .filter(|bounds| {
-                bounds.x0 >= 0.0 && bounds.x1 <= 1060.0 && bounds.y0 >= 0.0 && bounds.y1 <= 710.0
-            })
-            .collect();
-        bounds.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
-        let bounds = bounds
-            .get(index)
-            .unwrap_or_else(|| panic!("missing visible button {label}, index {index}"));
-        desktop_press(
+        let in_modal = app.dialog.is_some() || app.language.is_some();
+        let pos = reveal_target(
             app,
             ctx,
-            egui::pos2(
-                ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                ((bounds.y0 + bounds.y1) / 2.0) as f32,
-            ),
-        )
+            egui::vec2(1060.0, 710.0),
+            label,
+            egui::accesskit::Role::Button,
+            index,
+            in_modal,
+        );
+        desktop_press(app, ctx, pos)
     }
 
     fn type_transfer_path(app: &mut App, ctx: &egui::Context, path: &std::path::Path) {
@@ -4372,6 +4648,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preference_groups_cover_all_non_device_descriptors_once() {
+        let mut grouped = std::collections::BTreeSet::new();
+        for page in Page::ALL {
+            for (_, keys) in page.groups() {
+                for key in *keys {
+                    assert!(grouped.insert(*key), "duplicate setting {key}");
+                    assert_eq!(Page::for_key(key).name(), page.name());
+                    assert!(
+                        SETTINGS_DESCRIPTORS
+                            .iter()
+                            .any(|d| d.key == *key && d.scope != "device")
+                    );
+                }
+            }
+        }
+        let expected = SETTINGS_DESCRIPTORS
+            .iter()
+            .filter(|desc| desc.scope != "device")
+            .map(|desc| desc.key)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(grouped, expected);
     }
 
     #[test]

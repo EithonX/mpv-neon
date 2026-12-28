@@ -965,6 +965,10 @@ impl Draft {
         Ok(self.current_resolved.clone())
     }
 
+    pub fn accent_color(&self) -> &str {
+        &self.current_resolved.effective.ui.accent_color
+    }
+
     pub fn workload(&self) -> Option<&Workload> {
         self.calibration.value.workload.as_ref()
     }

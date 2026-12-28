@@ -86,7 +86,9 @@ def smoke(binary, output, root):
     env.pop("WAYLAND_DISPLAY", None)
     env.update({"LIBGL_ALWAYS_SOFTWARE": "1", "XDG_SESSION_TYPE": "x11"})
 
-    for page in ("picture", "subtitles", "privacy", "configuration", "about"):
+    pages = ("playback", "picture", "audio", "subtitles", "controls", "streaming",
+             "privacy", "appearance", "updates", "configuration", "about")
+    for page in pages:
         process = subprocess.Popen([binary, "--dir", root, "settings", "--page", page],
                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -109,15 +111,33 @@ def smoke(binary, output, root):
             xdo("windowfocus", "--sync", window)
             time.sleep(0.5)
             capture(output, window, page)
+            if page in ("picture", "subtitles", "configuration"):
+                geometry = dict(line.split("=", 1) for line in xdo(
+                    "getwindowgeometry", "--shell", window).splitlines() if "=" in line)
+                width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+                # Scroll with real pointer events, not a screenshot-only widget fixture.
+                xdo("mousemove", "--window", window, str(width * 3 // 4), str(height * 3 // 4))
+                xdo("click", "--repeat", "14", "5")
+                time.sleep(0.5)
+                capture(output, window, f"{page}-bottom")
+                xdo("click", "--repeat", "14", "4")
+                time.sleep(0.5)
             if page == "picture":
                 xdo("key", "ctrl+k")
                 xdo("type", "subtitle")
                 time.sleep(0.4)
                 capture(output, window, "search")
                 xdo("key", "Escape")
-                xdo("windowsize", window, "560", "440")
+            if page in ("picture", "subtitles", "configuration", "about"):
+                # Respect native logical-to-physical scaling during screenshot QA.
+                scale = float(os.environ.get("WINIT_X11_SCALE_FACTOR", "1"))
+                xdo("windowsize", window, str(round(560 * scale)), str(round(440 * scale)))
                 time.sleep(0.5)
-                capture(output, window, "compact")
+                capture(output, window, f"{page}-compact")
+            if page in ("picture", "subtitles") and os.environ.get("NEON_SETTINGS_WIDE_QA") == "1":
+                xdo("windowsize", window, "1480", "900")
+                time.sleep(0.5)
+                capture(output, window, f"{page}-wide")
             xdo("key", "ctrl+w")
             stdout, stderr = process.communicate(timeout=10)
             if process.returncode:
