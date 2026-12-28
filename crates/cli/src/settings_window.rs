@@ -186,16 +186,29 @@ fn label(key: &str) -> &str {
     }
 }
 
+fn search_terms_match(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
 fn matches_search(desc: &SettingDescriptor, query: &str) -> bool {
-    format!(
-        "{} {} {} {}",
-        desc.key,
-        label(desc.key),
-        desc.summary,
-        Page::for_key(desc.key).name()
+    let choices = if desc.accepted_values.contains(" | ") {
+        desc.accepted_values
+    } else {
+        ""
+    };
+    search_terms_match(
+        &format!(
+            "{} {} {} {} {} {}",
+            desc.key,
+            label(desc.key),
+            summary(desc),
+            desc.summary,
+            Page::for_key(desc.key).name(),
+            choices
+        ),
+        query,
     )
-    .to_lowercase()
-    .contains(query)
 }
 
 fn content_column_width(available: f32) -> f32 {
@@ -207,6 +220,15 @@ fn reveal_focus(response: egui::Response) -> egui::Response {
         response.scroll_to_me(None);
     }
     response
+}
+
+fn close_clipped_popup(ui: &egui::Ui, response: &egui::Response, popup: egui::Id) {
+    if !response.interact_rect.contains(response.rect.center())
+        && egui::Popup::is_id_open(ui.ctx(), popup)
+    {
+        egui::Popup::close_id(ui.ctx(), popup);
+        ui.ctx().request_repaint();
+    }
 }
 
 fn preference_note(
@@ -724,7 +746,7 @@ impl App {
                 }
                 if pinned(trace) {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Custom").small().color(ui_accent(ui)));
+                        ui.label(RichText::new("Custom").small().strong());
                         if ui.button("Follow default").clicked() {
                             app.edit(desc.key, None);
                         }
@@ -800,8 +822,9 @@ impl App {
                     .collect();
                 let summary = setup::language_summary(&codes);
                 if ui
-                    .add_sized([160.0, 30.0], egui::Button::new(summary).truncate())
+                    .add_sized([160.0, 30.0], egui::Button::new(&summary).truncate())
                     .labelled_by(label_id)
+                    .on_hover_text(summary)
                     .clicked()
                 {
                     self.language = Some(LanguageEdit {
@@ -899,12 +922,7 @@ impl App {
                     .response
                     .labelled_by(label_id);
                 let popup_id = egui::Popup::default_response_id(&response);
-                if !response.interact_rect.contains(response.rect.center())
-                    && egui::Popup::is_id_open(ui.ctx(), popup_id)
-                {
-                    egui::Popup::close_id(ui.ctx(), popup_id);
-                    ui.ctx().request_repaint();
-                }
+                close_clipped_popup(ui, &response, popup_id);
             }
             Ok(Value::Number(number)) => {
                 let Some(mut value) = number.as_u64() else {
@@ -926,11 +944,11 @@ impl App {
             Ok(Value::String(value)) if desc.key == "ui.accent_color" => {
                 if let Ok(raw) = u32::from_str_radix(value.trim_start_matches('#'), 16) {
                     let mut color = [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8];
-                    if ui
-                        .color_edit_button_srgb(&mut color)
-                        .labelled_by(label_id)
-                        .changed()
-                    {
+                    // egui's color picker uses the next automatic widget ID.
+                    let popup = ui.auto_id_with("popup");
+                    let response = ui.color_edit_button_srgb(&mut color).labelled_by(label_id);
+                    close_clipped_popup(ui, &response, popup);
+                    if response.changed() {
                         let text = Value::String(format!(
                             "#{:02X}{:02X}{:02X}",
                             color[0], color[1], color[2]
@@ -950,6 +968,7 @@ impl App {
                 if ui
                     .add_sized([160.0, 30.0], egui::Button::new(&value).truncate())
                     .labelled_by(label_id)
+                    .on_hover_text(&value)
                     .clicked()
                 {
                     self.font_input = value;
@@ -1054,9 +1073,9 @@ impl App {
                     ][..],
                 ),
             ];
-            let matched = links
-                .iter()
-                .filter(|(_, _, words)| words.iter().any(|word| word.contains(&query)));
+            let matched = links.iter().filter(|(_, title, words)| {
+                search_terms_match(&format!("{title} {}", words.join(" ")), &query)
+            });
             let matched: Vec<_> = matched.collect();
             if !matched.is_empty() {
                 section(ui, "Pages");
@@ -1093,10 +1112,13 @@ impl App {
             section(ui, "Settings window");
             settings_surface(ui, |ui| {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                let description = |ui: &mut egui::Ui| {
                     ui.label(RichText::new("Theme").size(14.0));
+                    ui.label(RichText::new("This Settings window only.").small().weak());
+                };
+                let mut control = |ui: &mut egui::Ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("theme")
+                        let response = egui::ComboBox::from_id_salt("theme")
                             .width(144.0)
                             .selected_text(match self.appearance {
                                 egui::ThemePreference::System => "System",
@@ -1118,9 +1140,25 @@ impl App {
                                         ui.close();
                                     }
                                 }
-                            });
+                            })
+                            .response;
+                        close_clipped_popup(
+                            ui,
+                            &response,
+                            egui::Popup::default_response_id(&response),
+                        );
                     });
-                });
+                };
+                if ui.available_width() < 350.0 {
+                    description(ui);
+                    ui.add_space(5.0);
+                    control(ui);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.vertical(description);
+                        control(ui);
+                    });
+                }
                 ui.add_space(8.0);
             });
         } else if self.page == Page::Subtitles {
@@ -1288,8 +1326,8 @@ impl App {
 
     fn reload_button(&mut self, ui: &mut egui::Ui) {
         if ui
-            .button("Reload")
-            .on_hover_text("Review external file changes")
+            .button("Reload files")
+            .on_hover_text("Reload settings from disk, keeping unsaved changes.")
             .clicked()
         {
             let had_draft = self.draft.dirty();
@@ -1575,7 +1613,10 @@ impl App {
         )
         .ok_or("Unsupported file".to_owned())
         .and_then(|r| r.map(|_| ()));
-        self.result(result, "Editor opened. Reload to review external changes.");
+        self.result(
+            result,
+            "Editor opened. Reload files to review external changes.",
+        );
     }
 
     fn release_card(&mut self, ui: &mut egui::Ui) {
@@ -1607,11 +1648,10 @@ impl App {
 
     fn release_status(&self, ui: &mut egui::Ui) {
         if let Some(report) = &self.report {
-            let title = match report.status {
-                check::State::LocalVerified => "Release not checked online.",
-                _ => report.title(),
-            };
-            ui.label(RichText::new(title).size(13.0));
+            ui.label(RichText::new(report.title()).size(13.0));
+            if report.status == check::State::LocalVerified {
+                ui.label(RichText::new("Online version not checked.").small().weak());
+            }
             if let Some(tag) = &report.available
                 && report.installed.as_deref() != Some(tag.as_str())
             {
@@ -1877,102 +1917,161 @@ impl App {
                 );
                 let mut remove = None;
                 let mut swap = None;
-                let list_height = (ctx.content_rect().height() * 0.27).clamp(70.0, 155.0);
+                let list_height = ((ctx.content_rect().height() - 230.0) * 0.5).clamp(50.0, 155.0);
+                ui.label(
+                    RichText::new(format!("Preferred order · {}/12", edit.codes.len()))
+                        .strong()
+                        .small(),
+                );
                 if edit.codes.is_empty() {
-                    ui.label(RichText::new("No preference set").small().weak());
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("selected_languages")
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        for (index, code) in edit.codes.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{}. {} ({code})",
-                                    index + 1,
-                                    setup::language_name(code)
-                                ));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if reveal_focus(ui.button("Remove")).clicked() {
-                                            remove = Some(index);
+                    ui.label(
+                        RichText::new("Let mpv choose automatically.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("selected_languages")
+                        .max_height(list_height)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for (index, code) in edit.codes.iter().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let available = ui.available_width() - 8.0;
+                                        let title = format!(
+                                            "{}. {} ({code})",
+                                            index + 1,
+                                            setup::language_name(code)
+                                        );
+                                        let label_width = (available - 172.0).max(70.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(label_width, 29.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_width(label_width);
+                                                ui.add(egui::Label::new(&title).wrap())
+                                                    .on_hover_text(title);
+                                            },
+                                        );
+                                        if reveal_focus(
+                                            ui.add_enabled(
+                                                index > 0,
+                                                egui::Button::new("Up")
+                                                    .min_size(egui::vec2(44.0, 29.0)),
+                                            ),
+                                        )
+                                        .on_hover_text(format!("Move {code} up"))
+                                        .clicked()
+                                        {
+                                            swap = Some((index, index - 1));
                                         }
-                                        if reveal_focus(ui.add_enabled(
-                                            index + 1 < edit.codes.len(),
-                                            egui::Button::new("Down"),
-                                        ))
+                                        if reveal_focus(
+                                            ui.add_enabled(
+                                                index + 1 < edit.codes.len(),
+                                                egui::Button::new("Down")
+                                                    .min_size(egui::vec2(54.0, 29.0)),
+                                            ),
+                                        )
+                                        .on_hover_text(format!("Move {code} down"))
                                         .clicked()
                                         {
                                             swap = Some((index, index + 1));
                                         }
                                         if reveal_focus(
-                                            ui.add_enabled(index > 0, egui::Button::new("Up")),
+                                            ui.add_sized([60.0, 29.0], egui::Button::new("Remove")),
                                         )
+                                        .on_hover_text(format!("Remove {code}"))
                                         .clicked()
                                         {
-                                            swap = Some((index, index - 1));
+                                            remove = Some(index);
                                         }
-                                    },
-                                );
-                            });
-                        }
-                    });
+                                    });
+                                });
+                            }
+                        });
+                }
                 if let Some(index) = remove {
                     edit.codes.remove(index);
                 }
                 if let Some((a, b)) = swap {
                     edit.codes.swap(a, b);
                 }
-                ui.separator();
+                hairline(ui);
+                ui.label(RichText::new("Add languages").strong().small());
                 let search_field = ui.add_sized(
                     [ui.available_width(), 29.0],
                     egui::TextEdit::singleline(&mut edit.query)
                         .hint_text("Search languages or ISO code")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(f32::INFINITY)
+                        .vertical_align(egui::Align::Center),
                 );
                 if self.focus_picker {
                     search_field.request_focus();
                     self.focus_picker = false;
                 }
                 let search = edit.query.trim().to_ascii_lowercase();
+                let mut added = None;
                 egui::ScrollArea::vertical()
                     .id_salt("available_languages")
+                    .auto_shrink([false, false])
                     .max_height(list_height)
                     .show(ui, |ui| {
+                        let width = (ui.available_width() - 8.0).max(40.0);
+                        let mut count = 0;
                         for (code, name) in setup::LANGUAGES {
                             if !edit.codes.iter().any(|s| s == code)
                                 && (name.to_ascii_lowercase().contains(&search)
                                     || code.contains(&search))
-                                && reveal_focus(ui.add_enabled(
-                                    edit.codes.len() < 12,
-                                    egui::Button::new(format!("{name} ({code})")),
-                                ))
-                                .clicked()
                             {
-                                edit.codes.push((*code).into());
-                                edit.query.clear();
+                                count += 1;
+                                if reveal_focus(
+                                    ui.add_enabled(
+                                        edit.codes.len() < 12,
+                                        egui::Button::new(format!("{name} ({code})"))
+                                            .min_size(egui::vec2(width, 29.0))
+                                            .wrap(),
+                                    ),
+                                )
+                                .clicked()
+                                {
+                                    added = Some((*code).to_owned());
+                                }
                             }
                         }
                         if setup::valid_code(&search)
                             && !edit.codes.contains(&search)
                             && !setup::LANGUAGES.iter().any(|(c, _)| *c == search)
-                            && reveal_focus(ui.add_enabled(
-                                edit.codes.len() < 12,
-                                egui::Button::new(format!("Add code: {search}")),
-                            ))
-                            .clicked()
                         {
-                            edit.codes.push(search);
-                            edit.query.clear();
+                            count += 1;
+                            if reveal_focus(
+                                ui.add_enabled(
+                                    edit.codes.len() < 12,
+                                    egui::Button::new(format!("Add code: {search}"))
+                                        .min_size(egui::vec2(width, 29.0)),
+                                ),
+                            )
+                            .clicked()
+                            {
+                                added = Some(search.clone());
+                            }
+                        }
+                        if count == 0 {
+                            ui.label(RichText::new("No matching languages.").small().weak());
                         }
                     });
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        keep = false;
-                    }
+                if let Some(code) = added {
+                    edit.codes.push(code);
+                    edit.query.clear();
+                    self.focus_picker = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(primary("Use languages")).clicked() {
                         apply = true;
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked() {
                         keep = false;
                     }
                 });
@@ -2063,13 +2162,22 @@ impl App {
                         self.focus_picker = false;
                     }
                     let query = self.font_input.to_lowercase();
-                    egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                        for font in &self.font_names {
-                            if font.to_lowercase().contains(&query) && ui.selectable_label(*font == self.font_input, font).clicked() {
-                                self.font_input.clone_from(font);
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 195.0).clamp(60.0, 190.0))
+                        .show(ui, |ui| {
+                            let mut count = 0;
+                            for font in &self.font_names {
+                                if font.to_lowercase().contains(&query) {
+                                    count += 1;
+                                    if reveal_focus(ui.selectable_label(*font == self.font_input, font)).clicked() {
+                                        self.font_input.clone_from(font);
+                                    }
+                                }
                             }
-                        }
-                    });
+                            if count == 0 {
+                                ui.label(RichText::new("No installed font matches. You can still use this family name.").small().weak());
+                            }
+                        });
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
                         if ui.add(primary("Use font")).clicked() {
@@ -2260,6 +2368,7 @@ impl App {
             self.language = None;
         }
 
+        let previous_search = self.search.clone();
         if self.dialog.is_none() && self.language.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
                 if self.draft.dirty() {
@@ -2275,6 +2384,7 @@ impl App {
                 self.open_dialog(Dialog::Review);
             }
             if !self.search.is_empty()
+                && !egui::Popup::is_any_open(ctx)
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 self.search.clear();
@@ -2314,14 +2424,26 @@ impl App {
                             } else {
                                 ""
                             };
-                            let shortcut_width = if shortcut.is_empty() {
+                            let clear_visible = !self.search.is_empty();
+                            let shortcut_width = if clear_visible {
+                                22.0 + ui.spacing().item_spacing.x
+                            } else if shortcut.is_empty() {
                                 0.0
                             } else {
                                 36.0 + ui.spacing().item_spacing.x
                             };
+                            let search_help = if self.search.is_empty() {
+                                if cfg!(target_os = "macos") {
+                                    "Search settings · ⌘K".to_owned()
+                                } else {
+                                    "Search settings · Ctrl+K".to_owned()
+                                }
+                            } else {
+                                self.search.clone()
+                            };
                             let search = ui
                                 .add_sized(
-                                    [(ui.available_width() - shortcut_width).max(76.0), 26.0],
+                                    [(ui.available_width() - shortcut_width).max(32.0), 26.0],
                                     egui::TextEdit::singleline(&mut self.search)
                                         .id_salt("settings-search")
                                         .frame(false)
@@ -2337,11 +2459,7 @@ impl App {
                                         })
                                         .hint_text(RichText::new("Search settings").weak()),
                                 )
-                                .on_hover_text(if cfg!(target_os = "macos") {
-                                    "Search settings · ⌘K"
-                                } else {
-                                    "Search settings · Ctrl+K"
-                                });
+                                .on_hover_text(search_help);
                             #[cfg(test)]
                             ui.ctx().data_mut(|data| {
                                 data.insert_temp(
@@ -2351,7 +2469,16 @@ impl App {
                                 data.insert_temp(egui::Id::new("settings-search-id"), search.id);
                                 data.insert_temp(egui::Id::new("settings-search-icon"), rect);
                             });
-                            if !shortcut.is_empty() {
+                            let mut clear_rect = None;
+                            let mut cleared = false;
+                            if clear_visible {
+                                let response = visual::clear_search_button(ui);
+                                clear_rect = Some(response.rect);
+                                if response.clicked() {
+                                    self.search.clear();
+                                    cleared = true;
+                                }
+                            } else if !shortcut.is_empty() {
                                 ui.label(RichText::new(shortcut).monospace().size(9.5).weak());
                             }
                             if self.dialog.is_none()
@@ -2362,11 +2489,11 @@ impl App {
                             {
                                 search.request_focus();
                             }
-                            (search.has_focus(), search.id)
+                            (search.has_focus(), search.id, clear_rect, cleared)
                         })
                         .inner
                     });
-                let (search_focused, search_id) = search_frame.inner;
+                let (search_focused, search_id, clear_rect, cleared) = search_frame.inner;
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(
@@ -2377,7 +2504,8 @@ impl App {
                 let search_pointer = self.dialog.is_none()
                     && self.language.is_none()
                     && !egui::Popup::is_any_open(ctx)
-                    && ui.rect_contains_pointer(search_frame.response.rect);
+                    && ui.rect_contains_pointer(search_frame.response.rect)
+                    && !clear_rect.is_some_and(|rect| ui.rect_contains_pointer(rect));
                 let focus_from_field = search_pointer
                     && ctx.input(|i| {
                         i.pointer.button_pressed(egui::PointerButton::Primary)
@@ -2390,10 +2518,10 @@ impl App {
                 // and selection still own pointer events. The surrounding field
                 // (including its non-interactive magnifier and shortcut) focuses
                 // the same editor.
-                if focus_from_field {
+                if focus_from_field || cleared {
                     field_focus = Some(search_id);
                 }
-                if search_focused || focus_from_field {
+                if search_focused || focus_from_field || cleared {
                     ui.painter().rect_stroke(
                         search_frame.response.rect,
                         5.0,
@@ -2530,28 +2658,40 @@ impl App {
                 if !about {
                     centered_column(ui, width, |ui| self.heading(ui));
                 }
-                egui::ScrollArea::vertical()
-                    .id_salt((self.page.name(), &self.search))
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        #[cfg(test)]
-                        ui.ctx().data_mut(|data| {
-                            data.insert_temp(egui::Id::new("settings-content-clip"), ui.clip_rect())
-                        });
-                        centered_column(ui, width, |ui| {
-                            self.main_content(ui);
-                            ui.add_space(12.0);
-                        });
-                        if let Some(response) = ctx
-                            .memory(egui::Memory::focused)
-                            .and_then(|id| ctx.read_response(id))
-                            && response.layer_id == ui.layer_id()
-                            && ui.min_rect().contains(response.rect.center())
-                            && response.gained_focus()
-                        {
-                            response.scroll_to_me(None);
-                        }
+                let searching = !self.search.trim().is_empty();
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt((self.page.name(), searching))
+                    .auto_shrink([false; 2]);
+                if searching && previous_search != self.search {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                let output = scroll.show(ui, |ui| {
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new("settings-content-clip"), ui.clip_rect())
                     });
+                    centered_column(ui, width, |ui| {
+                        self.main_content(ui);
+                        ui.add_space(12.0);
+                    });
+                    if let Some(response) = ctx
+                        .memory(egui::Memory::focused)
+                        .and_then(|id| ctx.read_response(id))
+                        && response.layer_id == ui.layer_id()
+                        && ui.min_rect().contains(response.rect.center())
+                        && response.gained_focus()
+                    {
+                        response.scroll_to_me(None);
+                    }
+                });
+                if !about && output.state.offset.y > 1.0 {
+                    let left = output.inner_rect.center().x - width * 0.5;
+                    ui.painter().hline(
+                        left..=left + width,
+                        output.inner_rect.top(),
+                        egui::Stroke::new(1.0_f32, line_color(ui)),
+                    );
+                }
             });
         self.language_dialog(ctx);
         self.dialogs(ctx);
@@ -2817,7 +2957,15 @@ mod tests {
         frame_at(app, ctx, size, vec![]);
         let mut out = frame_at(app, ctx, size, vec![]);
         let mut rect = target(&out, label, role, index, in_modal, size);
-        let fixed = ["Reload", "About", "Apply", "Review", "Discard", "Dismiss"];
+        let fixed = [
+            "Reload files",
+            "Clear search",
+            "About",
+            "Apply",
+            "Review",
+            "Discard",
+            "Dismiss",
+        ];
         if !in_modal && !fixed.contains(&label) {
             let viewport = if rect.center().x < clip(ctx, "settings-content-clip").left() {
                 clip(ctx, "settings-rail-clip")
@@ -3105,7 +3253,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&source).unwrap(), external);
         click(&mut app, &ctx, "Keep editing", true);
-        click(&mut app, &ctx, "Reload", false);
+        click(&mut app, &ctx, "Reload files", false);
         assert!(app.draft.dirty());
         assert!(
             !app.draft.external_change().unwrap(),
@@ -3302,6 +3450,87 @@ mod tests {
     }
 
     #[test]
+    fn search_terms_clear_and_popup_escape_preserve_preferences() {
+        let (paths, _cleanup) = native_test_paths("search-polish", "schema_version=2\n");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        app.checking = None;
+        frame(&mut app, &ctx, vec![]);
+        let initial_left = clip(&ctx, "settings-content-clip").left();
+        key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("anime picture".into())],
+        );
+        let out = frame(&mut app, &ctx, vec![]);
+        assert!(
+            (initial_left - clip(&ctx, "settings-content-clip").left()).abs() < 1.0,
+            "Typing a search query must not resize the sidebar or move the content column"
+        );
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Picture mode"))
+        );
+        let combo = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::ComboBox
+                    && node.value() == Some("Automatic"))
+                .then(|| node.bounds())
+                .flatten()
+                .map(target_rect)
+            })
+            .expect("Anime choice should match Picture mode");
+        let pos = combo.center();
+        assert!(clip(&ctx, "settings-content-clip").contains_rect(combo));
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(app.search, "anime picture");
+        click(&mut app, &ctx, "Clear search", false);
+        assert!(app.search.is_empty());
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("never-a-preference".into())],
+        );
+        let out = frame(&mut app, &ctx, vec![]);
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "No matching preferences."))
+        );
+        key(&mut app, &ctx, egui::Key::Tab, egui::Modifiers::NONE);
+        key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(app.search.is_empty());
+        assert!(!app.draft.dirty());
+    }
+
+    #[test]
     fn settings_keyboard_search_and_language_picker() {
         let root = std::env::temp_dir().join(format!("neon-settings-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3394,7 +3623,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let output = frame(&mut app, &ctx, vec![]);
         let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-        for label in ["Reload", "Copy command"] {
+        for label in ["Reload files", "Copy command"] {
             let bounds = nodes
                 .iter()
                 .find_map(|(_, node)| {
@@ -3435,6 +3664,23 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label() == Some("Down") && !node.is_disabled())
         );
+        for label in ["Up", "Down", "Remove"] {
+            let positions: Vec<_> = nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    (node.label() == Some(label) && node.role() == egui::accesskit::Role::Button)
+                        .then(|| node.bounds())
+                        .flatten()
+                        .filter(|b| b.y0 >= 0.0 && b.y1 <= 440.0)
+                        .map(|b| b.x0)
+                })
+                .collect();
+            assert!(positions.len() >= 3);
+            assert!(
+                positions.iter().all(|x| (*x - positions[0]).abs() < 1.0),
+                "{label} column moves with language name: {positions:?}"
+            );
+        }
         for label in ["Up", "Down", "Remove", "Use languages"] {
             let bounds = nodes
                 .iter()
@@ -4151,13 +4397,13 @@ mod tests {
             "# External personal change\n",
         )
         .unwrap();
-        desktop_click(&mut app, &ctx, "Reload", 0);
+        desktop_click(&mut app, &ctx, "Reload files", 0);
         assert!(app.notice.as_ref().is_some_and(|(_, error)| !error));
         assert_eq!(app.draft.changes().unwrap().len(), before);
         assert!(app.draft.dirty());
         let external = "schema_version=2\n[ui]\nhub_history=false\n";
         std::fs::write(&source, external).unwrap();
-        desktop_click(&mut app, &ctx, "Reload", 0);
+        desktop_click(&mut app, &ctx, "Reload files", 0);
         assert!(
             app.notice
                 .as_ref()

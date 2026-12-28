@@ -272,6 +272,35 @@ pub(super) fn about_link(ui: &mut egui::Ui, title: &str, url: &str) {
     hairline(ui);
 }
 
+pub(super) fn clear_search_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 26.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Clear search");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Clear search")
+    });
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect.shrink(2.0), 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            4.0,
+            egui::Stroke::new(1.0_f32, ui_accent(ui)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.4_f32, ui.visuals().weak_text_color());
+    for (a, b) in [((-3.5, -3.5), (3.5, 3.5)), ((-3.5, 3.5), (3.5, -3.5))] {
+        ui.painter()
+            .line_segment([c + egui::vec2(a.0, a.1), c + egui::vec2(b.0, b.1)], stroke);
+    }
+    response
+}
+
 pub(super) fn search_icon(ui: &egui::Ui, c: egui::Pos2) {
     // The circle's visual mass sits above its diagonal handle.
     let c = c + egui::vec2(0.0, 0.5);
