@@ -4,28 +4,30 @@ Neon's on-screen interface is rendered through mpv's libass OSD overlay (`ui/neo
 
 ## Palette and Surface Hierarchy
 
-Panels use dark charcoal surfaces paired with a warm amber focus accent (`#FF8232`) and 1 px hairline borders so labels remain readable over both dark letterbox bars and bright scenes. Token values match `ui/neon_ui/renderer.lua` and `neon.toml`.
+Panels use graphite surfaces, an optional warm amber focus accent (default `#FF8232`), and a single hairline edge. Video is the primary surface; controls and menus only occupy space when needed. Token values match `ui/neon_ui/renderer.lua` and `neon.toml`.
 
 | Token | Hex (RGB) | Usage |
 | :--- | :--- | :--- |
-| Panel (`panel`) | `#121214` | Primary menu panels, search modal, idle hub, ModernZ OSC background |
-| Surface (`surface`) | `#1A1A1E` | Input fields, selected hub row |
-| Hover (`hover`) | `#1F1F24` | Hovered menu row highlight |
-| Selection (`selection`) | `#24242A` | Selected menu row fill, neutral grey |
-| Border (`border`) | `#2C2C34` | 1 px panel hairline stroke, separators, progress track background |
-| Text (`text`) | `#F3F3F5` | Menu titles, active items, dialogue matches, HUD telemetry |
-| Muted (`muted`) | `#A3A3AD` | Section headers, disabled items, time hints |
-| Value (`value`) | `#C9C9D1` | Menu values |
+| Panel (`panel`) | `#151617` | Primary menu panels, search modal, notices |
+| Surface (`surface`) | `#252627` | Input fields, secondary controls |
+| Hover (`hover`) | `#303132` | Hovered menu row highlight |
+| Selection (`selection`) | `#2B2D2E` | Selected menu row fill, neutral grey |
+| Border (`border`) | `#313335` | 1 px panel hairline stroke, separators, progress track background |
+| Text (`text`) | `#F1F1EF` | Menu titles, active items, dialogue matches, HUD telemetry |
+| Muted (`muted`) | `#A6AAAD` | Section headers, time hints |
+| Disabled (`disabled`) | `#858A8E` | Unavailable commands |
+| Backdrop (`backdrop`) | `#0C0D0E` | Idle backdrop and ModernZ background tone |
+| Value (`value`) | `#C9CDCF` | Menu values |
 | Accent (`accent`) | `#FF8232` | Seekbar, selection indicator, focus and deliberate highlights |
-| Shadow (`shadow`) | `#08080A` | Single elevation shadow beneath panels and pills |
+| Shadow (`shadow`) | `#08090A` | Single elevation shadow beneath panels and pills |
 
-The configured `ui.accent_color` replaces the default accent. The selection surface stays fixed. The idle hub backdrop is opaque (`#0B0B0D`). Search accepts text keys, limits queries to 512 UTF-8 bytes and removes one code point per Backspace. File transitions close both overlays.
+The configured `ui.accent_color` replaces the default accent. The selection surface stays fixed; custom accents must not be the only cue for state or make matching text unreadable. The idle hub backdrop is opaque (`#0C0D0E`). Search accepts text keys, limits queries to 512 UTF-8 bytes and removes one code point per Backspace. File transitions close both overlays.
 
 ## Contrast Targets
 
-- Primary text (`#F3F3F5`) over Panel (`#121214`) has approximately 16.9:1 contrast.
-- Muted text (`#A3A3AD`) over Panel (`#121214`) has approximately 7.5:1 contrast.
-- Accent Amber (`#FF8232`) and Panel (`#121214`) have approximately 7.6:1 contrast.
+- Primary text (`#F1F1EF`) over Panel (`#151617`) has approximately 16.0:1 contrast.
+- Muted text (`#A6AAAD`) over Panel (`#151617`) has approximately 7.7:1 contrast.
+- Accent Amber (`#FF8232`) and Panel (`#151617`) have approximately 7.3:1 contrast.
 
 ## Typography
 
@@ -35,6 +37,8 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 
 ## Interface Rules
 
+- **Home:** Open a file or URL and resume recent media are the only primary jobs. Wide windows place the action column beside recent entries; compact windows recompose actions above recents. History respects privacy and remains capped. A failing open uses a fixed message lane so actions do not move.
+- **Playback controller:** ModernZ remains an unmodified, pinned upstream asset. Only supported generated options select colors, sizes, opacity, and hover/fade behavior. Reveal is immediate; the brief fade-out is interruptible. Modal ownership still hides the controller and clears its input and margins immediately. No new recurring animation or replacement OSC.
 - **Transient overlays:** Status notices expire even while paused. Skip pills use a bounded visible-time budget; the Render HUD stays visible only when explicitly enabled and no modal owns the screen. A paused indicator is restored only while actually paused. Player controls yield to Neon menus, search, input and the lock state.
 - **Navigation:** Context menus cascade left or right beside their immediate parent when space permits, retiring only obstructed older panels while preserving their navigation path. Narrow windows use guarded hover or click/keyboard drill-down with a clickable back affordance; a stationary pointer cannot activate a newly exposed row. Choices open on their active value; toggles show both states without shifting labels. Very small PiP windows keep playback controls available; menus and search ask the viewer to enlarge the window rather than clip actions.
 - **Direct property binding:** Every menu row, toggle, and widget button maps to a real mpv property or `neon` plugin command.
@@ -45,9 +49,13 @@ The configured `ui.accent_color` replaces the default accent. The selection surf
 ## Manager and Settings
 
 Neon uses a native desktop preferences window and a terminal manager. The
-visual language is shared: restrained contrast, a warm accent, neutral
-surfaces and noticeable focus. Use plain text output when no terminal
-interactions are available. Machine-readable output must contain only data.
+visual language is shared: task-oriented hierarchy, legible contrast, neutral
+surfaces and visible focus. Preferences use compact rows and semantic groups,
+contextual help, truthful calibration evidence, and a stable draft footer.
+About uses the existing mpv artwork and actual project and installation details.
+Smaller windows offer a section selector without losing Settings search.
+Use plain text output when no terminal interactions are available.
+Machine-readable output must contain only data.
 
 Show the result before technical detail. Distinguish requested, applied,
 unknown and failed. A destructive command previews its target and scope before
