@@ -583,6 +583,7 @@ struct App {
     reveal_file: bool,
     report: Option<check::Report>,
     checking: Option<Receiver<Result<CheckResult, String>>>,
+    refresh_pending: bool,
     versions: Option<provision::Versions>,
     player: Option<String>,
     about_icon: Option<egui::TextureHandle>,
@@ -618,6 +619,7 @@ impl App {
             reveal_file: false,
             report: None,
             checking: None,
+            refresh_pending: false,
             versions: None,
             player: None,
             about_icon: None,
@@ -711,6 +713,7 @@ impl App {
         if self.checking.is_some() {
             return;
         }
+        self.refresh_pending = false;
         let paths = self.draft.paths.clone();
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
@@ -750,11 +753,17 @@ impl App {
     }
 
     fn refresh_local(&mut self, ctx: &egui::Context) {
-        self.checking = None;
         self.report = None;
         self.versions = None;
         self.player = None;
-        self.check(false, ctx);
+        // Do not detach a running check. It may be hashing installation files
+        // or waiting for mpv --version. Coalesce repeated reloads into one
+        // follow-up inspection and ignore the superseded result.
+        if self.checking.is_some() {
+            self.refresh_pending = true;
+        } else {
+            self.check(false, ctx);
+        }
     }
 
     fn open_dialog(&mut self, dialog: Dialog) {
@@ -2757,23 +2766,29 @@ impl App {
                 );
             }
         }
-        if let Some(receiver) = &self.checking {
-            match receiver.try_recv() {
-                Ok(Ok(result)) => {
-                    self.report = Some(result.report);
-                    self.versions = result.versions;
-                    self.player = result.player;
-                    self.checking = None;
-                }
-                Ok(Err(error)) => {
-                    self.notice = Some((error, true));
-                    self.checking = None;
-                }
+        let completed = self
+            .checking
+            .as_ref()
+            .and_then(|receiver| match receiver.try_recv() {
+                Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.notice = Some(("Release check ended unexpectedly.".into(), true));
-                    self.checking = None;
+                    Some(Err("Release check ended unexpectedly.".into()))
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => None,
+            });
+        if let Some(result) = completed {
+            self.checking = None;
+            if std::mem::take(&mut self.refresh_pending) {
+                self.check(false, ctx);
+            } else {
+                match result {
+                    Ok(result) => {
+                        self.report = Some(result.report);
+                        self.versions = result.versions;
+                        self.player = result.player;
+                    }
+                    Err(error) => self.notice = Some((error, true)),
+                }
             }
         }
         if !self.close_allowed
@@ -3670,11 +3685,44 @@ mod tests {
         app.checking = Some(old_receiver);
         click(&mut app, &ctx, "Apply", false);
         assert!(!app.draft.dirty(), "Apply did not save: {:?}", app.notice);
-        assert!(old_sender.send(Err("stale response".into())).is_err());
+        assert!(old_sender.send(Err("stale response".into())).is_ok());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !app.notice
+                .as_ref()
+                .is_some_and(|(text, _)| text == "stale response")
+        );
         let committed = std::fs::read_to_string(&source).unwrap();
         assert!(
             committed.contains("high") && committed.contains("default_volume = 35"),
             "{committed}"
+        );
+    }
+
+    #[test]
+    fn rapid_reload_retains_one_inspection_and_drops_stale_results() {
+        let (paths, _cleanup) = native_test_paths("coalesced-reload", "schema_version=2\n");
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Playback, &ctx);
+        let (sender, receiver) = mpsc::channel();
+        app.checking = Some(receiver);
+        for _ in 0..16 {
+            app.refresh_local(&ctx);
+        }
+        assert!(
+            sender.send(Err("superseded inspection".into())).is_ok(),
+            "Reload detached the active check instead of coalescing the pending refresh"
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !app.notice
+                .as_ref()
+                .is_some_and(|(text, _)| text == "superseded inspection")
+        );
+        assert!(
+            app.checking.is_some(),
+            "Latest refresh did not begin after in-flight check"
         );
     }
 
@@ -5857,6 +5905,314 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(paths.neon_toml_path()).unwrap(),
             "schema_version = 2\n"
+        );
+    }
+
+    // Long-running, seeded interaction replay. Keep it opt-in for the regular
+    // unit suite; the stress runner selects it explicitly.
+    #[test]
+    #[ignore = "seeded settings stress; run explicitly"]
+    fn settings_seeded_stress() {
+        let initial_seed = std::env::var("NEON_SETTINGS_STRESS_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(20261228);
+        let iterations = std::env::var("NEON_SETTINGS_STRESS_ITERATIONS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 512);
+        let mut state = initial_seed;
+        let mut next = || {
+            // Fixed LCG (rather than a library RNG whose sequences can change).
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+        let (paths, _cleanup) = native_test_paths("seeded-stress", "schema_version=2\n");
+        let source = paths.neon_toml_path();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        let render = |app: &mut App, size, scale, events| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let out = ctx.run(raw, |ctx| app.render(ctx));
+            assert!(!out.shapes.is_empty(), "settings frame was empty");
+            out
+        };
+        let inputs = |app: &mut App, size, scale, key, modifiers| {
+            for pressed in [true, false] {
+                render(
+                    app,
+                    size,
+                    scale,
+                    vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        let pages = Page::ALL;
+        let queries = [
+            "subtitle Bengali",
+            "mpv.conf",
+            "quality shader",
+            "日本語",
+            "বাংলা",
+            "עברית",
+            "x-no-such-preference",
+        ];
+        let sizes = [
+            egui::vec2(560.0, 440.0),
+            egui::vec2(680.0, 440.0),
+            egui::vec2(1060.0, 710.0),
+            egui::vec2(1480.0, 900.0),
+        ];
+        let mut expected = std::fs::read(&source).unwrap();
+        let mut language_moves = 0usize;
+        let mut reviewed = 0usize;
+        for step in 0..iterations {
+            let detail = format!("seed {initial_seed}, iteration {step}");
+            let size = sizes[(next() >> 32) as usize % sizes.len()];
+            let scale = [1.0, 1.25, 1.5][(next() >> 32) as usize % 3];
+            app.navigate(pages[(next() >> 32) as usize % pages.len()]);
+            ctx.set_theme(if next() & 1 == 0 {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            render(&mut app, size, scale, vec![]);
+            render(&mut app, size, scale, vec![]);
+            inputs(
+                &mut app,
+                size,
+                scale,
+                egui::Key::K,
+                egui::Modifiers::COMMAND,
+            );
+            let query = if step % 8 == 0 {
+                "বাংলা 日本語 עברית ".repeat(64)
+            } else {
+                queries[(next() >> 32) as usize % queries.len()].to_owned()
+            };
+            render(
+                &mut app,
+                size,
+                scale,
+                vec![egui::Event::Text(query.clone())],
+            );
+            assert_eq!(app.search, query, "{detail}: search text");
+            inputs(
+                &mut app,
+                size,
+                scale,
+                egui::Key::Escape,
+                egui::Modifiers::NONE,
+            );
+            assert!(
+                app.search.is_empty(),
+                "{detail}: Escape did not clear search"
+            );
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                expected,
+                "{detail}: search wrote preferences"
+            );
+
+            if step % 4 == 0 {
+                app.navigate(Page::Sound);
+                let mut codes: Vec<String> = [
+                    "en", "ja", "bn", "ko", "hi", "es", "fr", "ar", "he", "zh", "nn", "de",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+                for i in (1..codes.len()).rev() {
+                    let j = (next() >> 32) as usize % (i + 1);
+                    codes.swap(i, j);
+                }
+                app.language = Some(LanguageEdit {
+                    key: "audio.alang".into(),
+                    codes: codes.clone(),
+                    query: String::new(),
+                });
+                app.focus_picker = true;
+                // Keep modality and keyboard targeting deterministic while the
+                // rest of the replay churns viewport sizes and theme.
+                let size = egui::vec2(560.0, 440.0);
+                render(&mut app, size, 1.0, vec![]);
+                render(&mut app, size, 1.0, vec![]);
+                let mut up = false;
+                for _ in 0..6 {
+                    inputs(&mut app, size, 1.0, egui::Key::Tab, egui::Modifiers::SHIFT);
+                    let tree = render(&mut app, size, 1.0, vec![])
+                        .platform_output
+                        .accesskit_update
+                        .unwrap();
+                    if tree
+                        .nodes
+                        .iter()
+                        .any(|(id, node)| *id == tree.focus && node.label() == Some("Up"))
+                    {
+                        up = true;
+                        break;
+                    }
+                }
+                assert!(up, "{detail}: no preferred-language Up action focused");
+                let moves = 1 + ((next() >> 32) as usize % 11);
+                for j in 0..moves {
+                    inputs(&mut app, size, 1.0, egui::Key::Enter, egui::Modifiers::NONE);
+                    for _ in 0..3 {
+                        render(&mut app, size, 1.0, vec![]);
+                    }
+                    let index = codes.len() - 1 - j;
+                    codes.swap(index, index - 1);
+                    assert_eq!(
+                        app.language.as_ref().unwrap().codes,
+                        codes,
+                        "{detail}: reorder changed the wrong language at move {j}"
+                    );
+                    language_moves += 1;
+                }
+                if moves == 11 {
+                    inputs(&mut app, size, 1.0, egui::Key::Enter, egui::Modifiers::NONE);
+                    assert_eq!(
+                        app.language.as_ref().unwrap().codes,
+                        codes,
+                        "{detail}: Up at boundary moved another language"
+                    );
+                }
+                inputs(
+                    &mut app,
+                    size,
+                    1.0,
+                    egui::Key::Escape,
+                    egui::Modifiers::NONE,
+                );
+                assert!(app.language.is_none(), "{detail}: modal did not cancel");
+            } else if step % 4 == 1 {
+                app.open_dialog(Dialog::Font);
+                app.font_input = "Noto Sans Bengali".into();
+                app.focus_picker = true;
+                render(&mut app, size, scale, vec![]);
+                render(&mut app, size, scale, vec![]);
+                inputs(
+                    &mut app,
+                    size,
+                    scale,
+                    egui::Key::A,
+                    egui::Modifiers::COMMAND,
+                );
+                render(
+                    &mut app,
+                    size,
+                    scale,
+                    vec![egui::Event::Text("日本語 বাংলা".into())],
+                );
+                assert_eq!(
+                    app.font_input, "日本語 বাংলা",
+                    "{detail}: font editor lost input"
+                );
+                inputs(
+                    &mut app,
+                    size,
+                    scale,
+                    egui::Key::Escape,
+                    egui::Modifiers::NONE,
+                );
+                assert!(app.dialog.is_none(), "{detail}: font modal did not cancel");
+            } else if step % 4 == 2 {
+                // Stage a draft, try to apply against external changes, then
+                // rebase and explicitly apply. The external revision must win
+                // until the user performs a successful Apply.
+                app.navigate(Page::Sound);
+                for _ in 0..2 {
+                    render(&mut app, egui::vec2(1060.0, 710.0), 1.0, vec![]);
+                }
+                let old = app.draft.resolved().unwrap().effective.audio.default_volume;
+                let new = (old + 17) % 101;
+                app.draft
+                    .edit("audio.default_volume", Some(&new.to_string()))
+                    .unwrap();
+                desktop_click(&mut app, &ctx, "Review", 0);
+                assert!(
+                    matches!(app.dialog, Some(Dialog::Review)),
+                    "{detail}: review didn't open"
+                );
+                expected.extend_from_slice(format!("\n# external revision {step}\n").as_bytes());
+                std::fs::write(&source, &expected).unwrap();
+                desktop_click(&mut app, &ctx, "Apply", 0);
+                assert!(
+                    matches!(app.dialog, Some(Dialog::Review)) && app.dialog_error.is_some(),
+                    "{detail}: conflicting Apply accepted"
+                );
+                assert_eq!(
+                    std::fs::read(&source).unwrap(),
+                    expected,
+                    "{detail}: conflicting Apply overwrote file"
+                );
+                desktop_click(&mut app, &ctx, "Keep editing", 0);
+                desktop_click(&mut app, &ctx, "Reload files", 0);
+                assert!(
+                    app.draft.dirty() && !app.draft.external_change().unwrap(),
+                    "{detail}: reload lost draft"
+                );
+                desktop_click(&mut app, &ctx, "Apply", 0);
+                assert!(
+                    !app.draft.dirty(),
+                    "{detail}: rebased Apply failed {:?}",
+                    app.notice
+                );
+                expected = std::fs::read(&source).unwrap();
+                assert_eq!(
+                    settings::Draft::open(&paths)
+                        .unwrap()
+                        .resolved()
+                        .unwrap()
+                        .effective
+                        .audio
+                        .default_volume,
+                    new
+                );
+                reviewed += 1;
+            } else {
+                app.navigate(Page::Picture);
+                for _ in 0..2 {
+                    render(&mut app, egui::vec2(1060.0, 710.0), 1.0, vec![]);
+                }
+                app.draft.edit("video.smooth_pans", Some("true")).unwrap();
+                desktop_click(&mut app, &ctx, "Discard", 0);
+                assert!(
+                    matches!(app.dialog, Some(Dialog::Discard)),
+                    "{detail}: discard confirmation missing"
+                );
+                desktop_click(&mut app, &ctx, "Discard", 0);
+                assert!(!app.draft.dirty(), "{detail}: discard failed");
+            }
+            assert!(
+                !app.draft.dirty(),
+                "{detail}: cancelled modal changed draft"
+            );
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                expected,
+                "{detail}: unapproved source mutation"
+            );
+        }
+        eprintln!(
+            "settings stress seed {initial_seed}: {iterations} cycles, {language_moves} language moves, {reviewed} conflict/reload/apply round trips"
         );
     }
 
