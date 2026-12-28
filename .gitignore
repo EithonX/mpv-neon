@@ -40,3 +40,6 @@ installed-versions.json
 
 # Checksum-verified CI fixture cache
 /.neon-fixture-cache/
+
+# Optional local physical Windows validation output
+Neon-GPU-*.json
