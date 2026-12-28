@@ -23,6 +23,7 @@ M.TOKENS = {
     border = "#2C2C34",
     text = "#F3F3F5",
     muted = "#A3A3AD",
+    disabled = "#85858F",
     value = "#C9C9D1",
     accent = "#FF8232",
     shadow = "#08080A",
@@ -771,17 +772,24 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 end
             end
             local value_x = marker_x - marker_w
-            local value = M.fit_text(item.value, font_value, math.max(0, math.floor(rw * 0.46) - marker_w))
-            local value_w = value ~= "" and M.estimate_width(value, font_value) + M.scaled(10, scale) or 0
-            local track_w = item.kind == "slider" and math.min(M.scaled(120, scale), math.floor(rw * 0.38)) or 0
+            local label = item.label or ""
+            local label_gap = M.scaled(8,scale)
+            local value_gap = M.scaled(10,scale)
+            local text_space = math.max(0,value_x-label_x-label_gap)
+            local track_w = item.kind == "slider" and math.min(M.scaled(120,scale),math.floor(text_space*.38)) or 0
+            local wanted_label = math.min(M.estimate_width(label,font_item),math.floor((text_space-track_w)*.68))
+            local value_budget = math.max(0,math.min(math.floor(rw*.46)-marker_w,
+                text_space-track_w-wanted_label-value_gap))
+            local value = M.fit_text(item.value, font_value, value_budget)
+            local value_w = value ~= "" and M.estimate_width(value, font_value) + value_gap or 0
             local track_x = value_x - value_w - track_w
-            local label_end = track_x - M.scaled(8, scale)
+            local label_end = track_x - label_gap
             local avail = math.max(0, label_end - label_x)
             item._label_width = avail
-            local label = item.label or ""
+            local unavailable = item.disabled and (item.action or item.submenu or item.on_slider or item.queue_id)
             if item.queue_title then
                 label = M.fit_queue_title(label, font_item, avail, is_selected and marquee_offset or 0)
-            elseif is_selected and M.estimate_width(label, font_item) > avail then
+            elseif is_selected and (marquee_offset or 0)>0 and M.estimate_width(label, font_item) > avail then
                 label = M.marquee_fit(label, font_item, avail, marquee_offset)
             else
                 label = M.fit_text(label, font_item, avail, item.label_tail)
@@ -790,7 +798,7 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 lines[#lines + 1] = M.draw_text(label_x, ry + math.floor((rh - font_item) / 2), label, {
                     font = M.FONT_UI,
                     size = font_item,
-                    color = item.disabled and M.TOKENS.muted or M.TOKENS.text,
+                    color = unavailable and M.TOKENS.disabled or item.disabled and M.TOKENS.muted or M.TOKENS.text,
                     bold = is_selected,
                     clip = { label_x, ry, label_end, ry + rh },
                 })
@@ -799,7 +807,7 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
             if item.submenu then
                 local opens_left=child and child.side=="left" and child.parent_key==(item.key or item.submenu)
                 lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_item) / 2), opens_left and "‹" or "›", {
-                    font = M.FONT_UI, size = font_item, color = M.TOKENS.muted, align = 9,
+                    font = M.FONT_UI, size = font_item, color = unavailable and M.TOKENS.disabled or M.TOKENS.muted, align = 9,
                 })
             end
 
@@ -819,13 +827,13 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                     knob_r, M.TOKENS.text, "00", M.TOKENS.text, 0)
                 if value ~= "" then
                     lines[#lines + 1] = M.draw_text(value_x, ry + math.floor((rh - font_value) / 2), value, {
-                        font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
+                        font = M.FONT_UI, size = font_value, color = unavailable and M.TOKENS.muted or M.TOKENS.value, align = 9,
                         clip = { value_x - value_w, ry, value_x, ry + rh },
                     })
                 end
             elseif value ~= "" then
                 lines[#lines + 1] = M.draw_text(value_x, ry + math.floor((rh - font_value) / 2), value, {
-                    font = M.FONT_UI, size = font_value, color = M.TOKENS.value, align = 9,
+                    font = M.FONT_UI, size = font_value, color = unavailable and M.TOKENS.muted or M.TOKENS.value, align = 9,
                     clip = { value_x - value_w, ry, value_x, ry + rh },
                 })
             end

@@ -84,7 +84,7 @@ local function build_root(state)
     if mp.get_property_bool("idle-active") then
         local items = {
             {label=T("Open file"),action=function() M.open_file() end},
-            {label=T("Open Clipboard"),action=function() M.open_clipboard() end},
+            {label=T("Open from clipboard"),action=function() M.open_clipboard() end},
             {label=T("Playlist"),submenu="playlist"},
             {label=T("Window"),submenu="window"},
             {label=T("Tools"),submenu="tools"},
@@ -270,7 +270,7 @@ function M.open_file()
                 R.notice(T("Could not open file"),1.6)
             end
         end,
-    }) then R.notice(T("Open Clipboard"),1.5) end
+    }) then R.notice(T("Open from clipboard"),1.5) end
 end
 
 local function moment_command(data, action, ...)
@@ -2273,7 +2273,7 @@ local function build_subtitles(state)
             { label = T("Secondary Track"), submenu = "sub_secondary" },
             {
                 label = T("Search Dialogue"),
-                value = "Ctrl+F",
+                value = M.shortcut_hint("neon-sub-search-toggle",mp.get_property_native("input-bindings"),"Ctrl+f"),
                 action = function() mp.commandv("script-message", "neon-sub-search-toggle") end,
             },
             {label=T("Dialogue navigation"),submenu="dialogue_navigation",
@@ -2673,7 +2673,7 @@ local function build_loop(state)
                 end
             end},
         {kind="separator"},
-        {label=T("Export A-B Clip"),value=state and state.clip_exporting and T("Exporting clip") or T("Keyframe cut"),
+        {label=T("Export A-B clip"),value=state and state.clip_exporting and T("Exporting clip") or T("Keyframe cut"),
             disabled=not valid or not state or state.clip_exporting or not context.path
                 or context.path:find("://",1,true)~=nil,action=function()
                 if same_loop(context,a,b) then
@@ -3387,18 +3387,18 @@ local function build_tools(state)
         width = 390,
         items = {
             {
-                label = T("Open Clipboard"),
+                label = T("Open from clipboard"),
                 action = M.open_clipboard,
             },
             {
-                label = T("Copy Path / URL"),
+                label = T("Copy path / URL"),
                 disabled = mp.get_property("path","")=="",
                 action = function()
                     copy_text(mp.get_property("path", ""), T("Copied path"))
                 end,
             },
             {
-                label = T("Copy Title"),
+                label = T("Copy title"),
                 disabled = mp.get_property("path","")=="",
                 action = function()
                     local path = mp.get_property("path","")
@@ -3407,7 +3407,7 @@ local function build_tools(state)
                 end,
             },
             {
-                label = T("Copy Subtitle"),
+                label = T("Copy subtitle"),
                 disabled = mp.get_property("sub-text","")=="" and mp.get_property("secondary-sub-text","")=="",
                 action = function()
                     local text=mp.get_property("sub-text", "")
@@ -3417,7 +3417,7 @@ local function build_tools(state)
             },
             { kind = "separator" },
             {
-                label = T("Export A-B Clip"),
+                label = T("Export A-B clip"),
                 value = (state and state.clip_exporting) and T("Exporting clip") or T("Keyframe cut"),
                 disabled = not state or state.clip_exporting or not mp.get_property_bool("seekable")
                     or mp.get_property("path","")=="" or mp.get_property("path",""):find("://",1,true)~=nil
@@ -3443,16 +3443,17 @@ local function build_tools(state)
             {label = T("Keyboard and mouse"), action = show_shortcuts},
             {label = T("About Neon"), disabled = not state, action = function() open_preferences("about") end},
             {label = T("Session"), submenu = "session"},
+            {kind = "separator"},
             {
-                label = T("Stats Overlay"),
+                label = T("Playback stats"),
                 action = function() mp.commandv("script-binding", "stats/display-stats-toggle") end,
             },
             {
-                label = T("File Info"),
+                label = T("File information"),
                 action = function() mp.commandv("script-binding", "stats/display-page-5") end,
             },
             {
-                label = T("Keybinds"),
+                label = T("mpv binding inspector"),
                 action = function() mp.commandv("script-binding", "stats/display-page-4") end,
             },
         },

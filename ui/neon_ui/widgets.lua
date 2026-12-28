@@ -178,7 +178,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
         end
     end
 
-    local pad = R.scaled(30, scale)
+    local pad = R.scaled(osd_w < R.scaled(440,scale) and 18 or 30, scale)
     local row_h = R.scaled(68, scale)
     local title_h = R.scaled(68, scale)
     local actions_h = R.scaled(62, scale)
@@ -202,7 +202,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
         R.draw_round_rect(0, 0, osd_w, osd_h, 0, R.TOKENS.backdrop, "00", R.TOKENS.backdrop, 0),
         R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "00", R.TOKENS.border, 1),
-        R.draw_text(x + pad, y + R.scaled(24, scale), count > 0 and T("Continue watching") or T("Open a file"), {
+        R.draw_text(x + pad, y + R.scaled(24, scale), R.fit_text(count > 0 and T("Continue watching") or T("Open a file"),R.scaled(24,scale),w-pad*2), {
             font = R.FONT_UI,
             size = R.scaled(24, scale),
             color = R.TOKENS.text,
@@ -214,6 +214,11 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
         lines[#lines+1] = R.draw_text(x+pad, y+R.scaled(49,scale),
             R.fit_text(open_failure,font,w-pad*2),
             {font=R.FONT_UI,size=font,color=R.TOKENS.accent})
+    elseif count>0 then
+        local font=R.scaled(14,scale)
+        lines[#lines+1]=R.draw_text(x+pad,y+R.scaled(49,scale),
+            R.fit_text(T("Drop a file anywhere."),font,w-pad*2),
+            {font=R.FONT_UI,size=font,color=R.TOKENS.muted})
     end
 
     if M.update_available then
@@ -228,7 +233,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
     local hit_rows = {}
     if count == 0 then
         lines[#lines + 1] = R.draw_text(x + pad, y + title_h + R.scaled(6, scale),
-            T("Drop a file anywhere."), {
+            R.fit_text(T("Drop a file anywhere."),R.scaled(18,scale),w-pad*2), {
                 font = R.FONT_UI,
                 size = R.scaled(18, scale),
                 color = R.TOKENS.muted,
@@ -302,49 +307,37 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
     local actions_y = y + title_h + body_h + R.scaled(14, scale)
     lines[#lines + 1] = R.draw_round_rect(x + pad, actions_y, w - pad * 2, 1, 0,
         R.TOKENS.border, "40", R.TOKENS.border, 0)
-    local text_y = actions_y + R.scaled(18, scale)
+    local button_y = actions_y + R.scaled(10, scale)
+    local button_h = R.scaled(40, scale)
+    local gap = R.scaled(12, scale)
+    local button_w = math.floor((w - pad * 2 - gap) / 2)
+    local button_pad = R.scaled(5, scale)
+    local action_font = R.scaled(18, scale)
     local actions = {
         { key="action:open", label = T("Open file"), action = open_file_action },
-        { key="action:clipboard", label = T("Play from clipboard"), action = clipboard_action },
+        { key="action:clipboard", label = T("Open from clipboard"), action = clipboard_action },
     }
-    local action_font = R.scaled(18, scale)
-    local gap = R.scaled(18, scale)
-    local button_pad = R.scaled(20, scale)
-    local total_action_w = R.estimate_width(actions[1].label, action_font)
-        + R.estimate_width(actions[2].label, action_font) + button_pad * 2 + gap
-    if total_action_w > w - pad * 2 then
-        actions[2].label = T("Play clipboard")
+    if R.estimate_width(actions[2].label, action_font) > button_w - button_pad*2 then
+        actions[2].label = T("Clipboard")
     end
-    local ax = x + pad
     for i, act in ipairs(actions) do
-        local sel = (selected_idx == count + i)
-        local space = math.max(0, x + w - pad - ax)
-        local limit = i==1 and math.max(0, math.floor(space*0.46)-button_pad) or space
-        local label = R.fit_text(act.label, action_font, limit)
-        local aw = math.min(space + button_pad, R.estimate_width(label, action_font) + button_pad)
-        if sel then
-            lines[#lines + 1] = R.draw_round_rect(ax - R.scaled(10, scale), text_y - R.scaled(6, scale),
-                aw, R.scaled(34, scale), 6, R.TOKENS.surface, "00", R.TOKENS.surface, 0)
+        local sel = selected_idx == count + i
+        local ax = x + pad + (i-1)*(button_w+gap)
+        local font = action_font
+        while font > R.scaled(14,scale) and R.estimate_width(act.label,font) > button_w-button_pad*2 do
+            font = font-1
         end
-        lines[#lines + 1] = R.draw_text(ax, text_y, label, {
-            font = R.FONT_UI,
-            size = R.scaled(18, scale),
-            color = sel and R.TOKENS.text or R.TOKENS.muted,
-            bold = sel,
+        local label = R.fit_text(act.label,font,button_w-button_pad*2)
+        local border = sel and resolve_accent(telemetry) or R.TOKENS.border
+        lines[#lines + 1] = R.draw_round_rect(ax,button_y,button_w,button_h,6,
+            sel and R.TOKENS.selection or R.TOKENS.surface,"00",border,1)
+        lines[#lines + 1] = R.draw_text(ax+button_w/2,button_y+button_h/2,label,{
+            font=R.FONT_UI,size=font,color=R.TOKENS.text,align=5,bold=sel,
+            clip={ax+button_pad,button_y,ax+button_w-button_pad,button_y+button_h},
         })
         hit_rows[#hit_rows + 1] = {
-            x = ax - R.scaled(10, scale), y = text_y - R.scaled(6, scale),
-            w = aw, h = R.scaled(34, scale), key=act.key, action = act.action,
+            x=ax,y=button_y,w=button_w,h=button_h,key=act.key,action=act.action,
         }
-        ax = ax + aw + gap
-    end
-    if count > 0 and ax + R.estimate_width(T("Drop a file anywhere"), R.scaled(14, scale)) <= x + w - pad then
-        lines[#lines + 1] = R.draw_text(x + w - pad, text_y + R.scaled(2, scale), T("Drop a file anywhere"), {
-            font = R.FONT_UI,
-            size = R.scaled(14, scale),
-            color = R.TOKENS.muted,
-            align = 9,
-        })
     end
 
     return table.concat(lines, "\n"), hit_rows, selected_idx
@@ -397,6 +390,13 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local input_top = y + pad + header_h
     local text_y = input_top + R.scaled(10,scale)
     local footer_y = y + h - footer_h - pad
+    local close_key, jump_key = T("Esc · Close"),T("Enter · Jump")
+    local footer_space = right-left
+    local close_w = math.min(R.estimate_width(close_key,small),math.floor((footer_space-pad)*.50))
+    local jump_w = math.max(0,footer_space-close_w-pad)
+    if #results==0 then close_w=footer_space end
+    local jump_hint = R.fit_text(jump_key,small,jump_w)
+    local close_hint = R.fit_text(close_key,small,close_w)
     local lines = {
         R.draw_round_rect(x, y + 4, w, h, 10, R.TOKENS.shadow, "66", R.TOKENS.shadow, 0),
         R.draw_round_rect(x, y, w, h, 10, R.TOKENS.panel, "00", R.TOKENS.border, 1),
@@ -408,15 +408,16 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
             font=R.FONT_UI,size=font,color=query=="" and R.TOKENS.muted or R.TOKENS.text,
             clip={left,input_top,input_right,input_top+input_h},
         }),
-        R.draw_text(right, footer_y + R.scaled(8,scale), T("Esc · Close"), {
+        R.draw_text(right, footer_y + R.scaled(8,scale), close_hint, {
             font=R.FONT_UI,size=small,color=R.TOKENS.muted,align=9,
+            clip={right-close_w,footer_y,right,y+h},
         }),
     }
     if count_txt ~= "" then
         lines[#lines+1] = R.draw_text(right, y+pad+R.scaled(3,scale),count_txt,
             {font=R.FONT_MONO,size=small,color=R.TOKENS.muted,align=9})
-        lines[#lines+1] = R.draw_text(left,footer_y+R.scaled(8,scale),T("Enter · Jump"),
-            {size=small,color=R.TOKENS.muted})
+        lines[#lines+1] = R.draw_text(left,footer_y+R.scaled(8,scale),jump_hint,
+            {size=small,color=R.TOKENS.muted,clip={left,footer_y,left+jump_w,y+h}})
     end
     if query_hint ~= "" then
         lines[#lines+1] = R.draw_text(right,text_y+R.scaled(3,scale),query_hint,

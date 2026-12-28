@@ -2359,6 +2359,21 @@ do
     check("default skip wins over another assigned key",Pages.shortcut_hint("neon-skip-accept",{
         {key="TAB",priority=13,cmd="script-message neon-skip-accept"},skip_bindings[3]
     },"Tab")=="Tab")
+    local prev_bindings=props["input-bindings"]
+    props["input-bindings"]={
+        {key="Ctrl+f",priority=13,section="default",cmd="ignore"},
+        {key="F6",priority=13,section="default",cmd="script-message neon-sub-search-toggle"},
+        {key="F6",priority=25,owner="neon_ui",cmd="script-binding neon_ui/neon-menu-guard-native-F6"},
+    }
+    local function search_hint()
+        for _,row in ipairs(Pages.build_page("subtitles",state).items) do
+            if row.label=="Search Dialogue" then return row.value end
+        end
+    end
+    check("subtitle search menu advertises effective custom shortcut",search_hint()=="F6")
+    props["input-bindings"]={{key="Ctrl+f",priority=13,section="default",cmd="ignore"}}
+    check("subtitle search menu never invents an unassigned key",search_hint()==nil)
+    props["input-bindings"]=prev_bindings
     local skip_sample={active=true,label="Skip Opening"}
     local custom_ass,custom_rect=Widgets.render_skip_pill(skip_sample,640,360,{},"F7")
     local neutral_ass,neutral_rect=Widgets.render_skip_pill(skip_sample,640,360,{})
@@ -3358,7 +3373,7 @@ do
     local function row(id,label)
         for _,item in ipairs(Pages.build_page(id,state).items) do if item.label==label then return item end end
     end
-    row("tools","Copy Path / URL").action()
+    row("tools","Copy path / URL").action()
     check("rejected clipboard write does not claim success",props["clipboard/text"]=="/tmp/film.mkv"
         and commands[#commands][1]=="osd" and commands[#commands][2]=="Could not copy")
     row("playlist","Loop Playlist").action()
@@ -3368,15 +3383,15 @@ do
     local old_title=props["media-title"]
     local signed="https://example.invalid/Film%20One.mkv?token=SYNTHETIC_TEST_ONLY"
     props.path,props["media-title"]=signed,"Film%20One.mkv?token=SYNTHETIC_TEST_ONLY"
-    row("tools","Copy Title").action()
+    row("tools","Copy title").action()
     check("copy title does not copy signed query",props["clipboard/text"]=="Film One.mkv")
-    row("tools","Copy Path / URL").action()
+    row("tools","Copy path / URL").action()
     check("explicit copy path preserves source",props["clipboard/text"]==signed)
     props.path,props["media-title"]="https://example.invalid/ABCDEFGHIJKLMNOPQRSTUVWX.mkv","ABCDEFGHIJKLMNOPQRSTUVWX.mkv"
-    row("tools","Copy Title").action()
+    row("tools","Copy title").action()
     check("copy title does not copy opaque route",props["clipboard/text"]=="Stream")
     props.path,props["media-title"]="/tmp/film.mkv","My local title"
-    row("tools","Copy Title").action()
+    row("tools","Copy title").action()
     check("copy title preserves useful local title",props["clipboard/text"]=="My local title")
     props["media-title"]=old_title
     props["clipboard/text"],props["loop-playlist"],props.path=old_clipboard,old_loop,old_path
@@ -3521,6 +3536,12 @@ do
     check("tiny idle has no inaccessible hub actions",tiny_hub=="" and #tiny_hits==0)
     local _,compact_hits=Widgets.render_idle_hub({{path="/tmp/a",title="Recent",time_pos=5,duration=20}},1,240,180,state)
     check("compact idle keeps open actions instead of clipped recent row",#compact_hits==2)
+    local compact_ass,button_hits=Widgets.render_idle_hub({},1,240,180,state)
+    check("compact idle actions have equal framed hit regions",
+        button_hits[1].w==button_hits[2].w and button_hits[1].h==button_hits[2].h
+        and button_hits[1].x+button_hits[1].w<button_hits[2].x)
+    check("compact idle retains complete action labels",compact_ass:find("Open file",1,true)~=nil
+        and compact_ass:find("Clipboard",1,true)~=nil)
     local tiny_skip,tiny_skip_rect=Widgets.render_skip_pill({active=true,label="Skip Opening"},160,90,state)
     check("tiny skip has no clipped click target",tiny_skip=="" and tiny_skip_rect==nil)
     check("tiny HUD does not fill miniature player",Widgets.render_hud({hud_visible=true},160,90)=="")
