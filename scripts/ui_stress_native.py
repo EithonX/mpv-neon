@@ -15,6 +15,79 @@ import time
 from e2e_smoke import locate_binaries
 from osd_journeys import Player, copy_text_fonts, ROOT
 
+# Fixture-only acknowledgement: mpv's keypress command can return before
+# its script-binding callback has been delivered. A later script-message
+# probe is not an ordering barrier for that input queue. Wrap the actual
+# callbacks (not substitutes) so the driver can wait for completion.
+KEY_ACK = r'''
+do
+    local mp=require "mp"
+    local bind=mp.add_forced_key_binding
+    local observe=mp.observe_property
+    local register=mp.register_event
+    local resize_ack={w=0,h=0,count=0}
+    local life={idle_count=0,started=0,loaded=0,ended=0,entry=-1,loaded_entry=-1,loaded_path=""}
+    _G.neon_stress_resize_ack=resize_ack
+    _G.neon_stress_lifecycle=life
+    mp.observe_property=function(name,kind,callback)
+        if name=="idle-active" then
+            return observe(name,kind,function(_,idle)
+                callback(_,idle)
+                life.idle,life.idle_count=idle==true,life.idle_count+1
+            end)
+        end
+        if name~="osd-dimensions" then return observe(name,kind,callback) end
+        return observe(name,kind,function(...)
+            local w,h=mp.get_osd_size()
+            callback(...)
+            resize_ack.w=(w and w>0) and w or 1280
+            resize_ack.h=(h and h>0) and h or 720
+            resize_ack.count=resize_ack.count+1
+        end)
+    end
+    mp.register_event=function(name,callback)
+        if name~="start-file" and name~="file-loaded" and name~="end-file" then return register(name,callback) end
+        return register(name,function(event)
+            callback(event)
+            if name=="start-file" then
+                life.started,life.entry=life.started+1,event and event.playlist_entry_id or -1
+            elseif name=="file-loaded" then
+                life.loaded,life.loaded_entry,life.loaded_path=life.loaded+1,life.entry,mp.get_property("path","")
+            else life.ended=life.ended+1 end
+        end)
+    end
+    local acks={initial=0}
+    _G.neon_stress_key_acks=acks
+    _G.neon_stress_focus_losses=0
+    _G.neon_stress_lock_down={count=0,time=0}
+    _G.neon_stress_esc_up={count=0,time=0}
+    mp.observe_property("focused","bool",function(_,focused)
+        if not focused then _G.neon_stress_focus_losses=_G.neon_stress_focus_losses+1 end
+    end)
+    mp.add_forced_key_binding=function(key,name,callback,options)
+        if type(key)~="string" or type(callback)~="function" then
+            return bind(key,name,callback,options)
+        end
+        return bind(key,name,function(...)
+            local result=callback(...)
+            local canonical=key:upper()
+            acks[canonical]=(acks[canonical] or 0)+1
+            if canonical=="ESC" then
+                local ev=select(1,...)
+                if ev and ev.event=="down" and not ev.canceled and name=="neon-release-lock" then
+                    local down=_G.neon_stress_lock_down
+                    down.count,down.time=down.count+1,mp.get_time()
+                elseif ev and (ev.event=="up" or ev.canceled) then
+                    local up=_G.neon_stress_esc_up
+                    up.count,up.time=up.count+1,mp.get_time()
+                end
+            end
+            return result
+        end,options)
+    end
+end
+'''
+
 PROBE = r'''
 -- Test-only readback in the copied Lua script; no production debug endpoint.
 mp.register_script_message("neon-ui-stress-probe",function(ticket)
@@ -53,7 +126,11 @@ mp.register_script_message("neon-ui-stress-probe",function(ticket)
         widget_render_h=overlay_frames[widget_ov] and overlay_frames[widget_ov].h,
         menu_render_w=overlay_frames[menu_ov] and overlay_frames[menu_ov].w,
         menu_render_h=overlay_frames[menu_ov] and overlay_frames[menu_ov].h,
-        now=mp.get_time()})
+        key_acks=_G.neon_stress_key_acks,resize_ack=_G.neon_stress_resize_ack,ui_generation=ui_generation,
+        lifecycle=_G.neon_stress_lifecycle,idle=mp.get_property_bool("idle-active"),vo_configured=mp.get_property_bool("vo-configured"),
+        focus_losses=_G.neon_stress_focus_losses,lock_down=_G.neon_stress_lock_down,
+        esc_up=_G.neon_stress_esc_up,unlock_pending=unlock_timer~=nil,
+        focused=mp.get_property_native("focused"), now=mp.get_time()})
 end)
 '''
 
@@ -132,6 +209,8 @@ class Stress:
         self.modal = dict(menu=0, search=0, input=0, locked=0, hub=0)
         self.mutations = 0
         self.max_keys = 0
+        self.canceled_keys = 0
+        self.pending_lifecycle = None
         self.rss = []
 
     def log(self, message):
@@ -162,13 +241,20 @@ class Stress:
                 dims=(data.get("w"),data.get("h"))
                 widget_ready=not (data.get("hub") or data.get("search")) or dims==(data.get("widget_render_w"),data.get("widget_render_h"))
                 menu_ready=not data.get("menu") or dims==(data.get("menu_render_w"),data.get("menu_render_h"))
-                if not widget_ready or not menu_ready:
+                # Another asynchronous redraw can update overlay res_x/y
+                # before the real osd-dimensions observer rebuilds the model.
+                # Require that actual callback's acknowledgement as well;
+                # geometry and render invariants still run after completion.
+                resize_ack=data.get("resize_ack") or {}
+                layout_ready=not any(data.get(k) for k in ("menu","search","hub")) or dims==(resize_ack.get("w"),resize_ack.get("h"))
+                if not widget_ready or not menu_ready or not layout_ready:
                     self.ticket+=1;ticket=str(self.ticket)
                     self.p.command("script-message","neon-ui-stress-probe",ticket)
                     time.sleep(.005)
                     continue
                 if check:
                     self.invariants(data)
+                if self.lifecycle_complete(data):self.pending_lifecycle=None
                 return data
             time.sleep(.002)
         raise RuntimeError("native Lua probe stalled or script failed to load: "+str(data))
@@ -238,6 +324,186 @@ class Stress:
         self.require(len(active)<=len(unique_keys)+100,"native binding accumulation: "+str(len(active)))
         self.require(len({(b.get("section"),b.get("key"),b.get("cmd")) for b in active})==len(active),
                      "duplicate native binding survived registration")
+
+    def effective_binding(self,key):
+        bindings=json.loads(self.p.prop("input-bindings") or "[]")
+        active=[b for b in bindings if str(b.get("key","")).upper()==key.upper() and b.get("priority",-1)>=0]
+        return max(active,key=lambda b:(b.get("priority",-1),not b.get("is_weak",False)),default={}).get("cmd","")
+
+    @staticmethod
+    def key_ack(state,key):
+        return (state.get("key_acks") or {}).get(key.upper(),0)
+
+    def press_neon_key(self,key,state):
+        def owned(s):
+            return any(s[k] for k in (("menu","search","locked") if key=="ESC" else ("menu","search","locked","hub")))
+        binding=self.effective_binding(key)
+        if (state["hub"] and key in ("PGUP","PGDWN")) or (state["locked"] and not binding):
+            # The hub has no page-navigation actions; the lock only has to
+            # protect configured keys. These are not native modal actions.
+            self.log("key skipped (no modal action): "+key)
+            return state
+        if "script-binding neon_ui/" not in binding:
+            # A queued file transition can have removed the modal binding
+            # after the model was sampled. Don't send its navigation key to
+            # the default player while waiting for a new UI owner.
+            state=self.until(lambda s:not owned(s) or "script-binding neon_ui/" in self.effective_binding(key),
+                             "native modal key binding was not ready: "+key,timeout=3)
+            if not owned(state):
+                self.canceled_keys+=1
+                self.log("key canceled before dispatch: "+key+" (modal released)")
+                return state
+            binding=self.effective_binding(key)
+            self.require("script-binding neon_ui/" in binding,"native binding changed before key dispatch: "+key)
+        before=self.key_ack(state,key)
+        self.p.command("keypress",key)
+        def completed(s):
+            if self.key_ack(s,key)>before:return True
+            # A pending file replacement/stop may retire the whole UI
+            # generation between our command and input dispatch. Verify the
+            # ownership transfer, not merely elapsed time. Escape stays
+            # strict: a dispatched default-player quit is never accepted.
+            changed=any(s.get(k)!=state.get(k) for k in ("ui_generation","generation","path"))
+            return key!="ESC" and changed and self.effective_binding(key)!=binding
+        result=self.until(completed,"native Neon key callback was not delivered: "+key,timeout=3)
+        if self.key_ack(result,key)<=before:
+            self.canceled_keys+=1
+            self.log("key canceled by native ownership transfer: "+key+" "+str((state.get("ui_generation"),result.get("ui_generation"))))
+        return result
+
+    def hold_locked_escape(self,state,long_hold,strict=False,retry_focus=True):
+        before=state["lock_down"]["count"]
+        releases=state["esc_up"]["count"]
+        self.p.command("keydown","ESC")
+        try:
+            down=self.until(lambda s:s["lock_down"]["count"]>before,
+                            "actual lock Escape down callback did not arrive",timeout=3)
+            start=down["lock_down"]["time"]
+            self.log("lock down actual t="+str(start)+" timer="+str(down["unlock_pending"])+" focus_losses="+str(down["focus_losses"]))
+            if long_hold:
+                # Maintain native software rendering while the actual key
+                # remains held. Start the deadline at the down callback,
+                # and acknowledge unlock *before* issuing keyup.
+                remaining=max(.05,1.25-(down["now"]-start))
+                during=self.until(lambda s:not s["locked"] or s["focus_losses"]>down["focus_losses"],
+                                  "continuous held Escape did not release lock",timeout=remaining)
+                elapsed=during["now"]-start
+                same_file=all(during.get(k)==down.get(k) for k in ("path","generation"))
+                if not during["locked"] and (strict or same_file):
+                    self.require(.70<=elapsed<=1.5,"continuous Escape released outside expected hold window: "+str(elapsed))
+                self.log("lock hold actual elapsed="+str(round(elapsed,3))+" locked="+str(during["locked"])+" focus_losses="+str(during["focus_losses"]))
+            else:
+                self.p.settle(.05)
+                during=self.probe()
+        finally:
+            self.p.command("keyup","ESC")
+        state=self.until(lambda s:not s["locked"] or s["esc_up"]["count"]>releases or s["focus_losses"]>down["focus_losses"],
+                         "lock Escape release was not delivered",timeout=3)
+        if long_hold and during["locked"]:
+            self.require(during["focus_losses"]>down["focus_losses"],"held lock did not release without a focus loss")
+            self.log("lock hold canceled by actual focus loss")
+            if state["locked"] and retry_focus:
+                self.p.settle(.15)
+                stable=self.probe()
+                self.require(stable["focus_losses"]==state["focus_losses"],"focus continued changing after canceled lock hold")
+                return self.hold_locked_escape(stable,True,strict,retry_focus=False)
+            self.require(not state["locked"],"second continuous hold lost focus; no valid unlock observed")
+        elif not long_hold and state["esc_up"]["count"]>releases:
+            elapsed=state["esc_up"]["time"]-start
+            same_file=all(state.get(k)==down.get(k) for k in ("path","generation"))
+            if strict or (same_file and 0<=elapsed<.65):
+                self.require(0<=elapsed<.75 and state["locked"],"short Escape should keep lock: elapsed="+str(elapsed))
+            self.log("lock tap actual elapsed="+str(round(elapsed,3))+" locked="+str(state["locked"]))
+        if strict and not long_hold:
+            self.require(state["locked"] and state["esc_up"]["count"]>releases,"short hold did not preserve actual lock")
+        return state
+
+    def lifecycle_complete(self,state):
+        pending=self.pending_lifecycle
+        if not pending:return True
+        life=state.get("lifecycle") or {}
+        if pending["kind"]=="stop":
+            if state.get("idle") and life.get("idle") and not state.get("locked"):
+                return True
+            # A subsequently opened media entry can supersede stop. The
+            # playing identity and actual file-loaded callback must agree.
+            pos=self.p.prop("playlist-playing-pos")
+            if pos is None or int(pos)<0:return False
+            current=self.p.prop(f"playlist/{pos}/id")
+            return bool(current and current!=pending.get("entry") and life.get("loaded",0)>pending["loaded"]
+                        and str(life.get("loaded_entry"))==current and state.get("vo_configured")
+                        and life.get("loaded_path")==state.get("path") and not state.get("idle") and life.get("idle") is False)
+        pos=self.p.prop("playlist-playing-pos")
+        if pos is None or int(pos)<0:return False
+        current=self.p.prop(f"playlist/{pos}/id")
+        return bool(current and life.get("loaded",0)>pending["loaded"] and str(life.get("loaded_entry"))==current
+                    and state.get("vo_configured") and life.get("loaded_path")==state.get("path") and not state.get("idle")
+                    and life.get("idle") is False and (current==pending.get("entry") or self.p.prop("playlist/0/id")!=pending.get("entry")))
+
+    def escape_modal(self,state):
+        if self.pending_lifecycle:
+            # A dangerous modal Escape must not overtake an explicit stop or
+            # replacement. Other random operations may still race that
+            # lifecycle, but wait for actual Lua observer/event delivery
+            # and native playing identity here instead of sending quit.
+            self.log("escape waiting for explicit "+self.pending_lifecycle["kind"]+" acknowledgement")
+            state=self.until(self.lifecycle_complete,"native lifecycle did not acknowledge before Escape",timeout=5)
+        def ready(s):
+            if not any(s[k] for k in ("menu","search","input","locked")):
+                return True
+            binding=self.effective_binding("ESC")
+            if s["menu"]:return "neon_ui/neon-menu-esc" in binding
+            if s["search"]:return "neon_ui/neon-search-esc" in binding
+            if s["locked"]:return "neon_ui/neon-release-lock" in binding
+            # Native console owns its own Escape, outside our Lua callback.
+            return bool(binding) and "console/" in binding
+        state=self.until(ready,"modal Escape binding was not ready",timeout=3)
+        if not any(state[k] for k in ("menu","search","input","locked")):
+            # The intended surface was dismissed by an already queued
+            # lifecycle event. Never turn a generated modal Escape into a
+            # deliberate default-player quit.
+            self.log("escape skipped: native modal already released")
+            return state
+        if state["locked"]:
+            return self.hold_locked_escape(state,self.rng.randrange(3)==0)
+        if state["input"]:
+            self.p.command("keypress","ESC")
+            return self.until(lambda s:not s["input"],"native input Escape did not close picker",timeout=3)
+        return self.press_neon_key("ESC",state)
+
+    def lock_hold_regression(self,media):
+        self.p.command("loadfile",media)
+        self.until(lambda s:s["path"]==str(media) and self.p.prop("vo-configured")=="yes" and self.p.prop("idle-active")=="no",
+                   "stable lock fixture did not load")
+        self.p.settle(.2)
+        self.p.command("script-message","neon-lock-controls")
+        state=self.until(lambda s:s["locked"] and "neon_ui/neon-release-lock" in self.effective_binding("ESC"),"stable lock fixture did not acquire input")
+        state=self.hold_locked_escape(state,False,strict=True)
+        self.require(state["locked"],"short native hold unexpectedly released lock")
+        state=self.hold_locked_escape(state,True,strict=True)
+        self.require(not state["locked"],"valid continuous native hold failed to release lock")
+        self.log("stable short hold retained lock; continuous hold unlocked before release")
+        self.p.command("stop")
+        self.until(lambda s:self.p.prop("idle-active")=="yes" and not s["locked"],"lock fixture did not return to idle")
+
+    def idle_escape_regression(self):
+        # A real single Escape dismisses the root menu, not the player.
+        # Wheel input after its acknowledged callback reaches the idle hub.
+        self.p.resize(640,360);self.p.pixels_rgb0()
+        self.until(lambda s:s["hub"] and s["w"]==640 and s["h"]==360,"idle Escape fixture hub unavailable")
+        self.p.command("script-message","neon-menu-open-standalone","root")
+        state=self.until(lambda s:s["menu"] and len(s["models"])==1 and s["models"][0]["id"]=="root",
+                         "idle Escape fixture root unavailable")
+        before=self.key_ack(state,"ESC")
+        state=self.escape_modal(state)
+        self.require(not state["menu"] and state["hub"] and self.key_ack(state,"ESC")>before,
+                     "single root Escape did not complete and return to idle hub")
+        selected=state["hub_selected"]
+        self.require(len(state.get("hub_hits") or [])>=2,"idle wheel fixture missing actions")
+        self.press_neon_key("WHEEL_DOWN",state)
+        state=self.until(lambda s:s["hub"] and s["hub_selected"]!=selected,"idle wheel did not advance focus after Escape",timeout=3)
+        self.require(self.p.prop("idle-active")=="yes" and not state["menu"],"player quit or menu returned after idle wheel")
+        self.log("single root Escape and actual idle wheel passed")
 
     def click(self,rect,key="MBTN_LEFT"):
         x=int(rect["x"]+rect["w"]/2);y=int(rect["y"]+rect["h"]/2)
@@ -377,19 +643,18 @@ class Stress:
             # Only send navigation keys to a modal; avoid changing default
             # playback speed/position from unrelated unmodal key actions.
             if state["menu"] or state["search"] or state["hub"] or state["locked"]:
-                self.p.command("keypress",key)
+                self.press_neon_key(key,state)
         elif r==8:
             self.log("activate")
+            state=self.probe()
             if state["menu"]:
                 rows=state["models"][-1]["rows"]
                 row=next((x for x in rows if x["index"]==state["models"][-1]["selected"]),None)
-                if row and self.safe_row(row):self.p.command("keypress","ENTER")
-            elif state["search"] or state["locked"]:self.p.command("keypress","ENTER")
+                if row and self.safe_row(row):self.press_neon_key("ENTER",state)
+            elif state["search"] or state["locked"]:self.press_neon_key("ENTER",state)
         elif r==9:
             self.log("escape")
-            if state["menu"] or state["search"] or state["input"]:self.p.command("keypress","ESC")
-            elif state["locked"]:
-                self.p.command("keydown","ESC");time.sleep(.8 if self.rng.randrange(3)==0 else .05);self.p.command("keyup","ESC")
+            if any(state[k] for k in ("menu","search","input","locked")):self.escape_modal(state)
         elif r==10:
             self.log("search toggle");self.p.command("script-message","neon-sub-search-toggle")
         elif r==11:
@@ -411,8 +676,13 @@ class Stress:
                 self.mutations+=1
         elif r==16:
             path=self.rng.choice(media);self.log("replace "+path.name);self.p.command("loadfile",path);self.mutations+=1
+            self.pending_lifecycle={"kind":"load","entry":self.p.prop("playlist/0/id"),"loaded":(state.get("lifecycle") or {}).get("loaded",0)}
         elif r==17:
-            self.log("stop");self.p.command("stop");self.mutations+=1
+            self.log("stop")
+            pos=self.p.prop("playlist-playing-pos")
+            entry=self.p.prop(f"playlist/{pos}/id") if pos is not None and int(pos)>=0 else None
+            self.p.command("stop");self.mutations+=1
+            self.pending_lifecycle={"kind":"stop","entry":entry,"loaded":(state.get("lifecycle") or {}).get("loaded",0)}
         elif r==18:
             self.log("lock toggle");self.p.command("script-message","neon-lock-controls")
         elif r==19:
@@ -460,11 +730,13 @@ class Stress:
         if state["locked"]:self.p.command("script-message","neon-lock-controls")
         elif state["menu"]:self.p.command("script-message","neon-menu-open-keyboard")
         elif state["search"]:self.p.command("script-message","neon-sub-search-toggle")
-        elif state["input"]:self.p.command("keypress","ESC")
+        elif state["input"]:self.escape_modal(state)
         self.p.command("stop")
         state=self.until(lambda s:not any(s[k] for k in ("menu","search","locked","input")) and self.p.prop("idle-active")=="yes",
                          "modal ownership survives stop")
         self.require(not state["menu"] and not state["search"],"terminal menu/search leak")
+        self.lock_hold_regression(media[0])
+        self.idle_escape_regression()
         self.p.settle(.1)
         active=json.loads(self.p.prop("input-bindings") or "[]")
         self.require(not any(b.get("priority",-1)>=0 and any(tag in str(b.get("cmd","")) for tag in
@@ -475,7 +747,7 @@ class Stress:
             self.require(peak-warm<256*1024,"native RSS grew beyond warmed software-render envelope")
         print(json.dumps({"result":"UI_STRESS_NATIVE_OK","seed":self.seed,"steps":steps,"checks":self.checks,
                           "geometry":self.geometry,"modal_steps":self.modal,"stale_replies":self.stale,
-                          "mutations":self.mutations,"max_native_keys":self.max_keys,
+                          "mutations":self.mutations,"max_native_keys":self.max_keys,"canceled_keys":self.canceled_keys,
                           "rss_sample_kib":self.rss,"seconds":round(time.monotonic()-start,3)}),flush=True)
 
 
@@ -502,7 +774,7 @@ def main():
         (cfg/"neon.toml").write_text(settings);(cfg/"target-settings.toml").write_text(settings)
         subprocess.run([cli,"compile-bundle",cfg],check=True,capture_output=True,timeout=15)
         ui=cfg/"neon_ui";shutil.copytree(ROOT/"ui/neon_ui",ui)
-        main=ui/"main.lua";main.write_text(main.read_text(encoding="utf8")+"\n"+PROBE,encoding="utf8")
+        main=ui/"main.lua";main.write_text(KEY_ACK+"\n"+main.read_text(encoding="utf8")+"\n"+PROBE,encoding="utf8")
         media=make_fixture(cfg)
         p=Player(cfg,read_config=True)
         trace=args.trace.open("w",encoding="utf8") if args.trace else None
