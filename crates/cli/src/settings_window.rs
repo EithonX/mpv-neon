@@ -1917,7 +1917,13 @@ impl App {
                 );
                 let mut remove = None;
                 let mut swap = None;
-                let list_height = ((ctx.content_rect().height() - 230.0) * 0.5).clamp(50.0, 155.0);
+                let list_budget = ((ctx.content_rect().height() - 230.0) * 0.5).clamp(50.0, 155.0);
+                // Start with complete standard-height rows. Longer wrapped names
+                // and user scrolling may naturally clip the scrolling content.
+                let gap = ui.spacing().item_spacing.y;
+                let stride = ui.spacing().interact_size.y + gap;
+                let rows = ((list_budget + gap) / stride).floor().max(1.0);
+                let list_height = rows * stride - gap;
                 ui.label(
                     RichText::new(format!("Preferred order · {}/12", edit.codes.len()))
                         .strong()
@@ -1934,6 +1940,13 @@ impl App {
                         .id_salt("selected_languages")
                         .max_height(list_height)
                         .show(ui, |ui| {
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    egui::Id::new("selected-language-clip"),
+                                    ui.clip_rect(),
+                                );
+                            });
                             ui.set_min_width(ui.available_width());
                             for (index, code) in edit.codes.iter().enumerate() {
                                 ui.push_id(index, |ui| {
@@ -2148,7 +2161,14 @@ impl App {
                     self.load_fonts();
                     let search_field = ui.add_sized([ui.available_width(), 29.0], egui::TextEdit::singleline(&mut self.font_input)
                         .hint_text("Search or enter a font family")
-                        .desired_width(f32::INFINITY));
+                        .desired_width(f32::INFINITY)
+                        .vertical_align(egui::Align::Center)
+                        .margin(egui::Margin { left: 4, right: 4, top: 1, bottom: 3 }));
+                    #[cfg(test)]
+                    ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::new("modal-input"), search_field.rect);
+                        data.insert_temp(egui::Id::new("modal-input-id"), search_field.id);
+                    });
                     if self.focus_picker {
                         search_field.request_focus();
                         if let Some(mut state) = egui::TextEdit::load_state(ctx, search_field.id) {
@@ -2163,6 +2183,7 @@ impl App {
                     }
                     let query = self.font_input.to_lowercase();
                     egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
                         .max_height((ctx.content_rect().height() - 195.0).clamp(60.0, 190.0))
                         .show(ui, |ui| {
                             let mut count = 0;
@@ -2178,8 +2199,7 @@ impl App {
                                 ui.label(RichText::new("No installed font matches. You can still use this family name.").small().weak());
                             }
                         });
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() { keep = false; }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(primary("Use font")).clicked() {
                             let value = Value::String(self.font_input.trim().to_owned()).to_string();
                             match self.draft.edit("subtitles.font", Some(&value)) {
@@ -2187,6 +2207,7 @@ impl App {
                                 Err(e) => self.dialog_error = Some(e),
                             }
                         }
+                        if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
                 Dialog::Notices => {
@@ -2221,21 +2242,28 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         let response = ui.add_sized([(ui.available_width() - 90.0).max(100.0), 30.0],
-                            egui::TextEdit::singleline(&mut self.transfer_path).hint_text("Path to preferences.toml"));
+                            egui::TextEdit::singleline(&mut self.transfer_path)
+                                .hint_text("Path to preferences.toml")
+                                .vertical_align(egui::Align::Center)
+                                .margin(egui::Margin { left: 4, right: 4, top: 1, bottom: 3 }));
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(egui::Id::new("modal-input"), response.rect);
+                            data.insert_temp(egui::Id::new("modal-input-id"), response.id);
+                        });
                         if response.changed() {
                             self.picked_path = None;
                             self.dialog_error = None;
                         }
                         if ui.button("Browse").clicked() { self.browse = Some(import); }
                     });
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() { keep = false; }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let action = match (import, self.draft.dirty()) {
                             (true, true) => "Replace draft",
                             (true, false) => "Load draft",
                             (false, _) => "Export",
                         };
-                        if ui.add_enabled(!self.transfer_path.trim().is_empty(), egui::Button::new(action)).clicked() {
+                        if ui.add_enabled(!self.transfer_path.trim().is_empty(), primary(action)).clicked() {
                             let path = self.picked_path.clone().unwrap_or_else(|| std::path::PathBuf::from(self.transfer_path.trim()));
                             let result = if import { self.draft.import(&path) } else { self.draft.export(&path) };
                             if result.is_ok() {
@@ -2251,6 +2279,7 @@ impl App {
                                 self.dialog_error = Some(error);
                             }
                         }
+                        if ui.button("Cancel").clicked() { keep = false; }
                     });
                 }
                 Dialog::Generated(file) => {
@@ -3664,6 +3693,28 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label() == Some("Down") && !node.is_disabled())
         );
+        let language_clip = clip(&ctx, "selected-language-clip");
+        let mut remove_rows: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                (node.label() == Some("Remove") && node.role() == egui::accesskit::Role::Button)
+                    .then(|| node.bounds())
+                    .flatten()
+                    .map(target_rect)
+            })
+            .collect();
+        remove_rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert!(remove_rows.len() >= 4);
+        assert!(
+            language_clip.expand(1.0).contains_rect(remove_rows[2]),
+            "Third row clipped: {:?}, viewport {language_clip:?}",
+            remove_rows[2]
+        );
+        assert!(
+            remove_rows[3].top() >= language_clip.bottom() - 1.0,
+            "Fourth row leaves an orphaned sliver: {:?}, viewport {language_clip:?}",
+            remove_rows[3]
+        );
         for label in ["Up", "Down", "Remove"] {
             let positions: Vec<_> = nodes
                 .iter()
@@ -4968,6 +5019,118 @@ mod tests {
                     ratio >= 6.0,
                     "{theme:?} error text contrast {ratio:.2} is too low"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn font_and_transfer_modal_inputs_center_hint_and_typed_text() {
+        fn text_shape<'a>(
+            shape: &'a egui::Shape,
+            value: &str,
+        ) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == value => Some(text),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_shape(shape, value))
+                }
+                _ => None,
+            }
+        }
+        let (paths, _cleanup) = native_test_paths("modal-baseline", "schema_version=2\n");
+        for scale in [1.0, 1.25, 1.5] {
+            for (dialog, hint) in [
+                (Dialog::Font, "Search or enter a font family"),
+                (
+                    Dialog::Transfer { import: true },
+                    "Path to preferences.toml",
+                ),
+            ] {
+                let ctx = egui::Context::default();
+                style(&ctx);
+                let mut app = App::new(
+                    settings::Draft::open(&paths).unwrap(),
+                    Page::Configuration,
+                    &ctx,
+                );
+                app.checking = None;
+                app.open_dialog(dialog);
+                let mut tick = 0.0;
+                let mut frame = |app: &mut App, events| {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(560.0, 440.0),
+                        )),
+                        time: Some(tick),
+                        events,
+                        ..Default::default()
+                    };
+                    tick += 0.1;
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    ctx.run(input, |ctx| app.render(ctx))
+                };
+                for _ in 0..6 {
+                    frame(&mut app, vec![]);
+                }
+                let empty = frame(&mut app, vec![]);
+                let field = clip(&ctx, "modal-input");
+                let label = empty
+                    .shapes
+                    .iter()
+                    .find_map(|s| text_shape(&s.shape, hint))
+                    .unwrap();
+                assert!(
+                    (label.pos.y + label.galley.rect.center().y - (field.center().y - 1.0)).abs()
+                        <= 1.0 / scale,
+                    "{hint} is not centered at {scale}: field {field:?}, glyph {}",
+                    label.pos.y + label.galley.rect.center().y
+                );
+                let pos = field.center();
+                for pressed in [true, false] {
+                    frame(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                let id = ctx
+                    .data(|data| data.get_temp::<egui::Id>(egui::Id::new("modal-input-id")))
+                    .unwrap();
+                assert!(
+                    ctx.memory(|memory| memory.has_focus(id)),
+                    "{hint} did not focus on click at {scale}"
+                );
+                frame(&mut app, vec![egui::Event::Text("Example input".into())]);
+                let typed = frame(&mut app, vec![]);
+                let typed_field = clip(&ctx, "modal-input");
+                let text = typed
+                    .shapes
+                    .iter()
+                    .find_map(|s| text_shape(&s.shape, "Example input"))
+                    .unwrap();
+                assert!(
+                    (text.pos.y + text.galley.rect.center().y - (typed_field.center().y - 1.0))
+                        .abs()
+                        <= 1.0 / scale,
+                    "Typed modal input is not centered at {scale}"
+                );
+                assert_eq!(
+                    label.galley.job.sections[0].format.font_id,
+                    text.galley.job.sections[0].format.font_id
+                );
+                assert!(!app.draft.dirty());
             }
         }
     }
