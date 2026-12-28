@@ -1001,7 +1001,9 @@ def home_search_navigation_journey(cfg, ui, media, plugin):
         p.command("keypress","HOME")
         p.settle(.2)
         p.command("keypress","ENTER")
-        p.until(lambda _:not binding("neon-hub-enter"),2,"Open media did not transfer input")
+        p.until(lambda _:not binding("neon-hub-enter")
+                and p.prop("user-data/mpv/console/open") in ("yes","true"),
+                3,"Open media did not transfer input to the native console")
         p.command("keypress","ESC")
         p.until(lambda _:binding("neon-hub-enter"),2,"Open media cancel did not restore home input")
 
