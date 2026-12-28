@@ -983,6 +983,29 @@ def menu_cascade_journey(cfg, ui, media, plugin, modernz, icons):
 
 
 def home_search_navigation_journey(cfg, ui, media, plugin):
+    # Read back the real console editing callback in this disposable copy:
+    # a long unpaced synthetic key burst can exceed mpv's input queue.
+    navigation_ui=cfg/"home-navigation"/"neon_ui"
+    shutil.copytree(ui,navigation_ui)
+    main=navigation_ui/"main.lua"
+    main.write_text(r'''
+do
+    local mp=require "mp"
+    local input=require "mp.input"
+    local get=input.get
+    input.get=function(options)
+        if options.prompt=="Open file or URL" then
+            local edited=options.edited
+            mp.set_property("user-data/neon-test/picker-text","")
+            options.edited=function(text,...)
+                mp.set_property("user-data/neon-test/picker-text",text)
+                if edited then edited(text,...) end
+            end
+        end
+        return get(options)
+    end
+end
+'''+main.read_text(encoding="utf8"),encoding="utf8")
     p = Player(cfg)
     def binding(name):
         return name in (p.prop("input-bindings") or "")
@@ -1003,7 +1026,7 @@ def home_search_navigation_journey(cfg, ui, media, plugin):
         p.settle(.2)
     try:
         p.command("set","force-window","yes")
-        p.command("load-script",ui)
+        p.command("load-script",navigation_ui)
         p.command("load-script",plugin)
         p.command("loadfile",media)
         p.until(lambda _:p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no"
@@ -1024,14 +1047,51 @@ def home_search_navigation_journey(cfg, ui, media, plugin):
         notice=p.snapshot("home-clipboard-notice")
         changed=sum(home[i:i+3]!=notice[i:i+3] for i in range(0,len(home),4))
         assert changed>100, "empty clipboard feedback was hidden by home"
-        p.command("keypress","HOME")
-        p.settle(.2)
+        def open_picker(early=False):
+            p.command("keypress","HOME")
+            p.settle(.15)
+            p.command("keypress","ENTER")
+            p.until(lambda _:not binding("neon-hub-enter") and
+                    (p.prop("user-data/mpv/console/open") in ("yes","true") or
+                     (early and binding("neon-input-guard-native-ESC"))),
+                    3,"Open media did not transfer input to the native console")
+        # Exercise the actual race: no extra wait for Neon to hand over
+        # key ownership after the console publishes its open property.
+        for attempt in range(8):
+            open_picker(early=attempt%2==1)
+            if attempt==7:
+                p.command("keydown","ESC")
+            else:
+                p.command("keypress","ESC")
+            p.until(lambda _:binding("neon-hub-enter")
+                    and p.prop("user-data/mpv/console/open") not in ("yes","true")
+                    and p.prop("user-data/neon/pause-indicator-hidden") not in ("yes","true")
+                    and not binding("neon-input-guard-native-ESC"),
+                    2,"Open media cancel did not restore home input")
+            if attempt==7:
+                p.command("keyup","ESC")
+                p.until(lambda _:not binding("neon-esc-swallow"),3,"held picker Escape retained release guard")
+                assert p.prop("idle-active")=="yes" and binding("neon-hub-enter"),"held picker Escape quit or lost home"
+        # Native submission must still work with the cancel guard retained.
+        open_picker()
+        def console_owns(key):
+            active=[b for b in json.loads(p.prop("input-bindings") or "[]")
+                    if b.get("key","").upper()==key and b.get("priority",-1)>=0]
+            return bool(active) and max(active,key=lambda b:b["priority"]).get("owner")=="console"
+        p.until(lambda _:console_owns("ENTER"),3,"native picker did not acquire submit key")
+        def picker_text():
+            raw=p.prop("user-data/neon-test/picker-text") or ""
+            try:return json.loads(raw)
+            except json.JSONDecodeError:return raw
+        typed=""
+        for char in str(media):
+            typed+=char
+            p.command("keypress","SPACE" if char==" " else char)
+            p.until(lambda _:picker_text()==typed,2,"native picker input did not acknowledge typed path")
         p.command("keypress","ENTER")
-        p.until(lambda _:not binding("neon-hub-enter")
-                and p.prop("user-data/mpv/console/open") in ("yes","true"),
-                3,"Open media did not transfer input to the native console")
-        p.command("keypress","ESC")
-        p.until(lambda _:binding("neon-hub-enter"),2,"Open media cancel did not restore home input")
+        p.until(lambda _:p.prop("path")==str(media) and p.prop("vo-configured")=="yes"
+                and p.prop("idle-active")=="no" and p.prop("user-data/mpv/console/open") not in ("yes","true"),
+                5,"native Open media submission did not load the exact path")
 
         subtitle=cfg/"navigation-fixture.srt"
         def timestamp(ms):
@@ -1039,8 +1099,6 @@ def home_search_navigation_journey(cfg, ui, media, plugin):
             return f"00:00:{seconds:02},{millis:03}"
         subtitle.write_text("".join(f"{i+1}\n{timestamp(500+i*550)} --> {timestamp(850+i*550)}\n"
                                     f"Fixture dialogue {i+1:02}\n\n" for i in range(30)))
-        p.command("loadfile",media)
-        p.until(lambda _:p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no",5,"video did not reopen")
         p.command("sub-add",subtitle,"select","Navigation fixture","eng")
         p.until(lambda _:p.prop("sid") not in ("no",None),3,"subtitle track unavailable")
         p.settle(.4)

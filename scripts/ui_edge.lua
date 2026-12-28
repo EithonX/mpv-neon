@@ -2796,6 +2796,7 @@ do
     handlers["neon-lock-controls"]()
     check("Pause indicator restored on unlock", props["user-data/neon/pause-indicator-hidden"] == false)
     props["input-bindings"]={
+        {key="ESC",cmd="quit",section="default",priority=13},
         {key="F9",cmd="cycle pause",section="default",priority=13},
         {key="Ctrl+k",cmd="playlist-next",section="default",priority=13},
         {key="Ctrl+f",cmd="script-message neon-sub-search-toggle",section="default",priority=13},
@@ -2813,14 +2814,38 @@ do
     check("menu custom guards removed before search",not keys["neon-menu-guard-native-F9"] and keys["neon-search-guard-native-F9"])
     handlers["neon-sub-search-toggle"]()
     check("search custom guards removed",not keys["neon-search-guard-native-F9"])
+    local canceled_inputs=0
+    Pages.open_input("get", {prompt="Native",submit=function() end,cancel=function() canceled_inputs=canceled_inputs+1 end})
+    check("pending native input guards default Escape",keys["neon-input-guard-native-ESC"]~=nil)
+    keys["neon-input-guard-native-ESC"]({event="down"})
+    check("Escape during native console handoff cancels the picker",not Pages.input_active() and canceled_inputs==1)
+    check("pending input Escape protects held key release",keys["neon-esc-swallow"]~=nil)
+    if keys["neon-esc-swallow"] then keys["neon-esc-swallow"]({event="up"}) end
+    Pages.cancel_input()
+    local input_mp=package.loaded.mp
+    local old_input_periodic,input_tick=input_mp.add_periodic_timer,nil
+    input_mp.add_periodic_timer=function(interval,callback)
+        if interval==.025 then
+            input_tick=callback
+            return {kill=function() input_tick=nil end}
+        end
+        return old_input_periodic(interval,callback)
+    end
     Pages.open_input("get", {prompt="Native",submit=function() end})
     props["input-bindings"][#props["input-bindings"]+1]={key="Ctrl+k",owner="console",section="input_forced_console",priority=23}
     observers["user-data/mpv/console/open"]("user-data/mpv/console/open",true)
+    check("partial console key readiness retains transition Escape",keys["neon-input-guard-native-ESC"]~=nil and input_tick~=nil)
+    props["input-bindings"][#props["input-bindings"]+1]={key="ESC",owner="console",section="input_forced_console",priority=23}
+    if input_tick then input_tick() end
+    check("Escape readiness ends input handoff polling",input_tick==nil)
+    input_mp.add_periodic_timer=old_input_periodic
     check("native input guards custom playback key",keys["neon-input-guard-native-F9"])
     check("native console editing and text remain available",not keys["neon-input-guard-native-Ctrl+k"]
         and not keys["neon-input-guard-native-SPACE"] and not keys["neon-input-guard-native-x"])
-    Pages.cancel_input()
-    check("native input custom guard removed",not keys["neon-input-guard-native-F9"])
+    check("native ready picker retains callable queued Escape",keys["neon-input-guard-native-ESC"]~=nil)
+    keys["neon-input-guard-native-ESC"]({event="press"})
+    check("native picker never drops queued Escape after handoff",not Pages.input_active())
+    check("native input custom guards removed",not keys["neon-input-guard-native-F9"] and not keys["neon-input-guard-native-ESC"])
     props["input-bindings"]=nil
     local multi_entries = {
         { title = "葬送のフリーレン · 第01話 · 冒険の終わり", time_pos = 120, duration = 1440, progress = 0.08 },

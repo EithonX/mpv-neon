@@ -699,7 +699,7 @@ local function guard_native(prefix, input_mode)
             local key=binding.key
             if input_mode and binding.owner=="console" then
                 skip[key:upper()]=true
-                console_ready=true
+                if key:upper()=="ESC" then console_ready=true end
             elseif binding.section=="default" then
                 local old=defaults[key]
                 if not old or binding.priority>old.priority
@@ -711,19 +711,35 @@ local function guard_native(prefix, input_mode)
     end
     for key,binding in pairs(defaults) do
         local upper=key:upper()
-        if not skip[upper] and upper~="CLOSE_WIN" and upper~="MOUSE_MOVE" and upper~="MOUSE_ENTER"
+        if not skip[upper] and not (input_mode and upper=="ESC")
+            and upper~="CLOSE_WIN" and upper~="MOUSE_MOVE" and upper~="MOUSE_ENTER"
             and upper~="MOUSE_LEAVE" and upper~="ANY_UNICODE" and #R.utf8_chars(key)>1
             and binding.cmd~="script-message neon-lock-controls"
             and (input_mode or not modal_switches[binding.cmd]) then
             desired[key]=true
         end
     end
+    -- Keep a callable Escape guard for the whole Neon-owned picker.
+    -- mpv can dispatch a queued key after the console publishes its own
+    -- bindings; removing this guard at handoff would drop that cancellation.
+    if input_mode then desired.ESC=true end
     local current=native_guards[prefix] or {}
     for key in pairs(current) do
         if not desired[key] then mp.remove_key_binding(prefix.."native-"..key) end
     end
     for key in pairs(desired) do
-        if not current[key] then mp.add_forced_key_binding(key,prefix.."native-"..key,function() end) end
+        if not current[key] then
+            if input_mode and key=="ESC" then
+                mp.add_forced_key_binding(key,prefix.."native-"..key,function(ev)
+                    if ev and (ev.canceled or ev.event=="up" or ev.event=="repeat") then return end
+                    if not Pages.input_active() then return end
+                    Pages.cancel_input()
+                    if ev and ev.event=="down" then swallow_esc() end
+                end,{complex=true})
+            else
+                mp.add_forced_key_binding(key,prefix.."native-"..key,function() end)
+            end
+        end
     end
     native_guards[prefix]=desired
     return console_ready

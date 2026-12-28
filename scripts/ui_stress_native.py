@@ -455,8 +455,9 @@ class Stress:
             if s["menu"]:return "neon_ui/neon-menu-esc" in binding
             if s["search"]:return "neon_ui/neon-search-esc" in binding
             if s["locked"]:return "neon_ui/neon-release-lock" in binding
-            # Native console owns its own Escape, outside our Lua callback.
-            return bool(binding) and "console/" in binding
+            # Neon retains a callable cancel guard during the native picker;
+            # the console itself may also own Escape according to priority.
+            return bool(binding) and ("console/" in binding or "neon_ui/neon-input-guard-native-ESC" in binding)
         state=self.until(ready,"modal Escape binding was not ready",timeout=3)
         if not any(state[k] for k in ("menu","search","input","locked")):
             # The intended surface was dismissed by an already queued
