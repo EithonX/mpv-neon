@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import asdict, dataclass
 import datetime as dt
 import json
@@ -86,6 +87,35 @@ def make_plan(profile, seed, lanes, target, assets, output, lua, python, launche
     return plan
 
 
+def enable_child_subreaper():
+    # The stress runner is Linux-only and starts each case in its own session.
+    # Adopt orphaned descendants ourselves: container PID 1 may not reap them.
+    # In particular, xvfb-run can signal its server in an exit trap without
+    # waiting for it. An unreaped zombie still makes killpg(pgid, 0) succeed.
+    if sys.platform == "linux":
+        pr_set_child_subreaper = 36
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, "could not enable stress descendant reaping")
+
+
+def reap_group(process):
+    # Only reap adopted children after Popen has reaped its own direct child.
+    # Restrict waitpid to this case's process group.
+    if sys.platform != "linux" or process.poll() is None:
+        return
+    while True:
+        try:
+            pid, _ = os.waitpid(-process.pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except InterruptedError:
+            continue
+        if pid == 0:
+            return
+
+
 def stop_group(process):
     if os.name == "posix":
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -97,20 +127,28 @@ def stop_group(process):
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 pass
+            if not remaining_group(process):
+                break
     elif process.poll() is None:
         process.kill()
     process.wait(timeout=5)
+    # SIGKILL is asynchronous; wait for and reap adopted exits.
+    remaining_group(process)
 
 
 def remaining_group(process):
     if os.name != "posix":
         return False
-    for _ in range(5):
+    # Poll once more after the last sleep so a child that exits and is reaped
+    # during the grace period cannot be reported as a live leak.
+    for attempt in range(6):
+        reap_group(process)
         try:
-            os.killpg(process.pid,0)
+            os.killpg(process.pid, 0)
         except ProcessLookupError:
             return False
-        time.sleep(0.1)
+        if attempt < 5:
+            time.sleep(0.1)
     return True
 
 
@@ -126,6 +164,7 @@ def run_case(case: Case, base_env: dict[str, str], output: Path, deadline: float
     with log.open("w", encoding="utf-8") as out:
         process = None
         try:
+            enable_child_subreaper()
             process = subprocess.Popen(case.command, cwd=ROOT, env=env, stdout=out,
                                        stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
             result["returncode"] = process.wait(timeout=min(case.timeout, max(0.1, deadline-time.monotonic())))

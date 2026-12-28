@@ -1,4 +1,6 @@
 import os
+import subprocess
+import textwrap
 from pathlib import Path
 import sys
 import tempfile
@@ -52,6 +54,69 @@ class StressRunnerTests(unittest.TestCase):
             write_report(root / "report.json", {"status":"failed"})
             self.assertIn('"status": "failed"', (root / "report.json").read_text())
             self.assertFalse((root / "report.tmp").exists())
+
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux subreaper regression")
+    def test_orphaned_exit_is_reaped_but_live_leak_fails(self):
+        # Model a container PID 1 that does not reap orphaned children. Run
+        # the entire case runner below it, so the old implementation cannot
+        # accidentally pass because the host's PID 1 is a good reaper.
+        code = textwrap.dedent("""
+            import ctypes
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+            import tempfile
+            import textwrap
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(36, 1, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), "test subreaper setup failed")
+
+            worker = textwrap.dedent('''
+                import os
+                from pathlib import Path
+                import sys
+                import time
+                from stress_suite import Case, run_case
+
+                root = Path(sys.argv[1])
+                # Like xvfb-run's exit trap: signal the server, but leave
+                # without wait. Its zombie must not look like a live leak.
+                for name, command, want in (
+                    ("server-exit", "sleep 20 & server=$!; kill $server; exit 0", "passed"),
+                    ("server-leak", "sleep 20 & exit 0", "failed"),
+                ):
+                    case = Case("test", name, ["sh", "-c", command], {}, 5)
+                    result = run_case(case, os.environ.copy(), root, time.monotonic()+10)
+                    assert result["returncode"] == 0, result
+                    assert result["status"] == want, result
+                    if want == "failed":
+                        assert "descendant" in result["reason"], result
+                # No remaining adopted child, live OR zombie.
+                try:
+                    os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    pass
+                else:
+                    raise AssertionError("worker left a child unreaped")
+            ''')
+            with tempfile.TemporaryDirectory() as d:
+                completed = subprocess.run([sys.executable, "-c", worker, d], timeout=20)
+                # Reap any orphans when testing the pre-fix runner, then
+                # surface its failure to unittest.
+                while True:
+                    try:
+                        pid, _ = os.waitpid(-1, os.WNOHANG)
+                    except ChildProcessError:
+                        break
+                    if not pid:
+                        raise AssertionError("case runner left a live orphan")
+                completed.check_returncode()
+            """)
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)}
+        subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=25)
 
 
 if __name__ == "__main__":
