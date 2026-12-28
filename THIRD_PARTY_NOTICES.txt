@@ -3,7 +3,7 @@ Generated from the normal dependency graphs for all supported release targets.
 This inventory includes platform-specific crates; a particular binary may use a subset.
 Upstream media binaries and downloaded assets retain their own upstream licenses.
 Embedded mpv artwork: https://github.com/mpv-player/mpv/tree/b0841e8c4d156b8403dc1876c4cbd9011eb583f3 (upstream GPLv2-or-later distribution; see Copyright).
-Cargo.lock SHA-256: e28abd8bf984a7e059902e5daa23a4104006ffb18fcc79dc35c04ccc9aff7541
+Cargo.lock SHA-256: 33a9da3dfc3095786c93ce051ab61713c38612b271c92b8a85ffb549e2d7c2fe
 
 COMPONENTS
 
@@ -1709,9 +1709,8 @@ yoke-derive 0.8.4 : Unicode-3.0
   https://github.com/unicode-org/icu4x
   [cde87abe221f413f] LICENSE
 
-zbus 5.19.0 : MIT
+zbus 5.19.1 : MIT
   https://github.com/z-galaxy/zbus/
-  Locally backported RUSTSEC-2026-0724; see SECURITY.md.
   [a0e7d0739e030804] LICENSE
 
 zbus-lockstep 0.5.2 : MIT
@@ -1722,7 +1721,7 @@ zbus-lockstep-macros 0.5.2 : MIT
   https://github.com/luukvanderduim/zbus-lockstep
   [30fefc3a7d6a0041] LICENSE-MIT
 
-zbus_macros 5.19.0 : MIT
+zbus_macros 5.19.1 : MIT
   https://github.com/z-galaxy/zbus/
   [a0e7d0739e030804] LICENSE
 

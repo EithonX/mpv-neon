@@ -77,15 +77,16 @@ fn valid_unknown_flags() {
 #[test]
 fn invalid_zero_and_wrong_known_field_signature() {
     for endian in [Endian::Little, Endian::Big] {
-        for bytes in [
-            fixture(endian, 0, Value::from(0u32), 0),
-            fixture(endian, 9, Value::from("not a number"), 0),
-        ] {
-            assert!(matches!(
-                receive(&[bytes]).pop().unwrap(),
-                Err(zbus::Error::Variant(_))
-            ));
-        }
+        let zero = fixture(endian, 0, Value::from(0u32), 0);
+        assert!(matches!(
+            receive(&[zero]).pop().unwrap(),
+            Err(zbus::Error::InvalidField)
+        ));
+        let wrong = fixture(endian, 9, Value::from("not a number"), 0);
+        assert!(matches!(
+            receive(&[wrong]).pop().unwrap(),
+            Err(zbus::Error::Variant(_))
+        ));
     }
 }
 
@@ -101,7 +102,7 @@ fn invalid_unknown_field_signature() {
         bytes[pos + 2] = b'!';
         assert!(matches!(
             receive(&[bytes]).pop().unwrap(),
-            Err(zbus::Error::Variant(_))
+            Err(zbus::Error::InvalidField)
         ));
     }
 }

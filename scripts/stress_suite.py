@@ -202,21 +202,12 @@ def main(argv=None):
         NEON_PAUSE_INDICATOR_LUA=str(assets/"scripts"/".pause-indicator-upstream.inc"))
     deadline=time.monotonic()+PROFILES[args.profile]["wall_minutes"]*60
     binary_lanes=lanes.intersection({"native","native-ui","settings-native","lifecycle","reconnect"})
-    cargo_lanes=lanes.intersection({"core","settings-model"})
     blocked={}
     def setup(case):
         result=run_case(case,env,output,deadline)
         report["results"].append(result)
         write_report(report_path,report)
         return result["status"]=="passed"
-    if cargo_lanes or (binary_lanes and not args.skip_build):
-        prepare=Case("setup","prepare-dependencies",[args.python,"scripts/prepare_dependencies.py"],{},300)
-        if not setup(prepare):
-            for lane in cargo_lanes:
-                blocked[lane]="dependency preparation failed"
-            if not args.skip_build:
-                for lane in binary_lanes:
-                    blocked[lane]="dependency preparation failed"
     if binary_lanes-set(blocked) and not args.skip_build:
         build=Case("setup","build",["cargo","build","--locked","--workspace"],{},1200)
         if not setup(build):

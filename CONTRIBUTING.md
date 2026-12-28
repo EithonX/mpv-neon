@@ -11,8 +11,6 @@ Contributions are welcome. Keep changes focused, verifiable, and aligned with Ne
 
 ## Local checks
 
-Run `python scripts/prepare_dependencies.py` (or `python3` on Linux/macOS) once after a fresh checkout, before running Cargo. It verifies and applies the temporary [zbus security backport](SECURITY.md#temporary-zbus-security-backport). Subsequent runs verify the existing files without network access. If the prepared tree differs, remove only `vendor/zbus-5.19.0` and rerun the preparation.
-
 Run the relevant checks locally before submitting a change.
 
 ```bash

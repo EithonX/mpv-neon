@@ -42,4 +42,4 @@ sevenz-rust2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 async-io = "2"
-zbus = { version = "=5.19.0", features = ["p2p"] }
+zbus = { version = "=5.19.1", features = ["p2p"] }

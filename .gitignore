@@ -34,7 +34,7 @@ installed-versions.json
 .neon-ownership.json
 .neon-release
 
-# Reproducibly prepared dependency backport
+# Leftover local source from the retired zbus backport (not used by Cargo)
 /vendor/zbus-5.19.0/
 /vendor/.zbus-*/
 
