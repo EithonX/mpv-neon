@@ -34,7 +34,7 @@ local function tick()
     state=read()
     if step==1 and state.generation and state.generation>0 and mp.get_property_number("duration",0)>6 then
         gen=state.generation
-        assert(row("playback","A-B Loop").submenu=="ab_loop")
+        assert(row("playback","A-B loop").submenu=="ab_loop")
         assert(row("ab_loop","Set end here").disabled)
         mp.commandv("script-message","neon-select-sub","sid","1",tostring(gen));move(20)
     elseif step==20 and mp.get_property_number("sid")==1 then

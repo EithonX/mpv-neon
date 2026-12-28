@@ -689,17 +689,17 @@ local function build_playlist(state)
     end
     local loop_pl = mp.get_property("loop-playlist", "no")
     items[#items + 1] = {
-        label = T("Previous Item"),
+        label = T("Previous item"),
         disabled = #pl < 2 or (pos <= 0 and loop_pl == "no"),
         action = function() mp.commandv("playlist-prev", "weak") end,
     }
     items[#items + 1] = {
-        label = T("Next Item"),
+        label = T("Next item"),
         disabled = #pl < 2 or (pos >= #pl-1 and loop_pl == "no"),
         action = function() mp.commandv("playlist-next", "weak") end,
     }
     items[#items + 1] = {
-        label = T("Loop Playlist"), toggle = (loop_pl ~= "no"),
+        label = T("Loop playlist"), toggle = (loop_pl ~= "no"),
         pill = (loop_pl ~= "no") and "ON" or nil,
         pill_active = (loop_pl ~= "no"),
         keep_open = true,
@@ -711,12 +711,12 @@ local function build_playlist(state)
         end,
     }
     items[#items + 1] = {
-        label = T("Shuffle Playlist"),
+        label = T("Shuffle playlist"),
         disabled = #pl < 2,
         action = function() mp.commandv("playlist-shuffle") end,
     }
     items[#items + 1] = {
-        label = T("Unshuffle Playlist"),
+        label = T("Unshuffle playlist"),
         disabled = #pl < 2,
         action = function() mp.commandv("playlist-unshuffle") end,
     }
@@ -1320,8 +1320,8 @@ local function build_track_continuity(state)
     local playlist=data.scope=="playlist"
     return {title=T("Track continuity"),width=410,items={
         {label=T("Audio"),value=statuses[data.audio] or T("Unavailable"),disabled=true},
-        {label=T("Primary Track"),value=statuses[data.primary] or T("Unavailable"),disabled=true},
-        {label=T("Secondary Track"),value=statuses[data.secondary] or T("Unavailable"),disabled=true},
+        {label=T("Primary track"),value=statuses[data.primary] or T("Unavailable"),disabled=true},
+        {label=T("Secondary track"),value=statuses[data.secondary] or T("Unavailable"),disabled=true},
         {kind="separator"},
         {label=T("Keep choices for playlist"),value=playlist and T("Playlist") or T("Same series"),
             toggle=playlist,pill=playlist and "ON" or "OFF",pill_active=playlist,keep_open=true,
@@ -1491,7 +1491,7 @@ local function build_audio(state)
     end
     items[#items + 1] = { kind = "separator" }
     items[#items + 1] = continuity_row(state)
-    items[#items + 1] = { label = T("Output Device"), submenu = "audio_devices" }
+    items[#items + 1] = { label = T("Output device"), submenu = "audio_devices" }
     items[#items + 1] = {
         label = T("Acoustics"),
         value = acoustic_summary(state),
@@ -1522,7 +1522,7 @@ local function build_audio(state)
         end,
     }
     items[#items + 1] = {
-        label = T("Audio Delay +0.1s"),
+        label = T("Audio delay +0.1s"),
         disabled=aid<=0,
         value = string.format("%.1fs", mp.get_property_number("audio-delay", 0)),
         keep_open = true,
@@ -1531,7 +1531,7 @@ local function build_audio(state)
         end,
     }
     items[#items + 1] = {
-        label = T("Audio Delay -0.1s"),
+        label = T("Audio delay -0.1s"),
         disabled=aid<=0,
         keep_open = true,
         action = function()
@@ -2206,7 +2206,7 @@ local function build_dialogue_navigation(state)
         local track=selected_subtitle(slot)
         local reason=not context and T("Unavailable") or not duration and T("Playback is not seekable")
             or not track and T("No active subtitle track") or not text_codecs[track.codec] and T("Text subtitle required")
-        items[#items+1]={label=i==1 and T("Primary Track") or T("Secondary Track"),
+        items[#items+1]={label=i==1 and T("Primary track") or T("Secondary track"),
             value=reason or current_track_label("sub",slot),disabled=true}
         for _,option in ipairs({
             {id="previous",label=T("Previous line")}, {id="replay",label=T("Replay current line")},
@@ -2236,7 +2236,7 @@ local function build_subtitles(state)
         width = 370,
         items = {
             {
-                label = T("Mode: Primary"),
+                label = T("Mode: primary"),
                 disabled = disabled,
                 pill = (mode == "primary") and "ON" or nil,
                 pill_active = (mode == "primary"),
@@ -2244,7 +2244,7 @@ local function build_subtitles(state)
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "primary") end,
             },
             {
-                label = T("Mode: Dual"),
+                label = T("Mode: dual"),
                 value = dual_note,
                 disabled = disabled or delegated,
                 pill = (mode == "dual") and "ON" or nil,
@@ -2253,7 +2253,7 @@ local function build_subtitles(state)
                 action = function() mp.commandv("script-message", "neon-set-sub-mode", "dual") end,
             },
             {
-                label = T("Mode: Off"),
+                label = T("Mode: off"),
                 disabled = disabled,
                 pill = (mode == "off") and "ON" or nil,
                 pill_active = (mode == "off"),
@@ -2269,10 +2269,10 @@ local function build_subtitles(state)
                 action = function() mp.commandv("script-message", "neon-toggle-full-dialogue") end,
             },
             { kind = "separator" },
-            { label = T("Primary Track"), submenu = "sub_primary" },
-            { label = T("Secondary Track"), submenu = "sub_secondary" },
+            { label = T("Primary track"), submenu = "sub_primary" },
+            { label = T("Secondary track"), submenu = "sub_secondary" },
             {
-                label = T("Search Dialogue"),
+                label = T("Search dialogue"),
                 value = M.shortcut_hint("neon-sub-search-toggle",mp.get_property_native("input-bindings"),"Ctrl+f"),
                 action = function() mp.commandv("script-message", "neon-sub-search-toggle") end,
             },
@@ -2288,7 +2288,7 @@ local function build_subtitles(state)
                 action = function() mp.commandv("cycle", "sub-visibility") end,
             },
             {
-                label = T("Sub Delay +0.1s"),
+                label = T("Sub delay +0.1s"),
                 value = string.format("%.1fs", mp.get_property_number("sub-delay", 0)),
                 keep_open = true,
                 action = function()
@@ -2296,20 +2296,20 @@ local function build_subtitles(state)
                 end,
             },
             {
-                label = T("Sub Delay -0.1s"),
+                label = T("Sub delay -0.1s"),
                 keep_open = true,
                 action = function()
                     if not M.adjust_primary_delay(-.1,false) then R.notice(T("Timing not applied"),1.8) end
                 end,
             },
             {
-                label = T("Sub Scale +0.1"),
+                label = T("Sub scale +0.1"),
                 value = string.format("%.1f", mp.get_property_number("sub-scale", 1.0)),
                 keep_open = true,
                 action = function() mp.commandv("add", "sub-scale", "0.1") end,
             },
             {
-                label = T("Sub Scale -0.1"),
+                label = T("Sub scale -0.1"),
                 keep_open = true,
                 action = function() mp.commandv("add", "sub-scale", "-0.1") end,
             },
@@ -2321,7 +2321,7 @@ local function build_shader_modes(state)
     local cur = (state and state.shader_mode) or "auto"
     local modes = {
         { id = "auto", label = T("Auto") },
-        { id = "purist", label = T("Purist (No Shaders)") },
+        { id = "purist", label = T("Purist (no shaders)") },
         { id = "anime", label = T("Anime") },
         { id = "cinema", label = T("Cinema") },
     }
@@ -2417,7 +2417,7 @@ local function build_video(state)
         width = 370,
         items = {
             {
-                label = T("Shader Mode"),
+                label = T("Shader mode"),
                 disabled = not state or not moving,
                 value = moving and picture_mode_label(state) or T("Unavailable"),
                 submenu = "shader_modes",
@@ -2432,7 +2432,7 @@ local function build_video(state)
                 action = function() mp.commandv("script-message", "neon-deband-toggle") end,
             },
             {
-                label = T("Smooth Pans"), toggle = (smooth),
+                label = T("Smooth pans"), toggle = (smooth),
                 value = moving and smooth_note or not moving and T("Unavailable") or nil,
                 disabled = not state or not moving,
                 pill = moving and smooth and "ON" or nil,
@@ -2442,7 +2442,7 @@ local function build_video(state)
             },
             { kind = "separator" },
             {
-                label = T("Cycle Aspect Ratio"), disabled=not visual,
+                label = T("Cycle aspect ratio"), disabled=not visual,
                 value = mp.get_property_number("video-aspect-override",-1)>0 and
                     string.format("%.2f",mp.get_property_number("video-aspect-override")) or T("Auto"),
                 keep_open = true,
@@ -2681,7 +2681,7 @@ local function build_loop(state)
                 else R.notice(T("Loop points changed"),1.6) end
             end}
     }
-    return {title=T("A-B Loop"),width=420,items=items}
+    return {title=T("A-B loop"),width=420,items=items}
 end
 
 local function build_loop_count(state)
@@ -2802,11 +2802,11 @@ local function build_playback(state)
                 submenu = "speed",
             },
             {
-                label = T("A-B Loop"), value=M.stop_after and T("Stop after this video") or loop_summary(), submenu="ab_loop",
+                label = T("A-B loop"), value=M.stop_after and T("Stop after this video") or loop_summary(), submenu="ab_loop",
                 disabled=not context or not seek_duration() or M.stop_after~=nil,
             },
             {
-                label = T("Loop File"), toggle = (loop_f ~= "no"),
+                label = T("Loop file"), toggle = (loop_f ~= "no"),
                 disabled=not context or M.stop_after~=nil,
                 value=M.stop_after and T("Stop after this video") or nil,
                 pill = (loop_f ~= "no") and "ON" or nil,
@@ -2821,7 +2821,7 @@ local function build_playback(state)
                 end,
             },
             {
-                label = T("Reload Current"),
+                label = T("Reload current"),
                 disabled = not context or not seek_duration(),
                 action = function()
                     if not same_media(context) then R.notice(T("Playback changed"),1.6); return end
@@ -2880,21 +2880,21 @@ local function build_window()
                 action = function() mp.commandv("cycle", "fullscreen") end,
             },
             {
-                label = T("Always On Top"), toggle = (ontop),
+                label = T("Always on top"), toggle = (ontop),
                 pill = ontop and "ON" or nil,
                 pill_active = ontop,
                 keep_open = true,
                 action = function() mp.commandv("cycle", "ontop") end,
             },
             {
-                label = T("Window Border"), toggle = (border),
+                label = T("Window border"), toggle = (border),
                 pill = border and "ON" or nil,
                 pill_active = border,
                 keep_open = true,
                 action = function() mp.commandv("cycle", "border") end,
             },
             {
-                label = T("Title Bar"), toggle = (tbar),
+                label = T("Title bar"), toggle = (tbar),
                 pill = tbar and "ON" or nil,
                 pill_active = tbar,
                 keep_open = true,

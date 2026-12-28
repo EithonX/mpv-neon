@@ -432,10 +432,10 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local count_txt = #results > 0 and string.format(#results==1 and T("%d line") or T("%d lines"), #results) or ""
     local count_w = count_txt ~= "" and R.estimate_width(count_txt, small,R.FONT_MONO) + pad or 0
     local left, right = x + pad * 2, x + w - pad * 2
-    local player_title = T("Search Dialogue")
+    local player_title = T("Search dialogue")
     local query_hint = ""
     if slot and mp.get_property_number("secondary-sid", 0) > 0 then
-        query_hint = (slot == "sid" and T("Primary Track") or T("Secondary Track")) .. " · Tab"
+        query_hint = (slot == "sid" and T("Primary track") or T("Secondary track")) .. " · Tab"
     end
     if search_state and search_state.status == "played" then
         player_title = T("Played dialogue")

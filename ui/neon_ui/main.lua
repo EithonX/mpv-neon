@@ -2175,14 +2175,14 @@ mp.register_script_message("neon-adjust-timing",function(kind,amount)
         local a=Pages.adjust_audio_delay(0,true)
         local s=Pages.adjust_primary_delay(0,true)
         if a and s then R.notice(string.format("%s: %+.3f  ·  %s: %+.3f",T("Audio"),
-            mp.get_property_number("audio-delay",0),T("Primary Track"),mp.get_property_number("sub-delay",0)),1.5); return end
+            mp.get_property_number("audio-delay",0),T("Primary track"),mp.get_property_number("sub-delay",0)),1.5); return end
     elseif n and math.abs(n)<=1 then
         if kind=="audio" then
             ok=Pages.adjust_audio_delay(n,false)
             if ok then R.notice(string.format("%s: %+.3f s",T("Audio"),mp.get_property_number("audio-delay",0)),1.5); return end
         elseif kind=="subtitle" then
             ok=Pages.adjust_primary_delay(n,false)
-            if ok then R.notice(string.format("%s: %+.3f s",T("Primary Track"),mp.get_property_number("sub-delay",0)),1.5); return end
+            if ok then R.notice(string.format("%s: %+.3f s",T("Primary track"),mp.get_property_number("sub-delay",0)),1.5); return end
         end
     end
     R.notice(T("Timing not applied"),1.8)

@@ -330,7 +330,7 @@ mp.add_periodic_timer(.05,function()
             or row("playback","Go to time…",s).disabled then fail("artwork fabricated motion diagnostics");return end
         next_file()
     elseif step==4 and idx==2 and s.picture.media=="still" then
-        if not static_picture(s) or not row("video","Smooth Pans",s).disabled
+        if not static_picture(s) or not row("video","Smooth pans",s).disabled
             or not row("playback","Go to time…",s).disabled or row("video","Rotate 90 deg",s).disabled then
             fail("still picture controls and diagnostics");return
         end
@@ -945,7 +945,7 @@ local function run()
     disabled("subtitles","Track continuity")
     close_page()
     open_page("p","l","a","y","b")
-    for _,label in ipairs({"Go to time…","A-B Loop","Loop File","Reload Current"}) do
+    for _,label in ipairs({"Go to time…","A-B loop","Loop file","Reload current"}) do
         disabled("playback",label)
     end
     close_page()
@@ -977,7 +977,7 @@ local function run()
     await(function() return prop("idle-active")==true end,"idle did not converge")
     check(not row("root","Audio") and not row("root","Subtitles"),"idle exposes media track menus")
     disabled("track_continuity","Unavailable")
-    for _,label in ipairs({"Go to time…","A-B Loop","Loop File","Reload Current"}) do
+    for _,label in ipairs({"Go to time…","A-B loop","Loop file","Reload current"}) do
         disabled("playback",label)
     end
     keys("Shift+F10")

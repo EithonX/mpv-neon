@@ -277,14 +277,14 @@ do
 
     props["time-pos"],props.duration=7.6,5000
     local stale_time=row(Pages.build_page("playback",nav_state),"Go to time…")
-    local stale_reload=row(Pages.build_page("playback",nav_state),"Reload Current")
+    local stale_reload=row(Pages.build_page("playback",nav_state),"Reload current")
     props["time-pos"]=nil
     stale_time.action()
     warned("preload rejects stale time action","Playback changed")
     check("preload cannot open stale time prompt",not Pages.input_active())
     stale_reload.action()
     warned("preload rejects stale reload action","Playback changed")
-    for _,label in ipairs({"Go to time…","A-B Loop","Loop File","Reload Current"}) do
+    for _,label in ipairs({"Go to time…","A-B loop","Loop file","Reload current"}) do
         local control=row(Pages.build_page("playback",nav_state),label)
         check("preloaded file defers playback control "..label,control and control.disabled)
     end
@@ -356,7 +356,7 @@ do
             if item.label==key or item.key==key then return item end
         end
     end
-    check("loop in playback menu",row("playback","A-B Loop").submenu=="ab_loop")
+    check("loop in playback menu",row("playback","A-B loop").submenu=="ab_loop")
     check("end disabled before start",row("ab_loop","Set end here").disabled)
     row("ab_loop","Set start here").action()
     check("A point applied and exact",props["ab-loop-a"]==5.125 and props["ab-loop-b"]=="no")
@@ -366,7 +366,7 @@ do
     props["time-pos"]=10
     row("ab_loop","Set end here").action()
     check("B point applied",props["ab-loop-b"]==10)
-    check("loop status describes actual range",row("playback","A-B Loop").value=="00:05 – 00:10")
+    check("loop status describes actual range",row("playback","A-B loop").value=="00:05 – 00:10")
     row("loop_count","3").action()
     check("loop count changes file-local",props["ab-loop-count"]=="3")
     row("ab_loop","Edit end").action()
@@ -602,8 +602,8 @@ do
         check("audio continuity scope",row("audio","Track continuity").value=="Same series")
         check("subtitle continuity shared",row("subtitles","Track continuity").submenu=="track_continuity")
         check("unavailable remembered audio shown",row("track_continuity","Audio").value=="Unavailable · defaults")
-        check("ambiguous remembered subtitle shown",row("track_continuity","Primary Track").value=="Ambiguous · defaults")
-        check("carried secondary shown",row("track_continuity","Secondary Track").value=="Remembered")
+        check("ambiguous remembered subtitle shown",row("track_continuity","Primary track").value=="Ambiguous · defaults")
+        check("carried secondary shown",row("track_continuity","Secondary track").value=="Remembered")
         row("track_continuity","Keep choices for playlist").action()
         check("playlist scope generation",commands[#commands][2]=="neon-track-scope"
             and commands[#commands][3]=="playlist" and commands[#commands][4]=="46")
@@ -2601,7 +2601,7 @@ do
     }
     local function search_hint()
         for _,row in ipairs(Pages.build_page("subtitles",state).items) do
-            if row.label=="Search Dialogue" then return row.value end
+            if row.label=="Search dialogue" then return row.value end
         end
     end
     check("subtitle search menu advertises effective custom shortcut",search_hint()=="F6")
@@ -3398,7 +3398,7 @@ do
     props["loop-playlist"]="inf"
     observers["loop-playlist"]("loop-playlist","inf")
     local loop
-    for _,row in ipairs(top().items) do if row.label=="Loop Playlist" then loop=row end end
+    for _,row in ipairs(top().items) do if row.label=="Loop playlist" then loop=row end end
     check("actual loop change refreshes controls",loop and loop.toggle)
     close_all()
     Pages.build_page,package.loaded.mp.get_property_native=old_build,old_get
@@ -3610,7 +3610,7 @@ do
     row("tools","Copy path / URL").action()
     check("rejected clipboard write does not claim success",props["clipboard/text"]=="/tmp/film.mkv"
         and commands[#commands][1]=="osd" and commands[#commands][2]=="Could not copy")
-    row("playlist","Loop Playlist").action()
+    row("playlist","Loop playlist").action()
     check("rejected loop update preserves off state and explains failure",props["loop-playlist"]=="no"
         and commands[#commands][1]=="osd" and commands[#commands][2]=="Loop setting not applied")
     package.loaded.mp.set_property=old_set
