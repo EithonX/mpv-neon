@@ -3400,6 +3400,32 @@ do
     local loop
     for _,row in ipairs(top().items) do if row.label=="Loop playlist" then loop=row end end
     check("actual loop change refreshes controls",loop and loop.toggle)
+    local before=top()
+    local selected=before.items[before.selected].key
+    mouse_x,mouse_y=row_xy(before,before.selected)
+    act(function() keys["neon-menu-move"]({event="press"}) end)
+    local at=top().selected
+    local raw_at
+    for i,entry in ipairs(props.playlist) do
+        if "playlist:"..entry.id==selected then raw_at=i;break end
+    end
+    table.insert(props.playlist,raw_at,{id=10002,filename="/media/Inserted.mkv"})
+    props["playlist-count"],props["playlist-pos"]=10002,props["playlist-pos"]+1
+    act(function() observers.playlist("playlist",props.playlist) end)
+    check("playlist rebuild moves selected identity without pointer movement",top().selected==at+1
+        and top().items[top().selected].key==selected,
+        tostring(at).."->"..tostring(top().selected).." key="..tostring(top().items[top().selected] and top().items[top().selected].key).." expected="..selected)
+    local first=#commands
+    act(function() keys["neon-menu-click"]({event="down"}) end)
+    local dispatched=false
+    for i=first+1,#commands do if commands[i][1]=="playlist-play-index" then dispatched=true end end
+    check("stationary pointer on replaced row never plays a different item",not dispatched and keys["neon-menu-esc"]~=nil)
+    if keys["neon-menu-click"] then
+        mouse_x,mouse_y=row_xy(top(),top().selected)
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        act(function() keys["neon-menu-click"]({event="down"}) end)
+        check("deliberate pointer reposition selects intended surviving item",commands[#commands][1]=="playlist-play-index")
+    end
     close_all()
     Pages.build_page,package.loaded.mp.get_property_native=old_build,old_get
     props.playlist,props["playlist-pos"],props["playlist-playing-pos"],props["playlist-count"]=old_list,old_pos,old_playing,old_count

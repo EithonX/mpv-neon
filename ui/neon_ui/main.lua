@@ -1142,6 +1142,21 @@ end
 
 local function rebuild_panels(reason)
     local changed=false
+    local mx,my,before_panel,before_item,before_back,before_depth
+    local function pointer_target()
+        for depth=#panels,visible_start(),-1 do
+            local panel=panels[depth]
+            if R.point_in_rect(mx,my,panel) then
+                local row=R.panel_row_at(panel,mx,my)
+                return panel,row and panel.items[row],R.point_in_rect(mx,my,R.back_rect(panel)),depth
+            end
+        end
+    end
+    local function capture_pointer()
+        if mx~=nil then return end
+        mx,my=mp.get_mouse_pos()
+        before_panel,before_item,before_back,before_depth=pointer_target()
+    end
     for i = 1, #panels do
         local old = panels[i]
         local parent_row
@@ -1158,6 +1173,7 @@ local function rebuild_panels(reason)
                 end
             end
             if not parent_row then
+                capture_pointer()
                 while #panels >= i do table.remove(panels) end
                 slider_drag = nil
                 changed=true
@@ -1172,6 +1188,7 @@ local function rebuild_panels(reason)
                 panels[i]=fresh
             end
         else
+            capture_pointer()
             changed=true
             local fresh = layout_panel(old.id, old.x, old.y)
             fresh.parent_key = old.parent_key
@@ -1233,6 +1250,23 @@ local function rebuild_panels(reason)
             panels[i] = fresh
         end
     end
+    if changed and mx~=nil then
+        local after_panel,after_item,after_back,after_depth=pointer_target()
+        local same_panel=before_panel and after_panel and before_depth==after_depth
+            and before_panel.id==after_panel.id and before_panel.parent_key==after_panel.parent_key
+        local same_target=same_panel and ((before_back and after_back) or
+            (not before_back and not after_back and same_row(before_item,after_item)))
+        local function actionable(item)
+            return item and not item.disabled and item.kind~="separator"
+        end
+        if not same_target and (before_back or after_back or actionable(before_item) or actionable(after_item)) then
+            -- Async model changes can move the selected identity elsewhere
+            -- while a stationary pointer still points at its old rectangle.
+            -- Never dispatch the replacement action from the old target.
+            menu_entry_guard={x=mx,y=my,until_time=mp.get_time()+math.max(.15,doubleclick_window())}
+            mouse_anchor_x,mouse_anchor_y=mx,my
+        end
+    end
     if hover_pending and not valid_hover(hover_pending) then cancel_hover_switch() end
     return changed
 end
@@ -1279,13 +1313,7 @@ local function activate_selected(from_pointer,key,ev)
     end
 end
 
-local function row_at(panel, mx, my)
-    if not R.point_in_rect(mx,my,panel) then return nil end
-    for i=panel.scroll,math.min(#panel.items,panel.scroll+panel.max_rows-1) do
-        local rect=R.panel_row_rect(panel,i)
-        if mx>=rect.x and mx<rect.x+rect.w and my>=rect.y and my<rect.y+rect.h then return i end
-    end
-end
+local row_at = R.panel_row_at
 
 local function apply_slider(item, mx, selected_now)
     if not item._track_x or not item._track_w or item._track_w <= 0 then
@@ -1310,6 +1338,9 @@ local function handle_menu_mouse_move()
         return
     end
     local mx, my = mp.get_mouse_pos()
+    if menu_entry_guard and (math.abs(mx-menu_entry_guard.x)>4 or math.abs(my-menu_entry_guard.y)>4) then
+        menu_entry_guard=nil
+    end
     if slider_drag then
         local panel = panels[slider_drag.panel]
         local item = panel and panel.items[slider_drag.row]
@@ -1563,8 +1594,14 @@ local function open_menu(page_id, at_mouse)
     end, { complex = true })
     mp.add_forced_key_binding("MBTN_LEFT", "neon-menu-click", handle_menu_click, { complex = true })
     mp.add_forced_key_binding("MBTN_RIGHT", "neon-menu-rclick", function()
+        local mx,my=mp.get_mouse_pos()
+        if menu_entry_guard then
+            local g=menu_entry_guard
+            if mp.get_time()<g.until_time and math.abs(mx-g.x)<=4 and math.abs(my-g.y)<=4 then return end
+            menu_entry_guard=nil
+        end
         local p=panels[#panels]
-        local row=p and row_at(p,mp.get_mouse_pos())
+        local row=p and row_at(p,mx,my)
         if row and p.items[row] and p.items[row].queue_id then
             p.selected=row
             open_child_submenu(#panels,row,"pointer")

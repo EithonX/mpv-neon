@@ -708,6 +708,14 @@ function M.panel_row_rect(panel,index)
     return {x=panel.x+pad,y=panel.y+pad+header_h+offset,w=panel.w-pad*2,h=height}
 end
 
+function M.panel_row_at(panel,mx,my)
+    if not M.point_in_rect(mx,my,panel) then return nil end
+    for i=panel.scroll,math.min(#panel.items,panel.scroll+panel.max_rows-1) do
+        local rect=M.panel_row_rect(panel,i)
+        if mx>=rect.x and mx<rect.x+rect.w and my>=rect.y and my<rect.y+rect.h then return i end
+    end
+end
+
 function M.back_rect(panel)
     if not panel.back or not panel.title then return nil end
     local pad = panel.pad or M.scaled(10, panel.scale)
