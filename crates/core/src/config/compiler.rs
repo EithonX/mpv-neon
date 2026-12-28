@@ -225,6 +225,7 @@ max_width=320
 network=no
 hwdec=no
 spawn_first=yes
+quit_after_inactivity=45
 direct_io=yes
 "
     .to_string()
@@ -380,6 +381,7 @@ mod tests {
         let tf = &bundle.script_opts["thumbfast.conf"];
         assert!(tf.contains("hwdec=no"));
         assert!(tf.contains("spawn_first=yes"));
+        assert!(tf.lines().any(|line| line == "quit_after_inactivity=45"));
     }
 
     #[test]
