@@ -212,6 +212,25 @@ fn matches_search(desc: &SettingDescriptor, query: &str) -> bool {
     )
 }
 
+const SEGMENT_PADDING: f32 = 5.0;
+const SEGMENT_GAP: f32 = 2.0;
+const SEGMENT_FRAME: f32 = 6.0;
+
+fn tier_control_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let label_width = ["Auto", "Lite", "Balanced", "High"]
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), ui.visuals().text_color())
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let cell = (label_width + 2.0 * SEGMENT_PADDING).ceil() + 1.0;
+    (4.0 * cell + 3.0 * SEGMENT_GAP + SEGMENT_FRAME).max(248.0)
+}
+
 fn content_column_width(available: f32) -> f32 {
     (available - 12.0).clamp(1.0, 650.0)
 }
@@ -775,7 +794,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let available = ui.available_width();
             let control_width: f32 = match desc.key {
-                "hardware.tier" => 248.0,
+                "hardware.tier" => tier_control_width(ui),
                 "audio.default_volume" | "subtitles.font_size" | "cache.ram_override_mib" => 74.0,
                 "ui.accent_color" => 132.0,
                 _ if matches!(desc.accepted_values, "true | false" | "on | off") => 50.0,
@@ -928,8 +947,8 @@ impl App {
                     "hardware.tier" | "input.preset" | "updates.channel"
                 ) =>
             {
-                let inner_width = (ui.available_width() - 6.0).max(20.0);
-                egui::Frame::new()
+                let inner_width = (ui.available_width() - SEGMENT_FRAME).max(20.0);
+                let _frame = egui::Frame::new()
                     .fill(ui.visuals().extreme_bg_color)
                     .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
                     .corner_radius(5)
@@ -937,15 +956,15 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(inner_width);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            ui.spacing_mut().button_padding.x = 5.0;
+                            ui.spacing_mut().item_spacing.x = SEGMENT_GAP;
+                            ui.spacing_mut().button_padding.x = SEGMENT_PADDING;
                             let options: &[&str] = match desc.key {
                                 "hardware.tier" => &["auto", "lite", "balanced", "high"],
                                 "input.preset" => &["default", "potplayer"],
                                 _ => &["stable", "beta"],
                             };
                             let segment_width = ((ui.available_width()
-                                - 2.0 * (options.len() - 1) as f32)
+                                - SEGMENT_GAP * (options.len() - 1) as f32)
                                 / options.len() as f32)
                                 .floor()
                                 .max(20.0);
@@ -981,6 +1000,15 @@ impl App {
                             }
                         });
                     });
+                #[cfg(test)]
+                if desc.key == "hardware.tier" {
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::new("quality-segment-rect"),
+                            _frame.response.rect,
+                        );
+                    });
+                }
             }
             Ok(Value::String(value)) if desc.accepted_values.contains(" | ") => {
                 let response = egui::ComboBox::from_id_salt(desc.key)
@@ -1070,23 +1098,26 @@ impl App {
         }
     }
 
-    fn heading(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if self.search.trim().is_empty() {
-                    self.page.name()
-                } else {
-                    "Search results"
-                })
-                .font(egui::FontId::new(23.0, heading_family())),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.page != Page::About || !self.search.trim().is_empty() {
+    fn first_section(&mut self, ui: &mut egui::Ui, title: &str) {
+        let _row = ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(egui::FontId::new(12.0, heading_family()))
+                        .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.reload_button(ui);
-                }
-            });
+                });
+            },
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new("first-section-rect"), _row.response.rect);
         });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
     }
 
     fn main_content(&mut self, ui: &mut egui::Ui) {
@@ -1097,12 +1128,17 @@ impl App {
             return;
         }
         if !searching && self.page == Page::Configuration {
+            self.first_section(ui, "Configuration folder");
             self.configuration(ui);
             return;
         }
-        if !searching && self.page == Page::Updates {
-            section(ui, "Installation");
+        if searching {
+            self.first_section(ui, "Search results");
+        } else if self.page == Page::Updates {
+            self.first_section(ui, "Installation");
             self.release_card(ui);
+        } else if let Some((title, _)) = self.page.groups().first() {
+            self.first_section(ui, title);
         }
         let resolved = match self.draft.resolved() {
             Ok(resolved) => resolved,
@@ -1195,7 +1231,9 @@ impl App {
                 ui.add_space(8.0);
                 hairline(ui);
             }
-            section(ui, title);
+            if index > 0 || self.page == Page::Updates {
+                section(ui, title);
+            }
             self.preference_group(ui, &resolved, keys, "");
             if keys == ["hardware.tier"] {
                 self.calibration_panel(ui, &resolved);
@@ -1853,7 +1891,7 @@ impl App {
     }
 
     fn about_body(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(26.0);
+        ui.add_space(10.0);
         let icon = self
             .about_icon
             .get_or_insert_with(|| visual::about_icon(ui.ctx()));
@@ -2775,7 +2813,7 @@ impl App {
                 .show(ctx, |ui| {
                     self.search_box(ui, rail_width >= 200.0, &mut field_focus);
                     ui.add_space(9.0);
-                    let nav_height = (ui.available_height() - 72.0).max(64.0);
+                    let nav_height = (ui.available_height() - 50.0).max(64.0);
                     egui::ScrollArea::vertical()
                         .id_salt("section_navigation")
                         .auto_shrink([false, false])
@@ -2821,17 +2859,6 @@ impl App {
                     {
                         self.navigate(Page::About);
                     }
-                    ui.label(
-                        RichText::new(
-                            self.report
-                                .as_ref()
-                                .and_then(|r| r.installed.as_deref())
-                                .unwrap_or(crate::BUILD_TAG),
-                        )
-                        .monospace()
-                        .size(10.0)
-                        .weak(),
-                    );
                 });
         }
         let margin = if ctx.content_rect().width() < 700.0 {
@@ -2916,10 +2943,8 @@ impl App {
             )
             .show(ctx, |ui| {
                 // Reserve a gutter even while the floating scroll thumb is inactive.
-                // The heading and cards share the same bounded, centered column.
+                // All sections share the same bounded, centered column.
                 let width = content_column_width(ui.available_width());
-                let about = self.page == Page::About && self.search.trim().is_empty();
-                centered_column(ui, width, |ui| self.heading(ui));
                 let searching = !self.search.trim().is_empty();
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt((self.page.name(), searching))
@@ -2946,7 +2971,7 @@ impl App {
                         response.scroll_to_me(None);
                     }
                 });
-                if !about && output.state.offset.y > 1.0 {
+                if output.state.offset.y > 1.0 {
                     let left = output.inner_rect.center().x - width * 0.5;
                     ui.painter().hline(
                         left..=left + width,
@@ -3220,7 +3245,6 @@ mod tests {
         let mut out = frame_at(app, ctx, size, vec![]);
         let mut rect = target(&out, label, role, index, in_modal, size);
         let fixed = [
-            "Reload files",
             "Clear search",
             "About",
             "Apply",
@@ -4505,8 +4529,9 @@ mod tests {
                 },
             ],
         );
+        let scrolled_away = target_rect(nav_bounds(&settled(&mut app), "Configuration"));
         assert!(
-            nav_bounds(&settled(&mut app), "Configuration").y0 > 364.0,
+            scrolled_away.bottom() > clip(&ctx, "settings-rail-clip").bottom() + 1.0,
             "manual scrolling away from selected page must not be forced back"
         );
         frame(
@@ -4521,7 +4546,12 @@ mod tests {
                 },
             ],
         );
-        assert!(nav_bounds(&settled(&mut app), "Configuration").y1 <= 364.0);
+        let restored = target_rect(nav_bounds(&settled(&mut app), "Configuration"));
+        assert!(
+            clip(&ctx, "settings-rail-clip")
+                .expand(1.0)
+                .contains_rect(restored)
+        );
         app.navigate(Page::Subtitles);
         key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
         found = false;
@@ -5757,6 +5787,81 @@ mod tests {
             std::fs::read_to_string(paths.neon_toml_path()).unwrap(),
             "schema_version = 2\n"
         );
+    }
+
+    #[test]
+    fn first_section_replaces_duplicate_page_title_and_aligns_reload() {
+        let (paths, _cleanup) = native_test_paths("section-heading", "schema_version=2\n");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        app.checking = None;
+        for size in [egui::vec2(1060.0, 710.0), egui::vec2(560.0, 440.0)] {
+            app.navigate(Page::Picture);
+            frame_at(&mut app, &ctx, size, vec![]);
+            let out = frame_at(&mut app, &ctx, size, vec![]);
+            let row = clip(&ctx, "first-section-rect");
+            let reload = target(
+                &out,
+                "Reload files",
+                egui::accesskit::Role::Button,
+                0,
+                false,
+                size,
+            );
+            assert!(clip(&ctx, "settings-content-clip").contains_rect(reload));
+            assert!((row.right() - reload.right()).abs() <= 1.0);
+            assert!((row.center().y - reload.center().y).abs() <= 1.0);
+            let tier = clip(&ctx, "quality-segment-rect");
+            assert!(
+                (tier.right() - reload.right()).abs() <= 1.0,
+                "Quality selector must share the header right edge: {tier:?}, {reload:?}"
+            );
+            let mode = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.role() == egui::accesskit::Role::ComboBox
+                        && node.value() == Some("Automatic"))
+                    .then(|| node.bounds())
+                    .flatten()
+                    .map(target_rect)
+                })
+                .expect("Picture mode control");
+            assert!(
+                (mode.right() - reload.right()).abs() <= 1.0,
+                "Header and preference controls must share a right edge: {reload:?}, {mode:?}"
+            );
+            assert!(
+                out.shapes
+                    .iter()
+                    .any(|s| contains_text(&s.shape, "Rendering"))
+            );
+            assert!(!out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) =>
+                    t.galley.text() == "Picture"
+                        && s.clip_rect.contains(t.pos)
+                        && clip(&ctx, "settings-content-clip").contains(t.pos),
+                _ => false,
+            }));
+            app.navigate(Page::About);
+            frame_at(&mut app, &ctx, size, vec![]);
+            let out = frame_at(&mut app, &ctx, size, vec![]);
+            assert!(out.shapes.iter().any(|s| contains_text(&s.shape, "Neon")));
+            assert!(
+                !out.platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Reload files"))
+            );
+        }
     }
 
     #[test]
