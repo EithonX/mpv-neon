@@ -191,22 +191,25 @@ fn search_terms_match(text: &str, query: &str) -> bool {
     query.split_whitespace().all(|word| text.contains(word))
 }
 
-fn matches_search(desc: &SettingDescriptor, query: &str) -> bool {
+fn matches_search(desc: &SettingDescriptor, query: &str, effective: Option<&str>) -> bool {
     let choices = if desc.accepted_values.contains(" | ") {
         desc.accepted_values
     } else {
         ""
     };
+    let effective = effective.unwrap_or_default();
     search_terms_match(
         &format!(
-            "{} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {}",
             desc.key,
             label(desc.key),
             summary(desc),
             desc.summary,
             Page::for_key(desc.key).name(),
             choices,
-            preference_help(desc).unwrap_or("")
+            preference_help(desc).unwrap_or(""),
+            effective,
+            display(effective),
         ),
         query,
     )
@@ -229,6 +232,25 @@ fn tier_control_width(ui: &egui::Ui) -> f32 {
         .fold(0.0_f32, f32::max);
     let cell = (label_width + 2.0 * SEGMENT_PADDING).ceil() + 1.0;
     (4.0 * cell + 3.0 * SEGMENT_GAP + SEGMENT_FRAME).max(248.0)
+}
+
+fn language_picker_width(ui: &egui::Ui, summary: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), ui.visuals().text_color())
+            .size()
+            .x
+    };
+    // Native button text, chevron, their gap, and both padding edges. Longer
+    // ordered lists remain bounded and expose their full value on hover.
+    (measure(summary)
+        + measure("›")
+        + ui.spacing().item_spacing.x
+        + 2.0 * ui.spacing().button_padding.x
+        + 2.0)
+        .ceil()
+        .clamp(150.0, 220.0)
 }
 
 fn content_column_width(available: f32) -> f32 {
@@ -261,7 +283,7 @@ fn preference_note(
             && SETTINGS_DESCRIPTORS
                 .iter()
                 .find(|desc| desc.key == parent)
-                .is_some_and(|desc| !matches_search(desc, query))
+                .is_some_and(|desc| !matches_search(desc, query, None))
     };
     match key {
         "skip.auto_skip" | "skip.aniskip" if !cfg.skip.enabled => {
@@ -795,6 +817,9 @@ impl App {
             let available = ui.available_width();
             let control_width: f32 = match desc.key {
                 "hardware.tier" => tier_control_width(ui),
+                "audio.alang" | "subtitles.slang" => {
+                    language_picker_width(ui, &display(&trace.effective))
+                }
                 "audio.default_volume" | "subtitles.font_size" | "cache.ram_override_mib" => 74.0,
                 "ui.accent_color" => 132.0,
                 _ if matches!(desc.accepted_values, "true | false" | "on | off") => 50.0,
@@ -911,9 +936,10 @@ impl App {
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
                 let summary = setup::language_summary(&codes);
+                let width = language_picker_width(ui, &summary).min(ui.available_width());
                 let response = ui
                     .add_sized(
-                        [150.0, 30.0],
+                        [width, 30.0],
                         egui::Button::new(&summary)
                             .right_text(RichText::new("›").weak())
                             .truncate(),
@@ -1155,7 +1181,14 @@ impl App {
                     .filter(|desc| {
                         desc.scope != "device"
                             && Page::for_key(desc.key) == page
-                            && matches_search(desc, &query)
+                            && matches_search(
+                                desc,
+                                &query,
+                                resolved
+                                    .traces
+                                    .get(desc.key)
+                                    .map(|trace| trace.effective.as_str()),
+                            )
                     })
                     .map(|desc| desc.key)
                     .collect::<Vec<_>>();
@@ -2113,6 +2146,9 @@ impl App {
                 );
                 let mut remove = None;
                 let mut swap = None;
+                let reveal = ctx.data_mut(|data| {
+                    data.remove_temp::<(String, bool)>(egui::Id::new("reveal-moved-language"))
+                });
                 let list_budget = ((ctx.content_rect().height() - 230.0) * 0.5).clamp(50.0, 155.0);
                 // Start with complete standard-height rows. Longer wrapped names
                 // and user scrolling may naturally clip the scrolling content.
@@ -2145,8 +2181,13 @@ impl App {
                             });
                             ui.set_min_width(ui.available_width());
                             for (index, code) in edit.codes.iter().enumerate() {
-                                ui.push_id(index, |ui| {
-                                    ui.horizontal(|ui| {
+                                let occurrence = edit.codes[..index]
+                                    .iter()
+                                    .filter(|other| *other == code)
+                                    .count();
+                                let moving = reveal.as_ref().filter(|(moved, _)| moved == code);
+                                ui.push_id((code, occurrence), |ui| {
+                                    let row = ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         let available = ui.available_width() - 8.0;
                                         let title = format!(
@@ -2164,28 +2205,32 @@ impl App {
                                                     .on_hover_text(title);
                                             },
                                         );
-                                        if reveal_focus(
+                                        let up = reveal_focus(
                                             ui.add_enabled(
                                                 index > 0,
                                                 egui::Button::new("Up")
                                                     .min_size(egui::vec2(44.0, 29.0)),
                                             ),
                                         )
-                                        .on_hover_text(format!("Move {code} up"))
-                                        .clicked()
-                                        {
+                                        .on_hover_text(format!("Move {code} up"));
+                                        if moving.is_some_and(|(_, up)| *up) && up.enabled() {
+                                            up.request_focus();
+                                        }
+                                        if up.clicked() {
                                             swap = Some((index, index - 1));
                                         }
-                                        if reveal_focus(
+                                        let down = reveal_focus(
                                             ui.add_enabled(
                                                 index + 1 < edit.codes.len(),
                                                 egui::Button::new("Down")
                                                     .min_size(egui::vec2(54.0, 29.0)),
                                             ),
                                         )
-                                        .on_hover_text(format!("Move {code} down"))
-                                        .clicked()
-                                        {
+                                        .on_hover_text(format!("Move {code} down"));
+                                        if moving.is_some_and(|(_, up)| !*up) && down.enabled() {
+                                            down.request_focus();
+                                        }
+                                        if down.clicked() {
                                             swap = Some((index, index + 1));
                                         }
                                         if reveal_focus(
@@ -2197,6 +2242,9 @@ impl App {
                                             remove = Some(index);
                                         }
                                     });
+                                    if moving.is_some() {
+                                        row.response.scroll_to_me(None);
+                                    }
                                 });
                             }
                         });
@@ -2205,7 +2253,14 @@ impl App {
                     edit.codes.remove(index);
                 }
                 if let Some((a, b)) = swap {
+                    ctx.data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::new("reveal-moved-language"),
+                            (edit.codes[a].clone(), b < a),
+                        )
+                    });
                     edit.codes.swap(a, b);
+                    ctx.request_repaint();
                 }
                 hairline(ui);
                 ui.label(RichText::new("Add languages").strong().small());
@@ -2222,54 +2277,57 @@ impl App {
                 }
                 let search = edit.query.trim().to_ascii_lowercase();
                 let mut added = None;
-                egui::ScrollArea::vertical()
+                let mut results = egui::ScrollArea::vertical()
                     .id_salt("available_languages")
                     .auto_shrink([false, false])
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        let width = (ui.available_width() - 8.0).max(40.0);
-                        let mut count = 0;
-                        for (code, name) in setup::LANGUAGES {
-                            if !edit.codes.iter().any(|s| s == code)
-                                && (name.to_ascii_lowercase().contains(&search)
-                                    || code.contains(&search))
-                            {
-                                count += 1;
-                                if reveal_focus(
-                                    ui.add_enabled(
-                                        edit.codes.len() < 12,
-                                        egui::Button::new(format!("{name} ({code})"))
-                                            .min_size(egui::vec2(width, 29.0))
-                                            .wrap(),
-                                    ),
-                                )
-                                .clicked()
-                                {
-                                    added = Some((*code).to_owned());
-                                }
-                            }
-                        }
-                        if setup::valid_code(&search)
-                            && !edit.codes.contains(&search)
-                            && !setup::LANGUAGES.iter().any(|(c, _)| *c == search)
+                    .max_height(list_height);
+                if search_field.changed() || search_field.gained_focus() && edit.query.is_empty() {
+                    results = results.vertical_scroll_offset(0.0);
+                }
+                results.show(ui, |ui| {
+                    let width = (ui.available_width() - 8.0).max(40.0);
+                    let mut count = 0;
+                    for (code, name) in setup::LANGUAGES {
+                        if !edit.codes.iter().any(|s| s == code)
+                            && (name.to_ascii_lowercase().contains(&search)
+                                || code.contains(&search))
                         {
                             count += 1;
                             if reveal_focus(
                                 ui.add_enabled(
                                     edit.codes.len() < 12,
-                                    egui::Button::new(format!("Add code: {search}"))
-                                        .min_size(egui::vec2(width, 29.0)),
+                                    egui::Button::new(format!("{name} ({code})"))
+                                        .min_size(egui::vec2(width, 29.0))
+                                        .wrap(),
                                 ),
                             )
                             .clicked()
                             {
-                                added = Some(search.clone());
+                                added = Some((*code).to_owned());
                             }
                         }
-                        if count == 0 {
-                            ui.label(RichText::new("No matching languages.").small().weak());
+                    }
+                    if setup::valid_code(&search)
+                        && !edit.codes.contains(&search)
+                        && !setup::LANGUAGES.iter().any(|(c, _)| *c == search)
+                    {
+                        count += 1;
+                        if reveal_focus(
+                            ui.add_enabled(
+                                edit.codes.len() < 12,
+                                egui::Button::new(format!("Add code: {search}"))
+                                    .min_size(egui::vec2(width, 29.0)),
+                            ),
+                        )
+                        .clicked()
+                        {
+                            added = Some(search.clone());
                         }
-                    });
+                    }
+                    if count == 0 {
+                        ui.label(RichText::new("No matching languages.").small().weak());
+                    }
+                });
                 if let Some(code) = added {
                     edit.codes.push(code);
                     edit.query.clear();
@@ -2378,16 +2436,21 @@ impl App {
                         self.focus_picker = false;
                     }
                     let query = self.font_input.to_lowercase();
-                    egui::ScrollArea::vertical()
+                    let mut results = egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .max_height((ctx.content_rect().height() - 195.0).clamp(60.0, 190.0))
-                        .show(ui, |ui| {
+                        .max_height((ctx.content_rect().height() - 195.0).clamp(60.0, 190.0));
+                    if search_field.changed() {
+                        self.dialog_error = None;
+                        results = results.vertical_scroll_offset(0.0);
+                    }
+                    results.show(ui, |ui| {
                             let mut count = 0;
                             for font in &self.font_names {
                                 if font.to_lowercase().contains(&query) {
                                     count += 1;
                                     if reveal_focus(ui.selectable_label(*font == self.font_input, font)).clicked() {
                                         self.font_input.clone_from(font);
+                                        self.dialog_error = None;
                                     }
                                 }
                             }
@@ -4638,6 +4701,14 @@ mod tests {
         );
         key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(&app.language.as_ref().unwrap().codes[10..], ["ar", "de"]);
+        // A keyboard user's focus must follow the language, not its old row.
+        // Repeating the move should move Arabic again, not German.
+        settled(&mut app);
+        key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(
+            &app.language.as_ref().unwrap().codes[9..],
+            ["ar", "zh", "de"]
+        );
         key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(app.language.is_none());
         app.language = Some(LanguageEdit {
@@ -5862,6 +5933,43 @@ mod tests {
                     .any(|(_, node)| node.label() == Some("Reload files"))
             );
         }
+    }
+
+    #[test]
+    fn search_finds_the_actual_draft_font_and_language_values() {
+        let (paths, _cleanup) = native_test_paths("search-effective", "schema_version=2\n");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(
+            settings::Draft::open(&paths).unwrap(),
+            Page::Subtitles,
+            &ctx,
+        );
+        app.checking = None;
+        app.draft
+            .edit("subtitles.font", Some("\"Noto Sans Bengali\""))
+            .unwrap();
+        app.draft
+            .edit("subtitles.slang", Some("[\"ja\",\"bn\"]"))
+            .unwrap();
+        for (query, expected) in [
+            ("font noto sans bengali", "Fallback font"),
+            ("subtitle bengali", "Subtitle languages"),
+        ] {
+            app.search = query.into();
+            frame(&mut app, &ctx, vec![]);
+            let out = frame(&mut app, &ctx, vec![]);
+            assert!(
+                out.shapes.iter().any(|s| contains_text(&s.shape, expected)),
+                "Query {query:?} must find {expected}"
+            );
+        }
+        assert!(app.draft.dirty());
+        assert_eq!(
+            std::fs::read_to_string(paths.neon_toml_path()).unwrap(),
+            "schema_version=2\n"
+        );
     }
 
     #[test]
