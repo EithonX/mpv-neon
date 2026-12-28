@@ -247,7 +247,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
     local open_align,heading_x=center and 8 or 7,center and open_x+open_w/2 or open_x
     local title_font=S(osd_w<S(440) and 29 or 39)
     lines[#lines+1]=R.draw_text(heading_x,open_y,
-        R.fit_text(T("Open a file"),title_font,open_w),{
+        R.fit_text(T("Open media"),title_font,open_w),{
         size=title_font,color=R.TOKENS.text,bold=true,align=open_align,
         clip={open_x,open_y,open_x+open_w,open_y+title_h},
     })
@@ -367,9 +367,10 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
     local button_y=open_y+title_h+hint_h
     local button_pad=S(6)
     local actions={
-        {key="action:open",label=T("Open file"),action=open_file_action},
+        {key="action:open",label=T("Open file or URL"),action=open_file_action},
         {key="action:clipboard",label=T("Open from clipboard"),action=clipboard_action},
     }
+    if R.estimate_width(actions[1].label,S(24))>button_w-button_pad*2 then actions[1].label=T("Open file") end
     if R.estimate_width(actions[2].label,S(24))>button_w-button_pad*2 then actions[2].label=T("Clipboard") end
     for i,act in ipairs(actions) do
         local sel=selected_idx==count+i

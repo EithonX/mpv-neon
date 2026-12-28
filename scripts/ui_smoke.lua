@@ -165,7 +165,7 @@ no_hist_state.hub_history = false
 local nh_ass, nh_hits = Widgets.render_idle_hub(
     { { path = "/tmp/a.mkv", title = "SecretTitle", progress = 0.5 } }, 1, 1280, 720, no_hist_state)
 assert(#nh_hits == 2 and not nh_ass:find("SecretTitle", 1, true), "hub_history=false leaked history")
-assert(nh_ass:find("Open a file", 1, true))
+assert(nh_ass:find("Open media", 1, true) and nh_ass:find("Open file", 1, true))
 
 local empty_ass, empty_hits = Widgets.render_idle_hub({}, 1, 640, 360, sample_state)
 assert(empty_ass ~= "" and #empty_hits == 2)
