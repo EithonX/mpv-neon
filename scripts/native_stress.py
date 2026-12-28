@@ -19,7 +19,7 @@ from e2e_smoke import locate_binaries
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def make_plan(seed, iterations, files, assets, vo, profile):
+def make_plan(seed, iterations, files, assets, vo, profile, idle_seconds):
     rng = random.Random(seed)
     operations = []
     for i in range(iterations):
@@ -33,7 +33,7 @@ def make_plan(seed, iterations, files, assets, vo, profile):
             "width": 640 if i % 2 == 0 else 800, "height": 360 if i % 2 == 0 else 450,
             "reload": i % 7 == 5, "stop": i % 2 == 0, "preview": i % 9 == 4,
         })
-    return {"seed": seed, "files": [str(p) for p in files], "assets": assets, "vo": vo, "profile": str(profile), "worker_log": str(profile.parent / "workers.txt"), "operations": operations}
+    return {"seed": seed, "files": [str(p) for p in files], "assets": assets, "vo": vo, "profile": str(profile), "worker_log": str(profile.parent / "workers.txt"), "idle_seconds": idle_seconds, "operations": operations}
 
 
 def generate(root):
@@ -187,7 +187,7 @@ def run(args, root, report):
     cfg = root / "profile"
     workers = root / "workers.txt"
     install_profile(cfg, cli, plugin, args.assets, workers, mpv)
-    plan = make_plan(args.seed, args.iterations, files, bool(args.assets), args.vo, cfg)
+    plan = make_plan(args.seed, args.iterations, files, bool(args.assets), args.vo, cfg, args.idle_seconds)
     plan_file = root / "plan.json"
     plan_file.write_text(json.dumps(plan))
     report["plan"] = plan
@@ -245,7 +245,7 @@ def run(args, root, report):
                 continue
             data = json.loads(line.split("NEON_STRESS=", 1)[1])
             report["events"].append(data)
-            if data["kind"] in ("complete", "failure"):
+            if data["kind"] in ("complete", "failure", "idle-start", "idle-end"):
                 report["samples"].append({"time": age, "iteration": data["iteration"], **resource(process.pid, workers)})
                 print(f"seed={args.seed} {data['kind']} {data['iteration']}: {data.get('message', '')}", flush=True)
             if data["kind"] == "resize":
@@ -279,12 +279,13 @@ def main():
     parser.add_argument("--seed", type=int, default=7301)
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--timeout", type=float, default=240)
+    parser.add_argument("--idle-seconds", type=float, default=2)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--assets", type=Path, default=os.environ.get("NEON_STRESS_ASSETS"))
     parser.add_argument("--vo", choices=("null", "x11"), default="null")
     args = parser.parse_args()
-    if not 1 <= args.iterations <= 500 or not 5 <= args.timeout <= 3600:
-        parser.error("iterations must be 1..500, timeout 5..3600s")
+    if not 1 <= args.iterations <= 500 or not 5 <= args.timeout <= 3600 or not 0 <= args.idle_seconds <= 60:
+        parser.error("iterations must be 1..500, timeout 5..3600s, idle seconds 0..60")
     if args.assets:
         args.assets = Path(args.assets).resolve()
     report = {"seed": args.seed, "iterations": args.iterations, "vo": args.vo, "success": False}

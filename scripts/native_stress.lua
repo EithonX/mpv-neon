@@ -243,6 +243,18 @@ local co=coroutine.create(function()
         action="complete";emit("complete",{snapshot=snapshot()})
     end
     if not mp.get_property_bool("idle-active") then command("stop");wait("final-idle",function()return mp.get_property_bool("idle-active") end,5) end
+    if plan.assets and plan.vo=="x11" then
+        wait("idle-OSC-hidden",function()
+            local margins=mp.get_property_native("user-data/osc/margins")
+            return mp.get_property_native("user-data/osc/visibility")=="never" and type(margins)=="table" and margins.b==0
+        end,3)
+    end
+    action="final-idle";emit("idle-start",{snapshot=snapshot()})
+    delay(plan.idle_seconds or 0)
+    check(mp.get_property_bool("idle-active") and not binding("neon-menu-esc")
+        and not binding("neon-search-esc") and not mp.get_property_bool("user-data/neon/pause-indicator-hidden"),
+        "player left idle or retained modal binding without input")
+    emit("idle-end",{snapshot=snapshot()})
     action="done";emit("success",{loads=loads,ends=ends});done=true;mp.commandv("quit",0)
 end)
 mp.add_periodic_timer(.02,function()
