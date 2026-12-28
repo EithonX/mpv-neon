@@ -612,13 +612,33 @@ local function run(seed)
     for _=1,10 do if menu_open() then key("neon-menu-esc","press") end end
     if search_open() then key("neon-search-esc","press") end
     transition(true);publish_history();drain()
+    -- A randomly armed session sleep timer is intentionally persistent
+    -- across file/idle transitions. Cancel it through the same public menu
+    -- action before asserting *all* timers have been released; do not
+    -- exempt its callbacks or treat a scheduled pause as a transient leak.
+    local sleep=Pages.build_page("sleep_timer",telemetry())
+    local cancel=sleep.items[#sleep.items]
+    local cancel_label=require("neon_i18n")("Cancel timer")
+    if cancel and cancel.label==cancel_label then
+        record("cleanup cancel sleep timer")
+        want(type(cancel.action)=="function","armed sleep timer has no cancel action")
+        cancel.action();drain()
+        sleep=Pages.build_page("sleep_timer",telemetry())
+        want(sleep.items[#sleep.items].label~=cancel_label,"explicit sleep timer cancellation failed")
+    end
     advance(70);drain()
     invariant()
     want(not menu_open() and not search_open() and not locked() and not Pages.input_active(),"terminal modal not released")
     for keyname in pairs(keys) do
         want(not keyname:match("^neon%-menu%-") and not keyname:match("^neon%-search%-") and not keyname:match("^neon%-input%-guard%-"),"modal binding leaked after settle: "..keyname)
     end
-    local pending=0;for _ in pairs(timers) do pending=pending+1 end
+    local pending=0
+    for _,timer in pairs(timers) do
+        pending=pending+1
+        local source=debug.getinfo(timer.callback,"S")
+        io.stderr:write("UI_STRESS_TIMER_PENDING ",source.short_src,":",source.linedefined,
+            " remaining=",timer.at-now," interval=",tostring(timer.interval),"\n")
+    end
     want(pending==0,"transient timers leaked after settle: "..pending)
     collectgarbage("collect")
     local heap_end=collectgarbage("count")
