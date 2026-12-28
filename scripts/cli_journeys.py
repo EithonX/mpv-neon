@@ -126,6 +126,40 @@ def destructive_confirmations():
             assert code == 130 and str(target).encode() in output, output
             assert b"verified snapshots" in output and b"unverified data" in output, output
             assert snapshot(target) == expected, "Declined uninstall changed files"
+            for key in (b"\x1b", b"\x03", b"\r"):
+                code, output = terminal(["--dir", str(target), "uninstall"], [
+                    (b"Continue? [y/N]", key),
+                ], width=width)
+                assert code == 130 and b"Esc cancel" in output, output
+                assert str(target).encode() in output and snapshot(target) == expected, output
+
+        # Explicit accessible mode uses ordinary terminal input and no
+        # cursor-control sequences, independent of terminal width.
+        code, output = terminal(["--plain", "--dir", str(root), "uninstall"], [
+            (b"Continue? [y/N]", b"n\n"),
+        ], width=96)
+        assert code == 130 and b"\x1b[" not in output and snapshot(root) == before, output
+
+        # Even an extremely small ANSI terminal can cancel its full text review.
+        code, output = terminal(["--dir", str(root), "uninstall"], [
+            (b"Continue? [y/N]", b"\x1b"),
+        ], width=24, height=8)
+        assert code == 130 and b"Esc cancel" in output and snapshot(root) == before, output
+
+        # Deliberate affirmative selection and narrow typed confirmation affect
+        # only the reviewed files, never the fixture's private/media contents.
+        for width, steps in (
+            (80, [(b"Esc cancel", b"\x1b[B\r")]),
+            (44, [(b"Continue? [y/N]", b"yes\r")]),
+        ):
+            target = base / f"approve-{width}"
+            fixture(target)
+            code, output = terminal(["--dir", str(target), "uninstall"], steps, width=width)
+            assert code == 0, output
+            assert not (target / "mpv.conf").exists(), output
+            for kept in ("neon.toml", "neon-calibration.json", "user.conf",
+                         "neon-history.jsonl", "neon-moments.json", "media.mkv", "personal.txt"):
+                assert (target / kept).read_bytes() == kept.encode(), output
 
         # Purge remains typed consent, not a selectable/destructive default.
         code, output = terminal(["--dir", str(root), "uninstall", "--purge-user"], [
@@ -136,6 +170,21 @@ def destructive_confirmations():
                            b"media files", b"unverified or unrelated data"):
             assert disclosure in output, output
         assert snapshot(root) == before, output
+        for key in (b"\x1b", b"\x03", b"\r", b"purgeX\r"):
+            code, output = terminal(["--dir", str(root), "uninstall", "--purge-user"], [
+                (b"Type purge to confirm:", key),
+            ], width=44)
+            assert code == 130 and snapshot(root) == before, output
+
+        target = base / "approve-purge"
+        fixture(target)
+        code, output = terminal(["--dir", str(target), "uninstall", "--purge-user"], [
+            (b"Type purge to confirm:", b"purge\r"),
+        ], width=44)
+        assert code == 0, output
+        assert not (target / "neon.toml").exists() and not (target / "neon-history.jsonl").exists(), output
+        assert (target / "media.mkv").read_bytes() == b"media.mkv"
+        assert (target / "personal.txt").read_bytes() == b"personal.txt"
 
         # Review local-data repair counts without actually discarding records.
         data_root = base / "data"

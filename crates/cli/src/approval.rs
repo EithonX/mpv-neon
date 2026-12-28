@@ -87,6 +87,9 @@ fn confirm_text(title: &str, lines: &[String], purge: bool) -> Result<bool, Stri
     } else {
         "Continue? [y/N] "
     };
+    if ui::interactive_text_prompt() {
+        return confirm_interactive_text(purge, prompt);
+    }
     let mut output = io::stderr().lock();
     write!(output, "{prompt}")
         .and_then(|()| output.flush())
@@ -101,6 +104,62 @@ fn confirm_text(title: &str, lines: &[String], purge: bool) -> Result<bool, Stri
         return Ok(false);
     }
     Ok(approved_text(&answer, purge))
+}
+
+// Keep full disclosure visible in a narrow terminal or for typed purge.
+// Unlike the selectable prompt, this never redraws or truncates the review.
+fn confirm_interactive_text(purge: bool, prompt: &str) -> Result<bool, String> {
+    struct RawMode;
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    crossterm::terminal::enable_raw_mode().map_err(|e| e.to_string())?;
+    let _raw = RawMode;
+    let mut answer = String::new();
+    // Bound typed input and never approve a truncated answer.
+    let mut overflow = false;
+    let mut output = io::stderr().lock();
+    write!(output, "Esc cancel  {prompt}").map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())?;
+    let result = loop {
+        match event::read().map_err(|e| e.to_string())? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Esc => break false,
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break false;
+                }
+                KeyCode::Enter => break !overflow && approved_text(&answer, purge),
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break !overflow && approved_text(&answer, purge);
+                }
+                KeyCode::Backspace if !overflow && answer.pop().is_some() => {
+                    write!(output, "\x08 \x08").map_err(|e| e.to_string())?;
+                    output.flush().map_err(|e| e.to_string())?;
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !ch.is_control() =>
+                {
+                    if answer.chars().count() < 64 && !overflow {
+                        answer.push(ch);
+                        write!(output, "{ch}").map_err(|e| e.to_string())?;
+                        output.flush().map_err(|e| e.to_string())?;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    };
+    write!(output, "\r\n").map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 fn approved_text(answer: &str, purge: bool) -> bool {

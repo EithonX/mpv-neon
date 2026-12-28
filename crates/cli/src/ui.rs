@@ -87,11 +87,12 @@ fn color_enabled() -> bool {
     }
 }
 
+pub fn interactive_text_prompt() -> bool {
+    can_prompt() && !options().plain && ansi_terminal()
+}
+
 pub fn interactive_prompt() -> bool {
-    can_prompt()
-        && !options().plain
-        && ansi_terminal()
-        && terminal::size().is_ok_and(|(cols, rows)| cols >= 30 && rows >= 10)
+    interactive_text_prompt() && terminal::size().is_ok_and(|(cols, rows)| cols >= 30 && rows >= 10)
 }
 
 fn live_enabled() -> bool {

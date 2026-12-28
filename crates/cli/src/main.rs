@@ -3332,7 +3332,8 @@ fn mutation_review(
             let plan = uninstall_review(paths, *purge_user, explicit_dir)?;
             let mut lines = vec![
                 format!("Target: {}", paths.root_dir.display()),
-                "Remove: managed components, generated caches, installation records and verified snapshots".into(),
+                "Remove: managed components and generated caches".into(),
+                "Remove: installation records and verified snapshots".into(),
             ];
             if *purge_user {
                 lines.push("Remove permanently: preferences, calibration and overrides".into());
