@@ -767,9 +767,19 @@ mp.add_periodic_timer(.05,function()
         held_speed=mp.get_property_number("speed",0)
         if held_speed<=1.35 then fail("PCM held speed key lost repeat behavior");return end
         next_step()
-    elseif step==15 and age>.25 then
+    elseif step==15 then
+        -- Repeat commands already delivered by mpv's input queue can reach
+        -- the native plugin just after keyup. At the pinned 40 Hz rate allow
+        -- one in-flight 0.1 step in a short settle interval, not continuing
+        -- repetition. Then require stable readback on every poll.
+        local current=mp.get_property_number("speed",0)
+        if current<held_speed-.001 or current>held_speed+.101 then
+            fail("PCM excess speed steps after key release");return
+        end
+        if age>.12 then held_speed=current;next_step() end
+    elseif step==16 then
         if not speed(held_speed) then fail("PCM speed continued after key release");return end
-        ok()
+        if age>.4 then ok() end
     end
 end)
 """
@@ -1166,7 +1176,7 @@ def main():
         run("acoustics_bitstream_to_pcm",PASSTHROUGH_AUDIO,bitstream,private=True,
             extra_args=("--audio-spdif=ac3","--aid=2"))
         run("speed_controls_preserve_bitstream",PASSTHROUGH_SPEED,bitstream,private=True,
-            extra_args=("--audio-spdif=ac3","--aid=2"))
+            extra_args=("--audio-spdif=ac3","--aid=2","--input-ar-delay=200","--input-ar-rate=40"))
         text += "[input]\npreset='potplayer'\n"
         (cfg / "target-settings.toml").write_text(text)
         (cfg / "neon.toml").write_text(text)
