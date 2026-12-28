@@ -34,3 +34,8 @@ SHA-256 of source and decoded assets:
 The fixed RGBA avoids adding an image decoder dependency to the manager. It can
 be regenerated with Pillow: `Image.open("mpv-icon-64.png").convert("RGBA").tobytes()`.
 The native icon container files are needed independently by Windows and macOS.
+
+The About view uses the unmodified 256×256 RGBA layer decoded from the already included upstream ICO for sharp rendering at high DPI.
+
+- `mpv-icon-256.rgba` SHA-256: `a130048a6be9f7c5e630302529d02f6ef034a73bdb010feb293d8397cedbae3c`
+- Reproduce: `Image.open("mpv-icon.ico").ico.getimage((256, 256)).convert("RGBA").tobytes()`

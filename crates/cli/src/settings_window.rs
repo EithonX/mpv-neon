@@ -70,7 +70,7 @@ impl Page {
                 ("Player home", &["ui.idle_hub"]),
             ],
             Self::Picture => &[
-                ("Quality profile", &["hardware.tier"]),
+                ("Rendering", &["hardware.tier"]),
                 (
                     "Image processing",
                     &[
@@ -199,20 +199,21 @@ fn matches_search(desc: &SettingDescriptor, query: &str) -> bool {
     };
     search_terms_match(
         &format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             desc.key,
             label(desc.key),
             summary(desc),
             desc.summary,
             Page::for_key(desc.key).name(),
-            choices
+            choices,
+            preference_help(desc).unwrap_or("")
         ),
         query,
     )
 }
 
 fn content_column_width(available: f32) -> f32 {
-    (available - 12.0).clamp(1.0, 740.0)
+    (available - 12.0).clamp(1.0, 650.0)
 }
 
 fn reveal_focus(response: egui::Response) -> egui::Response {
@@ -358,6 +359,49 @@ fn summary(desc: &SettingDescriptor) -> &str {
     }
 }
 
+fn visible_description(key: &str) -> bool {
+    matches!(
+        key,
+        "cache.ram_override_mib" | "skip.aniskip" | "cache.disk_buffer" | "ui.hub_history"
+    )
+}
+
+fn preference_help(desc: &SettingDescriptor) -> Option<&str> {
+    match desc.key {
+        "video.shader_mode" => Some(
+            "Automatic adapts to content. Purist uses conventional scaling without enhancement shaders or debanding. Anime and Cinema select animation or live-action processing when the source, display size and quality tier qualify.",
+        ),
+        "hardware.tier" => Some(
+            "Auto uses workload measurements when they match. Fixed tiers set a quality limit; the playback governor can still reduce optional processing.",
+        ),
+        "video.deband_mode" => Some(
+            "Smooth color gradients to reduce visible banding. Purist keeps debanding off; you can change it per file.",
+        ),
+        "video.smooth_pans" => {
+            Some("Uses motion interpolation to smooth pans. This can change how motion looks.")
+        }
+        "video.icc_auto" => {
+            Some("Use the display's ICC profile, when available, for color management.")
+        }
+        "subtitles.smart_subs"
+        | "subtitles.always_dialogue"
+        | "subtitles.prefer_accessibility"
+        | "subtitles.allow_translation_second"
+        | "subtitles.dubtitles_only"
+        | "hardware.drop_governor"
+        | "hardware.battery_guard"
+        | "audio.acoustics"
+        | "cache.enabled"
+        | "cache.network_only"
+        | "skip.enabled"
+        | "skip.auto_skip"
+        | "ui.render_hud"
+        | "input.preset"
+        | "updates.channel" => Some(summary(desc)),
+        _ => None,
+    }
+}
+
 fn choice_label(value: &str) -> String {
     if value == "auto" {
         "Automatic".into()
@@ -500,6 +544,7 @@ struct App {
     checking: Option<Receiver<Result<CheckResult, String>>>,
     versions: Option<provision::Versions>,
     player: Option<String>,
+    about_icon: Option<egui::TextureHandle>,
     notice_page: usize,
     close_allowed: bool,
     transfer_path: String,
@@ -534,6 +579,7 @@ impl App {
             checking: None,
             versions: None,
             player: None,
+            about_icon: None,
             notice_page: 0,
             close_allowed: false,
             transfer_path: String::new(),
@@ -726,27 +772,55 @@ impl App {
         note: Option<&str>,
     ) {
         ui.push_id(desc.key, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
             let available = ui.available_width();
-            let control_width = if desc.key == "hardware.tier" {
-                270.0_f32
-            } else {
-                164.0_f32
-            }
-            .min(available);
-            let stacked = available < control_width + 184.0;
+            let control_width: f32 = match desc.key {
+                "hardware.tier" => 248.0,
+                "audio.default_volume" | "subtitles.font_size" | "cache.ram_override_mib" => 74.0,
+                "ui.accent_color" => 132.0,
+                _ if matches!(desc.accepted_values, "true | false" | "on | off") => 50.0,
+                _ => 154.0,
+            };
+            let control_width = control_width.min(available);
+            let help = preference_help(desc);
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(
+                    label(desc.key).to_owned(),
+                    egui::FontId::proportional(13.5),
+                    ui.visuals().text_color(),
+                )
+                .size()
+                .x
+                + if help.is_some() { 29.0 } else { 0.0 };
+            let gap = 14.0;
+            let stacked = available < control_width + gap + label_width.min(230.0);
             let description = |ui: &mut egui::Ui, app: &mut Self| {
                 let id = ui
-                    .add(egui::Label::new(RichText::new(label(desc.key)).size(14.0)).wrap())
-                    .id;
-                ui.add(egui::Label::new(RichText::new(summary(desc)).size(12.0).weak()).wrap());
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.set_min_height(32.0);
+                        let id = ui
+                            .add(egui::Label::new(RichText::new(label(desc.key)).size(13.5)).wrap())
+                            .id;
+                        if let Some(help) = help {
+                            visual::preference_help(ui, label(desc.key), help);
+                        }
+                        id
+                    })
+                    .inner;
+                if visible_description(desc.key) {
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new(summary(desc)).small().weak()).wrap());
+                }
                 if let Some(note) = note {
+                    ui.add_space(2.0);
                     ui.add(egui::Label::new(RichText::new(note).small().weak()).wrap());
                 }
                 if pinned(trace) {
+                    ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Custom").small().strong());
+                        ui.label(RichText::new("Custom").small().weak());
                         if ui.button("Follow default").clicked() {
                             app.edit(desc.key, None);
                         }
@@ -767,7 +841,6 @@ impl App {
             };
             if stacked {
                 let id = description(ui, self);
-                ui.add_space(6.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(available, 32.0),
                     egui::Layout::right_to_left(egui::Align::Center),
@@ -775,7 +848,6 @@ impl App {
                 );
             } else {
                 ui.horizontal(|ui| {
-                    let gap = 16.0;
                     ui.spacing_mut().item_spacing.x = gap;
                     let width = available - control_width - gap;
                     let id = ui
@@ -795,7 +867,6 @@ impl App {
                     );
                 });
             }
-            ui.add_space(8.0);
         });
     }
 
@@ -821,12 +892,19 @@ impl App {
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
                 let summary = setup::language_summary(&codes);
-                if ui
-                    .add_sized([160.0, 30.0], egui::Button::new(&summary).truncate())
+                let response = ui
+                    .add_sized(
+                        [150.0, 30.0],
+                        egui::Button::new(&summary)
+                            .right_text(RichText::new("›").weak())
+                            .truncate(),
+                    )
                     .labelled_by(label_id)
-                    .on_hover_text(summary)
-                    .clicked()
-                {
+                    .on_hover_text(&summary);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &summary)
+                });
+                if response.clicked() {
                     self.language = Some(LanguageEdit {
                         key: desc.key.into(),
                         codes,
@@ -850,12 +928,14 @@ impl App {
                     "hardware.tier" | "input.preset" | "updates.channel"
                 ) =>
             {
+                let inner_width = (ui.available_width() - 6.0).max(20.0);
                 egui::Frame::new()
-                    .fill(ui.visuals().faint_bg_color)
+                    .fill(ui.visuals().extreme_bg_color)
                     .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
-                    .corner_radius(6)
+                    .corner_radius(5)
                     .inner_margin(2)
                     .show(ui, |ui| {
+                        ui.set_width(inner_width);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             ui.spacing_mut().button_padding.x = 5.0;
@@ -867,6 +947,7 @@ impl App {
                             let segment_width = ((ui.available_width()
                                 - 2.0 * (options.len() - 1) as f32)
                                 / options.len() as f32)
+                                .floor()
                                 .max(20.0);
                             for &option in options {
                                 let active = option == value;
@@ -904,7 +985,7 @@ impl App {
             Ok(Value::String(value)) if desc.accepted_values.contains(" | ") => {
                 let response = egui::ComboBox::from_id_salt(desc.key)
                     .selected_text(choice_label(&value))
-                    .width(132.0)
+                    .width(150.0)
                     .show_ui(ui, |ui| {
                         for option in desc.accepted_values.split(" | ") {
                             if ui
@@ -934,7 +1015,7 @@ impl App {
                     _ => 0..=u64::MAX,
                 };
                 if ui
-                    .add(egui::DragValue::new(&mut value).range(range))
+                    .add_sized([72.0, 29.0], egui::DragValue::new(&mut value).range(range))
                     .labelled_by(label_id)
                     .changed()
                 {
@@ -965,12 +1046,19 @@ impl App {
                 }
             }
             Ok(Value::String(value)) => {
-                if ui
-                    .add_sized([160.0, 30.0], egui::Button::new(&value).truncate())
+                let response = ui
+                    .add_sized(
+                        [150.0, 30.0],
+                        egui::Button::new(&value)
+                            .right_text(RichText::new("›").weak())
+                            .truncate(),
+                    )
                     .labelled_by(label_id)
-                    .on_hover_text(&value)
-                    .clicked()
-                {
+                    .on_hover_text(&value);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &value)
+                });
+                if response.clicked() {
                     self.font_input = value;
                     self.open_dialog(Dialog::Font);
                     self.focus_picker = true;
@@ -990,13 +1078,15 @@ impl App {
                 } else {
                     "Search results"
                 })
-                .font(egui::FontId::new(26.0, heading_family())),
+                .font(egui::FontId::new(23.0, heading_family())),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.reload_button(ui);
+                if self.page != Page::About || !self.search.trim().is_empty() {
+                    self.reload_button(ui);
+                }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(4.0);
     }
 
     fn main_content(&mut self, ui: &mut egui::Ui) {
@@ -1100,15 +1190,20 @@ impl App {
             }
             return;
         }
-        for &(title, keys) in self.page.groups() {
+        for (index, &(title, keys)) in self.page.groups().iter().enumerate() {
+            if index > 0 {
+                ui.add_space(8.0);
+                hairline(ui);
+            }
             section(ui, title);
             self.preference_group(ui, &resolved, keys, "");
             if keys == ["hardware.tier"] {
-                ui.add_space(6.0);
-                settings_surface(ui, |ui| self.calibration(ui, &resolved));
+                self.calibration_panel(ui, &resolved);
             }
         }
         if self.page == Page::Appearance {
+            ui.add_space(8.0);
+            hairline(ui);
             section(ui, "Settings window");
             settings_surface(ui, |ui| {
                 ui.add_space(8.0);
@@ -1119,7 +1214,7 @@ impl App {
                 let mut control = |ui: &mut egui::Ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let response = egui::ComboBox::from_id_salt("theme")
-                            .width(144.0)
+                            .width(150.0)
                             .selected_text(match self.appearance {
                                 egui::ThemePreference::System => "System",
                                 egui::ThemePreference::Light => "Light",
@@ -1167,8 +1262,8 @@ impl App {
             egui::Frame::new()
                 .fill(Color32::from_rgb(20, 20, 23))
                 .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
-                .corner_radius(9)
-                .inner_margin(egui::Margin::symmetric(15, 20))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(12, 12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.vertical_centered(|ui| {
@@ -1208,27 +1303,57 @@ impl App {
         keys: &[&str],
         query: &str,
     ) {
-        settings_surface(ui, |ui| {
-            for (index, key) in keys.iter().enumerate() {
-                if let Some(desc) = SETTINGS_DESCRIPTORS.iter().find(|d| d.key == *key)
-                    && let Some(trace) = resolved.traces.get(*key)
-                {
-                    if index != 0 {
-                        hairline(ui);
-                    }
-                    self.row(
-                        ui,
-                        desc,
-                        trace,
-                        preference_note(key, &resolved.effective, query),
-                    );
-                }
+        for key in keys {
+            if let Some(desc) = SETTINGS_DESCRIPTORS.iter().find(|d| d.key == *key)
+                && let Some(trace) = resolved.traces.get(*key)
+            {
+                self.row(
+                    ui,
+                    desc,
+                    trace,
+                    preference_note(key, &resolved.effective, query),
+                );
             }
-        });
+        }
+    }
+
+    fn calibration_panel(&self, ui: &mut egui::Ui, resolved: &ResolvedConfig) {
+        let (fill, mark) = if ui.visuals().dark_mode {
+            (
+                Color32::from_rgb(29, 31, 32),
+                Color32::from_rgb(129, 96, 70),
+            )
+        } else {
+            (
+                Color32::from_rgb(238, 241, 241),
+                Color32::from_rgb(160, 104, 68),
+            )
+        };
+        let mark = if self
+            .draft
+            .workload()
+            .is_none_or(|record| record.matrix_issue.is_some())
+        {
+            mark
+        } else {
+            line_color(ui)
+        };
+        let panel = egui::Frame::new()
+            .fill(fill)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.calibration(ui, resolved);
+            });
+        ui.painter().vline(
+            panel.response.rect.left() + 1.0,
+            panel.response.rect.y_range(),
+            egui::Stroke::new(2.0_f32, mark),
+        );
     }
 
     fn calibration(&self, ui: &mut egui::Ui, resolved: &ResolvedConfig) {
-        ui.add_space(6.0);
+        ui.add_space(2.0);
         let automatic = resolved.effective.hardware.tier == neon_core::config::TierSetting::Auto;
         let title = if automatic {
             if self.draft.workload().is_some() {
@@ -1242,7 +1367,7 @@ impl App {
                 humanize(resolved.effective.effective_tier().as_str())
             )
         };
-        ui.label(RichText::new(title).size(13.5).strong());
+        ui.label(RichText::new(title).size(12.0).strong());
         if let Some(record) = self.draft.workload() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1299,13 +1424,13 @@ impl App {
             );
             self.calibration_copy(ui, "neon calibrate");
         }
-        ui.add_space(8.0);
+        ui.add_space(2.0);
     }
 
     fn calibration_copy(&self, ui: &mut egui::Ui, command: &str) {
         if let Some(copy) = calibration_command(&self.draft.paths.root_dir, command) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(command).small().monospace())
+                ui.label(RichText::new(command).small().monospace().weak())
                     .on_hover_text(&copy);
                 if ui
                     .button("Copy command")
@@ -1648,7 +1773,20 @@ impl App {
 
     fn release_status(&self, ui: &mut egui::Ui) {
         if let Some(report) = &self.report {
-            ui.label(RichText::new(report.title()).size(13.0));
+            let attention = matches!(
+                report.status,
+                check::State::LocalAttention
+                    | check::State::RepairNeeded
+                    | check::State::ConfigDrift
+                    | check::State::ReleaseChecksumMismatch
+                    | check::State::UnverifiedBuild
+            );
+            let color = if attention {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.label(RichText::new(report.title()).size(13.0).color(color));
             if report.status == check::State::LocalVerified {
                 ui.label(RichText::new("Online version not checked.").small().weak());
             }
@@ -1711,13 +1849,50 @@ impl App {
     }
 
     fn about(&mut self, ui: &mut egui::Ui) {
-        centered_column(ui, ui.available_width().min(600.0), |ui| {
-            self.about_body(ui)
-        });
+        self.about_body(ui);
     }
 
     fn about_body(&mut self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(112.0, 15.0), egui::Sense::hover());
+        ui.add_space(26.0);
+        let icon = self
+            .about_icon
+            .get_or_insert_with(|| visual::about_icon(ui.ctx()));
+        let icon_size = if ui.available_width() < 380.0 {
+            64.0
+        } else {
+            82.0
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.add(
+                egui::Image::new((icon.id(), egui::vec2(icon_size, icon_size)))
+                    .alt_text("mpv playback engine"),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Neon").font(egui::FontId::new(
+                    if icon_size < 80.0 { 39.0 } else { 47.0 },
+                    heading_family(),
+                )));
+                ui.horizontal_wrapped(|ui| {
+                    let version = self.report.as_ref().and_then(|r| r.installed.as_deref());
+                    ui.label(
+                        RichText::new(version.unwrap_or(crate::BUILD_TAG))
+                            .size(12.0)
+                            .weak(),
+                    );
+                    if let Some(report) = &self.report {
+                        ui.label(RichText::new("·").weak());
+                        ui.label(
+                            RichText::new(format!("{} channel", humanize(report.channel)))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+            });
+        });
+        ui.add_space(13.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(108.0, 12.0), egui::Sense::hover());
         let y = rect.center().y;
         ui.painter().line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
@@ -1728,40 +1903,20 @@ impl App {
                 egui::pos2(rect.left(), y),
                 egui::pos2(rect.left() + 70.0, y),
             ],
-            egui::Stroke::new(1.0_f32, ui.visuals().text_color()),
+            egui::Stroke::new(1.0_f32, accent()),
         );
         ui.painter().rect_filled(
-            egui::Rect::from_center_size(egui::pos2(rect.left() + 70.0, y), egui::vec2(2.0, 15.0)),
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 70.0, y), egui::vec2(2.0, 11.0)),
             1.0,
             accent(),
         );
-        ui.label(RichText::new("Neon").font(egui::FontId::new(52.0, heading_family())));
-        ui.horizontal_wrapped(|ui| {
-            let version = self.report.as_ref().and_then(|r| r.installed.as_deref());
-            ui.label(
-                RichText::new(version.unwrap_or(crate::BUILD_TAG))
-                    .monospace()
-                    .size(12.0)
-                    .weak(),
-            );
-            if let Some(report) = &self.report {
-                ui.label(RichText::new("·").color(accent()));
-                ui.label(
-                    RichText::new(format!("{} channel", humanize(report.channel)))
-                        .small()
-                        .weak(),
-                );
-            }
-        });
-        ui.add_space(7.0);
+        ui.add_space(9.0);
         ui.label(RichText::new("mpv, made personal.").size(15.0));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("An open-source project by").small().weak());
             ui.hyperlink_to("EithonX", "https://github.com/EithonX");
         });
-        ui.add_space(13.0);
-        self.release_card(ui);
-        ui.add_space(7.0);
+        ui.add_space(16.0);
         let release_url = self
             .report
             .as_ref()
@@ -1802,6 +1957,9 @@ impl App {
                 }
             }
         });
+        ui.add_space(8.0);
+        section(ui, "Installation");
+        self.release_card(ui);
         ui.add_space(6.0);
         ui.collapsing("Build information", |ui| {
             let info = format!(
@@ -2080,7 +2238,7 @@ impl App {
                     self.focus_picker = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary("Use languages")).clicked() {
+                    if ui.add(primary(ui, "Use languages")).clicked() {
                         apply = true;
                         keep = false;
                     }
@@ -2131,7 +2289,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                            if ui.add(primary("Apply")).clicked() && self.apply_in_dialog(ctx) { keep = false; }
+                            if ui.add(primary(ui, "Apply")).clicked() && self.apply_in_dialog(ctx) { keep = false; }
                             if ui.button("Keep editing").clicked() { keep = false; }
                         });
                     });
@@ -2148,7 +2306,7 @@ impl App {
                             keep = false;
                             if close { self.close_allowed = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                         }
-                        if close && ui.add(primary("Save and close")).clicked() && self.apply_in_dialog(ctx) {
+                        if close && ui.add(primary(ui, "Save and close")).clicked() && self.apply_in_dialog(ctx) {
                             keep = false;
                             self.close_allowed = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2200,7 +2358,7 @@ impl App {
                             }
                         });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(primary("Use font")).clicked() {
+                        if ui.add(primary(ui, "Use font")).clicked() {
                             let value = Value::String(self.font_input.trim().to_owned()).to_string();
                             match self.draft.edit("subtitles.font", Some(&value)) {
                                 Ok(()) => { self.notice = None; keep = false; }
@@ -2263,7 +2421,7 @@ impl App {
                             (true, false) => "Load draft",
                             (false, _) => "Export",
                         };
-                        if ui.add_enabled(!self.transfer_path.trim().is_empty(), primary(action)).clicked() {
+                        if ui.add_enabled(!self.transfer_path.trim().is_empty(), primary(ui, action)).clicked() {
                             let path = self.picked_path.clone().unwrap_or_else(|| std::path::PathBuf::from(self.transfer_path.trim()));
                             let result = if import { self.draft.import(&path) } else { self.draft.export(&path) };
                             if result.is_ok() {
@@ -2315,6 +2473,135 @@ impl App {
 }
 
 impl App {
+    fn search_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        show_shortcut: bool,
+        field_focus: &mut Option<egui::Id>,
+    ) {
+        let context = ui.ctx().clone();
+        let ctx = &context;
+        let search_frame = egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 26.0), egui::Sense::hover());
+                    search_icon(ui, rect.center());
+                    let shortcut = if show_shortcut && self.search.is_empty() {
+                        if cfg!(target_os = "macos") {
+                            "⌘K"
+                        } else {
+                            "Ctrl K"
+                        }
+                    } else {
+                        ""
+                    };
+                    let clear_visible = !self.search.is_empty();
+                    let shortcut_width = if clear_visible {
+                        22.0 + ui.spacing().item_spacing.x
+                    } else if shortcut.is_empty() {
+                        0.0
+                    } else {
+                        36.0 + ui.spacing().item_spacing.x
+                    };
+                    let search_help = if self.search.is_empty() {
+                        if cfg!(target_os = "macos") {
+                            "Search settings · ⌘K".to_owned()
+                        } else {
+                            "Search settings · Ctrl+K".to_owned()
+                        }
+                    } else {
+                        self.search.clone()
+                    };
+                    let search = ui
+                        .add_sized(
+                            [(ui.available_width() - shortcut_width).max(32.0), 26.0],
+                            egui::TextEdit::singleline(&mut self.search)
+                                .id(egui::Id::new("settings-search"))
+                                .frame(false)
+                                .font(egui::FontId::proportional(12.0))
+                                .vertical_align(egui::Align::Center)
+                                // Keep the same hit area while centering
+                                // the text's optical ink, not its ascender box.
+                                .margin(egui::Margin {
+                                    left: 4,
+                                    right: 4,
+                                    top: 1,
+                                    bottom: 3,
+                                })
+                                .hint_text(RichText::new("Search settings").weak()),
+                        )
+                        .on_hover_text(search_help);
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new("settings-search-field"), search.rect);
+                        data.insert_temp(egui::Id::new("settings-search-id"), search.id);
+                        data.insert_temp(egui::Id::new("settings-search-icon"), rect);
+                    });
+                    let mut clear_rect = None;
+                    let mut cleared = false;
+                    if clear_visible {
+                        let response = visual::clear_search_button(ui);
+                        clear_rect = Some(response.rect);
+                        if response.clicked() {
+                            self.search.clear();
+                            cleared = true;
+                        }
+                    } else if !shortcut.is_empty() {
+                        ui.label(RichText::new(shortcut).monospace().size(9.5).weak());
+                    }
+                    if self.dialog.is_none()
+                        && self.language.is_none()
+                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+                    {
+                        search.request_focus();
+                    }
+                    (search.has_focus(), search.id, clear_rect, cleared)
+                })
+                .inner
+            });
+        let (search_focused, search_id, clear_rect, cleared) = search_frame.inner;
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("settings-search-frame"),
+                search_frame.response.rect,
+            );
+        });
+        let search_pointer = self.dialog.is_none()
+            && self.language.is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && ui.rect_contains_pointer(search_frame.response.rect)
+            && !clear_rect.is_some_and(|rect| ui.rect_contains_pointer(rect));
+        let focus_from_field = search_pointer
+            && ctx.input(|i| {
+                i.pointer.button_pressed(egui::PointerButton::Primary)
+                    || i.pointer.primary_clicked()
+            });
+        if search_pointer {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
+        }
+        // Do not put a clickable overlay over TextEdit: its own caret
+        // and selection still own pointer events. The surrounding field
+        // (including its non-interactive magnifier and shortcut) focuses
+        // the same editor.
+        if focus_from_field || cleared {
+            *field_focus = Some(search_id);
+        }
+        if search_focused || focus_from_field || cleared {
+            ui.painter().rect_stroke(
+                search_frame.response.rect,
+                5.0,
+                egui::Stroke::new(1.0_f32, ui_accent(ui)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
     fn render(&mut self, ctx: &egui::Context) {
         if let Err(error) = self.draft.refresh_calibration(std::time::Instant::now()) {
             self.result(Err(error), "");
@@ -2326,9 +2613,9 @@ impl App {
                 self.ui_accent = color;
                 for theme in [egui::Theme::Dark, egui::Theme::Light] {
                     let bg = if theme == egui::Theme::Dark {
-                        Color32::from_rgb(18, 18, 20)
+                        Color32::from_rgb(21, 22, 23)
                     } else {
-                        Color32::from_rgb(248, 248, 250)
+                        Color32::from_rgb(250, 250, 250)
                     };
                     let luma = |c: Color32| {
                         let linear = |v: u8| {
@@ -2425,201 +2712,134 @@ impl App {
             204.0
         };
         let mut field_focus = None;
-        egui::SidePanel::left("sections")
-            .resizable(false)
-            .exact_width(rail_width)
-            .frame(
-                egui::Frame::new()
-                    .fill(ctx.style().visuals.faint_bg_color)
-                    .inner_margin(egui::Margin::symmetric(11, 14)),
-            )
-            .show(ctx, |ui| {
-                let search_frame = egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
-                    .corner_radius(5)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(14.0, 26.0), egui::Sense::hover());
-                            search_icon(ui, rect.center());
-                            let shortcut = if rail_width >= 200.0 && self.search.is_empty() {
-                                if cfg!(target_os = "macos") {
-                                    "⌘K"
-                                } else {
-                                    "Ctrl K"
-                                }
-                            } else {
-                                ""
-                            };
-                            let clear_visible = !self.search.is_empty();
-                            let shortcut_width = if clear_visible {
-                                22.0 + ui.spacing().item_spacing.x
-                            } else if shortcut.is_empty() {
-                                0.0
-                            } else {
-                                36.0 + ui.spacing().item_spacing.x
-                            };
-                            let search_help = if self.search.is_empty() {
-                                if cfg!(target_os = "macos") {
-                                    "Search settings · ⌘K".to_owned()
-                                } else {
-                                    "Search settings · Ctrl+K".to_owned()
-                                }
-                            } else {
-                                self.search.clone()
-                            };
-                            let search = ui
-                                .add_sized(
-                                    [(ui.available_width() - shortcut_width).max(32.0), 26.0],
-                                    egui::TextEdit::singleline(&mut self.search)
-                                        .id_salt("settings-search")
-                                        .frame(false)
-                                        .font(egui::FontId::proportional(12.0))
-                                        .vertical_align(egui::Align::Center)
-                                        // Keep the same hit area while centering
-                                        // the text's optical ink, not its ascender box.
-                                        .margin(egui::Margin {
-                                            left: 4,
-                                            right: 4,
-                                            top: 1,
-                                            bottom: 3,
-                                        })
-                                        .hint_text(RichText::new("Search settings").weak()),
+        if ctx.content_rect().width() < 640.0 {
+            egui::TopBottomPanel::top("compact-sections")
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.faint_bg_color)
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let old_height = ui.spacing().interact_size.y;
+                            ui.spacing_mut().interact_size.y = 36.0;
+                            let response = egui::ComboBox::from_id_salt("compact-section")
+                                .selected_text(self.page.name())
+                                .width(146.0)
+                                .height(365.0)
+                                .show_ui(ui, |ui| {
+                                    for page in Page::ALL {
+                                        if ui
+                                            .selectable_label(self.page == page, page.name())
+                                            .clicked()
+                                        {
+                                            self.navigate(page);
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response;
+                            ui.spacing_mut().interact_size.y = old_height;
+                            #[cfg(test)]
+                            ctx.data_mut(|data| {
+                                data.insert_temp(
+                                    egui::Id::new("compact-section-rect"),
+                                    response.rect,
                                 )
-                                .on_hover_text(search_help);
+                            });
+                            response.widget_info(|| {
+                                let mut info = egui::WidgetInfo::labeled(
+                                    egui::WidgetType::ComboBox,
+                                    ui.is_enabled(),
+                                    "Settings section",
+                                );
+                                info.current_text_value = Some(self.page.name().to_owned());
+                                info
+                            });
+                            self.search_box(ui, true, &mut field_focus);
+                        },
+                    );
+                });
+        } else {
+            egui::SidePanel::left("sections")
+                .resizable(false)
+                .exact_width(rail_width)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.faint_bg_color)
+                        .inner_margin(egui::Margin::symmetric(11, 14)),
+                )
+                .show(ctx, |ui| {
+                    self.search_box(ui, rail_width >= 200.0, &mut field_focus);
+                    ui.add_space(9.0);
+                    let nav_height = (ui.available_height() - 72.0).max(64.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("section_navigation")
+                        .auto_shrink([false, false])
+                        .max_height(nav_height)
+                        .show(ui, |ui| {
                             #[cfg(test)]
                             ui.ctx().data_mut(|data| {
                                 data.insert_temp(
-                                    egui::Id::new("settings-search-field"),
-                                    search.rect,
-                                );
-                                data.insert_temp(egui::Id::new("settings-search-id"), search.id);
-                                data.insert_temp(egui::Id::new("settings-search-icon"), rect);
+                                    egui::Id::new("settings-rail-clip"),
+                                    ui.clip_rect(),
+                                )
                             });
-                            let mut clear_rect = None;
-                            let mut cleared = false;
-                            if clear_visible {
-                                let response = visual::clear_search_button(ui);
-                                clear_rect = Some(response.rect);
-                                if response.clicked() {
-                                    self.search.clear();
-                                    cleared = true;
-                                }
-                            } else if !shortcut.is_empty() {
-                                ui.label(RichText::new(shortcut).monospace().size(9.5).weak());
-                            }
-                            if self.dialog.is_none()
-                                && self.language.is_none()
-                                && ctx.input_mut(|i| {
-                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
-                                })
-                            {
-                                search.request_focus();
-                            }
-                            (search.has_focus(), search.id, clear_rect, cleared)
-                        })
-                        .inner
-                    });
-                let (search_focused, search_id, clear_rect, cleared) = search_frame.inner;
-                #[cfg(test)]
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::new("settings-search-frame"),
-                        search_frame.response.rect,
-                    );
-                });
-                let search_pointer = self.dialog.is_none()
-                    && self.language.is_none()
-                    && !egui::Popup::is_any_open(ctx)
-                    && ui.rect_contains_pointer(search_frame.response.rect)
-                    && !clear_rect.is_some_and(|rect| ui.rect_contains_pointer(rect));
-                let focus_from_field = search_pointer
-                    && ctx.input(|i| {
-                        i.pointer.button_pressed(egui::PointerButton::Primary)
-                            || i.pointer.primary_clicked()
-                    });
-                if search_pointer {
-                    ctx.set_cursor_icon(egui::CursorIcon::Text);
-                }
-                // Do not put a clickable overlay over TextEdit: its own caret
-                // and selection still own pointer events. The surrounding field
-                // (including its non-interactive magnifier and shortcut) focuses
-                // the same editor.
-                if focus_from_field || cleared {
-                    field_focus = Some(search_id);
-                }
-                if search_focused || focus_from_field || cleared {
-                    ui.painter().rect_stroke(
-                        search_frame.response.rect,
-                        5.0,
-                        egui::Stroke::new(1.0_f32, ui_accent(ui)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                ui.add_space(9.0);
-                let nav_height = (ui.available_height() - 72.0).max(64.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("section_navigation")
-                    .auto_shrink([false, false])
-                    .max_height(nav_height)
-                    .show(ui, |ui| {
-                        #[cfg(test)]
-                        ui.ctx().data_mut(|data| {
-                            data.insert_temp(egui::Id::new("settings-rail-clip"), ui.clip_rect())
-                        });
-                        for (title, pages) in [
-                            ("Player", &Page::ALL[..6]),
-                            ("Preferences", &Page::ALL[6..10]),
-                        ] {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(title).size(11.0).weak());
-                            ui.add_space(2.0);
-                            for &page in pages {
-                                let active = self.page == page && self.search.is_empty();
-                                let response = nav_row(ui, page, active);
-                                if response.gained_focus() || active && self.reveal_section {
-                                    response.scroll_to_me(None);
-                                    if active {
-                                        self.reveal_section = false;
+                            for (title, pages) in [
+                                ("Player", &Page::ALL[..6]),
+                                ("Preferences", &Page::ALL[6..10]),
+                            ] {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(title.to_uppercase()).size(10.5).weak());
+                                ui.add_space(2.0);
+                                for &page in pages {
+                                    let active = self.page == page && self.search.is_empty();
+                                    let response = nav_row(ui, page, active);
+                                    if response.gained_focus() || active && self.reveal_section {
+                                        response.scroll_to_me(None);
+                                        if active {
+                                            self.reveal_section = false;
+                                        }
+                                    }
+                                    if response.clicked() {
+                                        self.navigate(page);
                                     }
                                 }
-                                if response.clicked() {
-                                    self.navigate(page);
-                                }
                             }
-                        }
-                    });
-                ui.add_space(6.0);
-                hairline(ui);
-                if nav_row(
-                    ui,
-                    Page::About,
-                    self.page == Page::About && self.search.is_empty(),
-                )
-                .clicked()
-                {
-                    self.navigate(Page::About);
-                }
-                ui.label(
-                    RichText::new(
-                        self.report
-                            .as_ref()
-                            .and_then(|r| r.installed.as_deref())
-                            .unwrap_or(crate::BUILD_TAG),
+                        });
+                    ui.add_space(6.0);
+                    hairline(ui);
+                    if nav_row(
+                        ui,
+                        Page::About,
+                        self.page == Page::About && self.search.is_empty(),
                     )
-                    .monospace()
-                    .size(10.0)
-                    .weak(),
-                );
-            });
+                    .clicked()
+                    {
+                        self.navigate(Page::About);
+                    }
+                    ui.label(
+                        RichText::new(
+                            self.report
+                                .as_ref()
+                                .and_then(|r| r.installed.as_deref())
+                                .unwrap_or(crate::BUILD_TAG),
+                        )
+                        .monospace()
+                        .size(10.0)
+                        .weak(),
+                    );
+                });
+        }
         let margin = if ctx.content_rect().width() < 700.0 {
             15
         } else {
             28
         };
-        if self.draft.dirty() || self.notice.is_some() {
+        {
             egui::TopBottomPanel::bottom("draft_footer")
                 .frame(
                     egui::Frame::new()
@@ -2641,12 +2861,27 @@ impl App {
                                 }
                             });
                         }
+                        if !self.draft.dirty() && self.notice.is_none() {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 29.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Preferences take effect when you reopen the player.",
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                },
+                            );
+                        }
                         if self.draft.dirty() {
                             let mut actions = |ui: &mut egui::Ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.add(primary("Apply")).clicked()
+                                        if ui.add(primary(ui, "Apply")).clicked()
                                             && let Err(error) = self.apply(ctx)
                                         {
                                             self.result(Err(error), "");
@@ -2684,9 +2919,7 @@ impl App {
                 // The heading and cards share the same bounded, centered column.
                 let width = content_column_width(ui.available_width());
                 let about = self.page == Page::About && self.search.trim().is_empty();
-                if !about {
-                    centered_column(ui, width, |ui| self.heading(ui));
-                }
+                centered_column(ui, width, |ui| self.heading(ui));
                 let searching = !self.search.trim().is_empty();
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt((self.page.name(), searching))
@@ -3030,6 +3263,62 @@ mod tests {
             "Button {label} outside window: {rect:?}"
         );
         rect.center()
+    }
+
+    fn click_page(app: &mut App, ctx: &egui::Context, page: Page) {
+        frame(app, ctx, vec![]);
+        let out = frame(app, ctx, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let selector = nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::ComboBox
+                    && node.label() == Some("Settings section"))
+                .then(|| node.bounds())
+                .flatten()
+                .map(target_rect)
+            })
+            .expect("Compact section selector must be accessible");
+        let press = |app: &mut App, pos: egui::Pos2| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        press(app, selector.center());
+        let menu = frame(app, ctx, vec![]);
+        let node = menu
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() != egui::accesskit::Role::ComboBox
+                    && node.label() == Some(page.name()))
+                .then(|| node.bounds())
+                .flatten()
+                .map(target_rect)
+            })
+            .expect("Requested page must appear in selector");
+        assert!(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 440.0))
+                .contains_rect(node)
+        );
+        press(app, node.center());
+        assert!(app.page == page);
     }
 
     fn click(app: &mut App, ctx: &egui::Context, label: &str, in_modal: bool) {
@@ -3395,7 +3684,7 @@ mod tests {
                     && n.label() == Some("High")
                     && n.toggled() == Some(egui::accesskit::Toggled::True))
         );
-        click(&mut app, &ctx, "Privacy", false);
+        click_page(&mut app, &ctx, Page::Privacy);
         assert_eq!(app.page.name(), "Privacy");
         let before = app.draft.resolved().unwrap().effective.ui.hub_history;
         click_role(
@@ -3453,7 +3742,7 @@ mod tests {
             app.draft.resolved().unwrap().effective.ui.hub_history,
             before
         );
-        click(&mut app, &ctx, "About", false);
+        click_page(&mut app, &ctx, Page::About);
         assert!(app.page == Page::About);
         assert_eq!(
             std::fs::read_to_string(source).unwrap(),
@@ -3798,7 +4087,7 @@ mod tests {
         );
         assert!(app.draft.resolved().unwrap().effective.skip.auto_skip);
         assert!(visible(&mut app, chapter));
-        click(&mut app, &ctx, "Privacy", false);
+        click_page(&mut app, &ctx, Page::Privacy);
         assert!(visible(&mut app, chapter));
         click_role(
             &mut app,
@@ -4042,6 +4331,80 @@ mod tests {
     }
 
     #[test]
+    fn compact_selector_reaches_every_page_and_keeps_search_and_draft() {
+        let (paths, _cleanup) = native_test_paths("compact-selector", "schema_version=2\n");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        app.checking = None;
+        app.draft.edit("video.deband_mode", Some("\"on\"")).unwrap();
+        for page in Page::ALL {
+            click_page(&mut app, &ctx, page);
+            assert!(app.draft.dirty());
+            assert!(clip(&ctx, "settings-content-clip").width() > 500.0);
+            let section = clip(&ctx, "compact-section-rect");
+            let search = clip(&ctx, "settings-search-frame");
+            assert!(
+                (section.center().y - search.center().y).abs() <= 1.0,
+                "Compact header controls misaligned: section {section:?}, search {search:?}"
+            );
+            assert!(
+                (section.height() - search.height()).abs() <= 1.0,
+                "Compact header control height mismatch: section {section:?}, search {search:?}"
+            );
+        }
+        key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("picture mode".into())],
+        );
+        assert_eq!(app.search, "picture mode");
+        key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.search.is_empty());
+        // Traverse actual focus order from search. The selector is reachable
+        // via keyboard without a programmatic focus request.
+        key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
+        let mut focused = false;
+        for _ in 0..32 {
+            key(&mut app, &ctx, egui::Key::Tab, egui::Modifiers::NONE);
+            let out = frame(&mut app, &ctx, vec![]);
+            let tree = out.platform_output.accesskit_update.unwrap();
+            if tree.nodes.iter().any(|(id, node)| {
+                *id == tree.focus
+                    && node.role() == egui::accesskit::Role::ComboBox
+                    && node.label() == Some("Settings section")
+            }) {
+                focused = true;
+                break;
+            }
+        }
+        assert!(focused, "Tab must reach compact page selector");
+        key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        let out = frame(&mut app, &ctx, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        for page in Page::ALL {
+            assert!(
+                out.platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(page.name()))
+            );
+        }
+        key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(app.draft.dirty());
+        assert_eq!(
+            std::fs::read_to_string(paths.neon_toml_path()).unwrap(),
+            "schema_version=2\n"
+        );
+    }
+
+    #[test]
     fn settings_minimum_rail_and_content_scroll_with_keyboard() {
         let root =
             std::env::temp_dir().join(format!("neon-settings-scroll-{}", std::process::id()));
@@ -4054,6 +4417,24 @@ mod tests {
         ctx.enable_accesskit();
         style(&ctx);
         let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Playback, &ctx);
+        let frame = |app: &mut App, ctx: &egui::Context, events| {
+            frame_at(app, ctx, egui::vec2(680.0, 440.0), events)
+        };
+        let key = |app: &mut App, ctx: &egui::Context, key, modifiers| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    ctx,
+                    vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                );
+            }
+        };
         frame(&mut app, &ctx, vec![]);
         key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
         let mut found = false;
@@ -5379,12 +5760,52 @@ mod tests {
     }
 
     #[test]
-    fn picture_popup_closes_when_scroll_moves_its_anchor_offscreen() {
-        let (paths, _cleanup) = native_test_paths("popup-clip", "schema_version=2\n");
+    fn projection_help_is_accessible_searchable_and_non_mutating() {
+        let (paths, _cleanup) = native_test_paths("projection-help", "schema_version=2\n");
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         style(&ctx);
         let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        app.checking = None;
+        frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, "About Picture mode", false);
+        let out = frame(&mut app, &ctx, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Purist uses conventional scaling"))
+        );
+        key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(!app.draft.dirty());
+        app.search = "conventional scaling".into();
+        let out = frame(&mut app, &ctx, vec![]);
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| contains_text(&s.shape, "Picture mode"))
+        );
+        assert!(out.shapes.iter().any(|s| contains_text(
+            &s.shape,
+            "Preferences take effect when you reopen the player."
+        )));
+        assert_eq!(
+            std::fs::read_to_string(paths.neon_toml_path()).unwrap(),
+            "schema_version=2\n"
+        );
+    }
+
+    #[test]
+    fn picture_popup_closes_when_scroll_moves_its_anchor_offscreen() {
+        let saved = "schema_version=2\n[video]\nsmooth_pans=false\nicc_auto=false\ndeband_mode=\"off\"\n[hardware]\nbattery_guard=false\ndrop_governor=true\n";
+        let (paths, _cleanup) = native_test_paths("popup-clip", saved);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        style(&ctx);
+        let mut app = App::new(settings::Draft::open(&paths).unwrap(), Page::Picture, &ctx);
+        app.show_sources = true;
+        app.notice = Some(("Settings changed on disk. Reload files to review external changes before saving preferences.".to_owned(), true));
         let mut clock = 0.0;
         let mut frame = |app: &mut App, events| {
             let mut input = egui::RawInput {
@@ -5446,31 +5867,49 @@ mod tests {
         let mut out = frame(
             &mut app,
             vec![
-                egui::Event::PointerMoved(egui::pos2(490.0, 370.0)),
+                egui::Event::PointerMoved(clip(&ctx, "settings-content-clip").center()),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -260.0),
+                    delta: egui::vec2(0.0, -130.0),
                     modifiers: egui::Modifiers::NONE,
                 },
             ],
         );
-        for _ in 0..3 {
+        for _ in 0..20 {
             out = frame(&mut app, vec![]);
         }
         let b = combo(&out);
         assert!(
-            b.y0 >= 24.0 && b.y1 <= 416.0,
+            clip(&ctx, "settings-content-clip").contains(pos(b)),
             "popup anchor not visible before pressing: {b:?}"
         );
         let p = pos(b);
         frame(&mut app, pointer(p, true));
         frame(&mut app, pointer(p, false));
+        for _ in 0..4 {
+            out = frame(&mut app, vec![]);
+        }
+        assert!(popup(&out), "visible anchor must open before scrolling");
+        // Wheel over the content column away from the popup, exactly as a user
+        // can do while the dropdown is open.
+        let viewport = clip(&ctx, "settings-content-clip");
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(viewport.left() + 20.0, viewport.center().y)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -500.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
         for _ in 0..20 {
             out = frame(&mut app, vec![]);
         }
         let last = combo(&out);
         assert!(
-            last.y1 <= 24.0,
+            pos(last).y < clip(&ctx, "settings-content-clip").top(),
             "fixture failed to move anchor above scroll viewport: {last:?}"
         );
         assert!(
@@ -5481,10 +5920,24 @@ mod tests {
         frame(
             &mut app,
             vec![
-                egui::Event::PointerMoved(egui::pos2(490.0, 370.0)),
+                egui::Event::PointerMoved(clip(&ctx, "settings-content-clip").center()),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, 350.0),
+                    delta: egui::vec2(0.0, 500.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..20 {
+            out = frame(&mut app, vec![]);
+        }
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(clip(&ctx, "settings-content-clip").center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -130.0),
                     modifiers: egui::Modifiers::NONE,
                 },
             ],
@@ -5493,7 +5946,10 @@ mod tests {
             out = frame(&mut app, vec![]);
         }
         let b = combo(&out);
-        assert!(b.y0 >= 24.0 && b.y1 <= 416.0, "reopened anchor not visible");
+        assert!(
+            clip(&ctx, "settings-content-clip").contains(pos(b)),
+            "reopened anchor not visible"
+        );
         let p = pos(b);
         frame(&mut app, pointer(p, true));
         out = frame(&mut app, pointer(p, false));
@@ -5531,7 +5987,7 @@ mod tests {
         assert_eq!(app.draft.changes().unwrap().len(), 1);
         assert_eq!(
             std::fs::read_to_string(paths.neon_toml_path()).unwrap(),
-            "schema_version=2\n"
+            saved
         );
     }
 }

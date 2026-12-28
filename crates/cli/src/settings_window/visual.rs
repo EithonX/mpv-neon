@@ -3,17 +3,22 @@ use crate::InstallPaths;
 use eframe::egui::{self, Color32, RichText};
 
 pub(super) fn accent() -> Color32 {
-    Color32::from_rgb(255, 130, 50)
+    Color32::from_rgb(255, 140, 72)
 }
 
-pub(super) fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(
-        RichText::new(text)
-            .strong()
-            .color(Color32::from_rgb(18, 18, 20)),
-    )
-    .fill(accent())
-    .stroke(egui::Stroke::NONE)
+pub(super) fn primary<'a>(ui: &egui::Ui, text: &'a str) -> egui::Button<'a> {
+    let (foreground, fill) = if ui.visuals().dark_mode {
+        (
+            Color32::from_rgb(22, 23, 25),
+            Color32::from_rgb(238, 238, 240),
+        )
+    } else {
+        (
+            Color32::from_rgb(248, 248, 249),
+            Color32::from_rgb(34, 36, 38),
+        )
+    };
+    egui::Button::new(RichText::new(text).strong().color(foreground)).fill(fill)
 }
 
 pub(super) fn style(ctx: &egui::Context) {
@@ -21,20 +26,25 @@ pub(super) fn style(ctx: &egui::Context) {
         ctx.style_mut_of(theme, |style| {
             let v = &mut style.visuals;
             let dark = theme == egui::Theme::Dark;
-            let (base, panel, hover, line, text, muted) = if dark {
-                (0x121214, 0x1a1a1e, 0x29292f, 0x34343b, 0xf3f3f5, 0xb1b1bb)
+            let (base, rail, field, hover, line, text, muted) = if dark {
+                (
+                    0x151617, 0x121314, 0x252627, 0x303132, 0x313335, 0xf1f1ef, 0xa6aaad,
+                )
             } else {
-                (0xf8f8fa, 0xffffff, 0xececf1, 0xd7d7df, 0x18181c, 0x62626d)
+                (
+                    0xfafafa, 0xf1f2f2, 0xedeef0, 0xe2e4e5, 0xd2d5d6, 0x202224, 0x555c60,
+                )
             };
             let rgb = |x: u32| Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, x as u8);
             v.panel_fill = rgb(base);
-            v.window_fill = rgb(panel);
-            v.extreme_bg_color = rgb(base);
-            v.faint_bg_color = rgb(panel);
+            v.window_fill = rgb(if dark { 0x202224 } else { 0xffffff });
+            v.extreme_bg_color = rgb(field);
+            v.faint_bg_color = rgb(rail);
             v.override_text_color = Some(rgb(text));
             v.text_cursor.stroke.color = rgb(text);
             v.weak_text_color = Some(rgb(muted));
             v.error_fg_color = rgb(if dark { 0xf38c88 } else { 0xb42318 });
+            v.warn_fg_color = rgb(if dark { 0xffb484 } else { 0x8b461f });
             v.hyperlink_color = rgb(text);
             v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, rgb(muted));
             v.widgets.noninteractive.bg_fill = rgb(base);
@@ -46,11 +56,11 @@ pub(super) fn style(ctx: &egui::Context) {
                 &mut v.widgets.active,
                 &mut v.widgets.open,
             ] {
-                state.bg_fill = rgb(panel);
-                state.weak_bg_fill = rgb(base);
+                state.bg_fill = rgb(field);
+                state.weak_bg_fill = rgb(field);
                 state.bg_stroke = egui::Stroke::new(1.0_f32, rgb(line));
                 state.fg_stroke.color = rgb(text);
-                state.corner_radius = 6.into();
+                state.corner_radius = 5.into();
             }
             v.widgets.hovered.weak_bg_fill = rgb(hover);
             v.widgets.hovered.bg_fill = rgb(hover);
@@ -58,12 +68,12 @@ pub(super) fn style(ctx: &egui::Context) {
             let focus = if dark {
                 accent()
             } else {
-                Color32::from_rgb(165, 67, 9)
+                Color32::from_rgb(160, 67, 13)
             };
             v.widgets.active.bg_stroke.color = focus;
-            v.selection.bg_fill = rgb(hover);
+            v.selection.bg_fill = rgb(if dark { 0x2b2d2e } else { 0xe0e3e4 });
             v.selection.stroke.color = focus;
-            v.window_corner_radius = 8.into();
+            v.window_corner_radius = 7.into();
             v.menu_corner_radius = 6.into();
             v.window_stroke = egui::Stroke::new(1.0_f32, rgb(line));
             v.window_shadow = egui::epaint::Shadow::NONE;
@@ -97,9 +107,9 @@ pub(super) fn style(ctx: &egui::Context) {
 
 pub(super) fn line_color(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
-        Color32::from_rgb(38, 38, 43)
+        Color32::from_rgb(49, 51, 53)
     } else {
-        Color32::from_rgb(226, 226, 232)
+        Color32::from_rgb(210, 213, 214)
     }
 }
 
@@ -114,21 +124,18 @@ pub(super) fn hairline(ui: &mut egui::Ui) {
 }
 
 pub(super) fn section(ui: &mut egui::Ui, name: &str) {
-    ui.add_space(14.0);
-    ui.label(RichText::new(name).font(egui::FontId::new(13.0, heading_family())));
-    ui.add_space(5.0);
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new(name)
+            .font(egui::FontId::new(12.0, heading_family()))
+            .weak(),
+    );
+    ui.add_space(3.0);
 }
 
 pub(super) fn settings_surface(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(egui::Stroke::new(1.0_f32, line_color(ui)))
-        .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(14, 5))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            contents(ui);
-        });
+    // Settings groups use the content column itself, not another boxed surface.
+    contents(ui);
 }
 
 pub(super) fn centered_column(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
@@ -150,7 +157,7 @@ pub(super) fn switch(
     name: &str,
     id: egui::Id,
 ) -> egui::Response {
-    let (_, rect) = ui.allocate_space(egui::vec2(78.0, 32.0));
+    let (_, rect) = ui.allocate_space(egui::vec2(44.0, 32.0));
     let mut response = ui
         .interact(rect, id.with("switch"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -163,27 +170,31 @@ pub(super) fn switch(
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, name)
     });
     let track = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 19.0, rect.center().y),
-        egui::vec2(38.0, 21.0),
+        egui::pos2(rect.right() - 17.0, rect.center().y),
+        egui::vec2(34.0, 20.0),
     );
+    let on_fill = if ui.visuals().dark_mode {
+        Color32::from_rgb(210, 212, 213)
+    } else {
+        Color32::from_rgb(71, 77, 81)
+    };
     let border = if response.has_focus() {
         ui_accent(ui)
+    } else if *value {
+        on_fill
     } else {
-        line_color(ui)
+        Color32::from_rgb(114, 119, 122)
     };
     let fill = if *value {
-        ui_accent(ui)
+        on_fill
     } else if response.hovered() {
         ui.visuals().widgets.hovered.bg_fill
     } else {
         ui.visuals().panel_fill
     };
-    let light_track =
-        (0.299 * f32::from(fill.r()) + 0.587 * f32::from(fill.g()) + 0.114 * f32::from(fill.b()))
-            > 140.0;
     ui.painter().rect(
         track,
-        11.0,
+        10.0,
         fill,
         egui::Stroke::new(
             if response.has_focus() {
@@ -196,26 +207,19 @@ pub(super) fn switch(
         egui::StrokeKind::Inside,
     );
     let t = ui.ctx().animate_bool(response.id, *value);
-    let x = egui::lerp(track.left() + 10.5..=track.right() - 10.5, t);
+    let x = egui::lerp(track.left() + 10.0..=track.right() - 10.0, t);
     ui.painter().circle_filled(
         egui::pos2(x, track.center().y),
-        7.0,
+        6.0,
         if *value {
-            if light_track {
-                Color32::from_rgb(24, 24, 28)
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(29, 32, 33)
             } else {
                 Color32::WHITE
             }
         } else {
             ui.visuals().weak_text_color()
         },
-    );
-    ui.painter().text(
-        egui::pos2(track.left() - 8.0, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        if *value { "On" } else { "Off" },
-        egui::FontId::proportional(11.5),
-        ui.visuals().weak_text_color(),
     );
     response
 }
@@ -270,6 +274,55 @@ pub(super) fn about_link(ui: &mut egui::Ui, title: &str, url: &str) {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
     hairline(ui);
+}
+
+pub(super) fn preference_help(ui: &mut egui::Ui, name: &str, detail: &str) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(25.0, 28.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!("About {name}"),
+        )
+    });
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect.shrink(3.0), 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            4.0,
+            egui::Stroke::new(1.0_f32, ui_accent(ui)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let c = rect.center();
+    let color = ui.visuals().weak_text_color();
+    ui.painter()
+        .circle_stroke(c, 6.0, egui::Stroke::new(1.0_f32, color));
+    ui.painter()
+        .circle_filled(c + egui::vec2(0.0, -2.5), 0.8, color);
+    ui.painter().line_segment(
+        [c + egui::vec2(0.0, -0.5), c + egui::vec2(0.0, 3.0)],
+        egui::Stroke::new(1.1_f32, color),
+    );
+    let popup_id = egui::Popup::default_response_id(&response);
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_max_width(280.0);
+        ui.set_min_width(250.0);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.label(RichText::new(name).strong());
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(detail).size(12.5)).wrap());
+        });
+    });
+    if !response.interact_rect.contains(response.rect.center())
+        && egui::Popup::is_id_open(ui.ctx(), popup_id)
+    {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+    }
 }
 
 pub(super) fn clear_search_button(ui: &mut egui::Ui) -> egui::Response {
@@ -436,7 +489,7 @@ pub(super) fn nav_icon(ui: &egui::Ui, page: Page, c: egui::Pos2, color: Color32)
 
 pub(super) fn nav_row(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 33.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 31.0), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -448,17 +501,7 @@ pub(super) fn nav_row(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Resp
     });
     if active || response.hovered() {
         ui.painter()
-            .rect_filled(rect, 6.0, ui.visuals().selection.bg_fill);
-    }
-    if active {
-        ui.painter().rect_filled(
-            egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 1.0, rect.center().y),
-                egui::vec2(2.0, 13.0),
-            ),
-            1.0,
-            ui_accent(ui),
-        );
+            .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -483,7 +526,11 @@ pub(super) fn nav_row(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Resp
         egui::pos2(rect.left() + 32.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         page.name(),
-        egui::FontId::proportional(13.0),
+        if active {
+            egui::FontId::new(13.0, heading_family())
+        } else {
+            egui::FontId::proportional(13.0)
+        },
         color,
     );
     response
@@ -491,6 +538,17 @@ pub(super) fn nav_row(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Resp
 
 pub(super) fn heading_family() -> egui::FontFamily {
     egui::FontFamily::Name("neon-heading".into())
+}
+
+pub(super) fn about_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    ctx.load_texture(
+        "mpv-about-artwork",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [256, 256],
+            include_bytes!("../../assets/mpv-icon-256.rgba"),
+        ),
+        egui::TextureOptions::LINEAR,
+    )
 }
 
 pub(super) fn settings_icon() -> egui::IconData {
