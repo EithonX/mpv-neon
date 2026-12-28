@@ -502,23 +502,72 @@ function M.draw_text(x, y, text, opts)
     )
 end
 
+-- Choose a nonoverlapping child beside its immediate parent whenever possible.
+-- If the cascade has run out of space, retire the obscured older prefix instead
+-- of leaving a hover target that cannot open. The logical breadcrumb survives.
+function M.place_child(panels, parent_idx, first_visible, child, row_y, osd_w, osd_h)
+    local parent = panels[parent_idx]
+    local gap = M.scaled(4, parent.scale)
+    local margin = 12
+    local y = math.max(margin, math.min(row_y, osd_h - child.h - margin))
+    local right = parent.x + parent.w + gap
+    local left = parent.x - child.w - gap
+    local placements = { {x=right, side="right"}, {x=left, side="left"} }
+    local best
+    for _, candidate in ipairs(placements) do
+        local x = candidate.x
+        if x >= margin and x + child.w <= osd_w - margin then
+            local first = first_visible
+            for i = first_visible, parent_idx - 1 do
+                local other = panels[i]
+                if x < other.x + other.w + gap and x + child.w + gap > other.x
+                    and y < other.y + other.h + gap and y + child.h + gap > other.y then
+                    first = i + 1
+                end
+            end
+            candidate.first = first
+            if not best or first < best.first
+                or (first == best.first and candidate.side == parent.side and best.side ~= parent.side) then
+                best = candidate
+            end
+        end
+    end
+    if best then
+        return best.x, y, best.first, best.side, false
+    end
+    -- A genuinely compact viewport can only fit one panel. The transition
+    -- keeps its parent in the breadcrumb history and never drops the action.
+    return math.max(margin, math.min(parent.x, osd_w - child.w - margin)),
+        math.max(margin, math.min(parent.y, osd_h - child.h - margin)),
+        parent_idx + 1, nil, true
+end
+
 function M.point_in_corridor(px, py, parent_rect, child_rect)
-    if not parent_rect or not child_rect then
-        return false
-    end
+    if not parent_rect or not child_rect or child_rect.stacked then return false end
     local left, right = parent_rect, child_rect
-    if child_rect.x < parent_rect.x then
-        left, right = child_rect, parent_rect
-    end
-    local min_x = left.x + left.w
-    local max_x = right.x
-    if min_x > max_x then
-        return false
-    end
-    local slack = 28
+    if child_rect.x < parent_rect.x then left, right = child_rect, parent_rect end
+    local min_x, max_x = left.x + left.w, right.x
+    if min_x > max_x then return false end
+    local slack = M.scaled(24, parent_rect.scale)
     local min_y = math.min(parent_rect.y, child_rect.y) - slack
     local max_y = math.max(parent_rect.y + parent_rect.h, child_rect.y + child_rect.h) + slack
     return px >= min_x and px <= max_x and py >= min_y and py <= max_y
+end
+
+-- A short grace period protects diagonal approach to a vertically shifted
+-- child. This tests the triangle from the last stable parent-row pointer to
+-- the child's facing edge, and works identically for a leftward cascade.
+function M.points_toward_child(px, py, anchor, parent, child)
+    if not anchor or not child or child.stacked then return false end
+    local edge = child.x > parent.x and child.x or child.x + child.w
+    local span = edge - anchor.x
+    if math.abs(span) < 1 then return false end
+    local fraction = (px - anchor.x) / span
+    if fraction <= 0 or fraction > 1 then return false end
+    local slack = M.scaled(16, parent.scale)
+    local top = anchor.y + fraction * (child.y - slack - anchor.y)
+    local bottom = anchor.y + fraction * (child.y + child.h + slack - anchor.y)
+    return py >= top and py <= bottom
 end
 
 function M.point_in_rect(px, py, rect)
@@ -613,7 +662,7 @@ function M.back_rect(panel)
     return {x=panel.x + pad, y=panel.y + pad, w=M.scaled(32, panel.scale), h=height}
 end
 
-function M.render_panel(panel, accent_hex, marquee_offset)
+function M.render_panel(panel, accent_hex, marquee_offset, child)
     local lines = {}
     local scale = panel.scale or 1
     local x, y, w, h = panel.x, panel.y, panel.w, panel.h
@@ -748,7 +797,8 @@ function M.render_panel(panel, accent_hex, marquee_offset)
             end
 
             if item.submenu then
-                lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_item) / 2), "›", {
+                local opens_left=child and child.side=="left" and child.parent_key==(item.key or item.submenu)
+                lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_item) / 2), opens_left and "‹" or "›", {
                     font = M.FONT_UI, size = font_item, color = M.TOKENS.muted, align = 9,
                 })
             end

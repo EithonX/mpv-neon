@@ -24,6 +24,7 @@ local osd_w, osd_h, mouse_x, mouse_y = 1920, 1080, 960, 540
 local now, idle, mock_json = 100, false, nil
 local timers, commands, periodic = {}, {}, 0
 local flushed_search_keys=false
+local cursor_section={enables=0,clears=0,areas=0}
 package.loaded["mp"] = {
     create_osd_overlay = function()
         local ov = { data = "", updates=0, update = function(self) self.updates=self.updates+1; return {} end, remove = function() end }
@@ -37,6 +38,25 @@ package.loaded["mp"] = {
     add_forced_key_binding = function(k, n, f, o) keys[n] = f key_opts[n] = o end,
     remove_key_binding = function(n) keys[n] = nil end,
     flush_keybindings = function() flushed_search_keys=keys["neon-search-slot"]~=nil and keys["neon-search-esc"]~=nil end,
+    set_key_bindings = function(items,name)
+        assert(name=="neon-cursor-owner" and #items==0)
+        cursor_section.registered=true
+    end,
+    set_mouse_area = function(x,y,w,h,name)
+        assert(x==0 and y==0 and name=="neon-cursor-owner")
+        cursor_section.w,cursor_section.h=w,h
+        cursor_section.areas=cursor_section.areas+1
+    end,
+    enable_key_bindings = function(name,flags)
+        assert(name=="neon-cursor-owner" and flags=="allow-vo-dragging")
+        cursor_section.enabled=true
+        cursor_section.enables=cursor_section.enables+1
+    end,
+    disable_key_bindings = function(name)
+        assert(name=="neon-cursor-owner")
+        cursor_section.enabled=false
+        cursor_section.clears=cursor_section.clears+1
+    end,
     get_osd_size = function() return osd_w, osd_h end,
     get_property_bool = function(k) if k == "idle-active" then return idle end return props[k] or false end,
     get_property_number = function(k, d) return props[k] or (k=="playlist-count" and #props.playlist) or d or 0 end,
@@ -1247,6 +1267,53 @@ handlers["neon-sub-search-toggle"]() events["start-file"]()
 check("start-file closes search", keys["neon-search-esc"]==nil)
 idle=true observers["idle-active"]("idle-active",true)
 check("hub keys bound idle", keys["neon-hub-enter"]~=nil)
+do
+    local home=overlays[2].data
+    props["user-data/osc/visibility"]="auto"
+    observers["user-data/osc/visibility"]("user-data/osc/visibility","auto")
+    local function osc_command(mode)
+        for i=#commands,1,-1 do
+            local c=commands[i]
+            if c[1]=="script-message" and c[2]=="osc-visibility" then return c[3]==mode end
+        end
+        return false
+    end
+    check("Neon-owned idle suppresses the competing controller",osc_command("never"))
+    check("idle home owns cursor visibility without consuming input",cursor_section.enabled
+        and cursor_section.w==osd_w and cursor_section.h==osd_h)
+    local cache_calls,old_home=0,Widgets.render_idle_hub
+    Widgets.render_idle_hub=function(...) cache_calls=cache_calls+1;return old_home(...) end
+    for _=1,10 do observers["osd-dimensions"]("osd-dimensions",nil) end
+    Widgets.render_idle_hub=old_home
+    check("unchanged idle home geometry reuses rendered surface",cache_calls==0)
+    local enables,areas=cursor_section.enables,cursor_section.areas
+    handlers["neon-menu-open-here"]()
+    check("idle to menu transfers cursor ownership without toggling the section",
+        cursor_section.enables==enables and cursor_section.areas==areas)
+    check("idle menu keeps the home rendered underneath",overlays[2].data:sub(1,#home)==home
+        and not keys["neon-hub-enter"] and overlays[1].z>0)
+    close_all()
+    check("idle menu close restores home input without restoring competing OSC",keys["neon-hub-enter"] and osc_command("never"))
+    idle=false
+    observers["idle-active"]("idle-active",false)
+    advance(.01)
+    check("leaving idle restores the prior controller visibility",osc_command("auto"))
+    check("loaded playback has no Neon cursor lease",not cursor_section.enabled
+        and cursor_section.w==0 and cursor_section.h==0)
+    local old_w,old_h=osd_w,osd_h
+    handlers["neon-menu-open-here"]()
+    check("loaded menu owns cursor without changing cursor-autohide option",cursor_section.enabled
+        and props["cursor-autohide"]==nil)
+    set_osd(700,400)
+    observers["osd-dimensions"]("osd-dimensions",nil)
+    check("cursor ownership follows live viewport",cursor_section.w==700 and cursor_section.h==400)
+    close_all()
+    check("menu close releases blank cursor section",not cursor_section.enabled)
+    set_osd(old_w,old_h)
+    props["user-data/osc/visibility"]=nil
+    idle=true
+    observers["idle-active"]("idle-active",true)
+end
 keys["neon-hub-end"]() keys["neon-hub-down"]() keys["neon-hub-up"]() keys["neon-hub-home"]()
 mouse_x,mouse_y=10,10 keys["neon-hub-wheel-down"]()
 local hist_a={path="/tmp/a.mkv",title="A",time_pos=18,duration=40}
@@ -2715,14 +2782,27 @@ do
     p=open_stub(50,50)
     mouse_x,mouse_y=row_xy(p,3)
     act(function() keys["neon-menu-move"]({event="press"}) end)
-    advance(.2)
-    check("compact hover never replaces the active page", top().id=="root")
+    act(function() advance(.2) end)
+    check("compact hover displays the active child instead of silently refusing", #panels()==1 and top().id=="child")
     local leaves=ran.leaf or 0
     act(function() keys["neon-menu-click"]({event="down"}) end)
-    check("compact click explicitly opens child", top().id=="child")
     act(function() keys["neon-menu-click"]({event="up"}) end)
     act(function() keys["neon-menu-click"]({event="down"}) end)
-    check("same-point double click cannot activate a new page", (ran.leaf or 0)==leaves and keys["neon-menu-esc"]~=nil)
+    check("same-point click after compact hover cannot activate a new page", (ran.leaf or 0)==leaves and keys["neon-menu-esc"]~=nil)
+    mouse_x,mouse_y=row_xy(top(),1)
+    act(function() keys["neon-menu-move"]({event="press"}) end)
+    if top().id=="child" and keys["neon-menu-click"] then
+        advance(1)
+        act(function() keys["neon-menu-click"]({event="down"}) end)
+    end
+    check("deliberate click on compact child still activates", (ran.leaf or 0)==leaves+1)
+    close_all()
+    p=open_stub(50,50)
+    mouse_x,mouse_y=row_xy(p,3)
+    act(function() keys["neon-menu-click"]({event="down"}) end)
+    check("compact explicit click also opens child", top().id=="child")
+    act(function() keys["neon-menu-left"]({event="press"}) end)
+    check("compact explicit back keeps original parent selection",top().id=="root" and top().selected==3)
     close_all()
     set_osd(1920,1080)
     p=open_stub(1800,900)
@@ -2736,6 +2816,59 @@ do
     act(function() observers["osd-dimensions"]("osd-dimensions",nil) end)
     check("expanding restores nonoverlapping cascade", #panels()==2 and top().id=="child" and on_screen(top()))
     close_all()
+    -- Both directional cascades must keep the pointer-facing parent visible.
+    -- If a third panel has no free side, retire only the older pane it covers.
+    for _,side in ipairs({"right","left"}) do
+        local right=side=="right"
+        set_osd(560,720)
+        p=open_stub(right and 555 or 5,690)
+        mouse_x,mouse_y=row_xy(p,3)
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        act(function() advance(.14) end)
+        local first_child=top()
+        check("corner hover opens inward "..side,#panels()==2 and first_child.id=="child"
+            and (right and first_child.x<p.x or not right and first_child.x>p.x) and on_screen(first_child))
+        mouse_x,mouse_y=row_xy(first_child,2)
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        act(function() advance(.14) end)
+        local grand=top()
+        check("third hover flips to available side "..side,#panels()==2 and panels()[1].id=="child"
+            and grand.id=="grand" and (right and grand.x>first_child.x or not right and grand.x<first_child.x)
+            and on_screen(grand) and (grand.x>=first_child.x+first_child.w or grand.x+grand.w<=first_child.x))
+        act(function() keys["neon-menu-left"]({event="press"}) end)
+        check("back restores retired prefix "..side,#panels()==2 and panels()[1].id=="root" and top().id=="child")
+        act(function() keys["neon-menu-esc"]({event="press"}) end)
+        check("escape restores exact parent row "..side,#panels()==1 and top().id=="root" and top().selected==3)
+        close_all()
+    end
+
+    for _,side in ipairs({"right","left"}) do
+        local right=side=="right"
+        set_osd(1280,720)
+        p=open_stub(right and 100 or 1270,200)
+        local rx,ry=row_xy(p,3)
+        mouse_x,mouse_y=right and p.x+40 or p.x+p.w-40,ry
+        local anchor={x=mouse_x,y=mouse_y}
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        act(function() advance(.14) end)
+        local c=top()
+        mouse_x=right and p.x+p.w-18 or p.x+18
+        local _,beta_y=row_xy(p,4)
+        mouse_y=beta_y
+        check("pointer corridor is directional "..side,R.points_toward_child(mouse_x,mouse_y,anchor,p,c))
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        act(function() advance(.13) end)
+        check("diagonal transit does not prematurely close child "..side,top().id=="child")
+        mouse_x=right and p.x+p.w+1 or p.x-1
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        mouse_x,mouse_y=row_xy(c,1)
+        act(function() keys["neon-menu-move"]({event="press"}) end)
+        act(function() advance(.4) end)
+        check("entering child cancels pending sibling switch "..side,top().id=="child")
+        close_all()
+    end
+    close_all()
+    set_osd(1920,1080)
     Pages.build_page=orig_build
     set_tracks(1,1,false)
     props.sid=101

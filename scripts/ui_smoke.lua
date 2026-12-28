@@ -61,6 +61,8 @@ package.loaded["mp"] = {
     add_forced_key_binding = function(k, n, f) keys[n] = f end,
     remove_key_binding = function(n) keys[n] = nil end,
     flush_keybindings = function() end,
+    set_key_bindings = noop, set_mouse_area = noop,
+    enable_key_bindings = noop, disable_key_bindings = noop,
     get_osd_size = function() return osd_width, osd_height end,
     get_property_bool = function(k) return props[k] == true end,
     get_property_number = function(k, def) return props[k] or def or 0 end,

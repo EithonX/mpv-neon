@@ -8,6 +8,7 @@ local Widgets = require "widgets"
 
 local menu_ov = mp.create_osd_overlay("ass-events")
 local widget_ov = mp.create_osd_overlay("ass-events")
+menu_ov.z = 10
 
 local overlay_frames={}
 local function submit_overlay(overlay,w,h,data)
@@ -93,8 +94,47 @@ local function sync_display_title()
 end
 clear_display_title()
 
+local function osd_dims()
+    local w, h = mp.get_osd_size()
+    local real = w and h and w > 0 and h > 0
+    return (w and w > 0) and w or 1280, (h and h > 0) and h or 720, real
+end
+
+local function modal_fits()
+    return R.modal_fits(osd_dims())
+end
+
+local function owns_idle_surface(idle,w,h)
+    return idle and not (telemetry and telemetry.idle_hub == false) and R.modal_fits(w,h)
+end
+
 local pause_indicator_hidden
 local osc_hidden, osc_restore, osc_release_timer = false, nil, nil
+local cursor_owner = {name="neon-cursor-owner"}
+
+local function sync_cursor_owner(active,w,h)
+    local owner=cursor_owner
+    if active then
+        if not owner.registered then
+            -- An empty section claims only cursor visibility, not mouse
+            -- bindings. mpv's ordinary forced-key sections permit autohide.
+            mp.set_key_bindings({},owner.name)
+            owner.registered=true
+        end
+        if not owner.enabled or owner.w~=w or owner.h~=h then
+            mp.set_mouse_area(0,0,w,h,owner.name)
+            owner.w,owner.h=w,h
+        end
+        if not owner.enabled then
+            mp.enable_key_bindings(owner.name,"allow-vo-dragging")
+            owner.enabled=true
+        end
+    elseif owner.enabled then
+        mp.disable_key_bindings(owner.name)
+        mp.set_mouse_area(0,0,0,0,owner.name)
+        owner.enabled=false
+    end
+end
 
 local function suppress_osc(mode)
     if mode ~= "auto" and mode ~= "always" and mode ~= "never" then return end
@@ -108,14 +148,15 @@ mp.observe_property("user-data/osc/visibility", "native", function(_, mode)
     if osc_hidden then suppress_osc(mode) end
 end)
 
-local function sync_modal_overlays()
+local function sync_modal_overlays(w,h,real,idle_owned)
     local hidden = menu_open or search_open or locked or Pages.input_active()
+    sync_cursor_owner(real and not locked and (hidden or idle_owned),w,h)
     if hidden ~= pause_indicator_hidden then
         if mp.set_property_bool("user-data/neon/pause-indicator-hidden", hidden) then
             pause_indicator_hidden = hidden
         end
     end
-    if hidden then
+    if hidden or idle_owned then
         if osc_release_timer then
             osc_release_timer:kill()
             osc_release_timer = nil
@@ -255,21 +296,6 @@ local function parse_json_prop(val)
     return nil
 end
 
-local function osd_dims()
-    local w, h = mp.get_osd_size()
-    return (w and w > 0) and w or 1280, (h and h > 0) and h or 720
-end
-
-local function modal_fits()
-    return R.modal_fits(osd_dims())
-end
-
-local function idle_hub_enabled()
-    if telemetry and telemetry.idle_hub == false then
-        return false
-    end
-    return true
-end
 
 local function current_accent()
     if telemetry and telemetry.accent_color and telemetry.accent_color ~= "" then
@@ -465,9 +491,36 @@ local function skip_visibility(visible)
     end
 end
 
+local home_cache
+local function rendered_home(w,h,modal)
+    local accent=current_accent()
+    local show_history=not (telemetry and telemetry.hub_history==false)
+    local cache=home_cache
+    if not cache or cache.w~=w or cache.h~=h or cache.history~=history_entries
+        or cache.selected~=hub_selected or cache.focus~=hub_focus_key or cache.accent~=accent
+        or cache.show_history~=show_history or cache.failure~=open_failure.message
+        or cache.update_available~=Widgets.update_available then
+        local txt,hits,selected=Widgets.render_idle_hub(history_entries,hub_selected,w,h,
+            telemetry,hub_focus_key,open_failure.message)
+        cache={w=w,h=h,history=history_entries,selected=selected,focus=hits[selected] and hits[selected].key,
+            accent=accent,show_history=show_history,failure=open_failure.message,
+            update_available=Widgets.update_available,txt=txt,hits=hits}
+        home_cache=cache
+    end
+    if modal and cache.txt~="" then
+        -- Retain the home surface below the active dialog, including
+        -- its opaque backdrop over ModernZ's own idle logo.
+        cache.dimmed=cache.dimmed or cache.txt.."\n"..R.draw_round_rect(0,0,w,h,0,R.TOKENS.backdrop,"CC")
+        return cache.dimmed,cache.hits,cache.selected
+    end
+    return cache.txt,cache.hits,cache.selected
+end
+
 render_widgets = function()
-    sync_modal_overlays()
-    local osd_w, osd_h = osd_dims()
+    local osd_w, osd_h, real = osd_dims()
+    local idle=mp.get_property_bool("idle-active",false)
+    local idle_owned=owns_idle_surface(idle,osd_w,osd_h)
+    sync_modal_overlays(osd_w,osd_h,real,idle_owned)
     local parts = {}
     skip_rect = nil
     hub_focus_key = hub_hits[hub_selected] and hub_hits[hub_selected].key or hub_focus_key
@@ -477,30 +530,30 @@ render_widgets = function()
     local hub_visible = false
 
     if not menu_open and not search_open and not locked and not Pages.input_active()
-        and not mp.get_property_bool("idle-active",false) then
+        and not idle then
         local hud = Widgets.render_hud(telemetry, osd_w, osd_h)
         if hud ~= "" then parts[#parts + 1] = hud end
+    end
+
+    local modal = menu_open or search_open or locked or Pages.input_active()
+    if idle_owned then
+        local txt, hits, selected = rendered_home(osd_w,osd_h,modal)
+        if txt ~= "" then
+            parts[#parts + 1] = txt
+            hub_selected = selected
+            hub_focus_key = hits[selected] and hits[selected].key
+            if not modal then hub_hits,hub_visible=hits,true end
+        end
+    else
+        home_cache=nil
     end
 
     if search_open then
         local txt, hits, rect = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry, search_slot)
         parts[#parts + 1] = txt
         search_hits, search_rect = hits, rect
-    elseif not menu_open and not locked and not Pages.input_active() then
-        local idle = mp.get_property_bool("idle-active", false)
-        if idle and idle_hub_enabled() and R.modal_fits(osd_w,osd_h) then
-            if hub_selected < 1 then
-                hub_selected = 1
-            end
-            local txt, hits, selected = Widgets.render_idle_hub(history_entries, hub_selected, osd_w, osd_h, telemetry,hub_focus_key,open_failure.message)
-            if txt ~= "" then
-                parts[#parts + 1] = txt
-                hub_hits = hits
-                hub_visible = true
-                hub_selected=selected
-                hub_focus_key=hub_hits[hub_selected] and hub_hits[hub_selected].key
-            end
-        elseif idle and open_failure.message then
+    elseif not modal and not hub_visible then
+        if idle and open_failure.message then
             local font = R.scaled(20, R.scale_for(osd_h))
             parts[#parts+1] = R.draw_text(osd_w/2, osd_h/2,
                 R.fit_text(open_failure.message, font, math.max(0, osd_w-40)),
@@ -534,43 +587,24 @@ render_widgets = function()
 end
 
 local function visible_start(last)
-    for i = last or #panels, 2, -1 do
-        if panels[i].stacked then return i end
-    end
-    return 1
+    local panel = panels[last or #panels]
+    return panel and panel.visible_from or 1
 end
 
 local function position_child(parent_idx, item_idx, child)
     local parent = panels[parent_idx]
     local osd_w, osd_h = osd_dims()
-    local gap = 4
-    local row=math.max(parent.scroll,math.min(item_idx,parent.scroll+parent.max_rows-1))
-    local rect=R.panel_row_rect(parent,row)
-    local row_y=rect and rect.y or parent.y+parent.pad+parent.header_h
-    child.y = math.max(12, math.min(row_y, osd_h - child.h - 12))
+    local row = math.max(parent.scroll, math.min(item_idx, parent.scroll + parent.max_rows - 1))
+    local rect = R.panel_row_rect(parent, row)
+    local row_y = rect and rect.y or parent.y + parent.pad + parent.header_h
     child.back = true
-    child.stacked = false
-    for _, x in ipairs({parent.x + parent.w + gap, parent.x - child.w - gap}) do
-        local clear = x >= 12 and x + child.w <= osd_w - 12
-        for i = visible_start(parent_idx), parent_idx do
-            local other = panels[i]
-            if x < other.x + other.w + gap and x + child.w + gap > other.x then
-                clear = false
-            end
-        end
-        if clear then
-            child.x = x
-            return
-        end
-    end
-    child.stacked = true
-    child.x = math.max(12, math.min(parent.x, osd_w - child.w - 12))
-    child.y = math.max(12, math.min(parent.y, osd_h - child.h - 12))
+    child.x, child.y, child.visible_from, child.side, child.stacked =
+        R.place_child(panels, parent_idx, visible_start(parent_idx), child, row_y, osd_w, osd_h)
 end
 
 local function render_menus()
-    sync_modal_overlays()
-    local osd_w, osd_h = osd_dims()
+    local osd_w, osd_h, real = osd_dims()
+    sync_modal_overlays(osd_w,osd_h,real,owns_idle_surface(mp.get_property_bool("idle-active",false),osd_w,osd_h))
     if not menu_open or #panels == 0 then
         submit_overlay(menu_ov,osd_w,osd_h,"")
         return
@@ -578,7 +612,7 @@ local function render_menus()
     local accent = current_accent()
     local parts = {}
     for i = visible_start(), #panels do
-        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and accent or nil, marquee_offset)
+        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and accent or nil, marquee_offset, panels[i+1])
     end
     submit_overlay(menu_ov,osd_w,osd_h,table.concat(parts,"\n"))
 end
@@ -788,9 +822,12 @@ local function cancel_hover_switch()
 end
 
 local function clear_hover()
+    local changed=false
     for _, panel in ipairs(panels) do
+        if panel.hovered then changed=true end
         panel.hovered = nil
     end
+    return changed
 end
 
 local function ensure_scroll(panel)
@@ -963,11 +1000,6 @@ local function open_child_submenu(parent_idx, item_idx, origin)
     if item.queue_id then Pages.queue_item = item.queue_id end
     local child = layout_panel(item.submenu or "queue_item", parent.x, parent.y)
     position_child(parent_idx, item_idx, child)
-    if origin == "hover" and child.stacked then
-        while #panels > parent_idx do table.remove(panels) end
-        render_menus()
-        return
-    end
     if item.snapshot then
         Pages.confirm_clear(item.snapshot)
         child = layout_panel(item.submenu, parent.x, parent.y)
@@ -980,11 +1012,14 @@ local function open_child_submenu(parent_idx, item_idx, origin)
     panels[#panels + 1] = child
     typeahead_buffer, typeahead_until = "", 0
     if child.stacked then
-        if origin == "pointer" then
+        if origin == "pointer" or origin == "hover" then
             local mx, my = mp.get_mouse_pos()
             menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
         end
         note_keyboard_input()
+    elseif origin == "pointer" or origin == "hover" then
+        local mx, my = mp.get_mouse_pos()
+        parent.aim = {x=mx, y=my, until_time=mp.get_time()+.28}
     end
     marquee_offset = 0
     render_menus()
@@ -992,11 +1027,11 @@ end
 
 local function pop_panel(from_pointer)
     if #panels <= 1 then return end
-    local was_stacked = panels[#panels].stacked
+    local restored_prefix = visible_start() > visible_start(#panels-1)
     table.remove(panels)
     typeahead_buffer, typeahead_until = "", 0
     menu_entry_guard = nil
-    if from_pointer and was_stacked then
+    if from_pointer and restored_prefix then
         local mx, my = mp.get_mouse_pos()
         menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
         note_keyboard_input()
@@ -1014,7 +1049,8 @@ end
 local function same_layout(a,b)
     if not (a and b and a.id==b.id and a.x==b.x and a.y==b.y and a.w==b.w
         and a.h==b.h and a.scroll==b.scroll and a.row_h==b.row_h
-        and a.pad==b.pad and a.header_h==b.header_h and a.max_rows==b.max_rows) then return false end
+        and a.pad==b.pad and a.header_h==b.header_h and a.max_rows==b.max_rows
+        and a.visible_from==b.visible_from and a.side==b.side) then return false end
     for i=a.scroll,math.min(#a.items,a.scroll+a.max_rows-1) do
         local left,right=R.panel_row_rect(a,i),R.panel_row_rect(b,i)
         if not right or left.y~=right.y or left.h~=right.h then return false end
@@ -1024,7 +1060,7 @@ end
 
 local function valid_hover(pending)
     local panel=pending and panels[pending.panel]
-    return panel and same_layout(pending.layout,panel)
+    return panel and pending.panel>=visible_start() and same_layout(pending.layout,panel)
         and panel.hovered==pending.row and same_row(pending.item,panel.items[pending.row])
 end
 
@@ -1113,6 +1149,9 @@ local function rebuild_panels(reason)
             R.panel_scroll(fresh,old.scroll)
             ensure_scroll(fresh)
             local hov = old.hovered
+            if old.aim and fresh.selected==old.selected and same_layout(old,fresh) then
+                fresh.aim=old.aim
+            end
             if hov and same_layout(old,fresh) and same_row(old.items[hov],fresh.items[hov]) then
                 fresh.hovered = hov
             end
@@ -1181,7 +1220,7 @@ local function row_at(panel, mx, my)
     if not R.point_in_rect(mx,my,panel) then return nil end
     for i=panel.scroll,math.min(#panel.items,panel.scroll+panel.max_rows-1) do
         local rect=R.panel_row_rect(panel,i)
-        if my>=rect.y and my<rect.y+rect.h then return i end
+        if mx>=rect.x and mx<rect.x+rect.w and my>=rect.y and my<rect.y+rect.h then return i end
     end
 end
 
@@ -1223,6 +1262,7 @@ local function handle_menu_mouse_move()
             local item = p.items[row]
             if item.kind == "separator" or item.disabled then
                 cancel_hover_switch()
+                if clear_hover() then render_menus() end
                 return
             end
             if p.hovered ~= row or (pi == #panels and p.selected ~= row) then
@@ -1232,14 +1272,21 @@ local function handle_menu_mouse_move()
                 marquee_offset = 0
                 render_menus()
             end
-            local wants_switch = (item.submenu and pi == #panels)
-                or (item.submenu and panels[pi + 1] and panels[pi + 1].id ~= item.submenu)
-                or (not item.submenu and pi < #panels)
+            local child = panels[pi+1]
+            local is_parent_row = child and child.parent_key == (item.key or item.submenu or item.queue_id)
+            if is_parent_row then
+                p.aim={x=mx,y=my,until_time=mp.get_time()+.28}
+            end
+            local wants_switch = not is_parent_row and (item.submenu or child)
             if wants_switch then
                 if not (hover_pending and hover_pending.panel == pi and hover_pending.row == row) then
                     cancel_hover_switch()
                     hover_pending = { panel=pi,row=row,item=item,layout=p }
-                    hover_timer = mp.add_timeout(0.12, function()
+                    local delay = .12
+                    if child and p.aim and R.points_toward_child(mx,my,p.aim,p,child) then
+                        delay = math.max(delay,p.aim.until_time-mp.get_time())
+                    end
+                    hover_timer = mp.add_timeout(delay, function()
                         hover_timer = nil
                         local pending = hover_pending
                         hover_pending = nil
@@ -1263,16 +1310,12 @@ local function handle_menu_mouse_move()
             return
         end
         if pi < #panels and R.point_in_corridor(mx, my, p, panels[pi + 1]) then
-            if hover_pending and hover_pending.panel == pi then
-                local pending_item = p.items[hover_pending.row]
-                if pending_item and not pending_item.submenu then
-                    cancel_hover_switch()
-                end
-            end
+            cancel_hover_switch()
             return
         end
     end
     cancel_hover_switch()
+    if clear_hover() then render_menus() end
 end
 
 local function handle_menu_click(ev)
@@ -1511,6 +1554,10 @@ local function open_menu(page_id, at_mouse)
         end
     end)
 
+    -- Publish modal input ownership before exposing the menu/hidden flag.
+    -- mpv batches Lua bindings by default; a fast Escape otherwise reaches
+    -- the previous native binding (including quit while idle).
+    mp.flush_keybindings()
     render_menus()
     render_widgets()
 end
@@ -3213,6 +3260,7 @@ mp.register_event("playback-restart", function()
     if stream and stream.watch and not mp.get_property_bool("eof-reached") then checkpoint(stream) end
 end)
 mp.register_event("shutdown", function()
+    sync_cursor_owner(false)
     mp.set_property_bool("user-data/neon/skip-notice-ui-ready",false)
     clear_stream()
 end)

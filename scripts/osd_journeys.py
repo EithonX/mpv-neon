@@ -710,6 +710,224 @@ def lock_shortcut_journey(cfg, ui, media, plugin):
     print("Canonical lock shortcut, remap, changed binding, no shortcut and Esc hold verified", flush=True)
 
 
+def menu_cascade_journey(cfg, ui, media, plugin, modernz, icons):
+    """Drive actual menu rows with mpv mouse input and inspect rendered surfaces."""
+    profile = cfg / "menu-cascade"
+    (profile / "fonts").mkdir(parents=True)
+    (profile / "script-opts").mkdir()
+    if (cfg / "fonts").is_dir():
+        shutil.copytree(cfg / "fonts", profile / "fonts", dirs_exist_ok=True)
+    for name in ("input.conf", "neon.toml", "mpv.conf", "script-opts/modernz.conf"):
+        shutil.copyfile(cfg / name, profile / name)
+    (profile / "user.conf").write_text("")
+    assets = {a["id"]: a for a in json.loads((ROOT / "manifest.json").read_text())["assets"]}
+    for name, source, destination in (
+        ("modernz_lua", modernz, profile / "modernz.lua"),
+        ("modernz_icons", icons, profile / "fonts/modernz-icons.ttf"),
+    ):
+        assert hashlib.sha256(Path(source).read_bytes()).hexdigest() == assets[name]["sha256"]
+        shutil.copyfile(source, destination)
+    p = Player(profile, read_config=True)
+
+    def hidden():
+        return p.prop("user-data/neon/pause-indicator-hidden") in ("yes", "true")
+
+    def mode():
+        return json.loads(p.prop("user-data/osc/visibility") or "null")
+
+    def move(x, y):
+        p.command("mouse", int(x), int(y))
+
+    def click(x, y, key="MBTN_RIGHT"):
+        move(x, y)
+        p.settle(.08)
+        p.command("keypress", key)
+
+    def lit(data, x, y):
+        return max(data[(y*p.width+x)*4:(y*p.width+x)*4+3]) > 10
+
+    def column_span(data, x):
+        # The black video fixture makes opaque menu cards directly observable.
+        # Sample an inset away from text and rounded corners.
+        rows = [y for y in range(p.height) if lit(data, x, y)]
+        return (min(rows), max(rows)) if rows else None
+
+    def card(x, context):
+        p.until(lambda _: column_span(p.pixels_rgb0(), x) is not None, 4, context)
+        # Rendered borders/shadows may introduce a one-pixel antialias fringe.
+        span = column_span(p.pixels_rgb0(), x)
+        assert span and span[0] >= 8 and span[1] <= p.height-7, (context, span)
+        return span
+
+    def no_card(x):
+        return column_span(p.pixels_rgb0(), x) is None
+
+    def close_levels(n):
+        for _ in range(n):
+            p.command("keypress", "ESC")
+            p.settle(.14)
+
+    def size(w, h):
+        p.resize(w, h)
+        p.settle(.20)
+
+    try:
+        p.command("set", "vo", "libmpv")
+        p.command("set", "hwdec", "no")
+        p.command("set", "ao", "null")
+        p.command("set", "pause", "yes")
+        p.command("set", "force-window", "yes")
+        p.command("load-script", profile / "modernz.lua")
+        p.command("load-script", ui)
+        p.command("load-script", plugin)
+        p.command("loadfile", media)
+        p.until(lambda _: p.prop("vo-configured") == "yes" and p.prop("idle-active") == "no"
+                and p.prop("user-data/neon/state") is not None and mode() == "auto", 6,
+                "cascade fixture not loaded")
+        p.settle(.4)
+
+        # 640x360 is large enough for two adjacent cards, but not for the
+        # loaded root + Playback + Speed. The grandchild must flip over the
+        # older root rather than reject a hover or cover the immediate parent.
+        size(640, 360)
+        click(630, 350)
+        p.until(lambda _: hidden() and mode()=="never", 3, "right-corner context menu missing")
+        root = card(620, "corner root not rendered")
+        move(398, root[0] + 8 + 6*33 + 16)
+        child = card(338, "Playback did not open to the left on hover")
+        assert not no_card(620), "root disappeared before the first child opened"
+        p.snapshot("menu-cascade-left")
+        move(149, child[0] + 8 + 30 + 2*33 + 16)
+        card(520, "Speed did not open in available right corridor")
+        p.until(lambda _: no_card(620), 3, "older obstructing root was not retired")
+        assert not no_card(338), "immediate parent was hidden during the flip"
+        p.snapshot("menu-cascade-flipped")
+        p.command("keypress","LEFT")
+        card(620, "back did not restore retired root")
+        assert not no_card(338), "back did not restore Playback"
+        p.command("keypress","ESC")
+        p.until(lambda _: no_card(338), 3, "escape did not return to root")
+        close_levels(1)
+        p.until(lambda _: not hidden() and mode()=="auto", 3, "cascade retained modal ownership")
+
+        click(5,350)
+        root=card(20,"mirrored root missing")
+        move(55,root[0]+8+6*33+16)
+        child=card(525,"mirrored Playback did not open to the right")
+        move(330,child[0]+8+30+2*33+16)
+        card(120,"mirrored Speed did not flip left")
+        p.until(lambda _: no_card(20),3,"mirrored older root was not retired")
+        assert not no_card(525), "mirrored immediate parent disappeared"
+        p.snapshot("menu-cascade-mirrored")
+        close_levels(3)
+        p.until(lambda _: not hidden() and mode()=="auto",3,"mirrored cascade retained modal ownership")
+
+        # A wide right corner can retain all three leftward panels, including
+        # the vertically clamped final menu near the lower edge.
+        size(1280,720)
+        click(1270,710)
+        root=card(1260,"wide root missing")
+        move(1040,root[0]+8+6*33+16)
+        child=card(980,"wide left Playback missing")
+        move(790,child[0]+8+30+2*33+16)
+        card(735,"wide left Speed missing")
+        assert not no_card(1260) and not no_card(980)
+        p.snapshot("menu-cascade-wide")
+
+        # Resizing to one-card geometry retains the open leaf and safe back
+        # navigation with the same real bindings.
+        size(320,240)
+        p.snapshot("menu-cascade-compact-resized")
+        p.command("keypress","END")
+        p.command("keypress","ENTER")
+        p.until(lambda _: not hidden() and abs(float(p.prop("speed") or 0)-4)<.001,
+                3,"resized Speed page could not select its last row")
+        p.command("set","speed","1")
+        p.settle(1.8)
+
+        # Compact pointer hover is also usable; it may transition in place,
+        # but the opening pointer must not activate a different row.
+        p.command("script-message","neon-menu-open-standalone","playback")
+        playback=card(260,"compact Playback missing")
+        move(90,playback[0]+8+30+2*33+16)
+        p.settle(.25)
+        p.snapshot("menu-cascade-compact-hover")
+        # The keyboard selection while compact must now be a Speed row.
+        p.command("keypress","END")
+        p.command("keypress","ENTER")
+        p.until(lambda _: not hidden() and abs(float(p.prop("speed") or 0)-4)<.001,
+                3,"compact hover never opened Speed")
+        p.command("set","speed","1")
+
+        # The pinned ModernZ logo used to leak when the idle hub was removed
+        # to open a menu. Keep the actual home artwork/background mounted,
+        # while transferring keyboard/pointer ownership to the modal.
+        size(1280,720)
+        p.command("stop")
+        p.until(lambda _: p.prop("idle-active")=="yes" and mode()=="never"
+                and "neon-hub-enter" in (p.prop("input-bindings") or ""),
+                5,"idle home did not claim controller ownership")
+        p.settle(.35)
+        home = p.snapshot("menu-idle-before")
+        click(1260,700)
+        p.until(lambda _: hidden() and mode()=="never"
+                and "neon-menu-esc" in (p.prop("input-bindings") or "")
+                and "neon-hub-enter" not in (p.prop("input-bindings") or ""),
+                3,"idle menu did not acquire modal input")
+        menu = p.snapshot("menu-idle-right-click")
+        # Several unobstructed regions retain the dark home backdrop. The
+        # hub's central text is visibly present, albeit dimmed by the scrim.
+        def rgb(data,x,y):
+            j=(y*p.width+x)*4
+            return tuple(data[j:j+3])
+        for x,y in ((20,20),(200,100),(350,600)):
+            a,b=rgb(home,x,y),rgb(menu,x,y)
+            assert max(a)>5 and max(abs(v-w) for v,w in zip(a,b))<=2, (
+                "idle menu exposed foreign background",a,b)
+        def home_ink(data):
+            return sum(max(data[(y*p.width+x)*4:(y*p.width+x)*4+3])>95
+                       for y in range(230,490) for x in range(385,855))
+        assert home_ink(home)>100 and home_ink(menu)>100, "idle home content disappeared under right click"
+        close_levels(1)
+        p.until(lambda _: not hidden() and mode()=="never"
+                and "neon-hub-enter" in (p.prop("input-bindings") or ""),
+                3,"closing idle menu lost home input ownership")
+        p.command("loadfile",media)
+        p.until(lambda _: p.prop("idle-active")=="no" and mode()=="auto",6,
+                "leaving home did not restore loaded playback controller")
+    finally:
+        p.close()
+
+    # Disabling the Neon idle screen deliberately restores the user's
+    # ordinary controller ownership; the new lease is never global.
+    disabled=cfg/"menu-cascade-no-home"
+    shutil.copytree(profile,disabled)
+    (disabled/"neon.toml").write_text("schema_version=2\n[ui]\nidle_hub=false\n")
+    p=Player(disabled,read_config=True)
+    try:
+        p.command("set","force-window","yes")
+        p.command("set","vo","libmpv")
+        p.command("set","hwdec","no")
+        p.command("set","ao","null")
+        p.command("load-script",disabled/"modernz.lua")
+        p.command("load-script",ui)
+        p.command("load-script",plugin)
+        p.command("loadfile",media)
+        p.until(lambda _: p.prop("idle-active")=="no" and mode()=="auto"
+                and p.prop("user-data/neon/state") is not None,6,"disabled home fixture not loaded")
+        p.command("stop")
+        p.until(lambda _: p.prop("idle-active")=="yes" and mode()=="auto"
+                and "neon-hub-enter" not in (p.prop("input-bindings") or ""),4,
+                "disabled home incorrectly retained controller ownership")
+        click(620,340)
+        p.until(lambda _: hidden() and mode()=="never",3,"disabled home menu did not open")
+        close_levels(1)
+        p.until(lambda _: not hidden() and mode()=="auto",3,"disabled home menu did not restore controller")
+    finally:
+        p.close()
+    print("Real pointer corner cascades, compact hover, resize and pinned ModernZ idle ownership passed",flush=True)
+
+
 def initial_open_failure_journey(cfg, ui, media, plugin):
     failed = cfg / "Missing fixture.mkv"
     class Denied(BaseHTTPRequestHandler):
@@ -1038,6 +1256,7 @@ end)
         icons = os.environ.get("NEON_MODERNZ_ICONS")
         if modernz and icons:
             modernz_ownership_journey(cfg, ui, media, plugin, modernz, icons)
+            menu_cascade_journey(cfg, ui, media, plugin, modernz, icons)
         else:
             print("Pinned ModernZ assets not provided; native OSC journey skipped", flush=True)
         if pause_asset:
