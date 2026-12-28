@@ -26,7 +26,7 @@ local function run(scenario, tier, fps)
             return ({
                 ["time-pos"] = pts,
                 ["frame-drop-count"] = drops,
-                ["decoder-frame-drop-count"] = 0,
+                ["decoder-frame-drop-count"] = scenario=="decoder-drops" and math.max(0, math.floor(pts*24)-40) or 0,
                 ["speed"] = speed,
                 ["dwidth"] = 1280,
                 ["dheight"] = 720,
@@ -50,6 +50,10 @@ local function run(scenario, tier, fps)
             elseif name == "vo-passes" then
                 if now < ready_at or scenario=="missing-passes" then return nil end
                 if not paused then sampled = sampled + 1 end
+                if not paused and scenario=="nonfinite-pass" then
+                    return {fresh={{last=math.huge, desc="base"}}}
+                end
+                if not paused and scenario=="intermittent-passes" and sampled%4==0 then return nil end
                 if paused and scenario=="cold" then
                     return {fresh={{last=0,desc="base"},
                         {last=0,desc="ArtCNN C4F16 (Depth-To-Space)"},
@@ -126,10 +130,23 @@ local phase_shaders=%s
             pts=math.floor(frame*1000/24+0.5)/1000
             now=offset+frame*(scenario=="slow" and 0.06 or 1/(24*speed))
             if scenario=="slow" then drops=math.max(0,frame-40) end
+            if scenario=="forward-out-of-range" and frame==75 then pts=12
+            elseif scenario=="infinite-pts" and frame==75 then pts=math.huge
+            elseif scenario=="clock-rewind" and frame==75 then now=now-2
+            elseif scenario=="speed-mismatch" and frame==45 then speed=speed*0.8
+            elseif scenario=="drop-counter-reset" then
+                drops=frame<40 and 5 or 0
+            end
             if scenario=="sparse" then
                 if frame%2==0 then timer() end
             elseif scenario=="too-sparse" then
                 if frame%5==0 then timer() end
+            elseif scenario=="duplicate-ticks" then
+                timer(); timer(); timer()
+            elseif scenario=="jitter-schedule" then
+                -- Deterministic mixed skipped and repeated timer polls.
+                if (frame*73+19)%11~=0 then timer() end
+                if (frame*31+7)%5==0 then timer() end
             else
                 timer()
             end
@@ -157,6 +174,26 @@ for _,fps in ipairs({24,60}) do
     end
     local slow=fields(run("slow","balanced",fps))
     assert(slow[4]=="12" and slow[2]=="53.000000" and slow[17]=="53.000000" and slow[16]=="0")
+    for _,tier in ipairs({"lite","balanced","high"}) do
+        assert(run("duplicate-ticks",tier,fps)==run("normal",tier,fps),
+            "duplicate timer polls inflated frame evidence")
+        local jitter=fields(run("jitter-schedule",tier,fps))
+        assert(tonumber(jitter[4])>=40 and tonumber(jitter[4])<=60 and jitter[16]=="1",
+            "jittered frame observations were not bounded")
+        local intermittent=fields(run("intermittent-passes",tier,fps))
+        assert(tonumber(intermittent[4])>=40 and tonumber(intermittent[4])<=60)
+    end
+    assert(run("forward-out-of-range","balanced",fps)=="discontinuity\n",
+        "out-of-range PTS after sufficient samples falsely qualified")
+    assert(run("infinite-pts","balanced",fps)=="discontinuity\n",
+        "infinite PTS after sufficient samples falsely qualified")
+    assert(run("clock-rewind","balanced",fps)=="discontinuity\n",
+        "regressing elapsed clock falsely qualified")
+    assert(run("nonfinite-pass","lite",fps):find("unmeasured",1,true),
+        "nonfinite pass timings produced a measurable row")
+    assert(run("drop-counter-reset","balanced",fps)=="invalid\n")
+    assert(tonumber(fields(run("decoder-drops","balanced",fps))[15])>0)
+    assert(fields(run("speed-mismatch","balanced",fps))[16]=="0")
 end
 local tight=fields(run("tight","balanced",24))
 assert(tight[4]=="60" and tight[2]=="40.000000", "tight 24fps must receive full measurement")

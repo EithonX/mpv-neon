@@ -11,6 +11,7 @@ local results = {}
 local phase_progress = 0
 local min_time = math.huge
 local last_frame = nil
+local last_observed_wall = nil
 local baseline_drops = nil
 local baseline_decoder = nil
 local baseline_format = nil
@@ -210,13 +211,23 @@ end)
 mp.add_periodic_timer(0.008, function()
     if done or not started then return end
     local observed_wall = mp.get_time()
+    if type(observed_wall) ~= "number" or observed_wall ~= observed_wall or math.abs(observed_wall) == math.huge
+        or (last_observed_wall and observed_wall < last_observed_wall) then
+        write_lines("discontinuity")
+        return
+    end
+    last_observed_wall = observed_wall
     if not advanced and shader_log_error then
         write_lines("unmeasured renderer reported a shader error during startup")
         return
     end
     if awaiting_restart then return end
     local pts = mp.get_property_number("time-pos")
-    if not pts or pts < 0 or pts ~= pts then return end
+    if not pts then return end
+    if pts < 0 or pts ~= pts or pts > sample_duration + 1/24 then
+        if playing then write_lines("discontinuity") end
+        return
+    end
     -- The generated sample is constant-rate 24 fps, with millisecond timestamps.
     local frame = math.floor(pts*24 + 0.5)
     if not playing then
@@ -308,11 +319,12 @@ mp.add_periodic_timer(0.008, function()
             if max_passes == 0 or #vp.fresh < max_passes then max_passes = #vp.fresh end
             local total_ns = 0
             for _, pass in ipairs(vp.fresh) do
-                if type(pass.last) ~= "number" or pass.last <= 0 then return end
+                if type(pass.last) ~= "number" or pass.last <= 0 or pass.last ~= pass.last
+                    or pass.last == math.huge then return end
                 total_ns = total_ns + pass.last
             end
             if not chain_present(vp.fresh) then tier_error = 1 end
-            if total_ns > 0 then
+            if total_ns > 0 and total_ns < math.huge then
                 local ms = total_ns / 1e6
                 samples[#samples + 1] = ms
                 min_time = math.min(min_time, ms)
