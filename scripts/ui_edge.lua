@@ -1845,6 +1845,35 @@ slider_item=nil
 for _,it in ipairs(top().items) do if it.kind=="slider" then slider_item=it end end
 check("external volume while open rebuilds", slider_item and slider_item.value=="30%",
     slider_item and slider_item.value)
+do
+    local mp=require("mp")
+    local original_set,original_page=mp.set_property_number,Pages.build_page
+    local writes,builds=0,0
+    mp.set_property_number=function(key,value)
+        if key=="volume" then writes=writes+1 end
+        return original_set(key,value)
+    end
+    Pages.build_page=function(id,ctx)
+        if id=="audio" then builds=builds+1 end
+        return original_page(id,ctx)
+    end
+    act(function() keys["neon-menu-typeahead"]({event="press",key_text="v"}) end)
+    act(function() keys["neon-menu-right"]({event="down"}) end)
+    check("keyboard change immediately updates volume slider",props.volume==35 and top().items[top().selected].value=="35%")
+    local b=builds
+    act(function() observers["volume"]("volume",35) end)
+    check("matching volume event does not rebuild the already current audio page",builds==b)
+    props.volume=37.25
+    act(function() observers["volume"]("volume",37.25) end)
+    check("independent external volume event still refreshes actual fraction",builds==b+1
+        and top().items[top().selected].slider_value==.3725)
+    props.volume=100
+    act(function() observers["volume"]("volume",100) end)
+    local before_writes,before_builds=writes,builds
+    act(function() keys["neon-menu-right"]({event="repeat"}) end)
+    check("saturated slider repeat writes and rebuilds nothing",writes==before_writes and builds==before_builds)
+    mp.set_property_number,Pages.build_page=original_set,original_page
+end
 close_all() props["volume-max"]=nil props.volume=85
 handlers["neon-potplayer-rclick"]()
 act(function() handlers["neon-menu-open-standalone"]("root") end)

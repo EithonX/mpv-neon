@@ -1427,6 +1427,23 @@ function M.adjust_audio_delay(delta,absolute)
     return true
 end
 
+local function volume_slider_state()
+    local volume=mp.get_property_number("volume",70)
+    if volume~=volume or volume==math.huge or volume==-math.huge then volume=0 end
+    local maximum=mp.get_property_number("volume-max",200)
+    if maximum~=maximum or maximum<1 or maximum==math.huge then maximum=200 end
+    return volume,maximum,math.max(0,math.min(1,volume/maximum)),
+        tostring(math.floor(volume+.5)).."%"
+end
+
+-- Audio's volume observer only needs a fresh model when this row changes.
+-- Other pages (including Session) still own their independent volume updates.
+function M.volume_row_current(item)
+    local _,maximum,fraction,label=volume_slider_state()
+    return item and item.key=="audio:volume" and item.slider_value==fraction
+        and item.slider_step==5/maximum and item.value==label
+end
+
 local function build_audio(state)
     local items = {}
     local tracks = mp.get_property_native("track-list") or {}
@@ -1488,20 +1505,20 @@ local function build_audio(state)
         keep_open = true,
         action = function() mp.commandv("cycle", "mute") end,
     }
-    local volume = mp.get_property_number("volume", 70)
-    if volume ~= volume then volume = 0 end
-    local volume_max = mp.get_property_number("volume-max", 200)
-    if volume_max ~= volume_max or volume_max < 1 then volume_max = 200 end
+    local _, volume_max, fraction, volume_label = volume_slider_state()
     items[#items + 1] = {
         kind = "slider",
         key = "audio:volume",
         label = T("Volume"),
-        value = tostring(math.floor(volume + 0.5)) .. "%",
-        slider_value = math.max(0, math.min(1, volume / volume_max)),
+        value = volume_label,
+        slider_value = fraction,
         slider_step = 5 / volume_max,
         keep_open = true,
         on_slider = function(frac)
-            mp.set_property_number("volume", math.max(0, math.min(volume_max, math.floor(frac * volume_max + 0.5))))
+            local current,maximum=volume_slider_state()
+            local target=math.max(0,math.min(maximum,math.floor(frac*maximum+.5)))
+            if current==target then return false end
+            return mp.set_property_number("volume",target)
         end,
     }
     items[#items + 1] = {

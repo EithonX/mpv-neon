@@ -1071,6 +1071,13 @@ local queue_changes = {playlist=true,["playlist-pos"]=true,["playlist-playing-po
 local direct_changes={generation=true,action=true,slider=true,["queue-action"]=true}
 local function should_rebuild(panel,reason)
     if reason==nil then return true end
+    if reason=="volume" and panel.id=="audio" then
+        for _,item in ipairs(panel.items) do
+            if item.key=="audio:volume" then
+                return not Pages.volume_row_current(item)
+            end
+        end
+    end
     if reason=="sleep" then return panel.id=="sleep_timer" or panel.id=="playback" end
     if reason=="signal-tick" then return panel.id=="buffer" or panel.id=="audio_signal" or panel.id=="video_signal" end
     if queue_pages[panel.id] then return queue_changes[reason]==true end
@@ -1224,17 +1231,19 @@ local function row_at(panel, mx, my)
     end
 end
 
-local function apply_slider(panel, item, mx)
+local function apply_slider(item, mx, selected_now)
     if not item._track_x or not item._track_w or item._track_w <= 0 then
         return
     end
     local frac = (mx - item._track_x) / item._track_w
     frac = math.max(0, math.min(1, frac))
-    if item.on_slider then
-        item.on_slider(frac)
+    local changed=item.on_slider and item.on_slider(frac)
+    if changed~=false then
+        rebuild_panels("slider")
+        render_menus()
+    elseif selected_now then
+        render_menus()
     end
-    rebuild_panels("slider")
-    render_menus()
 end
 
 local function handle_menu_mouse_move()
@@ -1249,7 +1258,7 @@ local function handle_menu_mouse_move()
         local panel = panels[slider_drag.panel]
         local item = panel and panel.items[slider_drag.row]
         if item and item.kind=="slider" and same_row(slider_drag.item,item) then
-            apply_slider(panel,item,mx)
+            apply_slider(item,mx,false)
         else
             slider_drag=nil
         end
@@ -1350,7 +1359,7 @@ local function handle_menu_click(ev)
                 local grace = R.scaled(12, p.scale)
                 if item._track_x and mx >= item._track_x - grace then
                     slider_drag = ev and ev.event=="down" and {panel=pi,row=row,item=item} or nil
-                    apply_slider(p, item, mx)
+                    apply_slider(item,mx,true)
                 else
                     render_menus()
                 end
@@ -1416,12 +1425,12 @@ local function open_menu(page_id, at_mouse)
             return
         end
         cancel_hover_switch()
-        clear_hover()
+        local hover_changed=clear_hover()
         note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
-            item.on_slider(math.max(0, (item.slider_value or 0) - (item.slider_step or 0.05)))
-            rebuild_panels("slider")
-            render_menus()
+            local changed=item.on_slider(math.max(0, (item.slider_value or 0) - (item.slider_step or 0.05)))
+            if changed~=false then rebuild_panels("slider"); render_menus()
+            elseif hover_changed then render_menus() end
         elseif #panels > 1 then
             pop_panel(false)
         end
@@ -1436,14 +1445,14 @@ local function open_menu(page_id, at_mouse)
             return
         end
         cancel_hover_switch()
-        clear_hover()
+        local hover_changed=clear_hover()
         note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
             local cur = item.slider_value or 0
             local step = item.slider_step or 0.05
-            item.on_slider(cur <= 1 and math.min(1, cur + step) or math.min(2, cur + step))
-            rebuild_panels("slider")
-            render_menus()
+            local changed=item.on_slider(cur <= 1 and math.min(1, cur + step) or math.min(2, cur + step))
+            if changed~=false then rebuild_panels("slider"); render_menus()
+            elseif hover_changed then render_menus() end
         elseif item and (item.submenu or item.queue_id) then
             open_child_submenu(#panels, p.selected)
         end
