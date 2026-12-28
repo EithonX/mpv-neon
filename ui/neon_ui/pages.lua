@@ -259,7 +259,7 @@ end
 
 function M.open_file()
     if not M.open_input("get", {
-        prompt=T("Open file"),
+        prompt=T("Open file or URL"),
         submit=function(value)
             local path,reason=R.clean_clipboard_path(value,nil,true)
             if reason=="remote" then

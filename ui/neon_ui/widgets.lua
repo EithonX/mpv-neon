@@ -258,10 +258,11 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
     })
     if open_failure then
         local font=S(19)
-        local notice_w=math.min(osd_w-2*margin,S(580))
+        local notice_pad=S(10)
+        local notice_w=math.min(osd_w-2*margin,S(580),
+            math.max(S(160),R.estimate_width(open_failure,font)+2*notice_pad))
         local notice_x=math.floor((osd_w-notice_w)/2)
         local notice_y=S(8)
-        local notice_pad=S(10)
         local notice_h=S(34)
         lines[#lines+1]=R.draw_round_rect(notice_x,notice_y,notice_w,notice_h,5,
             R.TOKENS.panel,"00",accent,1)
@@ -370,15 +371,17 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
         {key="action:open",label=T("Open file or URL"),action=open_file_action},
         {key="action:clipboard",label=T("Open from clipboard"),action=clipboard_action},
     }
-    if R.estimate_width(actions[1].label,S(24))>button_w-button_pad*2 then actions[1].label=T("Open file") end
-    if R.estimate_width(actions[2].label,S(24))>button_w-button_pad*2 then actions[2].label=T("Clipboard") end
+    local label_w=button_w-button_pad*2
+    if R.estimate_width(actions[1].label,S(24))>label_w then actions[1].label=T("File or URL") end
+    if R.estimate_width(actions[2].label,S(24))>label_w then actions[2].label=T("Clipboard") end
+    local font=S(24)
+    while font>S(14) and (R.estimate_width(actions[1].label,font)>label_w
+            or R.estimate_width(actions[2].label,font)>label_w) do font=font-1 end
     for i,act in ipairs(actions) do
         local sel=selected_idx==count+i
         local ax=split and open_x or open_x+(i-1)*(button_w+button_gap)
         local ay=split and button_y+(i-1)*(button_h+button_gap) or button_y
-        local font=S(24)
-        while font>S(14) and R.estimate_width(act.label,font)>button_w-button_pad*2 do font=font-1 end
-        local label=R.fit_text(act.label,font,button_w-button_pad*2)
+        local label=R.fit_text(act.label,font,label_w)
         local fill=i==1 and R.TOKENS.text or R.TOKENS.surface
         local ink=i==1 and R.TOKENS.backdrop or R.TOKENS.text
         lines[#lines+1]=R.draw_round_rect(ax,ay,button_w,button_h,5,fill,"00",sel and accent or R.TOKENS.border,1)
@@ -392,7 +395,7 @@ function M.render_idle_hub(entries, selected_idx, osd_w, osd_h, telemetry, focus
     return table.concat(lines,"\n"),hit_rows,selected_idx
 end
 
-function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry, slot)
+function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h, telemetry, slot, first_row)
     if not R.modal_fits(osd_w,osd_h) then return "",{},nil end
     local scale = R.scale_for(osd_h)
     local pad = R.scaled(16, scale)

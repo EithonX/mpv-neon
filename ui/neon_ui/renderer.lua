@@ -11,7 +11,7 @@ function M.notice(text, seconds)
     if type(seconds) ~= "number" or seconds ~= seconds or seconds < 0.5 or seconds > 6 then
         seconds = 1.5
     end
-    mp.osd_message(text, seconds)
+    if not M.on_notice or not M.on_notice(text,seconds) then mp.osd_message(text, seconds) end
 end
 
 M.TOKENS = {

@@ -374,7 +374,6 @@ local function sync_hub_keys(hub_visible)
         local hit = hub_hits[hub_selected]
         if hit and hit.action then
             consume_activation(key,ev)
-            remove_hub_keys()
             hit.action()
         end
     end
@@ -2095,12 +2094,12 @@ mp.register_script_message("neon-primary-click", function(mode)
     for _, hit in ipairs(hub_hits) do
         if R.point_in_rect(mx, my, hit) then
             if hit.options_x and mx >= hit.options_x and recent_menu(hit,true) then return end
-            remove_hub_keys()
             pointer_suppress_until = mp.get_time() + doubleclick_window()
             hit.action()
             return
         end
     end
+    if #hub_hits > 0 then return end
     if mode == "instant" then
         mp.commandv("cycle", "pause")
         return
@@ -2531,11 +2530,25 @@ function open_failure.show()
         open_failure.late_timer=nil
         open_failure.listening=false
     end)
+    open_failure.expire(4.5)
+end
+
+function open_failure.expire(seconds)
     if open_failure.timer then open_failure.timer:kill() end
-    open_failure.timer = mp.add_timeout(4.5,function()
+    open_failure.timer = mp.add_timeout(seconds,function()
         open_failure.timer,open_failure.message,open_failure.reason=nil,nil,nil
         render_widgets()
     end)
+end
+
+R.on_notice=function(text,seconds)
+    if menu_open or search_open or locked or Pages.input_active() or open_failure.opening
+        or not owns_idle_surface(mp.get_property_bool("idle-active"),osd_dims()) then return false end
+    open_failure.clear()
+    open_failure.message=text
+    open_failure.expire(seconds)
+    render_widgets()
+    return true
 end
 
 mp.register_event("log-message", function(e)

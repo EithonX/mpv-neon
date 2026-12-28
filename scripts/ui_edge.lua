@@ -1304,8 +1304,26 @@ mouse_x,mouse_y=400,300 handlers["neon-menu-open-here"]()
 events["file-loaded"]() check("file-loaded closes menu", keys["neon-menu-esc"]==nil)
 handlers["neon-sub-search-toggle"]() events["start-file"]()
 check("start-file closes search", keys["neon-search-esc"]==nil)
+events["end-file"]({reason="stop"})
 idle=true observers["idle-active"]("idle-active",true)
 check("hub keys bound idle", keys["neon-hub-enter"]~=nil)
+do
+    local saved_clip,saved_pause=props["clipboard/text"],props.pause
+    props["clipboard/text"],props.pause="",false
+    keys["neon-hub-end"]()
+    keys["neon-hub-enter"]()
+    check("empty clipboard leaves home keyboard navigation active",keys["neon-hub-enter"]~=nil)
+    check("empty clipboard feedback visible on the home surface",overlays[2].data:find("Clipboard is empty",1,true)~=nil)
+    observers["osd-dimensions"]("osd-dimensions",nil)
+    advance(1.6)
+    check("home feedback expires without playback",not overlays[2].data:find("Clipboard is empty",1,true))
+    mouse_x,mouse_y=1,1
+    commands={}
+    handlers["neon-primary-click"]("instant")
+    check("blank home click cannot toggle next playback pause",#commands==0)
+    props["clipboard/text"],props.pause=saved_clip,saved_pause
+    keys["neon-hub-home"]()
+end
 do
     local home=overlays[2].data
     props["user-data/osc/visibility"]="auto"
@@ -2799,7 +2817,7 @@ do
     check("search escape removes swallow",not keys["neon-esc-swallow"])
     Pages.open_file()
     local pending=picker
-    check("idle open uses a path input",pending and pending.prompt=="Open file")
+    check("idle open uses a path input",pending and pending.prompt=="Open file or URL")
     check("native picker blocks media transport",keys["neon-input-guard-PLAY"] and keys["neon-input-guard-MBTN_FORWARD"])
     pending.submit('"/tmp/Film With Spaces.mkv"')
     check("path is loaded as one argument",commands[#commands][1]=="loadfile" and commands[#commands][2]=="/tmp/Film With Spaces.mkv")
@@ -3632,7 +3650,7 @@ do
     check("compact idle actions have equal framed hit regions",
         button_hits[1].w==button_hits[2].w and button_hits[1].h==button_hits[2].h
         and button_hits[1].x+button_hits[1].w<button_hits[2].x)
-    check("compact idle retains complete action labels",compact_ass:find("Open file",1,true)~=nil
+    check("compact idle retains complete action labels",compact_ass:find("File or URL",1,true)~=nil
         and compact_ass:find("Clipboard",1,true)~=nil)
     local tiny_skip,tiny_skip_rect=Widgets.render_skip_pill({active=true,label="Skip Opening"},160,90,state)
     check("tiny skip has no clipped click target",tiny_skip=="" and tiny_skip_rect==nil)
