@@ -152,6 +152,7 @@ def collect():
              "Generated from the normal dependency graphs for all supported release targets.",
              "This inventory includes platform-specific crates; a particular binary may use a subset.",
              "Upstream media binaries and downloaded assets retain their own upstream licenses.",
+             "Embedded mpv artwork: https://github.com/mpv-player/mpv/tree/b0841e8c4d156b8403dc1876c4cbd9011eb583f3 (upstream GPLv2-or-later distribution; see Copyright).",
              f"Cargo.lock SHA-256: {digest((ROOT / 'Cargo.lock').read_bytes())}", "", "COMPONENTS", ""]
     for crate in crates:
         lines.append(f"{crate['name']} {crate['version']} : {crate.get('license') or 'see source license'}")

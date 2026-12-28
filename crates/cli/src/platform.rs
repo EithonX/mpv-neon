@@ -335,7 +335,7 @@ const MEDIA_EXTS: &str =
     ".mkv .mp4 .webm .avi .mov .m4v .ts .m2ts .flv .wmv .mp3 .flac .opus .m4a .wav";
 
 #[cfg(target_os = "windows")]
-fn system_command(program: &str) -> Result<std::process::Command, String> {
+pub(crate) fn system_command(program: &str) -> Result<std::process::Command, String> {
     use std::os::windows::ffi::OsStringExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -377,6 +377,138 @@ fn reg_add(key: &str, value_args: &[&str]) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_application_values(icon: &str, command: &str) -> Vec<(String, String, String)> {
+    let app = r"Software\Classes\Applications\neon.exe";
+    let mut values = vec![
+        (
+            r"Software\Classes\Neon.Media\Application".into(),
+            "ApplicationIcon".into(),
+            icon.into(),
+        ),
+        (
+            r"Software\Neon\Capabilities".into(),
+            "ApplicationIcon".into(),
+            icon.into(),
+        ),
+        (format!(r"{app}\DefaultIcon"), String::new(), icon.into()),
+        (
+            format!(r"{app}\shell\open\command"),
+            String::new(),
+            command.into(),
+        ),
+        (app.into(), "FriendlyAppName".into(), "Neon".into()),
+    ];
+    values.extend(
+        MEDIA_EXTS
+            .split_whitespace()
+            .map(|ext| (format!(r"{app}\SupportedTypes"), ext.into(), String::new())),
+    );
+    values
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_application_values(
+    prefix: &str,
+    icon: &str,
+    command: &str,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for (key, name, value) in windows_application_values(icon, command) {
+        let key = if prefix.is_empty() {
+            format!(r"HKCU\{key}")
+        } else {
+            format!(r"HKCU\{prefix}\{key}")
+        };
+        let mut args = if name.is_empty() {
+            vec!["/ve"]
+        } else {
+            vec!["/v", name.as_str()]
+        };
+        args.extend(["/t", "REG_SZ"]);
+        if !value.is_empty() {
+            args.extend(["/d", value.as_str()]);
+        }
+        record_registration(&mut failures, reg_add(&key, &args));
+    }
+    registration_result(&failures)
+}
+
+#[cfg(target_os = "windows")]
+fn notify_association_change() {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHChangeNotify(
+            event: i32,
+            flags: u32,
+            first: *const std::ffi::c_void,
+            second: *const std::ffi::c_void,
+        );
+    }
+    // SAFETY: SHCNE_ASSOCCHANGED with SHCNF_IDLIST requires null item pointers.
+    unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_default_apps_uri() -> &'static str {
+    // RegisteredApplications value "Neon" consists entirely of URI-unreserved characters.
+    "ms-settings:defaultapps?registeredAppUser=Neon"
+}
+
+#[cfg(target_os = "windows")]
+pub fn open_default_apps() -> Result<&'static str, String> {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            window: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let operation: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let uri: Vec<u16> = windows_default_apps_uri()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: operation and URI are null-terminated UTF-16; the remaining
+    // pointers are optional and null. ShellExecute delegates to Windows UI.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            uri.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if result <= 32 {
+        return Err("Neon is registered, but Windows Settings did not open. Open Settings > Apps > Default apps and select Neon.".into());
+    }
+    Ok(
+        "Choose Neon as the default for the video types you want in Windows Settings. On older Windows versions, select Neon manually. Your current defaults were not changed.",
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_default_apps() -> Result<&'static str, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(
+            "In Finder, select a video, choose Get Info > Open with > Neon, then Change All for that file type. Your current defaults were not changed.",
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(
+            "Choose Neon in your desktop's default-app settings or the file manager's Open With menu for each video type. Your current defaults were not changed.",
+        )
+    }
 }
 
 #[cfg(all(target_os = "windows", test))]
@@ -509,11 +641,25 @@ fn create_windows_shortcut(
 pub(crate) fn strip_unc_prefix(path: &Path) -> String {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let raw = resolved.to_string_lossy();
-    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn format_macos_plist(version: &str) -> String {
+    format_macos_plist_for(version, true)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_plist_for(version: &str, icon: bool) -> String {
+    let icon_key = if icon {
+        "  <key>CFBundleIconFile</key><string>Neon.icns</string>\n"
+    } else {
+        ""
+    };
     let mut extensions = String::new();
     for ext in MEDIA_EXTS.split_whitespace() {
         extensions.push_str(&format!(
@@ -532,6 +678,7 @@ fn format_macos_plist(version: &str) -> String {
             "  <key>CFBundleDisplayName</key><string>Neon</string>\n",
             "  <key>CFBundleIdentifier</key><string>io.github.eithonx.neon</string>\n",
             "  <key>CFBundleExecutable</key><string>Neon</string>\n",
+            "{icon_key}",
             "  <key>CFBundleVersion</key><string>{version}</string>\n",
             "  <key>CFBundleShortVersionString</key><string>{version}</string>\n",
             "  <key>CFBundlePackageType</key><string>APPL</string>\n",
@@ -557,7 +704,8 @@ fn format_macos_plist(version: &str) -> String {
             "</plist>\n"
         ),
         version = version,
-        extensions = extensions
+        extensions = extensions,
+        icon_key = icon_key
     )
 }
 
@@ -615,9 +763,41 @@ fn registration_result(failures: &[String]) -> Result<(), String> {
     }
 }
 
+fn registration_manager_ready(paths: &InstallPaths) -> Result<(), String> {
+    let manager = paths.root_dir.join(crate::atomic::manager_filename());
+    crate::atomic::validate_destination_ancestors(&paths.root_dir, &manager)?;
+    match crate::atomic::regular_file_metadata(&manager).map_err(|e| e.to_string())? {
+        Some(meta) if meta.len() > 0 => return Ok(()),
+        Some(_) => {
+            return Err("Installed manager is empty; run neon repair before registering.".into());
+        }
+        None => {}
+    }
+    #[cfg(unix)]
+    if crate::atomic::path_manager_status(&paths.root_dir, true)
+        .is_some_and(|status| status.owned && status.present)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Installed manager missing at {}; run neon repair before registering.",
+        manager.display()
+    ))
+}
+
 pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
+    registration_manager_ready(paths)?;
     #[cfg(target_os = "windows")]
     {
+        if !crate::atomic::regular_file_metadata(&paths.mpv_bin)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|meta| meta.len() > 0)
+        {
+            return Err(
+                "Installed mpv binary is missing or empty; run neon repair before registering."
+                    .into(),
+            );
+        }
         let exe = paths.mpv_bin.canonicalize().map_err(|e| {
             format!(
                 "mpv binary not found at {}; nothing registered: {e}",
@@ -632,8 +812,7 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         }
         validate_windows_shims(&paths.root_dir)?;
         let mut failures: Vec<String> = Vec::new();
-        let raw = exe.to_string_lossy();
-        let path = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+        let path = strip_unc_prefix(&exe);
         let root_str = strip_unc_prefix(&paths.root_dir);
         let neon_exe = strip_unc_prefix(&paths.root_dir.join("neon.exe"));
         write_windows_shims(&paths.root_dir)?;
@@ -662,6 +841,10 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
         );
         record_registration(&mut failures, reg_add(icon_key, &["/ve", "/d", &icon]));
         record_registration(&mut failures, reg_add(cmd_key, &["/ve", "/d", &command]));
+        record_registration(
+            &mut failures,
+            register_windows_application_values("", &icon, &command),
+        );
 
         let cap_key = r"HKCU\Software\Neon\Capabilities";
         let cap_assoc_key = r"HKCU\Software\Neon\Capabilities\FileAssociations";
@@ -791,6 +974,15 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
             &mut failures,
             create_windows_shortcut(paths, &path, &root_str, &neon_exe),
         );
+        if failures.is_empty()
+            && !matches!(
+                windows_registry_operation(paths, "", "verify"),
+                Ok(RegistryState::Owned)
+            )
+        {
+            failures.push("Registration read-back incomplete; run neon register to retry.".into());
+        }
+        notify_association_change();
         registration_result(&failures)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -833,39 +1025,38 @@ pub fn register_file_associations(paths: &InstallPaths) -> Result<(), String> {
 pub fn unregister_file_associations(paths: &InstallPaths) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
+        let mut removed = false;
         match windows_registry_operation(paths, "", "owner") {
-            Ok(RegistryState::Owned) => {}
-            Ok(RegistryState::Absent) => return Ok(false),
-            _ => {
-                crate::ui::phase_warn("Desktop", "unverified Windows registration was kept");
-                return Ok(false);
-            }
-        }
-        let state = match windows_registry_operation(paths, "", "remove") {
-            Ok(state @ (RegistryState::Removed | RegistryState::RemovedWithForeign)) => state,
-            _ => {
-                crate::ui::phase_warn(
+            Ok(RegistryState::Owned) => match windows_registry_operation(paths, "", "remove") {
+                Ok(RegistryState::Removed) => removed = true,
+                Ok(RegistryState::RemovedWithForeign) => {
+                    removed = true;
+                    crate::ui::phase_warn("Desktop", "unverified registry values were kept");
+                }
+                _ => crate::ui::phase_warn(
                     "Desktop",
                     "Windows registry cleanup incomplete; unverified data kept",
-                );
-                return Ok(false);
-            }
-        };
-        if state == RegistryState::RemovedWithForeign {
-            crate::ui::phase_warn("Desktop", "unverified registry values were kept");
+                ),
+            },
+            Ok(RegistryState::Absent) => {}
+            _ => crate::ui::phase_warn("Desktop", "unverified Windows registration was kept"),
         }
         if let Some(lnk) = windows_shortcut_path() {
             match windows_shortcut_matches(paths, &lnk) {
-                Ok(Some(true)) => {
-                    if let Err(error) = std::fs::remove_file(&lnk) {
-                        crate::ui::phase_warn("Desktop", &format!("shortcut kept: {error}"));
+                Ok(Some(true)) => match std::fs::remove_file(&lnk) {
+                    Ok(()) => removed = true,
+                    Err(error) => {
+                        crate::ui::phase_warn("Desktop", &format!("shortcut kept: {error}"))
                     }
-                }
+                },
                 Ok(None) => {}
                 _ => crate::ui::phase_warn("Desktop", "unverified Start Menu shortcut was kept"),
             }
         }
-        Ok(true)
+        if removed {
+            notify_association_change();
+        }
+        Ok(removed)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1055,16 +1246,56 @@ fn bundle_directory(path: &Path, expected: &[&str]) -> Result<bool, String> {
 }
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
+const MACOS_ICON: &[u8] = include_bytes!("../assets/mpv-icon.icns");
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn macos_icon_is_owned(path: &Path) -> bool {
+    use std::io::Read;
+    if validate_host_ancestors(path).is_err() {
+        return false;
+    }
+    let Ok(file) = crate::atomic::open_regular_read(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.len() == MACOS_ICON.len() as u64)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    file.take(MACOS_ICON.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes == MACOS_ICON
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn macos_bundle_content(
     paths: &InstallPaths,
     app: &Path,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String, bool)>, String> {
     if !bundle_directory(app, &["Contents"])? {
         return Ok(None);
     }
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
-    bundle_directory(&contents, &["Info.plist", "MacOS"])?;
+    let resources = contents.join("Resources");
+    let has_icon = match std::fs::symlink_metadata(&resources) {
+        Ok(_) => {
+            bundle_directory(&contents, &["Info.plist", "MacOS", "Resources"])?;
+            bundle_directory(&resources, &["Neon.icns"])?;
+            if !macos_icon_is_owned(&resources.join("Neon.icns")) {
+                return Err("Unverified app bundle icon left unchanged".into());
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bundle_directory(&contents, &["Info.plist", "MacOS"])?;
+            false
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     bundle_directory(&macos, &["Neon"])?;
     let plist = host_file(&contents.join("Info.plist"))?.ok_or("Missing app bundle metadata")?;
     let launcher = host_file(&macos.join("Neon"))?.ok_or("Missing app bundle launcher")?;
@@ -1077,7 +1308,7 @@ fn macos_bundle_content(
             && v.len() <= 64
             && v.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-            && plist == format_macos_plist(v)
+            && (plist == format_macos_plist_for(v, false) || plist == format_macos_plist(v))
     }) || !macos_launcher_belongs(&launcher, paths)
     {
         return Err(format!(
@@ -1085,7 +1316,31 @@ fn macos_bundle_content(
             app.display()
         ));
     }
-    Ok(Some((plist, launcher)))
+    Ok(Some((plist, launcher, has_icon)))
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn create_macos_icon(resources: &Path) -> Result<(), String> {
+    use std::io::Write;
+    validate_host_ancestors(resources)?;
+    std::fs::create_dir(resources).map_err(|e| e.to_string())?;
+    let icon = resources.join("Neon.icns");
+    let result = (|| {
+        validate_host_ancestors(&icon)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&icon)
+            .map_err(|e| e.to_string())?;
+        file.write_all(MACOS_ICON)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())
+    })();
+    // If writing failed, only remove a known empty directory; never clear foreign data.
+    if result.is_err() {
+        let _ = std::fs::remove_dir(resources);
+    }
+    result
 }
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
@@ -1095,10 +1350,14 @@ fn register_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<(), String>
     let macos = contents.join("MacOS");
     let plist = contents.join("Info.plist");
     let launcher = macos.join("Neon");
+    let resources = contents.join("Resources");
     let desired_plist = format_macos_plist(env!("CARGO_PKG_VERSION"));
     let desired_launcher = format_macos_launcher(paths);
     match macos_bundle_content(paths, app)? {
-        Some((old_plist, old_launcher)) => {
+        Some((old_plist, old_launcher, has_icon)) => {
+            if !has_icon {
+                create_macos_icon(&resources)?;
+            }
             refresh_host_file(&plist, &old_plist, &desired_plist)?;
             refresh_host_file(&launcher, &old_launcher, &desired_launcher)?;
         }
@@ -1113,6 +1372,7 @@ fn register_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<(), String>
             }
             create_host_file(&plist, &desired_plist)?;
             create_host_file(&launcher, &desired_launcher)?;
+            create_macos_icon(&resources)?;
         }
     }
     validate_host_ancestors(&launcher)?;
@@ -1132,7 +1392,7 @@ fn register_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<(), String>
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
 fn unregister_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<bool, String> {
-    let (plist, launcher) = match macos_bundle_content(paths, app) {
+    let (plist, launcher, has_icon) = match macos_bundle_content(paths, app) {
         Ok(Some(content)) => content,
         Ok(None) => return Ok(false),
         Err(_) => {
@@ -1143,6 +1403,19 @@ fn unregister_macos_bundle(paths: &InstallPaths, app: &Path) -> Result<bool, Str
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
     let mut removed = false;
+    if has_icon {
+        let resources = contents.join("Resources");
+        let icon = resources.join("Neon.icns");
+        if !macos_icon_is_owned(&icon) || std::fs::remove_file(&icon).is_err() {
+            crate::ui::phase_warn("Desktop", "Unverified app bundle icon kept");
+            return Ok(false);
+        }
+        removed = true;
+        if std::fs::remove_dir(&resources).is_err() {
+            crate::ui::phase_warn("Desktop", "App bundle directory kept; cleanup incomplete");
+            return Ok(removed);
+        }
+    }
     for (path, expected) in [
         (contents.join("Info.plist"), plist),
         (macos.join("Neon"), launcher),
@@ -1556,6 +1829,7 @@ $found=$false
 $owned=$false
 $foreign=$false
 $conflict=$false
+$missing=$false
 $markerIssue=$null
 $verified=@()
 $dedicated=@()
@@ -1566,6 +1840,10 @@ $open='"'+$manager+'" --dir "'+$install+'" open -- "%1"'
 $uninstall='"'+$manager+'" --dir "'+$install+'" uninstall'
 function Matches($key,$name,$expected) {
     if ($key.GetValueNames() -notcontains $name) { return $false }
+    if ($expected -is [array]) {
+        foreach ($candidate in $expected) { if (Matches $key $name $candidate) { return $true } }
+        return $false
+    }
     if ($null -eq $expected) {
         EnsureMarkerProbe
         $issue=[NeonRegistryMarker]::Check($key.Handle,$name)
@@ -1585,7 +1863,10 @@ function Matches($key,$name,$expected) {
 }
 function Inspect($path,$values,$children,$shared=$false) {
     $key=$root.OpenSubKey($path,$false)
-    if ($null -eq $key) { return }
+    if ($null -eq $key) {
+        if ($values.Count -gt 0) { $script:missing=$true }
+        return
+    }
     try {
         $names=$key.GetValueNames()
         if (!$shared) {
@@ -1598,7 +1879,7 @@ function Inspect($path,$values,$children,$shared=$false) {
             }
         }
         foreach ($name in $values.Keys) {
-            if ($names -notcontains $name) { continue }
+            if ($names -notcontains $name) { $script:missing=$true; continue }
             $script:found=$true
             if (!(Matches $key $name $values[$name])) {
                 $script:conflict=$true
@@ -1616,19 +1897,66 @@ Inspect 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon' @{
 } @()
 Inspect 'Software\Microsoft\Windows\CurrentVersion\App Paths\neon.exe' @{''=$manager} @()
 Inspect 'Software\Classes\Neon.Media' @{''='Neon Media File'} @('Application','DefaultIcon','shell')
-Inspect 'Software\Classes\Neon.Media\Application' @{ApplicationName='Neon'} @()
+Inspect 'Software\Classes\Neon.Media\Application' @{ApplicationName='Neon';ApplicationIcon=$icon} @()
 Inspect 'Software\Classes\Neon.Media\DefaultIcon' @{''=$icon} @()
 Inspect 'Software\Classes\Neon.Media\shell' @{} @('open')
 Inspect 'Software\Classes\Neon.Media\shell\open' @{} @('command')
 Inspect 'Software\Classes\Neon.Media\shell\open\command' @{''=$open} @()
 Inspect 'Software\Neon' @{} @('Capabilities')
-Inspect 'Software\Neon\Capabilities' @{ApplicationName='Neon';ApplicationDescription='Neon self-tuning mpv media player'} @('FileAssociations')
+Inspect 'Software\Neon\Capabilities' @{ApplicationName='Neon';ApplicationDescription='Neon self-tuning mpv media player';ApplicationIcon=$icon} @('FileAssociations')
+$app='Software\Classes\Applications\neon.exe'
+$legacyOpen=@(('"'+$manager+'" "%1"'),('"'+$manager+'" %1'))
+if ($manager -notmatch '\s') { $legacyOpen+=@(($manager+' "%1"'),($manager+' %1')) }
+$legacyIcon=$manager+',0'
+$appName=@('Neon','neon.exe','')
+$appOpen=@($open)+$legacyOpen
+$appIcon=@($icon,$legacyIcon)
+if ($env:NEON_REG_MODE -eq 'verify') { $appName='Neon'; $appOpen=$open; $appIcon=$icon }
+$ownApp=$true
+$appKey=$root.OpenSubKey($app,$false)
+if ($null -ne $appKey) {
+    try {
+        $emptyApp=$appKey.ValueCount -eq 0 -and $appKey.SubKeyCount -eq 0
+        $boundApp=$false
+        $hasCommand=$false
+        $candidate=$root.OpenSubKey(($app+'\shell\open\command'),$false)
+        if ($null -ne $candidate) {
+            try {
+                $hasCommand=$candidate.GetValueNames() -contains ''
+                if ($hasCommand) { $boundApp=Matches $candidate '' (@($open)+$legacyOpen) }
+            } finally { $candidate.Dispose() }
+        }
+        if (!$hasCommand) {
+            $candidate=$root.OpenSubKey(($app+'\DefaultIcon'),$false)
+            if ($null -ne $candidate) {
+                try { $boundApp=Matches $candidate '' (@($icon,$legacyIcon)) }
+                finally { $candidate.Dispose() }
+            }
+        }
+        $ownApp=$emptyApp -or $boundApp
+    } finally { $appKey.Dispose() }
+}
+if ($ownApp) {
+    Inspect $app @{FriendlyAppName=$appName} @('DefaultIcon','shell','SupportedTypes')
+    Inspect ($app+'\DefaultIcon') @{''=$appIcon} @()
+    Inspect ($app+'\shell') @{} @('open')
+    Inspect ($app+'\shell\open') @{} @('command')
+    Inspect ($app+'\shell\open\command') @{''=$appOpen} @()
+} else {
+    $foreign=$true
+    $conflict=$true
+    $found=$true
+}
+
 $extensions=@{}
+$supported=@{}
 foreach ($ext in $env:NEON_REG_EXTENSIONS.Split(' ')) {
     $extensions[$ext]='Neon.Media'
+    $supported[$ext]=''
     Inspect ('Software\Classes\'+$ext+'\OpenWithProgids') @{'Neon.Media'=$null} @() $true
 }
 Inspect 'Software\Neon\Capabilities\FileAssociations' $extensions @()
+if ($ownApp) { Inspect ($app+'\SupportedTypes') $supported @() }
 Inspect 'Software\RegisteredApplications' @{Neon='Software\Neon\Capabilities'} @() $true
 if (!$owned) {
     if ($found -or $foreign) {
@@ -1639,6 +1967,9 @@ if (!$owned) {
     return
 }
 if (!$remove) {
+    if ($env:NEON_REG_MODE -eq 'verify' -and ($missing -or $conflict)) {
+        throw 'Neon registration incomplete'
+    }
     if ($env:NEON_REG_MODE -eq 'register' -and $conflict) {
         if ($markerIssue) {
             [Console]::Out.Write('marker-conflict '+$markerIssue)
@@ -1731,8 +2062,12 @@ pub fn is_registered_install(root_dir: &Path) -> bool {
         if is_default_root(root_dir) {
             return true;
         }
-        windows_registry_operation(&InstallPaths::resolve(Some(root_dir)), "", "owner")
+        let paths = InstallPaths::resolve(Some(root_dir));
+        windows_registry_operation(&paths, "", "owner")
             .is_ok_and(|state| state == RegistryState::Owned)
+            || windows_shortcut_path().is_some_and(|lnk| {
+                windows_shortcut_matches(&paths, &lnk).is_ok_and(|found| found == Some(true))
+            })
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1888,10 +2223,8 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     struct HostFixture(PathBuf);
 
-    #[cfg(unix)]
     impl HostFixture {
         fn new() -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -1906,7 +2239,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for HostFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1965,6 +2297,18 @@ mod tests {
         let plist = app.join("Contents/Info.plist");
         let launcher = app.join("Contents/MacOS/Neon");
         let old_launcher = std::fs::read_to_string(&launcher).unwrap();
+        let icon = app.join("Contents/Resources/Neon.icns");
+        assert!(macos_icon_is_owned(&icon));
+        std::fs::remove_file(&icon).unwrap();
+        std::fs::remove_dir(icon.parent().unwrap()).unwrap();
+        std::fs::write(&plist, format_macos_plist_for("0.0.1", false)).unwrap();
+        register_macos_bundle(&paths, &app).unwrap();
+        assert!(macos_icon_is_owned(&icon), "legacy bundle migrated");
+        std::fs::write(&icon, "foreign icon").unwrap();
+        assert!(register_macos_bundle(&paths, &app).is_err());
+        assert!(!unregister_macos_bundle(&paths, &app).unwrap());
+        assert_eq!(std::fs::read_to_string(&icon).unwrap(), "foreign icon");
+        std::fs::write(&icon, MACOS_ICON).unwrap();
         std::fs::write(&plist, format_macos_plist("0.0.1")).unwrap();
         let foreign = app.join("Contents/foreign.txt");
         std::fs::write(&foreign, "keep").unwrap();
@@ -2026,6 +2370,208 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "marker-ok");
+    }
+
+    #[test]
+    fn windows_application_icons_and_default_uri_match_registered_application() {
+        let icon = r"C:\Example Neon\mpv.exe,0";
+        let command = r#""C:\Example Neon\neon.exe" --dir "C:\Example Neon" open -- "%1""#;
+        let values = windows_application_values(icon, command);
+        assert!(values.iter().any(|(key, name, value)| key
+            == r"Software\Classes\Applications\neon.exe\DefaultIcon"
+            && name.is_empty()
+            && value == icon));
+        assert!(
+            values
+                .iter()
+                .any(|(key, name, value)| key == r"Software\Neon\Capabilities"
+                    && name == "ApplicationIcon"
+                    && value == icon)
+        );
+        assert!(values.iter().any(|(key, name, value)| key
+            == r"Software\Classes\Applications\neon.exe\shell\open\command"
+            && name.is_empty()
+            && value == command));
+        assert_eq!(
+            values
+                .iter()
+                .filter(|(key, _, _)| key.ends_with("SupportedTypes"))
+                .count(),
+            MEDIA_EXTS.split_whitespace().count()
+        );
+        assert!(values.iter().all(|(key, _, _)| !key.contains("UserChoice")));
+        assert_eq!(
+            windows_default_apps_uri(),
+            "ms-settings:defaultapps?registeredAppUser=Neon"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_application_registration_migrates_own_legacy_entry_and_preserves_other_defaults() {
+        let fixture = HostFixture::new();
+        let prefix = format!(
+            r"Software\NeonAppRegistrationTest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = format!(r"HKCU\{prefix}");
+        reg_add(&root, &[]).unwrap();
+        struct RegistryCleanup(String);
+        impl Drop for RegistryCleanup {
+            fn drop(&mut self) {
+                let _ = reg_delete(&[&self.0, "/f"]);
+            }
+        }
+        let _cleanup = RegistryCleanup(root.clone());
+        let paths = InstallPaths::resolve(Some(&fixture.0.join("install")));
+        let install = strip_unc_prefix(&paths.root_dir);
+        let manager = strip_unc_prefix(&paths.root_dir.join("neon.exe"));
+        let icon = format!("{},0", strip_unc_prefix(&paths.mpv_bin));
+        let open = format!(r#""{manager}" --dir "{install}" open -- "%1""#);
+        let legacy = format!(r#""{manager}" "%1""#);
+        let uninstall = format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Neon");
+        reg_add(
+            &uninstall,
+            &["/v", "InstallLocation", "/t", "REG_SZ", "/d", &install],
+        )
+        .unwrap();
+        let application = format!(r"{root}\Software\Classes\Applications\neon.exe");
+        let command = format!(r"{application}\shell\open\command");
+        reg_add(&command, &["/ve", "/d", r#""C:\Other\neon.exe" "%1""#]).unwrap();
+        assert!(windows_registry_operation(&paths, &prefix, "register").is_err());
+        reg_add(&command, &["/ve", "/d", &legacy]).unwrap();
+        reg_add(
+            &application,
+            &["/v", "FriendlyAppName", "/t", "REG_SZ", "/d", "neon.exe"],
+        )
+        .unwrap();
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "register").unwrap(),
+            RegistryState::Owned
+        );
+        let other = format!(r"{root}\Software\Classes\Applications\mpv.exe");
+        reg_add(
+            &other,
+            &["/v", "FriendlyAppName", "/t", "REG_SZ", "/d", "Other mpv"],
+        )
+        .unwrap();
+        let defaults = format!(
+            r"{root}\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.mkv\UserChoice"
+        );
+        reg_add(
+            &defaults,
+            &[
+                "/v",
+                "ProgId",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"Applications\mpv.exe",
+            ],
+        )
+        .unwrap();
+        let query = |key: &str, args: &[&str]| {
+            system_command("reg.exe")
+                .unwrap()
+                .args(["query", key])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let before_default = query(&defaults, &["/v", "ProgId"]);
+        let before_other = query(&other, &["/v", "FriendlyAppName"]);
+        register_windows_application_values(&prefix, &icon, &open).unwrap();
+        let progid = format!(r"{root}\Software\Classes\Neon.Media");
+        let capabilities = format!(r"{root}\Software\Neon\Capabilities");
+        let uninstall_command = format!(r#""{manager}" --dir "{install}" uninstall"#);
+        for (key, name, value) in [
+            (uninstall.clone(), "DisplayName", "Neon"),
+            (uninstall.clone(), "DisplayVersion", "0.1.0-dev"),
+            (uninstall.clone(), "Publisher", "Neon"),
+            (uninstall.clone(), "DisplayIcon", icon.as_str()),
+            (
+                uninstall.clone(),
+                "UninstallString",
+                uninstall_command.as_str(),
+            ),
+            (
+                format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\App Paths\neon.exe"),
+                "",
+                manager.as_str(),
+            ),
+            (progid.clone(), "", "Neon Media File"),
+            (format!(r"{progid}\Application"), "ApplicationName", "Neon"),
+            (format!(r"{progid}\DefaultIcon"), "", icon.as_str()),
+            (format!(r"{progid}\shell\open\command"), "", open.as_str()),
+            (capabilities.clone(), "ApplicationName", "Neon"),
+            (
+                capabilities.clone(),
+                "ApplicationDescription",
+                "Neon self-tuning mpv media player",
+            ),
+            (
+                format!(r"{root}\Software\RegisteredApplications"),
+                "Neon",
+                r"Software\Neon\Capabilities",
+            ),
+        ] {
+            let mut args = if name.is_empty() {
+                vec!["/ve"]
+            } else {
+                vec!["/v", name]
+            };
+            args.extend(["/t", "REG_SZ", "/d", value]);
+            reg_add(&key, &args).unwrap();
+        }
+        for key in ["NoModify", "NoRepair"] {
+            reg_add(&uninstall, &["/v", key, "/t", "REG_DWORD", "/d", "1"]).unwrap();
+        }
+        for ext in MEDIA_EXTS.split_whitespace() {
+            reg_add(
+                &format!(r"{root}\Software\Classes\{ext}\OpenWithProgids"),
+                &["/v", "Neon.Media", "/t", "REG_NONE"],
+            )
+            .unwrap();
+            reg_add(
+                &format!(r"{capabilities}\FileAssociations"),
+                &["/v", ext, "/t", "REG_SZ", "/d", "Neon.Media"],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "verify").unwrap(),
+            RegistryState::Owned
+        );
+        reg_delete(&[&format!(r"{application}\DefaultIcon"), "/ve", "/f"]).unwrap();
+        assert!(windows_registry_operation(&paths, &prefix, "verify").is_err());
+        register_windows_application_values(&prefix, &icon, &open).unwrap();
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "verify").unwrap(),
+            RegistryState::Owned
+        );
+        let actual = query(&format!(r"{application}\DefaultIcon"), &["/ve"]);
+        assert!(actual.status.success());
+        assert!(String::from_utf8_lossy(&actual.stdout).contains(&icon));
+        let actual_cmd = query(&command, &["/ve"]);
+        assert!(actual_cmd.status.success());
+        assert!(String::from_utf8_lossy(&actual_cmd.stdout).contains(&open));
+        assert_eq!(
+            windows_registry_operation(&paths, &prefix, "remove").unwrap(),
+            RegistryState::Removed
+        );
+        assert!(!query(&application, &[]).status.success());
+        assert_eq!(
+            query(&defaults, &["/v", "ProgId"]).stdout,
+            before_default.stdout
+        );
+        assert_eq!(
+            query(&other, &["/v", "FriendlyAppName"]).stdout,
+            before_other.stdout
+        );
     }
 
     #[cfg(target_os = "windows")]

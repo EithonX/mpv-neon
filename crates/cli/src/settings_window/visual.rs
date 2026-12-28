@@ -462,31 +462,7 @@ pub(super) fn heading_family() -> egui::FontFamily {
 }
 
 pub(super) fn settings_icon() -> egui::IconData {
-    let mut rgba = vec![0_u8; 64 * 64 * 4];
-    for y in 0..64 {
-        for x in 0..64 {
-            let dx = (x as i32 - 32).abs();
-            let dy = (y as i32 - 32).abs();
-            if dx > 29
-                || dy > 29
-                || (dx > 23 && dy > 23 && (dx - 23).pow(2) + (dy - 23).pow(2) > 36)
-            {
-                continue;
-            }
-            let color = if (33..36).contains(&x) && (18..46).contains(&y) {
-                [255, 130, 50, 255]
-            } else if (12..52).contains(&x) && (31..33).contains(&y) {
-                if x < 33 {
-                    [243, 243, 245, 255]
-                } else {
-                    [66, 66, 75, 255]
-                }
-            } else {
-                [18, 18, 20, 255]
-            };
-            rgba[(y * 64 + x) * 4..(y * 64 + x + 1) * 4].copy_from_slice(&color);
-        }
-    }
+    let rgba = include_bytes!("../../assets/mpv-icon-64.rgba").to_vec();
     egui::IconData {
         rgba,
         width: 64,

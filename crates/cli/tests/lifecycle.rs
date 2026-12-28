@@ -31,6 +31,153 @@ fn seed_complete_install(root: &std::path::Path) {
     }
 }
 
+#[test]
+fn default_apps_and_purge_preview_preserve_existing_system_defaults_and_unrelated_files() {
+    let base = std::env::temp_dir().join(format!("neon-default-apps-purge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = home.join("config/mpv");
+    fs::create_dir_all(home.join(".local/share/applications")).unwrap();
+    seed_complete_install(&root);
+    fs::write(root.join("neon"), b"unverified manager fixture").unwrap();
+    fs::write(root.join("user.conf"), b"volume=55").unwrap();
+    fs::write(root.join("neon-history.jsonl"), b"viewing history").unwrap();
+    fs::write(root.join("personal.mkv"), b"unrelated media").unwrap();
+    fs::create_dir_all(root.join("cache/shaders")).unwrap();
+    fs::write(
+        root.join("cache/shaders/shader_0123456789abcdef"),
+        b"generated shader",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cache/shaders/loved-image.png"),
+        b"unrelated cache contents",
+    )
+    .unwrap();
+    let sentinel = home.join("keep-me");
+    fs::write(&sentinel, b"do not follow links").unwrap();
+    std::os::unix::fs::symlink(
+        &sentinel,
+        root.join("cache/shaders/shader_abcdef0123456789"),
+    )
+    .unwrap();
+
+    let defaults = home.join("config/mimeapps.list");
+    let before = b"[Default Applications]\nvideo/x-matroska=mpv.desktop\n";
+    fs::write(&defaults, before).unwrap();
+    let foreign = home.join(".local/share/applications/mpv.desktop");
+    fs::write(&foreign, b"Unrelated mpv registration").unwrap();
+
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let get = |args: &[&str]| {
+        let mut full = vec!["--dir", root.to_str().unwrap()];
+        full.extend_from_slice(args);
+        let output = run_neon(exe, &home, &full);
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let preview = get(&["uninstall", "--purge-user", "--dry-run"]);
+    assert!(
+        preview.contains("Preview only")
+            && preview.contains("shader_0123456789abcdef")
+            && preview.contains("user.conf"),
+        "{preview}"
+    );
+    assert!(!preview.contains("shader_abcdef0123456789"));
+    assert!(!root.join(".neon-manager").exists(), "preview wrote a lock");
+    assert_eq!(fs::read(root.join("user.conf")).unwrap(), b"volume=55");
+    assert_eq!(
+        fs::read(root.join("cache/shaders/shader_0123456789abcdef")).unwrap(),
+        b"generated shader"
+    );
+
+    let default = get(&["default-apps"]);
+    assert!(default.contains("Your current defaults were not changed"));
+    let desktop = home.join(".local/share/applications/neon.desktop");
+    assert!(desktop.is_file());
+    assert_eq!(fs::read(&defaults).unwrap(), before);
+    let result = get(&["uninstall", "--purge-user", "--yes"]);
+    assert!(
+        result.contains("unverified") || result.contains("additional"),
+        "{result}"
+    );
+    assert!(!root.join("user.conf").exists());
+    assert!(!root.join("neon-history.jsonl").exists());
+    assert!(!root.join("neon.toml").exists());
+    assert!(!root.join("cache/shaders/shader_0123456789abcdef").exists());
+    assert!(
+        root.join("cache/shaders/shader_abcdef0123456789")
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not follow links");
+    assert_eq!(
+        fs::read(root.join("cache/shaders/loved-image.png")).unwrap(),
+        b"unrelated cache contents"
+    );
+    assert_eq!(
+        fs::read(root.join("personal.mkv")).unwrap(),
+        b"unrelated media"
+    );
+    assert_eq!(
+        fs::read(root.join("neon")).unwrap(),
+        b"unverified manager fixture"
+    );
+    assert!(root.join(".neon-manager").is_file());
+    assert!(!desktop.exists());
+    assert_eq!(fs::read(&defaults).unwrap(), before);
+    assert_eq!(fs::read(&foreign).unwrap(), b"Unrelated mpv registration");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn dry_run_refuses_broken_install_without_recovering_or_creating_locks() {
+    let base =
+        std::env::temp_dir().join(format!("neon-purge-preview-broken-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let root = base.join("install");
+    fs::create_dir_all(&home).unwrap();
+    seed_complete_install(&root);
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_neon"));
+    let journal = root.join(".neon-tx.json");
+    fs::write(&journal, b"broken journal fixture").unwrap();
+    fs::write(root.join("user.conf"), b"volume=44").unwrap();
+    let args = [
+        "--dir",
+        root.to_str().unwrap(),
+        "uninstall",
+        "--purge-user",
+        "--dry-run",
+    ];
+    let pending = run_neon(exe, &home, &args);
+    assert!(!pending.status.success());
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("incomplete"));
+    assert_eq!(fs::read(&journal).unwrap(), b"broken journal fixture");
+    assert!(!root.join(".neon-manager").exists());
+    fs::remove_file(&journal).unwrap();
+
+    let receipt = root.join(".neon-ownership.json");
+    fs::write(&receipt, b"broken ownership fixture").unwrap();
+    let malformed = run_neon(exe, &home, &args);
+    assert!(!malformed.status.success());
+    assert_eq!(fs::read(&receipt).unwrap(), b"broken ownership fixture");
+    assert_eq!(fs::read(root.join("user.conf")).unwrap(), b"volume=44");
+    assert!(root.join("scripts/libneon.so").is_file());
+    assert!(!root.join(".neon-manager").exists());
+    assert!(!root.join("install.log").exists());
+    assert!(!home.join(".local/share/applications/neon.desktop").exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
 fn record_playback_fixture(root: &std::path::Path, source: &str, manager_digest: &str) {
     use sha2::Digest;
     let mut files = serde_json::Map::new();

@@ -2,6 +2,7 @@ NEON · RUST DEPENDENCY NOTICES
 Generated from the normal dependency graphs for all supported release targets.
 This inventory includes platform-specific crates; a particular binary may use a subset.
 Upstream media binaries and downloaded assets retain their own upstream licenses.
+Embedded mpv artwork: https://github.com/mpv-player/mpv/tree/b0841e8c4d156b8403dc1876c4cbd9011eb583f3 (upstream GPLv2-or-later distribution; see Copyright).
 Cargo.lock SHA-256: e28abd8bf984a7e059902e5daa23a4104006ffb18fcc79dc35c04ccc9aff7541
 
 COMPONENTS

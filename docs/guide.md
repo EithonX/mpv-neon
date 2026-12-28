@@ -19,7 +19,21 @@ If an interrupted update cannot be recovered normally, `neon recover journal` re
 | `neon preset <default\|potplayer>` | Switch between `default` and `potplayer` keybindings and re-apply |
 | `neon doctor [--json\|--markdown\|--share]` | Inspect mpv version, GPU/RAM, plugin, shaders, fonts, `ffmpeg`, `yt-dlp`, `deno`, and config syntax |
 | `neon register` | Register Neon as a desktop app (Start Menu shortcut and file associations on Windows, `.desktop` on Linux, `~/Applications/Neon.app` on macOS) |
-| `neon uninstall [--purge-user] [--yes]` | Remove verified Neon-managed files, snapshots, owned Windows runtime binaries and desktop integration. Preferences, calibration, overrides, history and saved moments are kept unless `--purge-user` is passed. Unverified files and cache contents are left intact. The install directory retains its coordination lock even after a purge; it contains no viewing data. |
+| `neon default-apps` | Refresh desktop registration and open Neon's supported Windows default-app settings; on Linux/macOS explain how to choose Neon manually. Never modifies current choices automatically. |
+| `neon uninstall [--purge-user] [--yes\|--dry-run]` | Remove verified Neon-managed files, snapshots, recognized generated shader caches, owned Windows runtime binaries and desktop integration. Preferences, calibration, overrides, history and saved moments are kept unless `--purge-user` is passed. `--dry-run` previews the removal scope without writing anything. Unverified files and unrelated cache contents are left intact. The install directory retains its coordination lock even after a purge; it contains no viewing data. |
+
+### Default player and complete removal
+
+On Windows 11, run `neon default-apps` and choose Neon in the Settings page that opens. Windows protects user default choices; Neon uses the [supported Default Apps settings URI](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-default-apps-settings) and does not edit protected UserChoice data. On older Windows releases, select Neon manually if the general Default Apps page opens. Linux and macOS use the desktop/file manager or Finder's **Open with** selection; Neon registers itself as a choice, not as a forced default. The player, Windows app entry and manager, Mac launcher and Settings use the familiar upstream [mpv artwork](https://mpv.io/).
+
+To preview a complete Neon-only purge, then confirm it:
+
+```sh
+neon uninstall --purge-user --dry-run
+neon uninstall --purge-user --yes
+```
+
+Close Neon first. The second command removes verified Neon files and generated shader caches plus the named personal Neon data (including preferences, overrides, calibration, history, saved moments and recognized backups). It never forces removal of unrelated media, arbitrary cache files, snapshots or directories; `--yes` bypasses only the confirmation prompt, not ownership or active-player safeguards. There is no force-recursive uninstall. On Windows a verified running manager may be removed after it exits; the CLI reports this as pending. Unverified files and the small coordination lock can remain in the install directory. The lock avoids races with a concurrent reinstall and contains no personal playback data. Review any remaining files before removing them yourself; never recursively delete an install directory that also contains unrelated data.
 
 ## Keybindings
 

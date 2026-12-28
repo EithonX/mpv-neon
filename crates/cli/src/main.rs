@@ -61,7 +61,7 @@ const BUILD_VERSION: &str = match (
     version = BUILD_TAG,
     long_version = BUILD_VERSION,
     about = "mpv, made personal.",
-    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  recover     Review damaged installation records\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
+    help_template = "Neon {version}\n{about}\n\n{usage-heading} {usage}\n\nWatch\n  open        Play a file or URL\n  inspect     Preview media treatment\n  history     Browse local viewing history\n  moments     Manage saved moments\n\nTune\n  settings    Open Neon preferences\n  calibrate   Measure device capabilities\n  config      Inspect or edit configuration\n  preset      Switch control preset\n  apply       Rebuild generated configuration\n\nMaintain\n  status      Inspect the local installation\n  check       Check for updates\n  update      Install the selected release\n  repair      Restore the exact installed release\n  rollback    Restore a previous snapshot\n  recover     Review damaged installation records\n  doctor      Diagnose an issue\n  cache       Inspect or clear verified cache\n\nManage\n  install     Install Neon\n  register    Register desktop integration\n  default-apps Open default player settings\n  uninstall   Remove Neon\n\nOptions:\n{options}\nUse neon <command> --help for details.\n",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -317,14 +317,19 @@ enum Commands {
     },
     #[command(about = "Register Neon with the desktop app launcher and file associations.")]
     Register,
+    /// Register Neon and open or explain your system's default app settings.
+    DefaultApps,
     /// Remove Neon, preserving personal files by default.
     Uninstall {
-        /// Also remove personal preferences, local history, and saved moments.
+        /// Also remove personal preferences, calibration, local history, and saved moments.
         #[arg(long)]
         purge_user: bool,
         /// Confirm removal without an interactive prompt.
         #[arg(long)]
         yes: bool,
+        /// Preview this exact removal scope without changing the installation.
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
     },
 }
 
@@ -446,6 +451,17 @@ fn run_cli(mut cli: Cli) -> ExitCode {
             "No Neon installation found at {}; run neon install first",
             paths.root_dir.display()
         ));
+    }
+    if let Commands::Uninstall {
+        purge_user,
+        dry_run: true,
+        ..
+    } = &cli.command
+    {
+        return match print_uninstall_preview(&paths, *purge_user, explicit_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => ui::command_error(&error),
+        };
     }
     if let Commands::History {
         action,
@@ -744,6 +760,7 @@ fn run_cli(mut cli: Cli) -> ExitCode {
             share,
         } => return cmd_doctor(&paths, markdown, json, share),
         Commands::Register => cmd_register(&paths),
+        Commands::DefaultApps => cmd_default_apps(&paths),
         Commands::Uninstall { purge_user, .. } => {
             let touch_host = !explicit_dir || platform::is_registered_install(&paths.root_dir);
             cmd_uninstall(&paths, purge_user, guard.take(), touch_host)
@@ -2745,6 +2762,20 @@ fn cmd_register(paths: &InstallPaths) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_default_apps(paths: &InstallPaths) -> Result<(), String> {
+    if !atomic::has_install_marker(&paths.root_dir, &paths.config_dir) {
+        return Err(format!(
+            "No Neon installation found at {}; run neon install first",
+            paths.root_dir.display()
+        ));
+    }
+    ui::header("Neon Default Apps");
+    platform::register_file_associations(paths)?;
+    ui::phase_done("Desktop", "registered app and supported file types");
+    ui::outro(platform::open_default_apps()?);
+    Ok(())
+}
+
 fn cmd_doctor(paths: &InstallPaths, markdown: bool, json: bool, share: bool) -> ExitCode {
     let report = doctor::run_doctor(paths);
     if share {
@@ -2869,9 +2900,6 @@ fn schedule_windows_self_cleanup(
     } else {
         root.strip_prefix(r"\\?\").unwrap_or(root).to_owned()
     };
-    let powershell = platform::env_absolute_path("SystemRoot")
-        .ok_or("Cannot locate Windows PowerShell")?
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let token = match guard.prepare_cleanup_token() {
         Ok(token) => token,
         Err(error) => {
@@ -2882,7 +2910,7 @@ fn schedule_windows_self_cleanup(
             return Ok(false);
         }
     };
-    let scheduled = neon_core::child_env::command(powershell)
+    let scheduled = platform::system_command("WindowsPowerShell/v1.0/powershell.exe")?
         .current_dir(std::env::temp_dir())
         .args([
             "-NoProfile",
@@ -2922,10 +2950,20 @@ fn remove_dir_if_empty(dir: &Path) {
     }
 }
 
-fn uninstall_outro(purge_user: bool, root_dir: &Path, config_dir: &Path) -> String {
+fn uninstall_outro(
+    purge_user: bool,
+    root_dir: &Path,
+    config_dir: &Path,
+    pending_manager: bool,
+) -> String {
+    let pending = if pending_manager {
+        " Manager removal is scheduled after exit."
+    } else {
+        ""
+    };
     if !purge_user {
         return format!(
-            "Neon managed files removed from {}; user files kept in {}.",
+            "Neon managed files removed from {}; user files kept in {}.{pending}",
             root_dir.display(),
             config_dir.display()
         );
@@ -2933,17 +2971,20 @@ fn uninstall_outro(purge_user: bool, root_dir: &Path, config_dir: &Path) -> Stri
     let additional = match std::fs::read_dir(root_dir) {
         Ok(entries) => entries.into_iter().any(|entry| {
             entry.is_err()
-                || entry.is_ok_and(|entry| entry.file_name() != atomic::ROOT_MANAGER_LOCK)
+                || entry.is_ok_and(|entry| {
+                    entry.file_name() != atomic::ROOT_MANAGER_LOCK
+                        && !(pending_manager && entry.file_name() == atomic::manager_filename())
+                })
         }),
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     };
     if additional {
         format!(
-            "Neon uninstalled from {}; additional or unverified files remain.",
+            "Neon uninstalled from {}; additional or unverified files remain.{pending}",
             root_dir.display()
         )
     } else {
-        format!("Neon uninstalled from {}.", root_dir.display())
+        format!("Neon uninstalled from {}.{pending}", root_dir.display())
     }
 }
 
@@ -3081,6 +3122,87 @@ fn uninstall_review(
     })
 }
 
+fn print_uninstall_preview(
+    paths: &InstallPaths,
+    purge: bool,
+    explicit_dir: bool,
+) -> Result<(), String> {
+    if atomic::has_transaction_journal(&paths.root_dir) {
+        return Err("An update is incomplete. Run neon doctor or neon update to recover before uninstalling.".into());
+    }
+    let MutationPlan::Uninstall {
+        plan,
+        host,
+        path_manager,
+        receipt,
+        ..
+    } = uninstall_review(paths, purge, explicit_dir)?
+    else {
+        unreachable!()
+    };
+    ui::header("Neon Uninstall Preview");
+    ui::phase_info("Target", &paths.root_dir.display().to_string());
+    for target in plan
+        .managed
+        .iter()
+        .chain(&plan.user)
+        .chain(&plan.internal)
+        .chain(&plan.deferred)
+    {
+        if atomic::regular_file_metadata(target)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            ui::phase_info("Remove", &target.display().to_string());
+        }
+    }
+    let manager = paths.root_dir.join(atomic::manager_filename());
+    if receipt.is_some()
+        && provision::Versions::read_receipt(paths)?.is_some_and(|v| {
+            v.recorded_digest("neon").is_some_and(|expected| {
+                provision::digest(&manager)
+                    .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+            })
+        })
+    {
+        ui::phase_info(
+            "Remove",
+            &format!("{} (after exit if running)", manager.display()),
+        );
+    }
+    if let Some(status) = path_manager
+        && status.owned
+        && status.present
+    {
+        ui::phase_info(
+            "Remove",
+            &format!("Verified PATH manager {}", status.manager.display()),
+        );
+    }
+    ui::phase_info(
+        "Remove",
+        "Verified snapshots and empty manager-created directories",
+    );
+    if host {
+        ui::phase_info(
+            "Desktop",
+            "Remove only verified Neon launchers, registration and PATH integration",
+        );
+    }
+    if !purge {
+        ui::phase_info(
+            "Keep",
+            "Preferences, calibration, overrides, history and saved moments",
+        );
+    }
+    ui::phase_info(
+        "Keep",
+        "Current system default choices, media, unverified files and the coordination lock",
+    );
+    ui::outro("Preview only. No files or registration changed.");
+    Ok(())
+}
+
 impl MutationPlan {
     fn revalidate(&self, paths: &InstallPaths, explicit_dir: bool) -> Result<(), String> {
         if atomic::has_transaction_journal(&paths.root_dir) {
@@ -3201,19 +3323,23 @@ fn mutation_review(
     let pending = atomic::has_transaction_journal(&paths.root_dir);
     let approved = |plan| Ok(Some(ReviewDecision::Approved(Box::new(plan))));
     match command {
-        Commands::Uninstall { purge_user, yes } => {
+        Commands::Uninstall {
+            purge_user, yes, ..
+        } => {
             if pending {
                 return Err("An update is incomplete. Run neon doctor or neon update to recover before uninstalling.".into());
             }
             let plan = uninstall_review(paths, *purge_user, explicit_dir)?;
             let mut lines = vec![
                 format!("Target: {}", paths.root_dir.display()),
-                "Remove: managed components, installation records and verified snapshots".into(),
+                "Remove: managed components, generated caches, installation records and verified snapshots".into(),
             ];
             if *purge_user {
                 lines.push("Remove permanently: preferences, calibration and overrides".into());
                 lines.push("Remove permanently: viewing history and saved moments".into());
-                lines.push("Keep: media files and unverified or unrelated data".into());
+                lines.push(
+                    "Keep: media files, unverified or unrelated data, and coordination lock".into(),
+                );
             } else {
                 lines.push(
                     "Keep: preferences, calibration, overrides, viewing history, saved moments"
@@ -3470,6 +3596,37 @@ fn purge_extra_user_files(paths: &InstallPaths) -> Vec<PathBuf> {
     files
 }
 
+fn generated_shader_cache_files(paths: &InstallPaths) -> Vec<PathBuf> {
+    // mpv 0.42 gpu-next stores flat shader_<16 hexadecimal digits> objects.
+    // Neon explicitly owns only this generated cache directory, not mpv's
+    // general-purpose cache or arbitrary legacy cache trees.
+    let directory = paths.config_dir.join("cache/shaders");
+    if atomic::validate_destination_ancestors(&paths.root_dir, &directory.join("entry")).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .take(100_001)
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let recognized = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("shader_"))
+                .is_some_and(|suffix| {
+                    suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            (recognized && atomic::regular_file_metadata(&path).is_ok_and(|meta| meta.is_some()))
+                .then_some(path)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 fn uninstall_plan(
     paths: &InstallPaths,
     purge_user: bool,
@@ -3562,6 +3719,9 @@ fn uninstall_plan(
         paths.root_dir.join(".neon-tx.json"),
         paths.root_dir.join(".neon-check.json"),
     ];
+    if receipt.is_some_and(|r| r.config_files.iter().any(|rel| rel == "mpv.conf")) {
+        internal.extend(generated_shader_cache_files(paths));
+    }
     if calibration_cache::owned_size(paths).is_ok_and(|size| size > 0) {
         internal.push(paths.config_dir.join(calibration_cache::CACHE_PATH));
     }
@@ -3765,7 +3925,7 @@ fn run_uninstall(
         {
             let mut removed = Vec::new();
             if removed_registration {
-                removed.push("registry entries and shortcut");
+                removed.push("verified Neon desktop registration");
             }
             if removed_path {
                 removed.push("User PATH entry");
@@ -3773,11 +3933,15 @@ fn run_uninstall(
             if removed.is_empty() {
                 ui::phase_info(
                     "Desktop",
-                    "no registry or User PATH entries for this install were found",
+                    "no verified registry or User PATH entries for this install were found",
                 );
             } else {
                 ui::phase_done("Desktop", &format!("removed {}", removed.join(" and ")));
             }
+            ui::phase_info(
+                "Defaults",
+                "Windows manages default apps. Choose a replacement in Settings if prompted.",
+            );
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -3956,9 +4120,11 @@ fn run_uninstall(
         }
     }
     #[cfg(target_os = "windows")]
-    if failures.is_empty()
-        && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref(), &_root_guard)?
-    {
+    let pending_manager = failures.is_empty()
+        && schedule_windows_self_cleanup(&paths.root_dir, manager_digest.as_deref(), &_root_guard)?;
+    #[cfg(not(target_os = "windows"))]
+    let pending_manager = false;
+    if pending_manager {
         ui::phase_info(
             "Binary",
             "removal scheduled after exit; if neon.exe remains, remove it manually after closing Neon",
@@ -3973,7 +4139,7 @@ fn run_uninstall(
     }
     ui::phase_info(
         "Install directory",
-        "coordination lock kept for safe reinstall",
+        "coordination lock retained to prevent concurrent reinstall races; no playback data stored",
     );
 
     if ["cache/neon_cache", "cache/shaders", "watch_later"]
@@ -3990,6 +4156,7 @@ fn run_uninstall(
         purge_user,
         &paths.root_dir,
         &paths.config_dir,
+        pending_manager,
     ));
     Ok(())
 }
@@ -4950,11 +5117,17 @@ echo neon-compiled-v1
         run_uninstall(&paths, false, Some(guard), false).unwrap();
         assert!(!manager.exists());
         assert!(
-            uninstall_outro(false, &paths.root_dir, &paths.config_dir).contains("user files kept")
+            uninstall_outro(false, &paths.root_dir, &paths.config_dir, false)
+                .contains("user files kept")
         );
         assert!(
-            uninstall_outro(true, Path::new("/nonexistent-neon-root"), &paths.config_dir)
-                .contains("uninstalled from")
+            uninstall_outro(
+                true,
+                Path::new("/nonexistent-neon-root"),
+                &paths.config_dir,
+                false
+            )
+            .contains("uninstalled from")
         );
         let _ = std::fs::remove_dir_all(&base);
     }
