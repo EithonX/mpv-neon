@@ -1884,17 +1884,36 @@ pub fn create_snapshot(root_dir: &Path, config_dir: &Path) -> Result<PathBuf, St
     Ok(snap_dir)
 }
 
+#[cfg(test)]
 pub fn apply_staged_config(stage: &Path, root: &Path, config: &Path) -> Result<(), String> {
     apply_staged_config_with_guard(stage, root, config, None)
 }
 
+#[cfg(test)]
 pub fn apply_staged_config_with_guard(
     stage: &Path,
     root: &Path,
     config: &Path,
     expected_toml_sha256: Option<&str>,
 ) -> Result<(), String> {
-    commit(stage, root, config, false, expected_toml_sha256)
+    commit(stage, root, config, false, expected_toml_sha256, None)
+}
+
+pub fn apply_staged_config_with_revision(
+    stage: &Path,
+    root: &Path,
+    config: &Path,
+    expected_toml_sha256: &str,
+    expected_bindings_sha256: &str,
+) -> Result<(), String> {
+    commit(
+        stage,
+        root,
+        config,
+        false,
+        Some(expected_toml_sha256),
+        Some(expected_bindings_sha256),
+    )
 }
 
 pub fn prune_after_snapshot(root: &Path, protected: &Path) -> Result<(), String> {
@@ -1912,6 +1931,7 @@ fn commit(
     config: &Path,
     restore: bool,
     expected_toml_sha256: Option<&str>,
+    expected_bindings_sha256: Option<&str>,
 ) -> Result<(), String> {
     validate_destination_ancestors(root, &ownership_path(config))?;
     fs::create_dir_all(config).map_err(|e| format!("mkdir {}: {e}", config.display()))?;
@@ -2166,11 +2186,12 @@ fn commit(
         regular_file_metadata(target).map_err(|e| e.to_string())?;
     }
     let toml_guard = expected_toml_sha256.map(|digest| (config.join("neon.toml"), digest));
-    swap_with_journal(
+    swap_with_journal_guarded(
         root,
         config,
         &plan,
         toml_guard.as_ref().map(|(p, d)| (p.as_path(), *d)),
+        expected_bindings_sha256,
     )?;
     for sub in SHARED_SUBDIRS {
         prune_empty_dirs(&config.join(sub), &config.join(sub));
@@ -2195,12 +2216,42 @@ pub fn prune_empty_dirs(dir: &Path, stop_at: &Path) {
     }
 }
 
+#[cfg(test)]
 fn swap_with_journal(
     root_dir: &Path,
     config: &Path,
     plan: &[(Option<PathBuf>, PathBuf)],
     expected_digest: Option<(&Path, &str)>,
 ) -> Result<(), String> {
+    swap_with_journal_guarded(root_dir, config, plan, expected_digest, None)
+}
+
+fn verify_binding_revision(config: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let bindings = config.join("user-input.conf");
+    let unchanged = if expected.is_empty() {
+        matches!(regular_file_metadata(&bindings), Ok(None))
+    } else {
+        crate::settings::read(&bindings)
+            .is_ok_and(|raw| crate::settings::content_sha256(&raw) == expected)
+    };
+    if unchanged {
+        Ok(())
+    } else {
+        Err("User input overrides changed during apply; retry from the updated file.".into())
+    }
+}
+
+fn swap_with_journal_guarded(
+    root_dir: &Path,
+    config: &Path,
+    plan: &[(Option<PathBuf>, PathBuf)],
+    expected_digest: Option<(&Path, &str)>,
+    expected_bindings: Option<&str>,
+) -> Result<(), String> {
+    verify_binding_revision(config, expected_bindings)?;
     let mut destinations = BTreeSet::new();
     if plan
         .iter()
@@ -2281,6 +2332,7 @@ fn swap_with_journal(
                 installed_digest,
             });
         }
+        verify_binding_revision(config, expected_bindings)?;
         Ok(())
     })();
 
@@ -2377,6 +2429,7 @@ fn swap_with_journal(
                 return Err("Settings changed during apply; retry from the updated file.".into());
             }
         }
+        verify_binding_revision(config, expected_bindings)?;
         Ok(())
     })();
 
@@ -2655,7 +2708,14 @@ pub fn rollback(
         return Err("Settings changed during rollback. Retry.".into());
     }
     let expected = crate::settings::content_sha256(&before.0);
-    commit(&stage, root_dir, config_dir, true, Some(&expected))?;
+    commit(
+        &stage,
+        root_dir,
+        config_dir,
+        true,
+        Some(&expected),
+        Some(&before.1.binding_digest()),
+    )?;
     prune_old_snapshots(&root_dir.join("snapshots"), MAX_SNAPSHOTS, &protected).map_err(|e| {
         format!(
             "restored {}, but pruning snapshots failed: {e}",
@@ -3939,6 +3999,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&toml_path).unwrap(), newer);
         assert_eq!(fs::read_to_string(&mpv_conf).unwrap(), "fresh-mpv-conf");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_only_binding_revision_distinguishes_absent_empty_and_edited_overrides() {
+        let base = std::env::temp_dir().join(format!("neon-bindings-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let binding = base.join("user-input.conf");
+        let target = base.join("input.conf");
+        let stage = base.join("stage-input");
+        fs::write(&target, b"old generated input").unwrap();
+        fs::write(&stage, b"new generated input").unwrap();
+        let plan = [(Some(stage), target.clone())];
+        let empty = crate::settings::content_sha256("");
+        fs::write(&binding, b"").unwrap();
+        assert!(swap_with_journal_guarded(&base, &base, &plan, None, Some("")).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old generated input");
+        fs::write(&binding, b"F8 show-text changed").unwrap();
+        assert!(swap_with_journal_guarded(&base, &base, &plan, None, Some(&empty)).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old generated input");
+        assert_eq!(fs::read(&binding).unwrap(), b"F8 show-text changed");
+        assert!(!base.join(JOURNAL_FILE).exists());
+        let expected = crate::settings::content_sha256("F8 show-text changed");
+        swap_with_journal_guarded(&base, &base, &plan, None, Some(&expected)).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new generated input");
+        assert_eq!(fs::read(&binding).unwrap(), b"F8 show-text changed");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

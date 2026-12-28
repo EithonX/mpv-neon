@@ -1813,11 +1813,12 @@ fn cmd_install_with_manifest(
         .as_deref()
         .map(settings::content_sha256)
         .unwrap_or_default();
-    atomic::apply_staged_config_with_guard(
+    atomic::apply_staged_config_with_revision(
         &staging,
         &paths.root_dir,
         &paths.config_dir,
-        Some(&expected),
+        &expected,
+        &inputs.binding_digest(),
     )?;
     ui::phase_done("Config", &format!("wrote {}", paths.config_dir.display()));
     drop(player_guard);
@@ -2199,11 +2200,12 @@ fn cmd_update_reviewed(
     validate()?;
     let snap = atomic::create_snapshot(&paths.root_dir, &paths.config_dir)?;
     validate()?;
-    atomic::apply_staged_config_with_guard(
+    atomic::apply_staged_config_with_revision(
         &staging,
         &paths.root_dir,
         &paths.config_dir,
-        Some(&expected_digest),
+        &expected_digest,
+        &inputs.binding_digest(),
     )?;
     atomic::prune_after_snapshot(&paths.root_dir, &snap)?;
     let snap_name = snap.file_name().map_or_else(
@@ -2371,12 +2373,7 @@ fn apply_calibration(
     depth: neon_core::workload::SampleDepth,
 ) -> Result<CalibrationApply, String> {
     validate_existing_config(paths)?;
-    let current = || {
-        Ok::<_, String>((
-            settings::read(&paths.neon_toml_path())?,
-            launch::UpdateInputs::capture(&paths.config_dir)?,
-        ))
-    };
+    let current = || config_revision(paths);
     let initial = current()?;
     let schema = neon_core::config::sparse::SparseConfig::from_toml_str(&initial.0)
         .map_err(|e| e.to_string())?
@@ -2568,7 +2565,16 @@ fn apply_calibration(
         let stage = atomic::staging(&paths.root_dir)?;
         let _cleanup = Cleanup(stage.clone());
         stage_calibration_records(paths, &stage, &profile, true, standard)?;
-        atomic::apply_staged_config(&stage, &paths.root_dir, &paths.config_dir)?;
+        if current()? != initial {
+            return Err("Settings changed during calibration. Run neon calibrate again.".into());
+        }
+        atomic::apply_staged_config_with_revision(
+            &stage,
+            &paths.root_dir,
+            &paths.config_dir,
+            &settings::content_sha256(&initial.0),
+            &initial.1.binding_digest(),
+        )?;
         ui::phase_done(
             "Battery",
             &format!(
@@ -2604,7 +2610,14 @@ fn apply_calibration(
         result.chosen_tier,
         neon_core::workload::Workload::maximum_tier,
     );
-    apply_config_transaction(paths, &cfg, true, result.profile.as_ref(), standard)?;
+    apply_config_transaction(
+        paths,
+        &cfg,
+        true,
+        result.profile.as_ref(),
+        standard,
+        &initial,
+    )?;
     if standard && let Some(profile) = result.profile.as_ref() {
         if profile.fast_qualified == Some(false) {
             ui::phase_warn("60 fps", "Lite safety cap · not qualified");
@@ -2744,18 +2757,28 @@ fn stage_calibration_records(
     Ok(())
 }
 
+fn config_revision(paths: &InstallPaths) -> Result<(String, launch::UpdateInputs), String> {
+    Ok((
+        settings::read(&paths.neon_toml_path())?,
+        launch::UpdateInputs::capture(&paths.config_dir)?,
+    ))
+}
+
 fn apply_config_transaction(
     paths: &InstallPaths,
     cfg: &NeonConfig,
     write_toml: bool,
     profile: Option<&neon_core::workload::Workload>,
     standard: bool,
+    expected: &(String, launch::UpdateInputs),
 ) -> Result<(), String> {
+    if config_revision(paths)? != *expected {
+        return Err("Settings changed during apply; retry from the updated file.".into());
+    }
     let staging = atomic::staging(&paths.root_dir)?;
     let _cleanup = Cleanup(staging.clone());
     if write_toml {
-        let src = settings::read(&paths.neon_toml_path())?;
-        if neon_core::config::sparse::SparseConfig::from_toml_str(&src)
+        if neon_core::config::sparse::SparseConfig::from_toml_str(&expected.0)
             .map_err(|e| e.to_string())?
             .schema_version
             == 2
@@ -2770,18 +2793,30 @@ fn apply_config_transaction(
         }
     }
     compile_stage(cfg, paths, &staging)?;
-    atomic::apply_staged_config(&staging, &paths.root_dir, &paths.config_dir)
+    if config_revision(paths)? != *expected {
+        return Err("Settings changed during apply; retry from the updated file.".into());
+    }
+    atomic::apply_staged_config_with_revision(
+        &staging,
+        &paths.root_dir,
+        &paths.config_dir,
+        &settings::content_sha256(&expected.0),
+        &expected.1.binding_digest(),
+    )
 }
 
 fn cmd_apply(paths: &InstallPaths) -> Result<(), String> {
-    let cfg = load_existing_config(paths)?;
+    settings::check_missing_config(paths)?;
+    let expected = config_revision(paths)?;
+    let cfg = NeonConfig::from_install(&expected.0, &paths.config_dir)
+        .map_err(|e| format!("parse {}: {e}", paths.neon_toml_path().display()))?;
     ui::header("Neon Apply");
     if atomic::has_install_marker(&paths.root_dir, &paths.config_dir)
         && let Err(error) = provision::require_profile_shaders(paths, cfg.effective_tier())
     {
         ui::phase_warn("Quality profile", &error);
     }
-    apply_config_transaction(paths, &cfg, false, None, true)?;
+    apply_config_transaction(paths, &cfg, false, None, true, &expected)?;
     ui::phase_done(
         "Config",
         &format!("applied neon.toml to {}", paths.config_dir.display()),
@@ -3879,7 +3914,6 @@ fn run_uninstall(
     } else {
         None
     };
-    ui::header("Neon Uninstall");
     let _player_session_guard =
         atomic::verify_unlocked_for_uninstall(&paths.root_dir, &paths.config_dir)?;
 
@@ -3946,6 +3980,13 @@ fn run_uninstall(
         &paths.root_dir,
         &paths.root_dir.join("snapshots/entry"),
     )?;
+    if touch_host_integration {
+        platform::preflight_path_removal(
+            &paths.root_dir,
+            path_manager.as_ref().is_some_and(|status| status.owned),
+        )?;
+    }
+    ui::header("Neon Uninstall");
     let mut failures = Vec::new();
     if let Some(receipt) = &receipt {
         for rel in &receipt.runtime_files {
@@ -3957,12 +3998,6 @@ fn run_uninstall(
                 );
             }
         }
-    }
-    if touch_host_integration {
-        platform::preflight_path_removal(
-            &paths.root_dir,
-            path_manager.as_ref().is_some_and(|status| status.owned),
-        )?;
     }
     for path in &plan.managed {
         remove_path(path, &mut failures);

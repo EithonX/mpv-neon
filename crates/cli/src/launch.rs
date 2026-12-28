@@ -107,6 +107,12 @@ pub struct UpdateInputs {
     battery_matrix: Option<String>,
 }
 impl UpdateInputs {
+    pub fn binding_digest(&self) -> String {
+        self.bindings
+            .as_deref()
+            .map_or_else(String::new, settings::content_sha256)
+    }
+
     pub fn capture(dir: &Path) -> Result<Self, String> {
         Ok(Self {
             bindings: optional(&dir.join("user-input.conf"))?,
@@ -212,7 +218,7 @@ pub fn script_opts_match(dir: &Path, cfg: &NeonConfig) -> bool {
         })
 }
 
-fn source(paths: &InstallPaths) -> Result<(NeonConfig, String), SyncError> {
+fn source(paths: &InstallPaths) -> Result<(NeonConfig, String, String, String), SyncError> {
     settings::check_missing_config(paths).map_err(SyncError::InvalidSettings)?;
     let raw = settings::read(&paths.neon_toml_path())?;
     let cfg = NeonConfig::from_install(&raw, &paths.config_dir).map_err(|e| {
@@ -220,7 +226,15 @@ fn source(paths: &InstallPaths) -> Result<(NeonConfig, String), SyncError> {
     })?;
     let bindings = optional(&paths.config_dir.join("user-input.conf"))?;
     let fingerprint = stamp(&cfg, bindings.as_deref())?;
-    Ok((cfg, fingerprint))
+    let bindings_digest = bindings
+        .as_deref()
+        .map_or_else(String::new, settings::content_sha256);
+    Ok((
+        cfg,
+        fingerprint,
+        settings::content_sha256(&raw),
+        bindings_digest,
+    ))
 }
 
 fn lock_install(paths: &InstallPaths) -> Result<atomic::ManagerLock, SyncError> {
@@ -311,7 +325,7 @@ pub fn prepare_open(paths: &InstallPaths) -> Result<atomic::ManagerLock, SyncErr
             "{error} Use neon open --safe to play without Neon."
         ))
     })?;
-    let (cfg, _) = source(paths)?;
+    let (cfg, _, _, _) = source(paths)?;
     crate::provision::require_profile_shaders(paths, cfg.effective_tier()).map_err(|error| {
         SyncError::Update(format!(
             "{error} Use neon open --safe to play without Neon."
@@ -335,7 +349,7 @@ pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
         return Ok(false);
     }
     for _ in 0..2 {
-        let (cfg, expected) = source(paths)?;
+        let (cfg, expected, toml_digest, bindings_digest) = source(paths)?;
         if generated_matches(paths, &cfg)? {
             if source(paths)?.1 == expected {
                 return Ok(false);
@@ -350,7 +364,13 @@ pub fn sync_locked(paths: &InstallPaths) -> Result<bool, SyncError> {
         {
             continue;
         }
-        atomic::apply_staged_config(&stage, &paths.root_dir, dir)?;
+        atomic::apply_staged_config_with_revision(
+            &stage,
+            &paths.root_dir,
+            dir,
+            &toml_digest,
+            &bindings_digest,
+        )?;
         return Ok(true);
     }
     Err(SyncError::Update(

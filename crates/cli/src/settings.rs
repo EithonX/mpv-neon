@@ -479,11 +479,12 @@ fn commit_reviewed(
     {
         return Err("Installation changed during settings compilation. Review again.".into());
     }
-    atomic::apply_staged_config_with_guard(
+    atomic::apply_staged_config_with_revision(
         &stage,
         &paths.root_dir,
         &paths.config_dir,
-        Some(&expected_digest),
+        &expected_digest,
+        &inputs.binding_digest(),
     )
 }
 
