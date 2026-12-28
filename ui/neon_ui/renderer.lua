@@ -15,18 +15,18 @@ function M.notice(text, seconds)
 end
 
 M.TOKENS = {
-    panel = "#121214",
-    surface = "#1A1A1E",
-    hover = "#1F1F24",
-    selection = "#24242A",
-    backdrop = "#0B0B0D",
-    border = "#2C2C34",
-    text = "#F3F3F5",
-    muted = "#A3A3AD",
-    disabled = "#85858F",
-    value = "#C9C9D1",
+    panel = "#151617",
+    surface = "#252627",
+    hover = "#303132",
+    selection = "#2B2D2E",
+    backdrop = "#0C0D0E",
+    border = "#313335",
+    text = "#F1F1EF",
+    muted = "#A6AAAD",
+    disabled = "#858A8E",
+    value = "#C9CDCF",
     accent = "#FF8232",
-    shadow = "#08080A",
+    shadow = "#08090A",
 }
 
 function M.modal_fits(osd_w,osd_h)
@@ -182,6 +182,23 @@ function M.hex_to_bgr(hex)
     local g = h:sub(3, 4)
     local b = h:sub(5, 6)
     return (b .. g .. r):upper()
+end
+
+-- A configured accent may itself be nearly black. Preserve it where it
+-- contrasts with the actual focused row; otherwise use a visible neutral edge.
+function M.menu_focus_stroke(accent)
+    if not accent then return "#444648" end
+    local function luminance(hex)
+        local bgr=M.hex_to_bgr(hex)
+        local function linear(i)
+            local c=tonumber(bgr:sub(i,i+1),16)/255
+            return c<=.04045 and c/12.92 or ((c+.055)/1.055)^2.4
+        end
+        return .2126*linear(5)+.7152*linear(3)+.0722*linear(1)
+    end
+    local a,b=luminance(accent),luminance(M.TOKENS.selection)
+    if (math.max(a,b)+.05)/(math.min(a,b)+.05)>=3 then return accent end
+    return M.TOKENS.muted
 end
 
 function M.ass_escape(str)
@@ -494,7 +511,7 @@ function M.draw_text(x, y, text, opts)
     if type(text)=="string" and type(first)=="number" and type(last)=="number"
         and first%1==0 and last%1==0 and first>=0 and last>first and last<=#text
         and boundary(first) and boundary(last) then
-        payload=M.ass_escape(text:sub(1,first)).."{\\1c&H"..M.hex_to_bgr(M.TOKENS.text).."&}"
+        payload=M.ass_escape(text:sub(1,first)).."{\\1c&H"..M.hex_to_bgr(opts.match_color or M.TOKENS.text).."&}"
             ..M.ass_escape(text:sub(first+1,last)).."{\\1c&H"..color.."&}"..M.ass_escape(text:sub(last+1))
     end
     return string.format(
@@ -596,6 +613,26 @@ function M.draw_check(x, y, size, color_hex)
     return a.text
 end
 
+function M.draw_chevron(cx,cy,size,left,color)
+    local a=assdraw.ass_new()
+    a:new_event()
+    a:an(7)
+    a:pos(0,0)
+    a:append(string.format("{\\bord0\\shad0\\1c&H%s&\\1a&H00&}",M.hex_to_bgr(color or M.TOKENS.muted)))
+    a:draw_start()
+    local dir=left and -1 or 1
+    local half=size*.4
+    local t=math.max(1,size*.13)
+    a:move_to(cx-dir*half/2,cy-half)
+    a:line_to(cx+dir*half/2,cy)
+    a:line_to(cx-dir*half/2,cy+half)
+    a:line_to(cx-dir*(half/2+t),cy+half-t)
+    a:line_to(cx+dir*(half/2-t),cy)
+    a:line_to(cx-dir*(half/2+t),cy-half+t)
+    a:draw_stop()
+    return a.text
+end
+
 function M.panel_geometry(items, row_h, separator_h, available)
     local offsets={0}
     local total=0
@@ -673,9 +710,12 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
     local font_item = M.scaled(19, scale)
     local font_value = M.scaled(17, scale)
     local font_title = M.scaled(17, scale)
+    local font_count = M.scaled(15, scale)
+    local radius = M.scaled(6,scale)
+    local inset = M.scaled(14,scale)
 
-    lines[#lines + 1] = M.draw_round_rect(x, y + 4, w, h, 8, M.TOKENS.shadow, "66", M.TOKENS.shadow, 0)
-    lines[#lines + 1] = M.draw_round_rect(x, y, w, h, 8, M.TOKENS.panel, "00", M.TOKENS.border, 1)
+    lines[#lines + 1] = M.draw_round_rect(x, y + M.scaled(3,scale), w, h, radius, M.TOKENS.shadow, "66", M.TOKENS.shadow, 0)
+    lines[#lines + 1] = M.draw_round_rect(x, y, w, h, radius, M.TOKENS.panel, "00", M.TOKENS.border, 1)
 
     local items = panel.items or {}
     if panel.title then
@@ -688,31 +728,26 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 count_txt = string.format("%d/%d", panel.selected or 1, #items)
             end
         end
-        local count_w = count_txt and (M.estimate_width(count_txt, font_value,M.FONT_MONO) + M.scaled(12, scale)) or 0
-        local title_x = x + pad + M.scaled(8, scale)
+        local count_w = count_txt and (M.estimate_width(count_txt, font_count,M.FONT_MONO) + M.scaled(12, scale)) or 0
+        local title_x = x + pad + inset
+        local center_y = y + pad + header_h/2
         local back = M.back_rect(panel)
         if back then
-            lines[#lines + 1] = M.draw_text(back.x + M.scaled(14,scale), back.y + M.scaled(1,scale), "‹", {
-                size=M.scaled(26,scale), color=M.TOKENS.text, align=8,
-            })
-            title_x = back.x + back.w + M.scaled(3,scale)
+            lines[#lines + 1] = M.draw_chevron(back.x+back.w/2,center_y,M.scaled(12,scale),true,M.TOKENS.text)
+            title_x = back.x + back.w
         end
-        local title_w = math.max(0, x + w - pad - M.scaled(8, scale) - count_w - title_x)
-        lines[#lines + 1] = M.draw_text(title_x, y + pad + M.scaled(2, scale),
+        local title_w = math.max(0, x + w - pad - inset - count_w - title_x)
+        lines[#lines + 1] = M.draw_text(title_x, center_y,
             M.fit_text(panel.title, font_title, title_w), {
-            font = M.FONT_UI,
-            size = font_title,
-            color = M.TOKENS.muted,
-            bold = true,
-            clip = { title_x, y, title_x + title_w, y + pad + header_h },
+            font = M.FONT_UI, size = font_title, color = M.TOKENS.muted,
+            bold = true, align = 4,
+            clip = { title_x, y+pad, title_x + title_w, y + pad + header_h },
         })
         if count_txt then
-            lines[#lines + 1] = M.draw_text(x + w - pad - M.scaled(8, scale), y + pad + M.scaled(4, scale),
+            lines[#lines + 1] = M.draw_text(x + w - pad - inset, center_y,
                 count_txt, {
-                    font = M.FONT_MONO,
-                    size = font_value,
-                    color = M.TOKENS.muted,
-                    align = 9,
+                    font = M.FONT_MONO, size = font_count,
+                    color = M.TOKENS.muted, align = 6,
                 })
         end
     end
@@ -726,24 +761,25 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
         local rect=M.panel_row_rect(panel,i)
         local ry,rx,rw=rect.y,rect.x,rect.w
         local rh=rect.h-M.scaled(2,scale)
+        local center_y=ry+rh/2
         local is_selected = (i == panel.selected)
         local is_hovered = (i == panel.hovered)
 
         if item.kind == "separator" then
-            lines[#lines + 1] = M.draw_round_rect(rx + M.scaled(8, scale), ry + math.floor(rh / 2),
-                rw - M.scaled(16, scale), 1, 0, M.TOKENS.border, "40", M.TOKENS.border, 0)
+            lines[#lines + 1] = M.draw_round_rect(rx + inset, math.floor(center_y),
+                rw - inset*2, 1, 0, M.TOKENS.border, "00", M.TOKENS.border, 0)
         else
             if is_selected or is_hovered then
                 local fill = is_selected and M.TOKENS.selection or M.TOKENS.hover
-                lines[#lines + 1] = M.draw_round_rect(rx, ry, rw, rh, 6, fill, "00", fill, 0)
-                if is_selected and accent_hex then
-                    lines[#lines + 1] = M.draw_round_rect(rx + 2, ry + M.scaled(9, scale),
-                        M.scaled(3, scale), rh - M.scaled(18, scale), 1, accent_hex, "00", accent_hex, 0)
-                end
+                -- Focus and selection are not an accent-filled surface. A
+                -- hairline distinguishes active input focus from its parent path.
+                local stroke = is_selected and M.menu_focus_stroke(accent_hex) or fill
+                lines[#lines + 1] = M.draw_round_rect(rx+1, ry+1, rw-2, rh-2, M.scaled(5,scale),
+                    fill, "00", stroke, is_selected and 1 or 0)
             end
 
             local checked = item.checked or item.pill_active
-            local label_x = rx + M.scaled(16, scale)
+            local label_x = rx + inset
             local marker_size = M.scaled(12, scale)
             if item.queue_id then
                 if checked then
@@ -753,7 +789,7 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 label_x = label_x + M.scaled(20, scale)
             end
 
-            local right_x = rx + rw - M.scaled(16, scale)
+            local right_x = rx + rw - inset
             local arrow_w = item.submenu and M.scaled(20, scale) or 0
             local marker_x = right_x - arrow_w
             local marker_w = 0
@@ -761,8 +797,8 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 local status = item.toggle and T("On") or T("Off")
                 marker_w = math.max(M.estimate_width(T("On"), font_value), M.estimate_width(T("Off"), font_value))
                     + M.scaled(10, scale)
-                lines[#lines + 1] = M.draw_text(marker_x, ry + math.floor((rh-font_value)/2), status, {
-                    size=font_value, color=item.toggle and M.TOKENS.text or M.TOKENS.muted, align=9,
+                lines[#lines + 1] = M.draw_text(marker_x, center_y, status, {
+                    size=font_value, color=item.toggle and M.TOKENS.text or M.TOKENS.muted, align=6,
                 })
             elseif item.toggle == nil and not item.queue_id and (item.checked ~= nil or item.pill_active ~= nil) then
                 marker_w = marker_size + M.scaled(10,scale)
@@ -795,24 +831,23 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 label = M.fit_text(label, font_item, avail, item.label_tail)
             end
             if avail > 0 then
-                lines[#lines + 1] = M.draw_text(label_x, ry + math.floor((rh - font_item) / 2), label, {
+                lines[#lines + 1] = M.draw_text(label_x, center_y, label, {
                     font = M.FONT_UI,
                     size = font_item,
                     color = unavailable and M.TOKENS.disabled or item.disabled and M.TOKENS.muted or M.TOKENS.text,
-                    bold = is_selected,
+                    align = 4,
                     clip = { label_x, ry, label_end, ry + rh },
                 })
             end
 
             if item.submenu then
                 local opens_left=child and child.side=="left" and child.parent_key==(item.key or item.submenu)
-                lines[#lines + 1] = M.draw_text(right_x, ry + math.floor((rh - font_item) / 2), opens_left and "‹" or "›", {
-                    font = M.FONT_UI, size = font_item, color = unavailable and M.TOKENS.disabled or M.TOKENS.muted, align = 9,
-                })
+                lines[#lines + 1] = M.draw_chevron(right_x-M.scaled(5,scale),center_y,
+                    M.scaled(12,scale),opens_left,unavailable and M.TOKENS.disabled or M.TOKENS.muted)
             end
 
             if item.kind == "slider" then
-                local track_y = ry + math.floor(rh / 2)
+                local track_y = math.floor(center_y)
                 local frac = math.max(0, math.min(1, item.slider_value or 0))
                 item._track_x, item._track_w = track_x, track_w
                 lines[#lines + 1] = M.draw_round_rect(track_x, track_y - 2, track_w, 4, 2,
@@ -826,14 +861,14 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
                 lines[#lines + 1] = M.draw_round_rect(knob_x - knob_r, track_y - knob_r, knob_r * 2, knob_r * 2,
                     knob_r, M.TOKENS.text, "00", M.TOKENS.text, 0)
                 if value ~= "" then
-                    lines[#lines + 1] = M.draw_text(value_x, ry + math.floor((rh - font_value) / 2), value, {
-                        font = M.FONT_UI, size = font_value, color = unavailable and M.TOKENS.muted or M.TOKENS.value, align = 9,
+                    lines[#lines + 1] = M.draw_text(value_x, center_y, value, {
+                        font = M.FONT_UI, size = font_value, color = unavailable and M.TOKENS.muted or M.TOKENS.value, align = 6,
                         clip = { value_x - value_w, ry, value_x, ry + rh },
                     })
                 end
             elseif value ~= "" then
-                lines[#lines + 1] = M.draw_text(value_x, ry + math.floor((rh - font_value) / 2), value, {
-                    font = M.FONT_UI, size = font_value, color = unavailable and M.TOKENS.muted or M.TOKENS.value, align = 9,
+                lines[#lines + 1] = M.draw_text(value_x, center_y, value, {
+                    font = M.FONT_UI, size = font_value, color = unavailable and M.TOKENS.muted or M.TOKENS.value, align = 6,
                     clip = { value_x - value_w, ry, value_x, ry + rh },
                 })
             end
@@ -849,7 +884,7 @@ function M.render_panel(panel, accent_hex, marquee_offset, child)
         local span=math.max(1,total-track_h)
         local thumb_y = track_y + math.floor((track_h - thumb_h) * math.min(1, math.max(0, offset/span)))
         lines[#lines + 1] = M.draw_round_rect(x + w - M.scaled(5, scale), thumb_y,
-            M.scaled(3, scale), thumb_h, 1, M.TOKENS.muted, "80", M.TOKENS.muted, 0)
+            M.scaled(2, scale), thumb_h, 1, M.TOKENS.disabled, "40", M.TOKENS.disabled, 0)
     end
 
     return table.concat(lines, "\n")

@@ -193,8 +193,9 @@ local function sync_modal_overlays(w,h,real,idle_owned)
     end
 end
 
-local function note_keyboard_input()
+local function note_keyboard_input(guard_only)
     mouse_anchor_x, mouse_anchor_y = mp.get_mouse_pos()
+    if menu_open and not guard_only then panels.keyboard_focus = true end
 end
 
 local function mouse_moved_since_keyboard()
@@ -644,7 +645,7 @@ local function render_menus()
     local accent = current_accent()
     local parts = {}
     for i = visible_start(), #panels do
-        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and accent or nil, marquee_offset, panels[i+1])
+        parts[#parts + 1] = R.render_panel(panels[i], i == #panels and panels.keyboard_focus and accent or nil, marquee_offset, panels[i+1])
     end
     submit_overlay(menu_ov,osd_w,osd_h,table.concat(parts,"\n"))
 end
@@ -1044,13 +1045,14 @@ local function open_child_submenu(parent_idx, item_idx, origin)
     end
     child.parent_key = item.key or item.submenu or item.queue_id
     panels[#panels + 1] = child
+    panels.keyboard_focus = origin ~= "pointer" and origin ~= "hover"
     typeahead_buffer, typeahead_until = "", 0
     if child.stacked then
         if origin == "pointer" or origin == "hover" then
             local mx, my = mp.get_mouse_pos()
             menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
         end
-        note_keyboard_input()
+        note_keyboard_input(not panels.keyboard_focus)
     elseif origin == "pointer" or origin == "hover" then
         local mx, my = mp.get_mouse_pos()
         parent.aim = {x=mx, y=my, until_time=mp.get_time()+.28}
@@ -1063,12 +1065,13 @@ local function pop_panel(from_pointer)
     if #panels <= 1 then return end
     local restored_prefix = visible_start() > visible_start(#panels-1)
     table.remove(panels)
+    panels.keyboard_focus = not from_pointer
     typeahead_buffer, typeahead_until = "", 0
     menu_entry_guard = nil
     if from_pointer and restored_prefix then
         local mx, my = mp.get_mouse_pos()
         menu_entry_guard = {x = mx, y = my, until_time = mp.get_time() + doubleclick_window()}
-        note_keyboard_input()
+        note_keyboard_input(true)
     end
     marquee_offset = 0
     render_menus()
@@ -1199,7 +1202,7 @@ local function rebuild_panels(reason)
             if old_item and not sel then
                 typeahead_buffer, typeahead_until = "", 0
                 marquee_offset = 0
-                note_keyboard_input()
+                note_keyboard_input(true)
                 local mx,my = mp.get_mouse_pos()
                 if R.point_in_rect(mx,my,old) or R.point_in_rect(mx,my,fresh) then
                     menu_entry_guard = {x=mx,y=my,until_time=mp.get_time()+doubleclick_window()}
@@ -1228,7 +1231,8 @@ Pages.on_sleep_update = function()
 end
 
 local function activate_selected(from_pointer,key,ev)
-    note_keyboard_input()
+    panels.keyboard_focus = not from_pointer
+    note_keyboard_input(from_pointer)
     clear_hover()
     local p = panels[#panels]
     if not p then
@@ -1242,7 +1246,7 @@ local function activate_selected(from_pointer,key,ev)
         consume_activation(key,ev)
         if #panels > 1 then pop_panel(from_pointer) else close_menu() end
     elseif item.submenu then
-        open_child_submenu(#panels, p.selected)
+        open_child_submenu(#panels, p.selected, from_pointer and "pointer" or nil)
     elseif item.action then
         local act = item.action
         if item.keep_open then
@@ -1308,7 +1312,9 @@ local function handle_menu_mouse_move()
                 if clear_hover() then render_menus() end
                 return
             end
-            if p.hovered ~= row or (pi == #panels and p.selected ~= row) then
+            local had_keyboard_focus = panels.keyboard_focus
+            panels.keyboard_focus = false
+            if had_keyboard_focus or p.hovered ~= row or (pi == #panels and p.selected ~= row) then
                 clear_hover()
                 p.hovered = row
                 if pi == #panels then p.selected = row end
@@ -1387,6 +1393,7 @@ local function handle_menu_click(ev)
             if item.kind == "separator" or item.disabled then
                 return
             end
+            panels.keyboard_focus = false
             p.selected = row
             p.hovered = row
             if item.kind == "slider" then
@@ -1442,6 +1449,7 @@ local function open_menu(page_id, at_mouse)
         note_keyboard_input()
     end
     menu_open = true
+    panels.keyboard_focus = not at_mouse
     idle_root_open = (page_id or "root")=="root" and mp.get_property_bool("idle-active")
     marquee_offset = 0
     typeahead_buffer, typeahead_until = "", 0
@@ -1460,13 +1468,16 @@ local function open_menu(page_id, at_mouse)
         end
         cancel_hover_switch()
         local hover_changed=clear_hover()
+        local focus_changed = not panels.keyboard_focus
         note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
             local changed=item.on_slider(math.max(0, (item.slider_value or 0) - (item.slider_step or 0.05)))
             if changed~=false then rebuild_panels("slider"); render_menus()
-            elseif hover_changed then render_menus() end
+            elseif hover_changed or focus_changed then render_menus() end
         elseif #panels > 1 then
             pop_panel(false)
+        elseif focus_changed then
+            render_menus()
         end
     end, { complex = true, repeatable = true })
     mp.add_forced_key_binding("RIGHT", "neon-menu-right", function(ev)
@@ -1480,15 +1491,18 @@ local function open_menu(page_id, at_mouse)
         end
         cancel_hover_switch()
         local hover_changed=clear_hover()
+        local focus_changed = not panels.keyboard_focus
         note_keyboard_input()
         if item and item.kind == "slider" and item.on_slider then
             local cur = item.slider_value or 0
             local step = item.slider_step or 0.05
             local changed=item.on_slider(cur <= 1 and math.min(1, cur + step) or math.min(2, cur + step))
             if changed~=false then rebuild_panels("slider"); render_menus()
-            elseif hover_changed then render_menus() end
+            elseif hover_changed or focus_changed then render_menus() end
         elseif item and (item.submenu or item.queue_id) then
             open_child_submenu(#panels, p.selected)
+        elseif focus_changed then
+            render_menus()
         end
     end, { complex = true, repeatable = true })
     local function menu_key(key,ev)
@@ -1530,6 +1544,7 @@ local function open_menu(page_id, at_mouse)
         for pi = #panels, visible_start(), -1 do
             local p = panels[pi]
             if R.point_in_rect(mx, my, p) then
+                panels.keyboard_focus=false
                 slider_drag=nil
                 if pi<#panels then
                     while #panels>pi do table.remove(panels) end

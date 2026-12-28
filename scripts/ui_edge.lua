@@ -829,6 +829,24 @@ local function row_xy(p,row)
     return p.x+40,rect and (rect.y+rect.h/2) or (p.y+p.pad+p.header_h+(row-p.scroll)*p.row_h+p.row_h/2)
 end
 
+do
+    local previous,active_accent=R.render_panel,nil
+    R.render_panel=function(panel,accent,...)
+        active_accent=accent
+        return previous(panel,accent,...)
+    end
+    local first=open_stub()
+    check("pointer-open menu retains neutral focus",active_accent==nil)
+    act(function() keys["neon-menu-down"]() end)
+    check("keyboard navigation indicates configured focus",active_accent~=nil)
+    mouse_x,mouse_y=row_xy(top(),4)
+    mouse_x=mouse_x+25
+    act(function() keys["neon-menu-move"]() end)
+    check("real pointer movement returns to neutral focus",active_accent==nil)
+    close_all()
+    R.render_panel=previous
+end
+
 local p = open_stub()
 check("first selectable is Alpha", p.selected==3, p.selected)
 act(function() keys["neon-menu-right"]() end) check("Right opens child", top().id=="child")
@@ -1180,7 +1198,7 @@ local function hub(entries,sel,w,h,st) return Widgets.render_idle_hub(entries,se
 for _, n in ipairs({0,1,6,7,40}) do
     local e={} for i=1,n do e[i]={path="/tmp/"..i,title="T"..i,progress=.5,time_pos=60,duration=3600} end
     local ass,hits=hub(e) check("hub history "..n, #hits==math.min(n,6)+2, #hits)
-    check("hub backdrop "..n, ass:find("\\1c&H0D0B0B&\\1a&H00&",1,true)~=nil)
+    check("hub backdrop "..n, ass:find("\\1c&H"..R.hex_to_bgr(R.TOKENS.backdrop).."&\\1a&H00&",1,true)~=nil)
 end
 do
     local recent={{path="/tmp/one",title="Episode one",time_pos=40,duration=200,progress=.2},
@@ -1444,6 +1462,47 @@ local panel = {x=12,y=12,w=296,h=100,items={{label="Audio",value=long_value,subm
 local panel_ass = R.render_panel(panel, "#FF8232", 0)
 check("long menu value bounded", not panel_ass:find(long_value, 1, true))
 check("selection uses configured accent", panel_ass:find("3282FF",1,true)~=nil)
+do
+    local probe={x=12,y=12,w=296,h=92,title="Playback",items={{label="Speed",value="1.00x",submenu="speed"}},
+        selected=1,max_rows=1,scroll=1,scale=.75,row_h=33,pad=8,header_h=30}
+    local text,rects,chevrons={},{},{}
+    local old_text,old_rect,old_chevron=R.draw_text,R.draw_round_rect,R.draw_chevron
+    R.draw_text=function(x,y,label,opts)
+        text[label]={x=x,y=y,align=opts.align,clip=opts.clip}
+        return old_text(x,y,label,opts)
+    end
+    R.draw_round_rect=function(x,y,w,h,r,fill,alpha,border,border_px)
+        rects[#rects+1]={x=x,y=y,w=w,h=h,fill=fill,border=border,stroke=border_px}
+        return old_rect(x,y,w,h,r,fill,alpha,border,border_px)
+    end
+    R.draw_chevron=function(x,y,size,left,color)
+        chevrons[#chevrons+1]={x=x,y=y,left=left}
+        return old_chevron(x,y,size,left,color)
+    end
+    local child={side="left",parent_key="speed"}
+    local active=R.render_panel(probe,"#7AA2F7",0,child)
+    check("Projection title and row share leading alignment",text.Playback.x==text.Speed.x)
+    check("Projection row text/value/chevron share optical center",text.Speed.align==4 and text["1.00x"].align==6
+        and text.Speed.y==text["1.00x"].y and text.Speed.y==chevrons[1].y)
+    check("Projection cascade direction follows actual left child",chevrons[1].left==true)
+    local active_row=rects[3]
+    local hit=R.panel_row_rect(probe,1)
+    check("Projection selection uses charcoal and inset custom accent edge",active_row.fill==R.TOKENS.selection
+        and active_row.border=="#7AA2F7" and active_row.stroke==1
+        and active_row.x>=hit.x and active_row.x+active_row.w<=hit.x+hit.w)
+    rects={}
+    R.render_panel(probe,nil,0,child)
+    check("Projection ancestor path remains neutrally outlined",rects[3].border=="#444648"
+        and rects[3].fill==R.TOKENS.selection)
+    check("Projection keyboard focus stays visible with a dark accent",
+        R.menu_focus_stroke("#252627")==R.TOKENS.muted
+        and R.menu_focus_stroke("#7AA2F7")=="#7AA2F7")
+    local emphasized=old_text(12,12,"line hit",{color=R.TOKENS.value,match_start_byte=5,match_end_byte=8,match_color="#7AA2F7"})
+    check("Projection matched text has optional custom accent without changing surrounding color",
+        emphasized:find("\\1c&HF7A27A&}hit",1,true)~=nil and emphasized:find(R.hex_to_bgr(R.TOKENS.value),1,true)~=nil)
+
+    R.draw_text,R.draw_round_rect,R.draw_chevron=old_text,old_rect,old_chevron
+end
 props["volume-max"] = 200
 props.volume = 150
 local volume
@@ -1624,8 +1683,8 @@ local long_title=string.rep("VeryLongPanelTitle",6)
 local title_ass=R.render_panel({x=12,y=12,w=296,h=220,title=long_title,items=many_items,
     selected=1,max_rows=5,scroll=1,scale=.75,row_h=33,pad=8,header_h=30},"#FF8232",0)
 check("panel title fitted", not title_ass:find(long_title,1,true))
-check("panel fill opaque over cascade", title_ass:find("\\1c&H141212&\\1a&H00&",1,true)~=nil)
-check("scroll thumb shown on overflow", title_ass:find("\\1a&H80&",1,true)~=nil)
+check("panel fill opaque over cascade", title_ass:find("\\1c&H"..R.hex_to_bgr(R.TOKENS.panel).."&\\1a&H00&",1,true)~=nil)
+check("scroll thumb shown on overflow", title_ass:find("\\1c&H"..R.hex_to_bgr(R.TOKENS.disabled).."&\\1a&H40&",1,true)~=nil)
 local search_long_ts=Widgets.render_search_overlay("x",{status="ready",results={
     {timestamp_str=string.rep("9",40),snippet="hit",start_sec=1}}},1,640,360,state)
 check("search timestamp fitted", not search_long_ts:find(string.rep("9",40),1,true))
