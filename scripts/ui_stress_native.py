@@ -28,7 +28,7 @@ mp.register_script_message("neon-ui-stress-probe",function(ticket)
             local r=p.items[j]
             rows[#rows+1]={index=j,key=r.key or r.submenu or r.queue_id,label=r.label or "",
                 submenu=r.submenu,disabled=r.disabled==true,separator=r.kind=="separator",
-                slider=r.kind=="slider",rect=R.panel_row_rect(p,j),queue_id=r.queue_id}
+                slider=r.kind=="slider",rect=R.panel_row_rect(p,j),queue_id=r.queue_id,track_x=r._track_x,track_w=r._track_w}
         end
         models[i]={id=p.id,x=p.x,y=p.y,w=p.w,h=p.h,scroll=p.scroll,max_rows=p.max_rows,
             selected=p.selected,selected_key=selected and (selected.key or selected.submenu or selected.queue_id),
@@ -316,6 +316,47 @@ class Stress:
         self.until(lambda s:not s["menu"] and self.p.prop("path")==str(media[1]),"intentional pointer did not play surviving item")
         self.log("stale-target regression passed")
 
+    def ancestor_slider_regression(self):
+        self.log("ancestor slider preflight")
+        self.p.resize(1280,720)
+        self.p.pixels_rgb0()
+        self.p.command("script-message","neon-menu-open-standalone","audio")
+        state=self.until(lambda s:s["menu"] and s["w"]==1280 and s["models"][-1]["id"]=="audio",
+                         "audio slider fixture unavailable")
+        for mode in ("label","track"):
+            root=state["models"][0]
+            output=next(r for r in root["rows"] if r.get("submenu")=="audio_devices")
+            self.click(output["rect"])
+            child=self.until(lambda s:s["menu"] and len(s["models"])==2 and s["models"][-1]["id"]=="audio_devices",
+                             "audio output submenu unavailable")
+            self.require(child["models"][0]["visible"],"slider ancestor is not visible in the wide fixture")
+            # Let the first click leave mpv's double-click window while
+            # keeping the pointer on the submenu row.
+            self.p.settle(.35)
+            slider=next(r for r in child["models"][0]["rows"] if r.get("key")=="audio:volume")
+            self.require(slider.get("track_x") is not None and slider.get("track_w",0)>0,"actual volume track missing")
+            volume=float(self.p.prop("volume"))
+            x=slider["rect"]["x"]+25 if mode=="label" else slider["track_x"]+slider["track_w"]*.20
+            y=slider["rect"]["y"]+slider["rect"]["h"]/2
+            # The immediate click occurs before hover-switch delay. The
+            # clicked ancestor has to own the slider, not the old submenu.
+            self.p.command("mouse",int(x),int(y))
+            self.p.command("keypress","MBTN_LEFT")
+            state=self.until(lambda s:s["menu"] and s["models"][0]["selected_key"]=="audio:volume",
+                             "ancestor slider click was not dispatched")
+            self.log("ancestor "+mode+" pos="+str((x,y))+" actual="+str((state.get("mouse_x"),state.get("mouse_y")))+" guard="+str(state.get("entry_guard"))+" panels="+str([(q["id"],q["selected_key"]) for q in state["models"]]))
+            self.require(state["menu"] and len(state["models"])==1 and state["models"][0]["selected_key"]=="audio:volume",
+                         "ancestor slider failed to retire audio device submenu")
+            if mode=="label":self.require(float(self.p.prop("volume"))==volume,"slider label changed volume")
+            else:self.require(abs(float(self.p.prop("volume"))-float(self.p.prop("volume-max"))*.20)<=2,"slider track did not update volume")
+            self.log("ancestor slider "+mode+" passed")
+            self.p.settle(.35)
+        self.p.command("set","volume",85)
+        self.p.command("script-message","neon-menu-open-keyboard")
+        self.until(lambda s:not s["menu"],"ancestor slider preflight menu leaked")
+        self.p.resize(640,360);self.p.pixels_rgb0()
+        self.until(lambda s:s["w"]==640 and s["h"]==360,"native fixture size did not restore")
+
     def operation(self,state,media):
         r=self.rng.randrange(25)
         self.log("op="+str(r)+" state="+str({k:state.get(k) for k in ("menu","search","input","locked","hub","path")}))
@@ -403,6 +444,7 @@ class Stress:
     def run(self, media, steps):
         start=time.monotonic()
         self.stale_target_regression(media)
+        self.ancestor_slider_regression()
         state=self.probe()
         for self.index in range(1,steps+1):
             self.operation(state,media)

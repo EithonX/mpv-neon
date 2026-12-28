@@ -1860,6 +1860,31 @@ act(function() keys["neon-menu-click"]({event="down"}) end)
 check("slider label click does not set volume", props.volume==50, props.volume)
 act(function() keys["neon-menu-click"]({event="up"}) end)
 close_all()
+-- A visible parent remains interactive while a child is open. Moving to a
+-- slider then immediately clicking its label must retire the old child,
+-- even before the hover-switch timeout and without changing the value.
+stub(); props.volume=50
+p=open_stub(200,200)
+mouse_x,mouse_y=row_xy(p,3)
+act(function() keys["neon-menu-click"]({event="down"}); keys["neon-menu-click"]({event="up"}) end)
+check("slider ancestor fixture opens child",#panels()==2 and top().id=="child")
+mouse_x,mouse_y=row_xy(p,5)
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() keys["neon-menu-click"]({event="down"}); keys["neon-menu-click"]({event="up"}) end)
+check("ancestor slider label click retires old child",#panels()==1 and top().selected==5 and props.volume==50)
+close_all()
+-- Actual track drag must likewise replace the child before the slider update.
+stub(); p=open_stub(200,200)
+mouse_x,mouse_y=row_xy(p,3)
+act(function() keys["neon-menu-click"]({event="down"}); keys["neon-menu-click"]({event="up"}) end)
+local ancestor_slider=p.items[5]
+local _,ancestor_y=row_xy(p,5)
+mouse_x,mouse_y=ancestor_slider._track_x+ancestor_slider._track_w*.8,ancestor_y
+act(function() keys["neon-menu-move"]({event="press"}) end)
+act(function() keys["neon-menu-click"]({event="down"}) end)
+check("ancestor slider drag retires child",#panels()==1 and top().selected==5 and props.volume>=79, tostring(#panels()).."/"..tostring(top().selected).."/"..tostring(props.volume))
+act(function() keys["neon-menu-click"]({event="up"}) end)
+close_all()
 -- A one-shot press has no matching release; subsequent mouse motion must not drag.
 stub() p=open_stub(200,200)
 local slider=top().items[5]

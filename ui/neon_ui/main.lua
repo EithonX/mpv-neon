@@ -1464,6 +1464,10 @@ local function handle_menu_click(ev)
             p.selected = row
             p.hovered = row
             if item.kind == "slider" then
+                -- A visible ancestor's slider replaces its old submenu
+                -- immediately, rather than waiting for the hover switch.
+                while #panels > pi do table.remove(panels) end
+                slider_drag=nil
                 local grace = R.scaled(12, p.scale)
                 if item._track_x and mx >= item._track_x - grace then
                     slider_drag = ev and ev.event=="down" and {panel=pi,row=row,item=item} or nil
