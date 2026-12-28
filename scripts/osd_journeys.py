@@ -545,8 +545,10 @@ end)
         subprocess.run(["ffmpeg", "-v", "error", "-i", track_media, "-i", chapters, "-map", "0",
                         "-map_chapters", "1", "-c", "copy", chapter_media], check=True, timeout=15)
         p.command("loadfile", chapter_media)
-        p.until(lambda _: p.prop("path") == str(chapter_media) and p.prop("chapter") == "0",
-                5, "chapter title fixture not loaded")
+        p.until(lambda _: p.prop("path") == str(chapter_media) and p.prop("chapter") == "0"
+                and p.prop("idle-active") == "no" and p.prop("vo-configured") == "yes"
+                and mode() == "auto" and not hidden(),
+                5, "chapter title fixture or OSC ownership not ready")
         p.command("set", "pause", "yes")
         p.command("mouse", W // 2, H // 2)
         p.settle(.4)
