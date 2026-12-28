@@ -1626,6 +1626,41 @@ keys["neon-search-enter"]()
 check("search clamps selection when results shrink", commands[1] and commands[1][2]=="40", commands[1] and commands[1][2])
 mock_json=nil
 close_all()
+do
+    local old_w,old_h=osd_w,osd_h
+    set_osd(640,360)
+    local results={}
+    for i=1,30 do results[i]={timestamp_str="00:"..i,snippet="Stable line "..i,start_sec=i} end
+    local result={query="",status="ready",results=results}
+    local _,initial,initial_rect=Widgets.render_search_overlay("",result,1,640,360,state)
+    local _,_,empty_rect=Widgets.render_search_overlay("",{status="ready",results={}},1,640,360,state)
+    check("search input anchor unchanged by results",initial_rect.y==empty_rect.y,initial_rect.y.."/"..empty_rect.y)
+    local last=1
+    for i in pairs(initial) do last=math.max(last,i) end
+    handlers["neon-sub-search-toggle"]()
+    mock_json=result
+    observers["user-data/neon/search_results"]("x","{}")
+    mock_json=nil
+    mouse_x,mouse_y=initial[last].x+20,initial[last].y+8
+    keys["neon-search-move"]({event="press"})
+    commands={}
+    keys["neon-search-click"]()
+    check("hovering last visible search hit does not move click target",
+        commands[1] and commands[1][1]=="seek" and commands[1][2]==tostring(last),
+        commands[1] and commands[1][2])
+    close_all()
+    handlers["neon-sub-search-toggle"]()
+    mock_json=result
+    observers["user-data/neon/search_results"]("x","{}")
+    mock_json=nil
+    keys["neon-search-pgdn"]()
+    commands={}
+    keys["neon-search-enter"]()
+    check("search Page Down advances exactly one visible page",
+        commands[1] and commands[1][2]==tostring(last+1),commands[1] and commands[1][2])
+    close_all()
+    set_osd(old_w,old_h)
+end
 
 set_tracks(2,2,false)
 mouse_x,mouse_y=200,200

@@ -581,9 +581,11 @@ render_widgets = function()
     end
 
     if search_open then
-        local txt, hits, rect = Widgets.render_search_overlay(search_query, search_state, search_selected, osd_w, osd_h, telemetry, search_slot)
+        local txt, hits, rect = Widgets.render_search_overlay(search_query, search_state, search_selected,
+            osd_w, osd_h, telemetry, search_slot, search_dispatch.first_row)
         parts[#parts + 1] = txt
         search_hits, search_rect = hits, rect
+        search_dispatch.first_row = rect and rect.first_row or 1
     elseif not modal and not hub_visible then
         if idle and open_failure.message then
             local font = R.scaled(20, R.scale_for(osd_h))
@@ -1716,6 +1718,7 @@ local function request_search(preferred,replace_source)
     search_ticket=search_ticket+1
     search_state={status="loading",results={}}
     search_hits={}
+    search_dispatch.first_row=1
     search_context={path=path,entry_id=entry_id,versioned=versioned,
         pending=versioned and not live,preferred=prefer==true}
     search_id=mp.get_property_number(search_slot,0)
@@ -1741,6 +1744,7 @@ function search_dispatch.edit()
     search_ticket=search_ticket+1
     search_state={status="loading",results={}}
     search_hits={}
+    search_dispatch.first_row=1
     local context,ticket=search_context,search_ticket
     search_dispatch.timer=mp.add_timeout(.09,function()
         search_dispatch.timer=nil
@@ -1802,6 +1806,7 @@ local function open_search()
     guard_modal("neon-search-guard-", {"LEFT","RIGHT","MBTN_RIGHT"})
     search_query = ""
     search_selected = 1
+    search_dispatch.first_row = 1
     local live=search_live_state()
     search_slot=Pages.preferred_search_slot(live or telemetry)
     mp.add_forced_key_binding("TAB", "neon-search-slot", function()
@@ -1867,14 +1872,18 @@ local function open_search()
             render_widgets()
         end
     end, { repeatable = true })
-    mp.add_forced_key_binding("WHEEL_UP", "neon-search-wheel-up", function()
-        search_selected = math.max(1, search_selected - 3)
+    local function scroll_search(delta)
+        local rect=search_rect
+        if not rect or rect.rows==0 then return end
+        note_keyboard_input()
+        local first=math.max(1,math.min(rect.max_first,rect.first_row+delta*math.min(3,rect.rows)))
+        if first==rect.first_row then return end
+        search_dispatch.first_row=first
+        search_selected=math.max(first,math.min(search_selected,first+rect.rows-1))
         render_widgets()
-    end)
-    mp.add_forced_key_binding("WHEEL_DOWN", "neon-search-wheel-down", function()
-        search_selected = math.min(math.max(1, result_count()), search_selected + 3)
-        render_widgets()
-    end)
+    end
+    mp.add_forced_key_binding("WHEEL_UP", "neon-search-wheel-up", function() scroll_search(-1) end)
+    mp.add_forced_key_binding("WHEEL_DOWN", "neon-search-wheel-down", function() scroll_search(1) end)
     local function search_jump(target)
         note_keyboard_input()
         local n = result_count()
@@ -1885,8 +1894,12 @@ local function open_search()
     end
     mp.add_forced_key_binding("HOME", "neon-search-home", function() search_jump(1) end)
     mp.add_forced_key_binding("END", "neon-search-end", function() search_jump(result_count()) end)
-    mp.add_forced_key_binding("PGUP", "neon-search-pgup", function() search_jump(search_selected - 10) end)
-    mp.add_forced_key_binding("PGDWN", "neon-search-pgdn", function() search_jump(search_selected + 10) end)
+    mp.add_forced_key_binding("PGUP", "neon-search-pgup", function()
+        search_jump(search_selected - math.max(1,search_rect and search_rect.rows or 1))
+    end)
+    mp.add_forced_key_binding("PGDWN", "neon-search-pgdn", function()
+        search_jump(search_selected + math.max(1,search_rect and search_rect.rows or 1))
+    end)
     mp.add_forced_key_binding("mouse_move", "neon-search-move", function()
         if not mouse_moved_since_keyboard() then
             return

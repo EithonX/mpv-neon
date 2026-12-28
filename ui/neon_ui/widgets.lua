@@ -420,7 +420,12 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
     local body_y = header_h + input_h
     local h = chrome + math.max(status~="" and 1 or 0,rows)*row_h
     local x = math.floor((osd_w - w) / 2)
-    local y = math.max(12, math.min(math.floor(osd_h * 0.16), osd_h - h - 12))
+    local y = math.max(12, math.min(math.floor(osd_h * 0.16), math.floor((osd_h - chrome - max_rows*row_h)/2)))
+    local sel=math.max(1,math.min(selected_idx or 1,#results))
+    local max_first=math.max(1,#results-rows+1)
+    local start_idx=math.max(1,math.min(first_row or 1,max_first))
+    if sel<start_idx then start_idx=sel
+    elseif rows>0 and sel>=start_idx+rows then start_idx=sel-rows+1 end
 
     local font=R.scaled(compact and 18 or 27,scale)
     local small=R.scaled(compact and 14 or 20,scale)
@@ -490,8 +495,14 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
             })
         end
     else
-        local sel = math.max(1, math.min(selected_idx or 1, #results))
-        local start_idx = math.max(1, math.min(sel - math.floor(rows / 2), #results - rows + 1))
+        if max_first>1 then
+            local rail_y=y+pad+body_y
+            local rail_h=rows*row_h-R.scaled(4,scale)
+            local thumb_h=math.min(rail_h,math.max(R.scaled(12,scale),math.floor(rail_h*rows/#results)))
+            local thumb_y=rail_y+math.floor((rail_h-thumb_h)*(start_idx-1)/(max_first-1))
+            lines[#lines+1]=R.draw_round_rect(x+w-R.scaled(6,scale),thumb_y,
+                R.scaled(2,scale),thumb_h,1,R.TOKENS.disabled,"40")
+        end
         for i = start_idx, start_idx + rows - 1 do
             local r = type(results[i]) == "table" and results[i] or {}
             local ry = y + pad + body_y + ((i - start_idx) * row_h)
@@ -535,7 +546,8 @@ function M.render_search_overlay(query, search_state, selected_idx, osd_w, osd_h
         end
     end
 
-    return table.concat(lines, "\n"), hit_rows, {x=x,y=y,w=w,h=h}
+    return table.concat(lines, "\n"), hit_rows, {x=x,y=y,w=w,h=h,
+        rows=rows,first_row=start_idx,max_first=max_first}
 end
 
 return M

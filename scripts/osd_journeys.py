@@ -930,6 +930,89 @@ def menu_cascade_journey(cfg, ui, media, plugin, modernz, icons):
     print("Real pointer corner cascades, compact hover, resize and pinned ModernZ idle ownership passed",flush=True)
 
 
+def home_search_navigation_journey(cfg, ui, media, plugin):
+    p = Player(cfg)
+    def binding(name):
+        return name in (p.prop("input-bindings") or "")
+    def search_results(query):
+        raw=p.prop("user-data/neon/search_results")
+        data=json.loads(raw) if raw else None
+        if isinstance(data,str):
+            data=json.loads(data) if data else None
+        if isinstance(data,dict) and data.get("query")==query and data.get("status")=="ready":
+            return data.get("results",[])
+        return None
+    def type_search():
+        p.command("script-message","neon-sub-search-toggle")
+        p.until(lambda _:binding("neon-search-enter"),3,"dialogue search did not open")
+        for key in "fixture":
+            p.command("keypress",key)
+        p.until(lambda _:len(search_results("fixture") or [])==12,5,"dialogue results missing")
+        p.settle(.2)
+    try:
+        p.command("set","force-window","yes")
+        p.command("load-script",ui)
+        p.command("load-script",plugin)
+        p.command("loadfile",media)
+        p.until(lambda _:p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no"
+                and p.prop("user-data/neon/state") is not None,5,"navigation fixture not configured")
+        p.command("stop")
+        p.until(lambda _:p.prop("idle-active")=="yes" and binding("neon-hub-enter"),5,"home input missing")
+        p.command("set","pause","no")
+        p.command("script-message","neon-primary-click","instant")
+        p.settle(.4)
+        assert p.prop("pause")=="no", "blank home click changed playback pause"
+        p.command("set","pause","yes")
+        p.command("keypress","END")
+        p.settle(.2)
+        home=p.snapshot("home-clipboard-before")
+        p.command("keypress","ENTER")
+        p.settle(.4)
+        assert binding("neon-hub-enter"), "empty clipboard removed home keyboard controls"
+        notice=p.snapshot("home-clipboard-notice")
+        changed=sum(home[i:i+3]!=notice[i:i+3] for i in range(0,len(home),4))
+        assert changed>100, "empty clipboard feedback was hidden by home"
+        p.command("keypress","HOME")
+        p.settle(.2)
+        p.command("keypress","ENTER")
+        p.until(lambda _:not binding("neon-hub-enter"),2,"Open media did not transfer input")
+        p.command("keypress","ESC")
+        p.until(lambda _:binding("neon-hub-enter"),2,"Open media cancel did not restore home input")
+
+        subtitle=cfg/"navigation-fixture.srt"
+        def timestamp(ms):
+            seconds,millis=divmod(ms,1000)
+            return f"00:00:{seconds:02},{millis:03}"
+        subtitle.write_text("".join(f"{i+1}\n{timestamp(500+i*550)} --> {timestamp(850+i*550)}\n"
+                                    f"Fixture dialogue {i+1:02}\n\n" for i in range(30)))
+        p.command("loadfile",media)
+        p.until(lambda _:p.prop("vo-configured")=="yes" and p.prop("idle-active")=="no",5,"video did not reopen")
+        p.command("sub-add",subtitle,"select","Navigation fixture","eng")
+        p.until(lambda _:p.prop("sid") not in ("no",None),3,"subtitle track unavailable")
+        p.settle(.4)
+        type_search()
+        p.snapshot("search-before-hover")
+        # 640x360 with the production type scale displays five results.
+        # Move onto the fifth result, then click the same physical point.
+        p.command("mouse",280,288)
+        p.settle(.2)
+        p.snapshot("search-after-hover")
+        expected=search_results("fixture")[4]["start_sec"]
+        p.command("mouse",280,288,0)
+        p.until(lambda _:abs(float(p.prop("time-pos") or 0)-expected)<.12
+                and not binding("neon-search-enter"),3,"hover moved the fifth result away from the click")
+        type_search()
+        p.command("keypress","PGDWN")
+        p.settle(.15)
+        expected=search_results("fixture")[5]["start_sec"]
+        p.command("keypress","ENTER")
+        p.until(lambda _:abs(float(p.prop("time-pos") or 0)-expected)<.12
+                and not binding("neon-search-enter"),3,"Page Down did not advance one visible page")
+        print("Actual home retry, blank click, search hover and viewport-sized Page Down verified",flush=True)
+    finally:
+        p.close()
+
+
 def initial_open_failure_journey(cfg, ui, media, plugin):
     failed = cfg / "Missing fixture.mkv"
     class Denied(BaseHTTPRequestHandler):
@@ -1249,6 +1332,7 @@ end)
         finally:
             p.close()
         lock_shortcut_journey(cfg, ui, media, plugin)
+        home_search_navigation_journey(cfg, ui, media, plugin)
         initial_open_failure_journey(cfg, ui, media, plugin)
         if text_fonts:
             subtitle_font_journey(cfg, media)
