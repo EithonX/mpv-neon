@@ -14,12 +14,23 @@ on:
         default: '20261228'
   schedule:
     - cron: '17 2 * * 1'
+  workflow_call:
+    inputs:
+      profile:
+        type: string
+        default: quick
+      seed:
+        type: string
+        default: '20261228'
+      expected_sha:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: neon-stress-${{ github.ref }}
+  group: neon-stress-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -37,6 +48,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Verify stress revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ -n "$EXPECTED_SHA" ]]; then
+            [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$actual" = "$EXPECTED_SHA"
+          else
+            test "$actual" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          fi
       - name: Install native stress dependencies
         run: |
           pacman -Sy --noconfirm --needed archlinux-keyring

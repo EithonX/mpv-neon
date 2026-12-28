@@ -1,7 +1,8 @@
 # Neon stress testing
 
 Normal CI checks every change. The separate **Stress** workflow runs a rotating
-seed on Mondays and can be dispatched manually before a beta. It uses synthetic
+seed on Mondays and can be dispatched manually before a beta. Release packaging
+also waits for the quick campaign on its exact signed-source revision. It uses synthetic
 media, disposable profiles and checksum-pinned Lite assets; it never installs
 Neon into the caller's actual player configuration or contacts subtitle services.
 

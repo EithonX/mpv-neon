@@ -34,6 +34,11 @@ python3 scripts/release_check.py --test
 python3 scripts/install_edge.py
 ```
 
+Run `python3 scripts/stress_suite.py --profile stress` before release review.
+The weekly stress workflow and manual dispatch retain seeded replay reports;
+release packaging also requires the quick stress campaign on the exact release
+commit. See [stress testing](docs/stress-testing.md) for replay and hardware checks.
+
 On Linux, `python3 scripts/compare_playback.py path/to/local.mkv` compares the installed release build with stock mpv using paired trials and a local HTTP origin. Build with `cargo build --locked --release --workspace` first. It is a diagnostic, not a release performance claim. Do not commit personal media or private URLs.
 
 The Linux CI native Settings and mpv E2E jobs retain synthetic visual evidence for three days, including passing runs. Review the actual images after interaction changes. The rendered OSD journey uses libmpv's software render API and checksum-pinned upstream control scripts; it does not establish GPU performance or Windows desktop appearance.
