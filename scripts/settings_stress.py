@@ -55,8 +55,46 @@ def probe_lifetimes(path):
     return starts, peak, len(active)
 
 
+class ManagerOutput:
+    """Drain both manager pipes continuously, keeping only bounded byte tails."""
+
+    def __init__(self, process, limit=4096):
+        self.process = process
+        self.limit = limit
+        self.lock = threading.Lock()
+        self.buffers = [bytearray(), bytearray()]
+        self.workers = [
+            threading.Thread(target=self.drain, args=(stream, index), daemon=True)
+            for index, stream in enumerate((process.stdout, process.stderr))
+        ]
+        for worker in self.workers:
+            worker.start()
+
+    def drain(self, stream, index):
+        with stream:
+            while chunk := stream.read(8192):
+                with self.lock:
+                    buffer = self.buffers[index]
+                    buffer.extend(chunk)
+                    if len(buffer) > self.limit:
+                        del buffer[:-self.limit]
+
+    def snapshot(self):
+        with self.lock:
+            tails = tuple(bytes(buffer).decode("utf-8", errors="replace") for buffer in self.buffers)
+        return *tails, any(worker.is_alive() for worker in self.workers)
+
+    def wait(self, timeout):
+        self.process.wait(timeout=timeout)
+        deadline = time.monotonic() + 1
+        for worker in self.workers:
+            worker.join(max(0, deadline - time.monotonic()))
+        return self.snapshot()
+
+
 def wait_window(process):
     deadline = time.monotonic() + 20
+    last_x11_error = ""
     while time.monotonic() < deadline and process.poll() is None:
         try:
             windows = xdo("search", "--onlyvisible", "--name", "^Neon Settings$").splitlines()
@@ -65,10 +103,15 @@ def wait_window(process):
                 # This is the uniquely named window launched in a dedicated display.
                 xdo("windowfocus", "--sync", window)
                 return window
-        except subprocess.CalledProcessError:
-            pass
+        except subprocess.CalledProcessError as exc:
+            last_x11_error = str(exc.stderr or "")[-1024:]
         time.sleep(.1)
-    raise RuntimeError("Settings did not open a visible window")
+    if process.poll() is not None:
+        raise RuntimeError(f"Settings exited before opening a visible window (code {process.returncode})")
+    raise RuntimeError(
+        "Settings did not open a visible window within 20 seconds"
+        + (f"; last X11 error: {last_x11_error}" if last_x11_error else "")
+    )
 
 
 def stress(binary, seed, iterations, report):
@@ -77,6 +120,7 @@ def stress(binary, seed, iterations, report):
     samples = []
     stop = threading.Event()
     process = None
+    manager_output = None
     sampler = None
     try:
         with tempfile.TemporaryDirectory(prefix="neon-settings-stress-") as directory:
@@ -116,6 +160,7 @@ def stress(binary, seed, iterations, report):
                 [binary, "--dir", config, "settings", "--page", "playback"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
+            manager_output = ManagerOutput(process)
 
             def sample():
                 while not stop.is_set() and process.poll() is None:
@@ -201,9 +246,11 @@ def stress(binary, seed, iterations, report):
             result["rss_after_kib"] = process_sample(process.pid)["rss_kib"]
             result["rss_churn_delta_kib"] = result["rss_after_kib"] - result["rss_before_churn_kib"]
             xdo("key", "ctrl+w")
-            stdout, stderr = process.communicate(timeout=10)
+            stdout, stderr, incomplete = manager_output.wait(timeout=10)
             if process.returncode:
                 raise RuntimeError(f"Settings exited unsuccessfully: {stdout!r} {stderr!r}")
+            if incomplete:
+                raise RuntimeError("Settings output pipe remained open after manager exit")
             result["peak_rss_kib"] = max(s["rss_kib"] for s in samples)
             result["peak_threads"] = max(s["threads"] for s in samples)
             result["sample_count"] = len(samples)
@@ -219,9 +266,25 @@ def stress(binary, seed, iterations, report):
         raise
     finally:
         stop.set()
-        if process and process.poll() is None:
-            process.kill()
-            process.communicate()
+        if process:
+            # Keep the actual exit code observed before cleanup separate from
+            # the signal used to terminate a stuck process. Preserve bounded
+            # diagnostics even if the manager exits before showing a window.
+            result["manager_exit_before_cleanup"] = process.poll()
+            if process.poll() is None:
+                process.kill()
+            if manager_output:
+                try:
+                    stdout, stderr, incomplete = manager_output.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr, incomplete = manager_output.snapshot()
+                    incomplete = True
+                if result["status"] != "passed":
+                    result["manager_stdout_tail"] = stdout
+                    result["manager_stderr_tail"] = stderr
+                if incomplete:
+                    result["manager_output_incomplete"] = True
+            result["manager_returncode"] = process.poll()
         if sampler:
             sampler.join(timeout=2)
         report.parent.mkdir(parents=True, exist_ok=True)

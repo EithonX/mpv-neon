@@ -90,6 +90,7 @@ jobs:
           python3 scripts/hygiene_check.py
           python3 -m unittest discover -s scripts -p test_prepare_dependencies.py
           python3 -m unittest discover -s scripts -p test_stress_suite.py
+          python3 -m unittest discover -s scripts -p test_settings_stress.py
           python3 scripts/dependency_notices.py --check
           python3 scripts/locale_check.py
           python3 scripts/release_check.py --test
