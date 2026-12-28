@@ -53,6 +53,21 @@ local search_hits = {}
 local search_rect
 local search_wait_timer
 local search_context
+local search_dispatch={}
+function search_dispatch.cancel_edit()
+    if search_dispatch.timer then
+        search_dispatch.timer:kill()
+        search_dispatch.timer=nil
+    end
+end
+function search_dispatch.cancel_sent()
+    local sent=search_dispatch.sent
+    search_dispatch.sent=nil
+    if sent then
+        mp.commandv("script-message","neon-sub-search-cancel",
+            string.format("%.0f",sent.generation),sent.slot,tostring(sent.id),tostring(sent.ticket))
+    end
+end
 local hub_selected = 1
 local hub_focus_key
 local hub_hits = {}
@@ -807,6 +822,8 @@ local function close_search()
     ui_generation = ui_generation + 1
     search_open = false
     search_context = nil
+    search_dispatch.cancel_edit()
+    search_dispatch.cancel_sent()
     if search_wait_timer then search_wait_timer:kill(); search_wait_timer = nil end
     remove_search_keys()
     mp.flush_keybindings()
@@ -1636,6 +1653,10 @@ local function send_search(context,live)
     search_identity=subtitle_identity(search_slot)
     search_timeout(search_ticket,live and not live.config_error and 65 or 3)
     if type(context.generation)=="number" then
+        if context.versioned then
+            search_dispatch.sent={generation=context.generation,slot=search_slot,
+                id=search_id>0 and search_id or -1,ticket=search_ticket}
+        end
         mp.commandv("script-message","neon-sub-search",search_query,search_slot,
             string.format("%.0f",context.generation),tostring(search_id>0 and search_id or -1),
             tostring(search_ticket))
@@ -1645,7 +1666,7 @@ local function send_search(context,live)
 end
 
 local function resume_pending_search()
-    if not search_open or not search_context or not search_context.pending then return end
+    if not search_open or not search_context or not search_context.pending or search_dispatch.timer then return end
     if not search_same_media(search_context) then close_search(); return end
     local live,versioned=search_live_state()
     if not versioned or not live then return end
@@ -1654,13 +1675,16 @@ local function resume_pending_search()
     render_widgets()
 end
 
-local function request_search(preferred)
+local function request_search(preferred,replace_source)
+    search_dispatch.cancel_edit()
+    if replace_source then search_dispatch.cancel_sent() end
     local path,entry_id=search_media()
     local live,versioned=search_live_state()
     local prefer=preferred==true or (preferred==nil and search_context and search_context.pending and search_context.preferred)
     if prefer and live then search_slot=Pages.preferred_search_slot(live) end
     search_ticket=search_ticket+1
     search_state={status="loading",results={}}
+    search_hits={}
     search_context={path=path,entry_id=entry_id,versioned=versioned,
         pending=versioned and not live,preferred=prefer==true}
     search_id=mp.get_property_number(search_slot,0)
@@ -1672,8 +1696,36 @@ local function request_search(preferred)
     end
 end
 
+function search_dispatch.edit()
+    -- The text and empty results render immediately. Only source verification
+    -- and the native query are deferred while edits arrive in a burst.
+    -- Legacy replies lack a reliable generation/ticket; keep their original
+    -- dispatch behavior, including while waiting for the first live catalog.
+    if not search_context or search_context.pending or not search_context.versioned then
+        request_search()
+        return
+    end
+    search_dispatch.cancel_edit()
+    if search_wait_timer then search_wait_timer:kill(); search_wait_timer=nil end
+    search_ticket=search_ticket+1
+    search_state={status="loading",results={}}
+    search_hits={}
+    local context,ticket=search_context,search_ticket
+    search_dispatch.timer=mp.add_timeout(.09,function()
+        search_dispatch.timer=nil
+        if not search_open or search_ticket~=ticket or search_context~=context then return end
+        if not search_same_media(context) then close_search(); return end
+        local live,versioned=search_live_state()
+        if versioned and live and live.generation~=context.generation then close_search(); return end
+        local replaced=mp.get_property_number(search_slot,0)~=search_id
+            or subtitle_identity(search_slot)~=search_identity
+        request_search(nil,replaced)
+        render_widgets()
+    end)
+end
+
 local function search_source_current()
-    if not search_context then return false end
+    if not search_context or search_dispatch.timer then return false end
     if not search_same_media(search_context) then return false end
     if search_context.versioned then
         local live=parse_json_prop(mp.get_property_native("user-data/neon/state"))
@@ -1725,7 +1777,7 @@ local function open_search()
         local other = search_slot == "sid" and "secondary-sid" or "sid"
         if mp.get_property_number(other, 0) <= 0 then return end
         search_slot, search_state, search_hits, search_selected = other, nil, {}, 1
-        request_search(false)
+        request_search(false,true)
         render_widgets()
     end)
 
@@ -1735,7 +1787,7 @@ local function open_search()
         end
         search_query = search_query .. ch
         search_selected = 1
-        request_search()
+        search_dispatch.edit()
         render_widgets()
     end
 
@@ -1763,7 +1815,7 @@ local function open_search()
             table.remove(chars)
             search_query = table.concat(chars)
             search_selected = 1
-            request_search()
+            search_dispatch.edit()
             render_widgets()
         end
     end, { repeatable = true })
@@ -2179,7 +2231,7 @@ end)
 
 mp.observe_property("user-data/neon/search_results", "native", function(_, val)
     local next_state = parse_json_prop(val)
-    if not search_open or not next_state or next_state.query ~= search_query
+    if not search_open or search_dispatch.timer or not next_state or next_state.query ~= search_query
         or type(next_state.status) ~= "string" or type(next_state.results) ~= "table" then
         return
     end
@@ -2230,7 +2282,7 @@ for _, prop in ipairs({
         if search_open and ((prop == search_slot and mp.get_property_number(prop, 0) ~= search_id)
             or (prop=="track-list" and subtitle_identity(search_slot) ~= search_identity)) then
             search_state, search_hits, search_selected = nil, {}, 1
-            request_search()
+            request_search(nil,true)
             render_widgets()
         end
         if menu_open and rebuild_panels(prop) then

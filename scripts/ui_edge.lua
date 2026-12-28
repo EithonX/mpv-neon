@@ -3597,7 +3597,7 @@ do
     props.sid,props["secondary-sid"]=1,2
     props["track-list"]={{id=1,type="sub",codec="subrip",["ff-index"]=2},{id=2,type="sub",codec="subrip",["ff-index"]=3}}
     observers["user-data/neon/state"]("state","search-old")
-    local sent={}
+    local sent,cancelled={},{}
     package.loaded.mp.commandv=function(...)
         local args={...}
         local ok=previous_command(...)
@@ -3607,6 +3607,8 @@ do
             reply={query=args[3],slot=args[4],generation=tonumber(args[5]),track_id=tonumber(args[6]),
                 request=tonumber(args[7]),status="ready",results={{start_sec=5,snippet="fresh-"..args[4]}}}
             observers["user-data/neon/search_results"]("search_results","search-reply")
+        elseif args[1]=="script-message" and args[2]=="neon-sub-search-cancel" then
+            cancelled[#cancelled+1]=args
         end
         return ok
     end
@@ -3649,6 +3651,46 @@ do
     observers["user-data/neon/catalog"]("catalog","search-catalog")
     observers["user-data/neon/state"]("state","search-live")
     check("duplicate readiness signals never retry the same request",#sent==3)
+    -- Fast edits clear stale hits and render the new query immediately, but
+    -- dispatch native source checks only after the trailing delay.
+    local ready_ticket=sent[3][7]
+    keys["neon-search-unicode"]({event="press",key_text="qu"})
+    keys["neon-search-unicode"]({event="press",key_text="artz"})
+    keys["neon-search-bs"]()
+    check("fast edit burst has not dispatched native query",#sent==3)
+    check("typed text immediately visible",overlays[2].data:find("xquart",1,true)~=nil)
+    check("previous search hit removed immediately",not overlays[2].data:find("fresh-sid",1,true))
+    reply={query="xquart",slot=sent[3][4],generation=1000103,track_id=tonumber(sent[3][6]),
+        request=tonumber(ready_ticket),status="ready",results={{start_sec=5,snippet="stale-edit"}}}
+    observers["user-data/neon/search_results"]("search_results","search-reply")
+    check("queued edit cannot accept old response even if query matches",not overlays[2].data:find("stale-edit",1,true))
+    keys["neon-search-enter"]()
+    check("Enter before new results does not close or use stale hit",keys["neon-search-slot"]~=nil)
+    advance(.07)
+    check("dispatch delay not elapsed",#sent==3)
+    advance(.03)
+    check("single trailing dispatch carries latest pasted/backspaced query",#sent==4 and sent[4][3]=="xquart")
+    check("fresh ticket result accepted",overlays[2].data:find("fresh-"..sent[4][4],1,true)~=nil)
+    local last=sent[4]
+    keys["neon-search-unicode"]({event="press",key_text="z"})
+    local before_cancel=#cancelled
+    keys["neon-search-esc"]()
+    advance(.2)
+    check("closing cancels queued edit",#sent==4 and not keys["neon-search-slot"])
+    local c=cancelled[#cancelled] or {}
+    check("close cancels only last dispatched exact request",#cancelled==before_cancel+1
+        and c[3]==last[5] and c[4]==last[4] and c[5]==last[6] and c[6]==last[7])
+    handlers["neon-sub-search-toggle"]()
+    check("reopen sends fresh ticket immediately",#sent==5 and sent[5][7]~=last[7])
+    keys["neon-search-unicode"]({event="press",key_text="z"})
+    keys["neon-search-slot"]()
+    check("track slot change cancels queued edit and dispatches immediately",#sent==6 and sent[6][3]=="z")
+    advance(.2)
+    check("old slot timer cannot dispatch after switching",#sent==6)
+    keys["neon-search-unicode"]({event="press",key_text="z"})
+    events["start-file"]()
+    advance(.2)
+    check("file replacement kills pending typed dispatch",#sent==6)
     events["start-file"]()
     check("actual start-file releases and flushes pending search bindings",not keys["neon-search-slot"] and not flushed_search_keys)
     package.loaded.mp.commandv,utils.parse_json=previous_command,previous_parse

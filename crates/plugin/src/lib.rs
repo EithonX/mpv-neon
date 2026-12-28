@@ -2887,6 +2887,17 @@ impl PluginRuntime {
                     _ => mpv.show_text("Set valid A-B loop points first", 1800),
                 }
             }
+            "neon-sub-search-cancel" => {
+                if let [_, generation, slot, track, ticket] = args
+                    && generation.parse::<u64>() == Ok(self.gen_id)
+                    && slot == self.search.slot()
+                    && track.parse::<i64>() == Ok(self.search.track_id())
+                    && let Ok(ticket) = ticket.parse::<u64>()
+                    && self.search.cancel_request(ticket)
+                {
+                    self.worker.cancel_subtitle_search();
+                }
+            }
             "neon-sub-search" => {
                 if self.file_loaded_at.is_none() || !self.subs_ready_for_file {
                     return;
@@ -4438,6 +4449,44 @@ pub unsafe extern "C" fn mpv_open_cplugin(handle: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_search_cancel_requires_exact_media_slot_track_and_ticket() {
+        let mock = mpv_abi::test_support::MockMpv::new(&[]);
+        let mut rt = PluginRuntime::new(mock.handle());
+        rt.gen_id = 17;
+        rt.search.select("sid", 4);
+        let epoch = rt.search.generation();
+        rt.search.remember_request("current", 8);
+        assert!(rt.search.begin_query("current".into(), 8, Instant::now()));
+        for fields in [
+            ["16", "sid", "4", "8"],
+            ["17", "secondary-sid", "4", "8"],
+            ["17", "sid", "3", "8"],
+            ["17", "sid", "4", "7"],
+        ] {
+            let args = ["neon-sub-search-cancel"]
+                .into_iter()
+                .chain(fields)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            rt.handle_client_message(mock.handle(), &args);
+            assert_eq!(rt.search.generation(), epoch);
+            assert_eq!(rt.search.last_request(), Some(("current", 8)));
+        }
+        let args = ["neon-sub-search-cancel", "17", "sid", "4", "8"].map(str::to_owned);
+        rt.handle_client_message(mock.handle(), &args);
+        assert_ne!(rt.search.generation(), epoch);
+        assert!(rt.search.last_request().is_none());
+
+        rt.search.select("sid", 4);
+        let reopened = rt.search.generation();
+        rt.search.remember_request("new", 9);
+        assert!(rt.search.begin_query("new".into(), 9, Instant::now()));
+        rt.handle_client_message(mock.handle(), &args);
+        assert_eq!(rt.search.generation(), reopened);
+        assert_eq!(rt.search.last_request(), Some(("new", 9)));
+    }
 
     #[test]
     fn queued_worker_completion_cannot_commit_to_new_live_media_before_lifecycle_event() {

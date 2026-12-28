@@ -91,6 +91,23 @@ impl SubSearchState {
             .map(|(query, ticket)| (query.as_str(), *ticket))
     }
 
+    /// Close only the currently dispatched request. Completed cues remain
+    /// cached (and are checked against source identity on the next request);
+    /// an extraction in progress gets a fresh generation so late replies
+    /// cannot become current.
+    pub fn cancel_request(&mut self, ticket: u64) -> bool {
+        if self.last_request.as_ref().map(|(_, current)| *current) != Some(ticket) {
+            return false;
+        }
+        if self.pending_query.is_some() {
+            self.invalidate();
+            true
+        } else {
+            self.last_request = None;
+            false
+        }
+    }
+
     pub fn cached_cues(&self) -> Option<&[SubtitleCue]> {
         self.cached_cues.as_deref()
     }
@@ -148,6 +165,45 @@ impl SubSearchState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_is_ticket_scoped_and_keeps_completed_cues() {
+        let now = Instant::now();
+        let mut state = SubSearchState::default();
+        state.select("sid", 4);
+        let first = state.generation();
+        state.remember_request("first", 5);
+        assert!(state.begin_query("first".into(), 5, now));
+        state.remember_request("new", 6);
+        assert!(!state.begin_query("new".into(), 6, now));
+        assert!(!state.cancel_request(5));
+        assert_eq!(state.generation(), first);
+        assert_eq!(state.last_request(), Some(("new", 6)));
+        assert!(state.cancel_request(6));
+        assert_ne!(state.generation(), first);
+        assert!(state.last_request().is_none());
+        assert!(state.take_pending_request().0.is_empty());
+
+        state.select("sid", 4);
+        let next = state.generation();
+        state.remember_request("verified", 7);
+        assert!(state.begin_query("verified".into(), 7, now));
+        assert_eq!(state.take_pending_request(), ("verified".into(), 7));
+        state.store_cues(vec![SubtitleCue {
+            start_secs: 1.,
+            end_secs: 2.,
+            text: "verified".into(),
+        }]);
+        // Completed cache remains available; identity is still rechecked by
+        // the next query. Closing does not invalidate unrelated/newer work.
+        assert!(!state.cancel_request(7));
+        assert_eq!(state.generation(), next);
+        assert_eq!(state.cached_cues().unwrap()[0].text, "verified");
+        assert!(state.last_request().is_none());
+        state.remember_request("reopened", 8);
+        assert!(!state.cancel_request(7));
+        assert_eq!(state.last_request(), Some(("reopened", 8)));
+    }
 
     #[test]
     fn stale_reply_rejected_after_changing_slot_or_track() {
