@@ -1182,6 +1182,27 @@ for _, n in ipairs({0,1,6,7,40}) do
     local ass,hits=hub(e) check("hub history "..n, #hits==math.min(n,6)+2, #hits)
     check("hub backdrop "..n, ass:find("\\1c&H0D0B0B&\\1a&H00&",1,true)~=nil)
 end
+do
+    local recent={{path="/tmp/one",title="Episode one",time_pos=40,duration=200,progress=.2},
+        {path="/tmp/two",title=string.rep("Long title ",20),time_pos=80,duration=200,progress=.4}}
+    local _,wide=hub(recent,1,1280,720)
+    check("wide idle places actions beside recents",#wide==4
+        and wide[3].group=="action" and wide[1].group=="history"
+        and wide[3].x+wide[3].w<wide[1].x and wide[4].y>wide[3].y)
+    local _,narrow=hub(recent,1,420,400)
+    check("compact idle recomposes actions above recents",#narrow==4
+        and not narrow[3].group and narrow[3].y+narrow[3].h<narrow[1].y
+        and narrow[3].x+narrow[3].w<narrow[4].x)
+    for _,size in ipairs({{240,180},{320,240},{420,400},{640,360},{1280,720},{2560,1440}}) do
+        local _,hits=hub(recent,1,size[1],size[2])
+        local disjoint=true
+        for i=1,#hits do for j=i+1,#hits do
+            local a,b=hits[i],hits[j]
+            if a.x<b.x+b.w and b.x<a.x+a.w and a.y<b.y+b.h and b.y<a.y+a.h then disjoint=false end
+        end end
+        check("home controls have disjoint hit geometry "..size[1],disjoint)
+    end
+end
 local corrupt={ {progress=2},{title="x",progress=-1,time_pos=9999,duration=10},
     {path="/tmp/a",title=nil,progress=0/0,time_pos="bad",duration=0},
     {path="/tmp/b",title=string.rep("長",200),progress=.5,time_pos=10,duration=0} }
@@ -1321,6 +1342,18 @@ local hist_b={path="/tmp/b.mkv",title="B",time_pos=18,duration=40}
 local hist_c={path="/tmp/c.mkv",title="C",time_pos=18,duration=40}
 mock_json={hist_a,hist_b,hist_c}
 observers["user-data/neon/history"]("history","[]")
+do
+    local old_w,old_h=osd_w,osd_h
+    set_osd(1280,720)
+    observers["osd-dimensions"]("osd-dimensions",nil)
+    keys["neon-hub-home"]()
+    keys["neon-hub-left"]()
+    keys["neon-hub-enter"]()
+    check("wide idle Left crosses from history to Open file",Pages.input_active())
+    Pages.cancel_input()
+    set_osd(old_w,old_h)
+    observers["osd-dimensions"]("osd-dimensions",nil)
+end
 keys["neon-hub-home"]() keys["neon-hub-down"]()
 mock_json={hist_c,hist_a,hist_b}
 local hub_calls,old_hub=0,Widgets.render_idle_hub

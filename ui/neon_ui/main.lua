@@ -386,8 +386,25 @@ local function sync_hub_keys(hub_visible)
     end
     mp.add_forced_key_binding("UP", "neon-hub-up", function() hub_step(-1) end, { repeatable = true })
     mp.add_forced_key_binding("DOWN", "neon-hub-down", function() hub_step(1) end, { repeatable = true })
-    mp.add_forced_key_binding("LEFT", "neon-hub-left", function() hub_step(-1) end, { repeatable = true })
-    mp.add_forced_key_binding("RIGHT", "neon-hub-right", function() hub_step(1) end, { repeatable = true })
+    local function hub_horizontal(delta)
+        local current=hub_hits[hub_selected]
+        if not current or not current.group then return hub_step(delta) end
+        local best,dist
+        local cy=current.y+current.h/2
+        for i,hit in ipairs(hub_hits) do
+            if hit.group~=current.group and (hit.x-current.x)*delta>0 then
+                local distance=math.abs(hit.y+hit.h/2-cy)
+                if not dist or distance<dist then best,dist=i,distance end
+            end
+        end
+        if best then
+            note_keyboard_input()
+            hub_selected=best
+            render_widgets()
+        end
+    end
+    mp.add_forced_key_binding("LEFT", "neon-hub-left", function() hub_horizontal(-1) end, { repeatable = true })
+    mp.add_forced_key_binding("RIGHT", "neon-hub-right", function() hub_horizontal(1) end, { repeatable = true })
     mp.add_forced_key_binding("HOME", "neon-hub-home", function()
         note_keyboard_input()
         hub_selected = 1
