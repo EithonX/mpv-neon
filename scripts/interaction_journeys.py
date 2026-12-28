@@ -708,7 +708,14 @@ end)
 """
 
 PASSTHROUGH_SPEED = r"""
-local held_speed
+local held_speed,held_base
+local held_steps,late_steps,released=0,0,false
+mp.register_script_message("neon-speed-step",function(delta)
+    if not held_base then return end
+    if tonumber(delta)~=0.1 then fail("unexpected held speed step");return end
+    if released then late_steps=late_steps+1 else held_steps=held_steps+1 end
+end)
+mp.register_script_message("neon-test-speed-release-barrier",function() released=true end)
 local function key(name) mp.commandv("keypress",name) end
 local function speed(value) return math.abs(mp.get_property_number("speed",0)-value)<.001 end
 local function bitstream() return (mp.get_property("audio-out-params/format","") or ""):match("^spdif")~=nil end
@@ -761,24 +768,31 @@ mp.add_periodic_timer(.05,function()
         next_step();key("z")
     elseif step==13 and age>.25 then
         if not speed(1.1) then fail("remembered PCM speed restore failed");return end
+        held_base=mp.get_property_number("speed",0)
         next_step();mp.commandv("keydown","c")
     elseif step==14 and age>.8 then
         mp.commandv("keyup","c")
-        held_speed=mp.get_property_number("speed",0)
-        if held_speed<=1.35 then fail("PCM held speed key lost repeat behavior");return end
+        -- The probe receives the same dispatched commands as the native
+        -- plugin. A self-message after keyup marks their ordered delivery
+        -- boundary; native property application may still be queued.
+        mp.commandv("script-message-to",mp.get_script_name(),"neon-test-speed-release-barrier")
         next_step()
     elseif step==15 then
-        -- Repeat commands already delivered by mpv's input queue can reach
-        -- the native plugin just after keyup. At the pinned 40 Hz rate allow
-        -- one in-flight 0.1 step in a short settle interval, not continuing
-        -- repetition. Then require stable readback on every poll.
-        local current=mp.get_property_number("speed",0)
-        if current<held_speed-.001 or current>held_speed+.101 then
-            fail("PCM excess speed steps after key release");return
+        if late_steps>0 then fail("PCM repeat dispatched after key release");return end
+        if not released then
+            if age>.65 then fail("PCM key release barrier not delivered") end
+            return
         end
-        if age>.12 then held_speed=current;next_step() end
+        local expected=math.min(100,held_base+held_steps*0.1)
+        local current=mp.get_property_number("speed",0)
+        if expected<=1.35 then fail("PCM held speed key lost repeat behavior");return end
+        if current<held_base-.001 or current>expected+.001 then
+            fail("PCM speed exceeded dispatched steps");return
+        end
+        if speed(expected) and age>.12 then held_speed=expected;next_step()
+        elseif age>.65 then fail("PCM dispatched speed steps did not settle") end
     elseif step==16 then
-        if not speed(held_speed) then fail("PCM speed continued after key release");return end
+        if late_steps>0 or not speed(held_speed) then fail("PCM speed continued after key release");return end
         if age>.4 then ok() end
     end
 end)
