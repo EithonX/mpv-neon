@@ -67,7 +67,14 @@ jobs:
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
+          # Checkout registers the repository in its temporary HOME, not the
+          # job's HOME. Trust only the runner-assigned workspace for this job,
+          # including the stress runner's later Git subprocesses.
+          workspace="$(realpath -- "$GITHUB_WORKSPACE")"
+          test "$(pwd -P)" = "$workspace"
+          git config --global --add safe.directory "$workspace"
           test "$(git rev-parse --is-inside-work-tree)" = true
+          test "$(git rev-parse --show-toplevel)" = "$workspace"
           actual="$(git rev-parse --verify 'HEAD^{commit}')"
           if [[ -n "$EXPECTED_SHA" ]]; then
             [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
