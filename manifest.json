@@ -7,14 +7,14 @@
       "v3_pattern": "mpv-x86_64-v3-",
       "baseline_pattern": "mpv-x86_64-",
       "v3": {
-        "version": "2026-12-26-b7b815eabe",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/mpv-x86_64-v3-20261226-git-b7b815eabe.7z",
-        "sha256": "d3a0c95ef11cf34fa4033e79843fe65848fe8ce7124aeb904f4f61b46f6068ec"
+        "version": "2026-12-28-ec8b33a694",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-28-ec8b33a694/mpv-x86_64-v3-20261228-git-ec8b33a694.7z",
+        "sha256": "9f7b353fb0f11389165de1060cfd1414a799e9033a6dc4562c99c8f10872a50c"
       },
       "baseline": {
-        "version": "2026-12-26-b7b815eabe",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/mpv-x86_64-20261226-git-b7b815eabe.7z",
-        "sha256": "4673ac2a457ee3ea6e180002fc3d4063f2c241377a73db0e221094a209669d87"
+        "version": "2026-12-28-ec8b33a694",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-28-ec8b33a694/mpv-x86_64-20261228-git-ec8b33a694.7z",
+        "sha256": "c7bd148116b634eefd288eb8938e7d26fc643af75663cb8d2697c30a06aee7dd"
       },
       "fallback_v3": {
         "version": "20261210",
@@ -33,14 +33,14 @@
       "v3_pattern": "ffmpeg-x86_64-v3-",
       "baseline_pattern": "ffmpeg-x86_64-",
       "v3": {
-        "version": "2026-12-26-b7b815eabe",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/ffmpeg-x86_64-v3-git-e14354e60.7z",
-        "sha256": "36e911ff3a3769df5a05394813c76bfbb26d7ac4cc0cb20daaf956ba6a05426e"
+        "version": "2026-12-28-ec8b33a694",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-28-ec8b33a694/ffmpeg-x86_64-v3-git-d65878e7c.7z",
+        "sha256": "ee6b4c5c201240be6dbf302e7f5a38a3a97a8538b6ef42ca226c7f1271e41009"
       },
       "baseline": {
-        "version": "2026-12-26-b7b815eabe",
-        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-26-b7b815eabe/ffmpeg-x86_64-git-e14354e60.7z",
-        "sha256": "53ae48898cd098c98c4bc0ae8780d1f78ab1be37a2dbe3a8a7e989e29139a777"
+        "version": "2026-12-28-ec8b33a694",
+        "url": "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-28-ec8b33a694/ffmpeg-x86_64-git-d65878e7c.7z",
+        "sha256": "36744a89457484e9e91fb89809cd4c1bcaa86fa2a0f41c629310962d0d0b902d"
       },
       "fallback_v3": {
         "version": "20261210",
